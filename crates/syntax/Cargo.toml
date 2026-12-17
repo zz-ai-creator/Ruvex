@@ -1,0 +1,13 @@
+[package]
+name = "ruvex-syntax"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+
+[dependencies]
+ruvex-source.workspace = true

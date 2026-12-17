@@ -1,0 +1,228 @@
+//! Allocation-free stop-the-world tracing. The VM supplies verified roots.
+//! Failed marking restores the previous heap before returning to the caller.
+use super::{
+    Handle, Heap, HeapStats, StorageError,
+    arena::{NONE, Payload},
+};
+
+struct Trace {
+    head: u32,
+    remaining: usize,
+    visits: u64,
+    weak_passes: u64,
+}
+impl Trace {
+    fn spend(&mut self, amount: usize) -> Result<(), StorageError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(amount)
+            .ok_or(StorageError::Work)?;
+        Ok(())
+    }
+}
+
+impl Heap {
+    pub fn collect(&mut self, value_roots: &[Handle]) -> Result<HeapStats, StorageError> {
+        self.collect_with_work(value_roots, 16_000_000)
+    }
+
+    pub fn collect_with_work(
+        &mut self,
+        value_roots: &[Handle],
+        work: usize,
+    ) -> Result<HeapStats, StorageError> {
+        let mut trace = Trace {
+            head: NONE,
+            remaining: work,
+            visits: 0,
+            weak_passes: 0,
+        };
+        // Reserve the final scans before a mutation. No fallible operation
+        // follows the mark commit, and a rejected trace never clears weak edges.
+        trace.spend(self.entries.len().saturating_mul(4))?;
+        trace.spend(self.atoms.len())?;
+        trace.spend(value_roots.len())?;
+        if let Err(err) = self.trace(value_roots, &mut trace) {
+            for slot in &mut self.entries {
+                if slot.marked {
+                    slot.marked = false;
+                    slot.link = NONE;
+                }
+            }
+            return Err(err);
+        }
+        self.clear_dead_weak();
+        for i in 0..self.entries.len() {
+            if self.entries[i].marked {
+                self.entries[i].marked = false;
+            } else if self.entries[i].payload.is_some() {
+                drop(self.reclaim(i));
+            }
+        }
+        self.threshold = self.stats.live_entries.saturating_add(self.interval);
+        self.stats.collections = self.stats.collections.saturating_add(1);
+        self.stats.mark_visits = self.stats.mark_visits.saturating_add(trace.visits);
+        self.stats.weak_passes = self.stats.weak_passes.saturating_add(trace.weak_passes);
+        Ok(self.stats)
+    }
+
+    fn shade(&mut self, i: usize, t: &mut Trace) {
+        let slot = &mut self.entries[i];
+        if !slot.marked {
+            slot.marked = true;
+            slot.link = t.head;
+            t.head = i as u32;
+        }
+    }
+
+    fn strong_edges(&mut self, t: &mut Trace) -> Result<(), StorageError> {
+        while t.head != NONE {
+            t.spend(1)?;
+            let i = t.head as usize;
+            t.head = self.entries[i].link;
+            self.entries[i].link = NONE;
+            t.visits += 1;
+            let mut cursor = 0;
+            loop {
+                let edge = match &self.entries[i].payload {
+                    Some(Payload::Object(o)) => match o.edge(self.owner, cursor) {
+                        None => break,
+                        Some(None) => {
+                            t.spend(1)?;
+                            cursor += 1;
+                            continue;
+                        }
+                        Some(Some(h)) => Some(h),
+                    },
+                    Some(Payload::Environment(values)) => match values.get(cursor) {
+                        None => break,
+                        Some(v) => match v.edge() {
+                            Some(h) => Some(h),
+                            None => {
+                                t.spend(1)?;
+                                cursor += 1;
+                                continue;
+                            }
+                        },
+                    },
+                    Some(Payload::View(v)) if cursor == 0 => Some(v[0].buffer),
+                    Some(Payload::Sequence(s)) if cursor == 0 => Some(s[0].owner),
+                    Some(Payload::Enumeration(s)) if cursor == 0 => s[0].owner,
+                    Some(Payload::Shared(v)) if cursor == 0 => super::environment::root(*v),
+                    Some(Payload::Record(fields)) => fields.get(cursor).copied(),
+                    Some(Payload::Symbol(description)) if cursor == 0 => *description,
+                    _ => None,
+                };
+                let Some(target) = edge else { break };
+                t.spend(1)?;
+                self.shade(self.check(target)?, t);
+                cursor += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn trace(&mut self, value_roots: &[Handle], t: &mut Trace) -> Result<(), StorageError> {
+        let mut weak = false;
+        for i in 0..self.entries.len() {
+            let e = &self.entries[i];
+            weak |= matches!(e.payload, Some(Payload::Ephemerons(_)));
+            if e.roots != 0 {
+                self.shade(i, t)
+            }
+        }
+        if let Some(r) = self.realm {
+            t.spend(7)?;
+            for h in [
+                r.thrower, r.bindings, r.object, r.array, r.registry, r.string, r.function,
+            ] {
+                let i = self.check(h)?;
+                self.shade(i, t);
+            }
+        }
+        for h in self
+            .scalar_prototypes
+            .into_iter()
+            .chain([self.symbol_constructor])
+            .flatten()
+        {
+            t.spend(1)?;
+            let i = self.check(h)?;
+            self.shade(i, t);
+        }
+        for h in value_roots {
+            let i = self.check(*h)?;
+            if !matches!(
+                self.entries[i].payload,
+                Some(
+                    Payload::Text(_)
+                        | Payload::Sequence(_)
+                        | Payload::Sum(_)
+                        | Payload::Integer(_)
+                        | Payload::Object(_)
+                        | Payload::Symbol(_)
+                        | Payload::Environment(_)
+                )
+            ) {
+                return Err(StorageError::Kind);
+            }
+            self.shade(i, t);
+        }
+        self.strong_edges(t)?;
+        if !weak {
+            return Ok(());
+        }
+        // An association becomes strong only after both container and key
+        // become reachable. A new mark can unlock an earlier association.
+        loop {
+            t.spend(self.entries.len())?;
+            t.weak_passes += 1;
+            for i in 0..self.entries.len() {
+                if !self.entries[i].marked {
+                    continue;
+                }
+                let Some(Payload::Ephemerons(values)) = &self.entries[i].payload else {
+                    continue;
+                };
+                // Include the eventual clear scan.
+                t.spend(values.len().saturating_mul(2))?;
+                for j in 0..values.len() {
+                    let (key, value) = match &self.entries[i].payload {
+                        Some(Payload::Ephemerons(v)) => v[j],
+                        _ => unreachable!(),
+                    };
+                    let k = self.check(key)?;
+                    let v = self.check(value)?;
+                    if self.entries[k].marked {
+                        self.shade(v, t);
+                    }
+                }
+            }
+            if t.head == NONE {
+                break;
+            }
+            self.strong_edges(t)?;
+        }
+        Ok(())
+    }
+
+    fn clear_dead_weak(&mut self) {
+        self.atoms.retain(|h| self.entries[h.index as usize].marked);
+        for i in 0..self.entries.len() {
+            if !self.entries[i].marked
+                || !matches!(self.entries[i].payload, Some(Payload::Ephemerons(_)))
+            {
+                continue;
+            }
+            let Some(Payload::Ephemerons(mut pairs)) = self.entries[i].payload.take() else {
+                unreachable!()
+            };
+            let old = pairs.len();
+            pairs.retain(|(key, _)| self.entries[key.index as usize].marked);
+            let bytes = (old - pairs.len()) * size_of::<(Handle, Handle)>();
+            self.stats.live_bytes -= bytes;
+            self.stats.reclaimed_bytes = self.stats.reclaimed_bytes.saturating_add(bytes as u64);
+            self.entries[i].payload = Some(Payload::Ephemerons(pairs));
+        }
+    }
+}

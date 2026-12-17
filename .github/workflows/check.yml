@@ -1,0 +1,202 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  shipping:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup show active-toolchain
+      - run: python -B -m unittest discover -s tools
+      - run: python -B tools/workspace.py isolated
+      - run: cargo test --locked --offline --workspace
+      - run: cargo test --locked --offline --workspace --release
+      - run: cargo host-memory
+      - run: cargo host-memory --release
+      - run: python -B tools/build_probe.py "$RUNNER_TEMP/ruvex-build" --rounds 1 --all-edits
+        shell: bash
+      - run: python -B tools/build_audit.py "$RUNNER_TEMP/ruvex-build"
+        shell: bash
+
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup show active-toolchain
+      - run: rustup component add clippy rustfmt
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo check --locked --offline -p ruvex-engine --features host-memory --target wasm32-unknown-unknown
+      - run: cargo clippy --locked --offline -p ruvex-engine --test host_memory --features host-memory -- -D warnings
+      - run: cargo fmt --all --check
+      - run: python -B tools/workspace.py test release/ruvex
+      - run: cargo build --locked --offline -p ruvex-engine --lib
+      - run: rustdoc --edition=2024 --test docs/scripts.md --extern ruvex_engine=target/debug/libruvex_engine.rlib -L dependency=target/debug/deps
+      - run: cargo build --locked --offline -p ruvex-engine --lib --features host-memory
+      - run: rustdoc --edition=2024 --test docs/native-modules.md --extern ruvex_engine=target/debug/libruvex_engine.rlib -L dependency=target/debug/deps
+      - run: cargo clippy --workspace --locked --offline --all-targets -- -D warnings
+      - run: cargo check --locked --offline --workspace --exclude ruvex-cli --target wasm32-unknown-unknown
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - run: python -B -m unittest discover -s tools/conformance
+      - run: cargo fmt --manifest-path tools/conformance/host/Cargo.toml --check
+      - run: cargo clippy --manifest-path tools/conformance/host/Cargo.toml --all-targets --locked --offline -- -D warnings
+      - run: cargo test --manifest-path tools/conformance/host/Cargo.toml --locked --offline
+      - run: cargo fmt --manifest-path tools/dispatch/Cargo.toml --check
+      - run: cargo clippy --manifest-path tools/dispatch/Cargo.toml --all-targets --locked --offline -- -D warnings
+      - run: cargo test --manifest-path tools/dispatch/Cargo.toml --all-targets --locked --offline
+      - run: cargo fmt --manifest-path tools/measurement/Cargo.toml --check
+      - run: cargo clippy --manifest-path tools/measurement/Cargo.toml --all-targets --locked --offline -- -D warnings
+      - run: cargo test --manifest-path tools/measurement/Cargo.toml --locked --offline
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: cargo build --release -p ruvex-cli --locked --offline
+      - run: python -B tools/documentation.py target/release/ruvex
+      - run: python -B tools/differential.py "$RUNNER_TEMP/expressions" --engine Ruvex expression target/release/ruvex --engine V8 console node
+      - run: python -B tools/differential.py "$RUNNER_TEMP/text" --suite text --engine Ruvex expression target/release/ruvex --engine V8 console node
+
+      - run: python -B tools/differential.py "$RUNNER_TEMP/integer" --suite integer --engine Ruvex expression target/release/ruvex --engine V8 console node
+      - run: python -B tools/differential.py "$RUNNER_TEMP/bits" --suite bits --engine Ruvex expression target/release/ruvex --engine V8 console node
+      - run: python -B tools/differential.py "$RUNNER_TEMP/property" --suite property --engine Ruvex expression target/release/ruvex --engine V8 console node
+      - run: python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/bindings"
+      - name: Detect regressions in frozen Script suites
+        run: |
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/object" --suite object
+          python -B tools/object_gate.py "$RUNNER_TEMP/object"
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/call" --suite call
+          python -B tools/object_gate.py "$RUNNER_TEMP/call" --suite call
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/array" --suite array
+          python -B tools/object_gate.py "$RUNNER_TEMP/array" --suite array
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/intrinsic" --suite intrinsic
+          python -B tools/object_gate.py "$RUNNER_TEMP/intrinsic" --suite intrinsic
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/control" --suite control
+          python -B tools/object_gate.py "$RUNNER_TEMP/control" --suite control
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/selection" --suite selection
+          python -B tools/object_gate.py "$RUNNER_TEMP/selection" --suite selection
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/loop" --suite loop
+          python -B tools/object_gate.py "$RUNNER_TEMP/loop" --suite loop
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/register" --suite register
+          python -B tools/object_gate.py "$RUNNER_TEMP/register" --suite register
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/guard" --suite guard
+          python -B tools/object_gate.py "$RUNNER_TEMP/guard" --suite guard
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/forward" --suite forward
+          python -B tools/object_gate.py "$RUNNER_TEMP/forward" --suite forward
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/naming" --suite naming
+          python -B tools/object_gate.py "$RUNNER_TEMP/naming" --suite naming
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/leaf" --suite leaf
+          python -B tools/object_gate.py "$RUNNER_TEMP/leaf" --suite leaf
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/descriptor" --suite descriptor
+          python -B tools/object_gate.py "$RUNNER_TEMP/descriptor" --suite descriptor
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/visits" --suite visits
+          python -B tools/object_gate.py "$RUNNER_TEMP/visits" --suite visits
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/symbols" --suite symbols
+          python -B tools/object_gate.py "$RUNNER_TEMP/symbols" --suite symbols
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/fold" --suite fold
+          python -B tools/object_gate.py "$RUNNER_TEMP/fold" --suite fold
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/binary" --suite binary
+          python -B tools/object_gate.py "$RUNNER_TEMP/binary" --suite binary
+          python -B tools/summation.py target/release/ruvex "$RUNNER_TEMP/summation"
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/math" --suite math
+          python -B tools/object_gate.py "$RUNNER_TEMP/math" --suite math
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/enumeration" --suite enumeration
+          python -B tools/object_gate.py "$RUNNER_TEMP/enumeration" --suite enumeration
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/array-text" --suite array-text
+          python -B tools/object_gate.py "$RUNNER_TEMP/array-text" --suite array-text
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/bigints" --suite bigints
+          python -B tools/object_gate.py "$RUNNER_TEMP/bigints" --suite bigints
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/strings" --suite strings
+          python -B tools/object_gate.py "$RUNNER_TEMP/strings" --suite strings
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/wrappers" --suite wrappers
+          python -B tools/object_gate.py "$RUNNER_TEMP/wrappers" --suite wrappers
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/bound" --suite bound
+          python -B tools/object_gate.py "$RUNNER_TEMP/bound" --suite bound
+          python -m venv "$RUNNER_TEMP/number-reference"
+          ng="$RUNNER_TEMP/number-reference/bin/python"
+          "$ng" -m pip install --only-binary=:all: --require-hashes --no-deps -r tools/number-reference.txt
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/integrity" --suite integrity --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/integrity" --suite integrity
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.24.0"
+      - name: Verify integer-indexed writes after observable resize
+        run: |
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/indexed" --suite indexed
+          python -B tools/object_gate.py "$RUNNER_TEMP/indexed" --suite indexed
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/movement" --suite movement
+          python -B tools/object_gate.py "$RUNNER_TEMP/movement" --suite movement
+          python -B tools/object_gate.py "$RUNNER_TEMP" --matrix target/release/ruvex
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --offline --locked --release -p ruvex-cli
+      - run: python -B tools/portable.py produce target/release/ruvex "${{ runner.temp }}/programs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-programs
+          path: ${{ runner.temp }}/programs
+          if-no-files-found: error
+          retention-days: 1
+
+  execute-images:
+    needs: images
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-programs
+          path: ${{ runner.temp }}/programs
+      - run: cargo build --offline --locked --release -p ruvex-cli
+      - run: python -B tools/portable.py verify target/release/ruvex${{ runner.os == 'Windows' && '.exe' || '' }} "${{ runner.temp }}/programs"
+      - if: runner.os == 'Linux'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-wasip1
+          cargo build --offline --locked --release --target wasm32-wasip1 -p ruvex-cli
+          python -B tools/portable.py wasi target/wasm32-wasip1/release/ruvex.wasm "${{ runner.temp }}/programs"
+
+  research:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: research
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: cargo test --offline --locked --workspace

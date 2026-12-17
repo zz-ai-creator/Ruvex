@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ruvex-measure"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+ruvex-vm = { path = "../../crates/vm", default-features = false }
+ruvex-bytecode = { path = "../../crates/bytecode", default-features = false }
+ruvex-value = { path = "../../crates/value", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = false
+codegen-units = 16
+incremental = false

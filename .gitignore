@@ -1,0 +1,14 @@
+/target/
+**/target/
+.local/
+__pycache__/
+*.pyc
+*.pdb
+*.profraw
+*.profdata
+*.trace
+*.rvbc
+*.log
+.DS_Store
+.vscode/
+.idea/

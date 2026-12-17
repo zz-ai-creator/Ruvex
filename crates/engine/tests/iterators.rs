@@ -1,0 +1,147 @@
+#[path = "support/stepped.rs"]
+mod stepped;
+use stepped::check;
+
+#[test]
+fn intrinsic_identity_and_overrides() {
+    for s in [
+        "let a=Object.create(Iterator.prototype);a.constructor=42;a.constructor",
+        "let it=[].values(); it instanceof Iterator && it.constructor===Iterator &&42",
+        "let a=Iterator.prototype;Object.prototype.toString.call(a)==='[object Iterator]'&&42",
+        "let it=[].values();let a=Iterator;Iterator=1;it.constructor===a&&42",
+        "let it=[].values();it[Symbol.toStringTag]='X';Object.prototype.toString.call(it)==='[object Array Iterator]'&&42",
+        "let it=Object.create(Iterator.prototype);it[Symbol.toStringTag]='X';Object.prototype.toString.call(it)==='[object X]'&&42",
+        "try{Iterator.prototype.constructor=42}catch(e){e instanceof TypeError&&42}",
+        "try{new Iterator()}catch(e){e instanceof TypeError&&42}",
+        "try{Iterator()}catch(e){e instanceof TypeError&&42}",
+        "let get=Object.getOwnPropertyDescriptor(Iterator.prototype,'constructor').get;get.call(null)===Iterator&&42",
+        "let o={set constructor(v){this.n=v}};Object.getOwnPropertyDescriptor(Iterator.prototype,'constructor').set.call(o,42);o.n",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn consumers_distinguish_missing_values_indexes_and_exhaustion() {
+    for s in [
+        "[1,2,3].values().reduce((a,b,i)=>a+b+i,33)",
+        "Iterator.prototype.toArray.call([42].values())[0]",
+        "[42].values().find(x=>true)",
+        "let s=0; [1,41].values().forEach(x=>s+=x);s",
+        "[].values().every(()=>false)&&![].values().some(()=>true)&&[].values().find(()=>true)===undefined&&42",
+        "[].values().reduce(()=>41,undefined)===undefined&&42",
+        "try{[].values().reduce(()=>41)}catch(e){e instanceof TypeError&&42}",
+        "[39,2].values().reduce(function(a,b,i){return arguments.length===3&&a+b+i})",
+        "let a=[40,,2].values().toArray();a.hasOwnProperty(1)&&a[0]+a[2]",
+        "let o={get next(){delete this.next;let i=0;return function(){return i++?{done:true}:{value:42}}}};Iterator.prototype.toArray.call(o)[0]",
+        "let n=0;let it={next(){return {get done(){n++;return true},get value(){throw 0}}},return(){throw 1}};Iterator.prototype.toArray.call(it).length+n+41",
+        "let n=0;let it={next(){return {get done(){n++;return false},get value(){n++;return 40}}},return(){return {}}};Iterator.prototype.find.call(it,x=>true)+n",
+        "let it={next(){return {value:{x:42}}},return(){return {}}};Iterator.prototype.find.call(it,x=>true).x",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn abrupt_completion_precedence_and_forwarded_calls() {
+    for s in [
+        "let n=0;try{Iterator.prototype.some.call({next(){return {value:1}},return(){n++;throw 35}},x=>{throw 41})}catch(e){e+n}",
+        "let n=0;let o={next(){return {value:1}},return(){n++;return {}}};try{Iterator.prototype.some.call(o,Number.prototype.valueOf)}catch(e){n===1&&e instanceof TypeError&&42}",
+        "let n=0;let o={next(){return {value:1}},return(){n++;return {}}};try{Iterator.prototype.some.call(o,()=>{throw 41})}catch(e){e+n}",
+        "let n=0;let o={next(){return {value:1}},return(){n++;return {}}};try{Iterator.prototype.some.call(o,(function(){throw 41}).bind(null))}catch(e){e+n}",
+        "let n=0;let o={get next(){throw 9},get return(){n++;throw 41}};try{Iterator.prototype.find.call(o,null)}catch(e){e instanceof TypeError&&n+41}",
+        "let n=0;let o={next(){return {}},get return(){n++;throw 19}};try{Iterator.prototype.reduce.call(o,()=>{throw {v:41}},0)}catch(e){e.v+n}",
+        "let n=0;let o={next(){return {}},return(){n++;throw 19}};try{Iterator.prototype.forEach.call(o,()=>{throw undefined})}catch(e){e===undefined&&n+41}",
+        "let n=0;let o={next(){return {}},return(){n++;throw 19}};try{Iterator.prototype.forEach.call(o,()=>{[].length=-1})}catch(e){e instanceof RangeError&&n+41}",
+        "let n=0;let o={next(){return {}},return(){n++;return 1}};try{Iterator.prototype.every.call(o,()=>false)}catch(e){e instanceof TypeError&&n+41}",
+        "let n=0;let o={next(){return {}},get return(){n++;throw 41}};try{Iterator.prototype.some.call(o,()=>true)}catch(e){e+n}",
+        "let n=0;let o={next(){return {}},return(){n++;return {}}};try{Iterator.prototype.find.call(o,Array.prototype.push)}catch(e){e instanceof TypeError&&n+41}",
+        "let n=0;let o={next(){return {}},return(){n++;return {}}};try{Iterator.prototype.some.call(o,()=>Iterator.prototype.every.call(o,()=>{throw 40}))}catch(e){e+n}",
+        "let n=0;let o={next(){return {}},return(){n++;return {}}};Iterator.prototype.some.call(o,()=>{try{throw 3}catch(e){return e===3}})&&n+41",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn advance_failures_do_not_close() {
+    for s in [
+        "let n=0;let it={get next(){throw 42},return(){n++;return {}}};try{Iterator.prototype.some.call(it,()=>true)}catch(e){e+n}",
+        "let n=0;let it={next(){throw 42},return(){n++;return {}}};try{Iterator.prototype.forEach.call(it,()=>true)}catch(e){e+n}",
+        "let n=0;let it={next(){return {get done(){throw 42}}},return(){n++;return {}}};try{Iterator.prototype.forEach.call(it,()=>true)}catch(e){e+n}",
+        "let n=0;let it={next(){return {get value(){throw 42}}},return(){n++;return {}}};try{Iterator.prototype.forEach.call(it,()=>true)}catch(e){e+n}",
+        "let n=0;let it={next(){return 1},return(){n++;return {}}};try{Iterator.prototype.toArray.call(it)}catch(e){e instanceof TypeError&&n+42}",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn precise_sum_observes_the_actual_protocol() {
+    for s in [
+        "let n=0;let a={[Symbol.iterator](){return this},next(){return {value:n++,done:n>3}}}; Math.sumPrecise(a)+39",
+        "Math.sumPrecise(new Uint8Array([40,2]))",
+        "let a=[0];a[Symbol.iterator]=()=>[1e300,42,-1e300].values();Math.sumPrecise(a)",
+        "let a=[42];delete Array.prototype[Symbol.iterator];try{Math.sumPrecise(a)}catch(e){e instanceof TypeError&&42}",
+        "let n=0;let a={[Symbol.iterator](){return this},next(){return {value:'x'}},return(){n++;throw 23}};try{Math.sumPrecise(a)}catch(e){e instanceof TypeError&&n+41}",
+        "let a=[40,0];Object.defineProperty(a,1,{get(){a[Symbol.iterator]=()=>[0].values();return 2}});Math.sumPrecise(a)",
+        "let n=0;let a=[40,0];Object.defineProperty(a,1,{get(){Iterator.prototype.return=function(){n++;return {}};return 'bad'}});try{Math.sumPrecise(a)}catch(e){e instanceof TypeError&&41+n}",
+        "let n=0;let it={get [Symbol.iterator](){n++;return function(){return [41].values()}}};Math.sumPrecise(it)+n",
+        "String.prototype[Symbol.iterator]=()=>[42].values();Math.sumPrecise('a')",
+        "Number.prototype[Symbol.iterator]=function(){return [+this].values()};Math.sumPrecise(42)",
+        "let n=0;let it={[Symbol.iterator](){return this},next(){return {get value(){throw 42}}},return(){n++;return {}}};try{Math.sumPrecise(it)}catch(e){e+n}",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn wrapping_iteration_and_lazy_order() {
+    for s in [
+        "Iterator.from([1,2]).map((v,i)=>v+i).reduce((a,b)=>a+b,38)",
+        "Iterator.concat([1,2],[3]).toArray().join('')==='123'&&42",
+        "Iterator.from('abc').filter(v=>v==='a').toArray().join('')==='a'&&42",
+        "Iterator.from([0,2,42,0]).drop(2.2).take(1).toArray()[0]",
+        "let a=[21,21].values();Iterator.from(a)===a&&Iterator.from(a).reduce((x,y)=>x+y)",
+        "let x=0;let it=Iterator.from({get next(){x++;return function(){return 41}}});x+it.next()",
+        "let s=0;let iter={next(){return {value:1}},return(){s++;return {}}};Iterator.prototype.take.call(iter,2).toArray().length+s+39",
+        "Iterator.from([20,0]).flatMap(n=>[n,n+1]).reduce((x,y)=>x+y)",
+        "let k=0;let a={get [Symbol.iterator](){k++;return function(){k++;return [40].values()}}};let it=Iterator.concat([],a,[]);k===1&&it.next().value+k",
+        "let k=0;let a={[Symbol.iterator](){throw 1}};Iterator.concat(a).return().done&&42",
+        "let k=0;let a={next(){return {get value(){k++;return 41}}}};Iterator.prototype.drop.call(a,1).next().value+k",
+        "let orig={next(){return arguments.length+42}};let w=Iterator.from(orig);orig.next=()=>0;w.next(1)",
+        "let original={next(){},return(){return 42}};let it=Iterator.from(original);it.return(10)",
+        "let o=Iterator.from({next(){}});try{[].values().next.call(o)}catch(e){e instanceof TypeError&&42}",
+        "let n=0;let it=Iterator.from([1,2,3]).map(x=>++n);it.take(0).next().done&&n===0&&it.next().done&&42",
+        "let it=Iterator.from([1,20]).map((x,i)=>x+i).filter(x=>x>2).flatMap(x=>[x,x]);it.reduce((a,b)=>a+b)",
+        "Iterator.from([42]).drop(-0.9).take(Infinity).next().value",
+        "let it=Iterator.concat([20],[],[22]);[...it].reduce((x,y)=>x+y)",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn active_helper_reentry_and_abrupt_cleanup() {
+    for s in [
+        "let s=0;let a={next(){return {value:41}},return(){s++;return {}}};let m=Iterator.prototype.map.call(a,x=>{throw x});try{m.next()}catch(e){m.next().done&&e+s}",
+        "let n=0;let it=Iterator.prototype.filter.call({return(){if(it.next().done)n++;return {}}},x=>true);it.return();n+41",
+        "let n=0;let it=Iterator.prototype.filter.call({next(){return {value:1}},return(){try{it.next()}catch(e){if(e instanceof TypeError)n++}return {}}},x=>true);it.next();it.return();n+41",
+        "let s=0;let it=Iterator.prototype.flatMap.call({next(){return {}},return(){s++;throw 4}},()=>({next(){return {}},return(){s++;throw 40}}));it.next();try{it.return()}catch(e){e+s}",
+        "let n=0;let it={return(){n++;return {}}};try{Iterator.prototype.drop.call(it,{valueOf(){throw 41}})}catch(e){e+n}",
+        "let n=0;let it={return(){n++;return {}}};try{Iterator.prototype.take.call(it,NaN)}catch(e){e instanceof RangeError&&n+41}",
+        "let n=0;let it={return(){n++;return {}}};try{Iterator.prototype.map.call(it,null)}catch(e){e instanceof TypeError&&n+41}",
+        "let k=0;let it=Iterator.prototype.take.call({next(){throw 42},return(){k++;return {}}},1);try{it.next()}catch(e){it.next().done&&e+k}",
+        "let k=0;let it=Iterator.prototype.map.call({next(){return {get done(){throw 42}}},return(){k++;return {}}},x=>1);try{it.next()}catch(e){it.next().done&&e+k}",
+        "let k=0;let it=Iterator.prototype.flatMap.call({next(){return {}},return(){k++;return {}}},()=>({next(){throw 41},return(){k++;return {}}}));try{it.next()}catch(e){it.next().done&&e+k}",
+        "let k=0;let it=Iterator.prototype.flatMap.call({next(){return {}},return(){k++;return {}}},()=>({get [Symbol.iterator](){throw 41}}));try{it.next()}catch(e){it.next().done&&e+k}",
+        "let k=0;let it=Iterator.prototype.flatMap.call({next(){return {}},return(){k++;return {}}},()=>({next(){return {}},return(){k++;return {}}}));it.next();it.return();it.next().done&&40+k",
+        "let k=0;let it=Iterator.prototype.flatMap.call({next(){return {}},return(){k++;return {}}},()=>42);try{it.next()}catch(e){it.next().done&&e instanceof TypeError&&41+k}",
+        "let it=Iterator.from([1]).map(x=>it.next());try{it.next()}catch(e){it.next().done&&e instanceof TypeError&&42}",
+        "let it=Iterator.from([1]).map(x=>x);try{it.next.call([].values())}catch(e){e instanceof TypeError&&42}",
+        "let it=Iterator.from([1]).map(x=>x);try{[].values().next.call(it)}catch(e){e instanceof TypeError&&42}",
+        "let n=0;let it=Iterator.prototype.take.call({next(){return {}},return(){n++;throw 41}},1);it.next();try{it.next()}catch(e){it.next().done&&e+n}",
+    ] {
+        check(s)
+    }
+}

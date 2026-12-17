@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/source",
+    "crates/syntax",
+    "crates/ir",
+    "crates/flow",
+    "crates/bytecode",
+    "crates/image",
+    "crates/compiler",
+    "crates/value",
+    "crates/integer",
+    "crates/heap",
+    "crates/object",
+    "crates/buffer",
+    "crates/vm",
+    "crates/intrinsics",
+    "crates/engine",
+    "apps/cli",
+]
+default-members = ["crates/bytecode", "crates/vm"]
+exclude = ["research"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+repository = "https://github.com/zz-ai-creator/Ruvex"
+
+[workspace.dependencies]
+ruvex-buffer = { path = "crates/buffer", default-features = false }
+ruvex-source = { path = "crates/source", default-features = false }
+ruvex-syntax = { path = "crates/syntax", default-features = false }
+ruvex-ir = { path = "crates/ir", default-features = false }
+ruvex-flow = { path = "crates/flow", default-features = false }
+ruvex-bytecode = { path = "crates/bytecode", default-features = false }
+ruvex-compiler = { path = "crates/compiler", default-features = false }
+ruvex-integer = { path = "crates/integer", default-features = false }
+ruvex-value = { path = "crates/value", default-features = false }
+ruvex-object = { path = "crates/object", default-features = false }
+ruvex-heap = { path = "crates/heap", default-features = false }
+ruvex-vm = { path = "crates/vm", default-features = false }
+ruvex-intrinsics = { path = "crates/intrinsics", default-features = false }
+ruvex-image = { path = "crates/image", default-features = false }
+ruvex-engine = { path = "crates/engine", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+codegen-units = 8
+debug = 0
+incremental = true
+
+[profile.test]
+codegen-units = 8
+debug = 0
+incremental = true
+
+[profile.inspect]
+inherits = "dev"
+debug = 2
+
+[profile.release]
+lto = false
+codegen-units = 16
+incremental = false
+
+[profile.tuned]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

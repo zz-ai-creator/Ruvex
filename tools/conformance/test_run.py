@@ -1,0 +1,131 @@
+import json
+import shutil
+import struct
+import subprocess
+from time import perf_counter
+import unittest
+from unittest.mock import patch
+
+import compare
+import run
+import parse_reference
+import execution_reference
+import resume
+
+
+class WireTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "optional reference engine")
+    def test_reference_grants_are_realm_local(self):
+        node = shutil.which("node")
+        if int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 22:
+            self.skipTest("reference needs ArrayBuffer transfer")
+        def invoke(options, mode, rows):
+            output = subprocess.check_output([node, *options, "-e", execution_reference.DRIVER, mode],
+                                             input=json.dumps(rows), text=True, timeout=10)
+            return json.loads(output)
+        self.assertEqual(invoke([], "plain", [["if(typeof $262!=='undefined')throw 0"]]), ["normal"])
+        rows = [
+            ["if(typeof gc!=='undefined'||typeof process!=='undefined')throw 0;$262.gc()"],
+            ["$262.gc=0"],
+            ["$262.gc()"],
+            ["let b=new ArrayBuffer(9);$262.detachArrayBuffer(b);$262.detachArrayBuffer(b);"
+             "if(!b.detached)throw 0"],
+            ["$262.detachArrayBuffer({})"],
+            ["$262.detachArrayBuffer(new ArrayBuffer(0),1)"],
+        ]
+        self.assertEqual(invoke(["--expose-gc"], "memory", rows),
+                         ["normal"] * 4 + ["runtime-TypeError"] * 2)
+
+    def test_input_mode(self):
+        case = dict(flags=[], harness=[], locale=[], scope="edition-review")
+        text = b"// line\rnot-a-comment"
+        prelude = [b"assert", b"sta"]
+        data = run.packet(case, "strict", text, prelude)
+        self.assertEqual(data[:5], struct.pack("<BI", 0, 2))
+        self.assertEqual(data[9:9+len(text)+len(run.STRICT)], run.STRICT + text)
+        self.assertTrue(data.endswith(b"\x06\0\0\0assert\x03\0\0\0sta"))
+        case.update(flags=["module", "raw"])
+        self.assertEqual(run.packet(case, "module", text, [])[0], run.MODULE | run.RAW)
+        with self.assertRaises(ValueError):
+            run.packet(case, "module", text, prelude)
+
+    def test_supplementary_replay_needs_the_original_pause(self):
+        reply = b"normal 72 15 2 1 2100456\n"
+        self.assertEqual(resume.unpack(reply, 15)["used"], 2100456)
+        with self.assertRaises(ValueError):
+            resume.unpack(reply, 16)
+        for suffix in [b"0 1 1", b"2 1 1900000", b"8 1 8000000", b"1 1 4000000"]:
+            with self.assertRaises(ValueError):
+                resume.unpack(b"normal 72 15 " + suffix, 15)
+
+    def test_execution_reference_preserves_script_boundaries_and_bytes(self):
+        case = dict(flags=[], locale=[], scope="edition-review")
+        packet = run.packet(case, "strict", b"//x\r\n42", [b"'use strict';", b"//y\r1"])
+        self.assertEqual(execution_reference.parts(packet),
+                         ['"use strict";\n//x\r\n42', "'use strict';", "//y\r1"])
+        for i in range(len(packet)):
+            with self.assertRaises(ValueError):
+                execution_reference.parts(packet[:i])
+        for extra in [packet + b"0", bytes([run.ASYNC]) + packet[1:],
+                      bytes([run.MODULE]) + packet[1:], bytes([run.RAW]) + packet[1:]]:
+            with self.assertRaises(ValueError):
+                execution_reference.parts(extra)
+
+    def test_reference_replays_only_the_delivered_script(self):
+        case = dict(flags=[], locale=[], scope="edition-review", phase="parse", error="SyntaxError")
+        script = b"// before\rlet a;let a"
+        packet = run.packet(case, "strict", script, [b"not script"])
+        self.assertEqual(parse_reference.extract(case, "strict", packet),
+                         (run.STRICT + script).decode())
+        for invalid in [case | {"phase": "runtime"}, case | {"error": "RangeError"}]:
+            with self.assertRaises(ValueError):
+                parse_reference.extract(invalid, "strict", packet)
+        with self.assertRaises(ValueError):
+            parse_reference.extract(case, "module", packet)
+        with self.assertRaises(ValueError):
+            parse_reference.extract(case, "strict", packet[:9])
+
+    def test_negative_requires_exact_match(self):
+        case = {"phase": "parse", "error": "SyntaxError"}
+        self.assertEqual(run.classify(case, "parse-SyntaxError"), "parse-match")
+        self.assertEqual(run.classify(case, "normal"), "mismatch")
+        self.assertEqual(run.classify(case, "unsupported-syntax"), "unsupported")
+        self.assertEqual(run.classify(case, "limit"), "limit")
+        for wrong in [{"phase": "runtime"}, {"error": "TypeError"}, {"phase": "resolution"}]:
+            self.assertEqual(run.classify(case | wrong, "parse-SyntaxError"), "mismatch")
+
+    def test_guest_errors_require_phase_and_class(self):
+        for error in ("RangeError", "TypeError", "ReferenceError", "SyntaxError"):
+            case = dict(phase="runtime", error=error)
+            self.assertEqual(run.classify(case, "runtime-" + error), "execution-match")
+            self.assertEqual(run.classify(case, "runtime-OtherError"), "mismatch")
+            self.assertEqual(run.classify(case | {"phase": "parse"}, "runtime-" + error), "mismatch")
+            for status in run.LIMITS:
+                self.assertEqual(run.classify(case, status), "limit")
+            self.assertEqual(run.classify(case, "storage-error"), "storage-error")
+
+    def test_outcome_integrity(self):
+        batch = [({}, "raw", b"x")]
+        with patch("run.subprocess.run") as driver:
+            driver.return_value.returncode = 0
+            for invalid in (b"", b"normal -1", b"foo 1", b"\xff\n", b"normal 0\nnormal 0"):
+                driver.return_value.stdout = invalid
+                self.assertEqual(run.probe("example", batch, perf_counter()+1)[0][0], "driver-error")
+            driver.side_effect = subprocess.TimeoutExpired("example", 1)
+            self.assertEqual(run.probe("example", batch, perf_counter()+1)[0][0], "timeout")
+            self.assertEqual(run.probe("example", batch, perf_counter()-1)[0][0], "unrun")
+
+    def test_dropped_modes_and_regressions(self):
+        before = {("a", "strict"): "execution-match", ("a", "sloppy"): "unsupported"}
+        with self.assertRaises(ValueError):
+            compare.diff(before, {("a", "sloppy"): "unsupported"})
+        after = {("a", "strict"): "unsupported", ("a", "sloppy"): "parse-match"}
+        report = compare.diff(before, after)
+        self.assertEqual(report["gains"][0]["mode"], "sloppy")
+        self.assertEqual(report["regressions"][0]["mode"], "strict")
+        self.assertEqual(report["lost_matches"], 1)
+        after["a", "sloppy"] = "storage-error"
+        report = compare.diff(before, after)
+        self.assertEqual(len(report["regressions"]), 2)
+        self.assertEqual(report["lost_matches"], 1)
+        self.assertEqual(report["new_faults"], {"storage-error": 1})

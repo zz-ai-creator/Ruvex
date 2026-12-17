@@ -1,0 +1,169 @@
+use ruvex_engine::{Error, Exception, Progress, Task, Value, compile_script, evaluate_script};
+
+fn number_case(s: &str) {
+    let p = compile_script(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+    assert_eq!(
+        evaluate_script(s, 100_000, 65536),
+        Ok(Value::Number(42.)),
+        "{s}"
+    );
+    let mut t = Task::start(&p, 65536).unwrap();
+    t.set_collection_interval(core::num::NonZeroU32::new(1));
+    for _ in 0..4096 {
+        let pc = t.position();
+        assert_eq!(t.resume(&mut 0), Progress::Paused);
+        assert_eq!(t.position(), pc);
+        t.collect().unwrap();
+        let progress = t.resume(&mut 1);
+        if progress != Progress::Paused {
+            assert_eq!(progress, Progress::Done(Value::Number(42.)), "{s}");
+            assert_eq!(t.collect().unwrap().live_entries, 0);
+            return;
+        }
+    }
+    panic!("did not terminate: {s}")
+}
+
+#[test]
+fn holes_length_and_shrink_at_each_cut() {
+    for s in [
+        "let a=[,undefined,,];!(0 in a)&&(1 in a)&&!(2 in a)&&a.length+39",
+        "let a=[];a[4294967294]=1;a[4294967295]=42;a.length=0;a[4294967295]",
+        "let a=[0,1,2,3,4,5];a.length='2';a.length=6;!(2 in a)&&a[1]+41",
+        "let a=[1,,];a.__proto__={1:42};a[1]",
+        "let a=[];a.__proto__={set 0(v){this.x=v}};a[0]=42;a.length+a.x",
+        "let a=[,42];let b={...a};!('length'in b)&&!(0 in b)&&b[1]",
+        "let a=[1,2,3];a.length={valueOf(){return 2}};a.length+40",
+        "let i=0;let a=[];a.length={valueOf(){i++;a[100]=99;return 2}};!(100 in a)&&a.length+i+38",
+        "let i=0;let a=[];a.length={valueOf(){return ++i===1?4294967298:2}};a.length+i+38",
+        "let a=[];a.length={get valueOf(){return function(){return '4'+'2'}}};a.length",
+        "let i=0;let a=[];a.length={get valueOf(){i++;return function(){i++;return 38}}};a.length+i",
+        "let a=[];a.length={valueOf(){return {}},toString(){return '4'+'2'}};a.length",
+        "let a=[];a.length={x:42,valueOf(){return this.x+arguments.length}};a.length",
+        "let a=[1];let b=a;a.length={valueOf(){a=[];return 42}};b.length",
+    ] {
+        number_case(s)
+    }
+}
+#[test]
+fn list_calls_and_rest_have_independent_roots() {
+    for s in [
+        "let s='4'+'2';let a=[...[s]]; +a[0]",
+        "let a=[...[,]]; 0 in a && a.length+41",
+        r"let a=[...'\u{1F642}\uD800'];a[0].length===2&&a[1].length===1&&a.length+40",
+        "function f(a,...b){return a+b[0]} f(...[40],2)",
+        "function f(a,b=a+1,...rest){return a+b+rest.length} f(...[20,undefined,42])",
+        "function f(...a){a[0]=0;return arguments[0]} f(...[42])",
+        "function f(a,b){arguments[1]=2;return a+b}f(...[40,0])",
+        "function f(...a){return ()=>a[0].x}f(...[{x:42}])()",
+        "function f(x,...a){return a.length+arguments.length+42}f()",
+        "let f=(x,...rest)=>x+rest.length;f(40,...[1,2])",
+        "function f(){return [...arguments][1]}f(1,42)",
+        "let i=0;function f(a,b,c){return a*10+b+c}f(i++, ...[i++, i++])+39",
+        "function C(...a){this.x=a[0]}let a=new C(...[42]);a.x",
+        "let o={x:40,f(...a){return this.x+a.length}};o.f(...[0,1])",
+        "let o={get 0(){this.length=0;return 42},length:1,__proto__:[]};[...o][0]",
+    ] {
+        number_case(s)
+    }
+}
+#[test]
+fn invalid_lengths_and_non_iterables() {
+    for (s, ex) in [
+        ("let a=[];a.length=1.2", Exception::RangeError),
+        ("let a=[];a.length=0n", Exception::TypeError),
+        (
+            "let a=[];a.length={valueOf(){return 0n}}",
+            Exception::TypeError,
+        ),
+        (
+            "let a=[];let i=0;a.length={valueOf(){return ++i}}",
+            Exception::RangeError,
+        ),
+        (
+            "let a=[];a.length={valueOf(){return {}},toString(){return {}}}",
+            Exception::TypeError,
+        ),
+        ("[...42]", Exception::TypeError),
+        ("[...{}]", Exception::TypeError),
+        ("let a=[];a.__proto__=null;[...a]", Exception::TypeError),
+        ("function f(...r){}f(...null,missing)", Exception::TypeError),
+        ("let f=1;f(...[missing])", Exception::ReferenceError),
+        ("function f(x=y,...y){}f()", Exception::ReferenceError),
+    ] {
+        assert_eq!(
+            evaluate_script(s, 100_000, 65536),
+            Err(Error::Thrown(ex)),
+            "{s}"
+        )
+    }
+    for s in [
+        "[...]",
+        "let a=[1 2]",
+        "function f(...a,b){}",
+        "function f(...a,){}",
+        "function f(...a=1){}",
+        "function f(...a){'use strict'}",
+        "({set x(...a){}})",
+    ] {
+        assert!(compile_script(s).is_err(), "{s}");
+    }
+}
+#[test]
+fn dynamic_list_can_exceed_a_narrow_call_window() {
+    let source = format!(
+        "function f(...r){{return r[300]+arguments.length}} f(...[{}42])",
+        "0,".repeat(300)
+    );
+    assert_eq!(
+        evaluate_script(&source, 100_000, 65536),
+        Ok(Value::Number(343.))
+    );
+}
+
+#[test]
+fn paid_work_scales_with_populated_keys_and_iterated_items() {
+    for (script, extra) in [
+        ("let a=[];a[4294967294]=1;a.length=0;a.length+42", 1),
+        ("let a=[1,2,3,4];a.length=2;a.length+40", 2),
+        ("let a=[...[1,,3]];a.length+39", 3),
+        (r"let a=[...'a\u{1f642}b'];a.length+39", 3),
+    ] {
+        let p = compile_script(script).unwrap();
+        let cost = p.words().len() as u64 + extra;
+        for split in 0..cost {
+            let mut t = Task::start(&p, 8192).unwrap();
+            let mut fuel = split;
+            assert_eq!(t.resume(&mut fuel), Progress::Paused, "{script}");
+            assert_eq!(fuel, 0);
+            t.collect().unwrap();
+            let mut rest = cost - split;
+            assert_eq!(
+                t.resume(&mut rest),
+                Progress::Done(Value::Number(42.)),
+                "{script}"
+            );
+            assert_eq!(rest, 0);
+        }
+    }
+}
+#[test]
+fn collection_with_a_temporary_returned_method_or_joined_primitive() {
+    for s in [
+        "let a=[];a.length={get valueOf(){return function(){return '4'+'2'}}};a.length",
+        "let a=[];let i=0;a.length={valueOf(){i++;return this},get toString(){return function(){return 40}}};a.length+i",
+        "let a={get 0(){return '4'+'2'},length:1,__proto__:[]}; +[...a][0]",
+    ] {
+        let p = compile_script(s).unwrap();
+        let mut completed = 0;
+        for bytes in (256..8192).step_by(113) {
+            let mut t = Task::with_limits(&p, 65536, bytes).unwrap();
+            match t.resume(&mut 1000) {
+                Progress::Failed(ruvex_heap::StorageError::Limit) => {}
+                Progress::Done(Value::Number(42.)) => completed += 1,
+                other => panic!("{s} {bytes} {other:?}"),
+            }
+        }
+        assert!(completed > 0)
+    }
+}

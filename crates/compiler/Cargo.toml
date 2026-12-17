@@ -1,0 +1,18 @@
+[package]
+name = "ruvex-compiler"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+
+[dependencies]
+ruvex-source.workspace = true
+ruvex-syntax.workspace = true
+ruvex-ir.workspace = true
+ruvex-flow.workspace = true
+ruvex-bytecode.workspace = true
+ruvex-integer.workspace = true

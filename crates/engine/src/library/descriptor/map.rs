@@ -1,0 +1,149 @@
+//! ObjectDefineProperties first gathers the complete list, then mutates
+//! the target in order. Every observable read and every write can suspend.
+use super::*;
+use alloc::vec::Vec;
+
+const KEYS: u8 = 9;
+const CHECK: u8 = 10;
+const FETCH: u8 = 11;
+const FIELD: u8 = 12;
+const COMMIT: u8 = 19;
+// Only a private null-prototype snapshot sees this key. It is disjoint
+// from the six descriptor attributes, even for a map with arbitrary keys.
+const SOURCE: &[u16] = &[0];
+
+fn copy(units: &[u16]) -> Result<Vec<u16>, Failure> {
+    let mut key = Vec::new();
+    key.try_reserve_exact(units.len())
+        .map_err(|_| StorageError::Allocation)?;
+    key.extend_from_slice(units);
+    Ok(key)
+}
+
+fn record(c: &mut Invocation<'_>) -> Result<Handle, Failure> {
+    let h = c.heap.object()?;
+    c.heap.set_prototype(h, Prototype::Null)?;
+    Ok(h)
+}
+
+fn advance(c: &mut Invocation<'_>, phase: u8) -> Step {
+    c.cursor += 1;
+    c.phase = phase;
+    Ok(None)
+}
+
+pub(crate) fn many(c: &mut Invocation<'_>, target: Slot) -> Step {
+    let Value::Object(h) = target else {
+        return Err(TYPE);
+    };
+    if c.protected_global(h) {
+        return Err(UNKNOWN);
+    }
+    let props = match c.argument(1)? {
+        Value::Object(handle) if c.protected_global(handle) => return Err(UNKNOWN),
+        Value::Object(handle) => handle,
+        Value::Null | Value::Undefined => return Err(TYPE),
+        // Boxing a nonempty string exposes index zero, whose primitive
+        // character cannot be a property descriptor. Other primitives
+        // in this subset have no enumerable own properties.
+        v if c.string_length(v).is_some_and(|n| n > 0) => return Err(TYPE),
+        _ => return Ok(Some(target)),
+    };
+    if c.phase == 0 {
+        c.saved = Some(target);
+        c.output = Some(record(c)?);
+        c.phase = KEYS;
+        return Ok(None);
+    }
+    let map = c.output.ok_or(StorageError::Kind)?;
+    if c.phase == KEYS {
+        // Own keys include non-enumerable entries, which can become
+        // enumerable while a preceding getter is running.
+        if let Some((key, _)) = c.heap.own_key_at(props, c.cursor)? {
+            if !c
+                .heap
+                .define_key(map, key, Data::ordinary(Value::Undefined), false)?
+            {
+                return Err(StorageError::Kind.into());
+            }
+            return advance(c, KEYS);
+        }
+        c.cursor = 0;
+        c.phase = CHECK;
+        return Ok(None);
+    }
+    if c.phase >= RESIZE {
+        return match resize(c, h)? {
+            None => Ok(None),
+            Some(_) => advance(c, COMMIT),
+        };
+    }
+    let Some((key, item)) = c.heap.own_key_at(map, c.cursor)? else {
+        if c.phase == COMMIT {
+            return Ok(Some(target));
+        }
+        c.phase = COMMIT;
+        c.cursor = 0;
+        return Ok(None);
+    };
+    if c.phase == CHECK {
+        let current = match &key {
+            PropertyKey::Symbol(id) => c.heap.symbol_member(props, *id)?,
+            PropertyKey::Text(name) => c.heap.member(props, name)?,
+        };
+        if !current.is_some_and(|d| d.attributes.enumerable) {
+            return advance(c, CHECK);
+        }
+        c.phase = FETCH;
+        return Ok(None);
+    }
+    if c.phase == FETCH {
+        let read = match &key {
+            PropertyKey::Symbol(id) => c.symbol_field(props, Value::Object(props), *id)?,
+            PropertyKey::Text(name) => c.property_field(props, name)?,
+        };
+        let Some(result) = read else {
+            return Ok(None);
+        };
+        let Some(Value::Object(source)) = result else {
+            return Err(TYPE);
+        };
+        let desc = record(c)?;
+        c.heap
+            .define_initial(desc, copy(SOURCE)?, Data::ordinary(Value::Object(source)))?;
+        if !c
+            .heap
+            .define_key(map, key, Data::ordinary(Value::Object(desc)), false)?
+        {
+            return Err(StorageError::Kind.into());
+        }
+        c.phase = FIELD;
+        return Ok(None);
+    }
+    let Member::Value(Value::Object(desc)) = item.value else {
+        // Entry skipped at the enumerability check.
+        return advance(c, COMMIT);
+    };
+    if c.phase < COMMIT {
+        if let Some(&field) = FIELDS.get(usize::from(c.phase - FIELD)) {
+            let Some(Data {
+                value: Value::Object(source),
+                ..
+            }) = c.heap.own(desc, SOURCE)?
+            else {
+                return Err(StorageError::Kind.into());
+            };
+            if capture(c, source, desc, field)? {
+                c.phase += 1;
+            }
+            return Ok(None);
+        }
+        validate(c, desc)?;
+        c.heap.delete(desc, SOURCE)?;
+        return advance(c, CHECK);
+    }
+    match apply(c, h, desc, key)? {
+        None => Ok(None),
+        Some(_) => advance(c, COMMIT),
+    }
+}

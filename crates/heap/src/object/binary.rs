@@ -1,0 +1,420 @@
+//! One charge per backing reservation. Views trace the original object
+//! rather than a borrowed slice or the bytes of an earlier allocation.
+use super::*;
+use ruvex_buffer::{Block, Error, View, Width};
+
+mod indexed;
+pub use indexed::NumericKey;
+
+pub(crate) struct Layout {
+    indexed: bool,
+    pub(crate) buffer: Handle,
+    view: View,
+}
+
+fn storage(error: Error) -> StorageError {
+    match error {
+        Error::Limit => StorageError::Limit,
+        Error::Allocation => StorageError::Allocation,
+        _ => StorageError::Kind,
+    }
+}
+
+impl Heap {
+    fn memory(&self, object: Handle) -> Result<Option<&Payload>, StorageError> {
+        let Identity::Memory(h) = self.header(object)?.identity else {
+            return Ok(None);
+        };
+        self.lookup(h).map(Some).ok_or(StorageError::InvalidHandle)
+    }
+
+    fn attach(&mut self, parent: Handle, data: Payload) -> Result<Handle, StorageError> {
+        self.header(parent)?;
+        let h = self.object()?;
+        let key = self.publish(data, false)?;
+        let head = self.header_mut(h)?;
+        head.parent = Prototype::Link(parent);
+        head.identity = Identity::Memory(key);
+        Ok(h)
+    }
+
+    pub fn buffer_from_bytes(
+        &mut self,
+        parent: Handle,
+        bytes: Vec<u8>,
+    ) -> Result<Handle, StorageError> {
+        self.reservation()?;
+        let mut state = Vec::new();
+        state.try_reserve_exact(1)?;
+        state.push(Block::from_bytes(bytes, self.available()).map_err(storage)?);
+        self.attach(parent, Payload::Bytes(state))
+    }
+
+    pub fn byte_buffer(
+        &mut self,
+        parent: Handle,
+        len: usize,
+        max: Option<usize>,
+    ) -> Result<Handle, StorageError> {
+        self.reservation()?;
+        let mut state = Vec::new();
+        state.try_reserve_exact(1)?;
+        state.push(Block::new(len, max, self.available()).map_err(storage)?);
+        self.attach(parent, Payload::Bytes(state))
+    }
+
+    pub fn block(&self, h: Handle) -> Result<Option<&Block>, StorageError> {
+        Ok(match self.memory(h)? {
+            Some(Payload::Bytes(b)) => Some(&b[0]),
+            _ => None,
+        })
+    }
+
+    fn block_mut(&mut self, h: Handle) -> Result<&mut Block, StorageError> {
+        let Identity::Memory(id) = self.header(h)?.identity else {
+            return Err(StorageError::Kind);
+        };
+        let index = self.check(id)?;
+        let Some(Payload::Bytes(state)) = &mut self.entries[index].payload else {
+            return Err(StorageError::Kind);
+        };
+        Ok(&mut state[0])
+    }
+
+    /// Copy a validated prefix of a slice into an independent destination.
+    /// Borrow both reservations together. Never allocate a temporary copy.
+    pub fn copy_buffer(
+        &mut self,
+        src: Handle,
+        offset: usize,
+        dst: Handle,
+        len: usize,
+    ) -> Result<(), StorageError> {
+        if src == dst {
+            return Err(StorageError::Kind);
+        }
+        self.copy_buffer_range(src, offset, dst, 0, len)
+    }
+
+    /// Overlapping ranges have snapshot semantics, including when the
+    /// source and destination are distinct views of a single block.
+    pub fn copy_buffer_range(
+        &mut self,
+        src: Handle,
+        offset: usize,
+        dst: Handle,
+        target: usize,
+        len: usize,
+    ) -> Result<(), StorageError> {
+        if src == dst {
+            let bytes = self.buffer_bytes_mut(src)?;
+            let end = offset.checked_add(len).ok_or(StorageError::Kind)?;
+            if end > bytes.len() || target > bytes.len() - len {
+                return Err(StorageError::Kind);
+            }
+            bytes.copy_within(offset..end, target);
+            return Ok(());
+        }
+        let (Identity::Memory(a), Identity::Memory(b)) =
+            (self.header(src)?.identity, self.header(dst)?.identity)
+        else {
+            return Err(StorageError::Kind);
+        };
+        let indices = [self.check(a)?, self.check(b)?];
+        let [from, to] = self
+            .entries
+            .get_disjoint_mut(indices)
+            .map_err(|_| StorageError::Kind)?;
+        let (Some(Payload::Bytes(x)), Some(Payload::Bytes(y))) = (&from.payload, &mut to.payload)
+        else {
+            return Err(StorageError::Kind);
+        };
+        let input = x[0]
+            .bytes()
+            .map_err(storage)?
+            .get(offset..)
+            .and_then(|s| s.get(..len))
+            .ok_or(StorageError::Kind)?;
+        let output = y[0]
+            .bytes_mut()
+            .map_err(storage)?
+            .get_mut(target..)
+            .and_then(|s| s.get_mut(..len))
+            .ok_or(StorageError::Kind)?;
+        output.copy_from_slice(input);
+        Ok(())
+    }
+
+    pub fn buffer_bytes_mut(&mut self, h: Handle) -> Result<&mut [u8], StorageError> {
+        self.block_mut(h)?.bytes_mut().map_err(storage)
+    }
+
+    fn change_budget(&mut self, h: Handle, len: usize) -> Result<(usize, usize), StorageError> {
+        let before = self.block(h)?.ok_or(StorageError::Kind)?.reserved();
+        if len > before {
+            self.preflight(len)?;
+            self.reservation()?;
+        }
+        Ok((before, before + self.available()))
+    }
+
+    fn resize_charge(&mut self, before: usize, after: usize) {
+        if after > before {
+            // Both reservations were live until the copy completed.
+            self.stats.peak_bytes = self.stats.peak_bytes.max(self.used() + after);
+        }
+        self.stats.live_bytes -= before;
+        self.charge(after);
+    }
+
+    /// Drop only the unshared backing store. Existing views keep their
+    /// buffer identity. Repeated calls have no further effect on the charge.
+    pub fn detach_buffer(&mut self, h: Handle) -> Result<(), StorageError> {
+        let state = self.block_mut(h)?;
+        let bytes = state.reserved();
+        state.detach();
+        self.resize_charge(bytes, 0);
+        Ok(())
+    }
+
+    pub fn resize_buffer(&mut self, h: Handle, len: usize) -> Result<(), StorageError> {
+        let (before, limit) = self.change_budget(h, len)?;
+        let state = self.block_mut(h)?;
+        state.resize(len, limit).map_err(storage)?;
+        let after = state.reserved();
+        self.resize_charge(before, after);
+        Ok(())
+    }
+
+    pub fn transfer_buffer(
+        &mut self,
+        h: Handle,
+        parent: Handle,
+        len: usize,
+        fixed: bool,
+    ) -> Result<Handle, StorageError> {
+        // Allocate the object and payload first. On failure the original
+        // is intact and an unpublished successor can be collected.
+        let result = self.byte_buffer(parent, 0, None)?;
+        let (before, limit) = self.change_budget(h, len)?;
+        let successor = self
+            .block_mut(h)?
+            .transfer(len, fixed, limit)
+            .map_err(storage)?;
+        let after = successor.reserved();
+        *self.block_mut(result).expect("fresh byte block") = successor;
+        self.resize_charge(before, after);
+        Ok(result)
+    }
+
+    pub fn data_view(
+        &mut self,
+        parent: Handle,
+        buffer: Handle,
+        offset: usize,
+        len: Option<usize>,
+    ) -> Result<Handle, StorageError> {
+        self.byte_layout(parent, buffer, offset, len, false)
+    }
+
+    fn byte_layout(
+        &mut self,
+        parent: Handle,
+        buffer: Handle,
+        offset: usize,
+        len: Option<usize>,
+        indexed: bool,
+    ) -> Result<Handle, StorageError> {
+        let block = self.block(buffer)?.ok_or(StorageError::Kind)?;
+        if indexed
+            && len.unwrap_or_else(|| block.max_byte_length().saturating_sub(offset))
+                > u32::MAX as usize
+        {
+            return Err(StorageError::Limit);
+        }
+        let view = View::new(block, offset, len, Width::Byte).map_err(storage)?;
+        self.reservation()?;
+        let mut state = Vec::new();
+        state.try_reserve_exact(1)?;
+        state.push(Layout {
+            buffer,
+            view,
+            indexed,
+        });
+        self.attach(parent, Payload::View(state))
+    }
+
+    /// An invalidated view retains the buffer identity. Always recompute the
+    /// range after an operation that can re-enter guest code.
+    pub fn view_buffer(&self, h: Handle) -> Result<Option<Handle>, StorageError> {
+        Ok(match self.memory(h)? {
+            Some(Payload::View(v)) => Some(v[0].buffer),
+            _ => None,
+        })
+    }
+
+    pub fn view_range(&self, h: Handle) -> Result<Option<core::ops::Range<usize>>, StorageError> {
+        let Some(Payload::View(v)) = self.memory(h)? else {
+            return Err(StorageError::Kind);
+        };
+        let block = self.block(v[0].buffer)?.ok_or(StorageError::Kind)?;
+        Ok(v[0].view.range(block).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_views_keep_the_owner_and_shared_reservation_live() {
+        let mut heap = Heap::new(1 << 18);
+        let p = heap.object().unwrap();
+        let b = heap.byte_buffer(p, 1024, Some(4096)).unwrap();
+        let base = heap.used();
+        let a = heap.data_view(p, b, 2, Some(8)).unwrap();
+        let cost = heap.used() - base;
+        let other = heap.data_view(p, b, 3, None).unwrap();
+        assert_eq!(heap.used() - base, cost * 2);
+        heap.buffer_bytes_mut(b).unwrap()[5] = 9;
+        heap.collect(&[a, other]).unwrap();
+        assert_eq!(heap.view_buffer(a), Ok(Some(b)));
+        assert_eq!(heap.block(b).unwrap().unwrap().bytes().unwrap()[5], 9);
+        heap.resize_buffer(b, 4).unwrap();
+        assert_eq!(heap.view_range(a), Ok(None));
+        assert_eq!(heap.view_range(other), Ok(Some(3..4)));
+        heap.resize_buffer(b, 2048).unwrap();
+        assert_eq!(heap.view_range(a), Ok(Some(2..10)));
+        assert_eq!(heap.block(b).unwrap().unwrap().bytes().unwrap()[5], 0);
+        heap.collect(&[other]).unwrap();
+        assert_eq!(heap.used(), base + 1024 + cost);
+        assert_eq!(heap.view_range(a), Err(StorageError::InvalidHandle));
+        let moved = heap.transfer_buffer(b, p, 2048, false).unwrap();
+        heap.collect(&[other, moved]).unwrap();
+        assert!(heap.block(b).unwrap().unwrap().detached());
+        assert_eq!(heap.view_range(other), Ok(None));
+        assert_eq!(heap.view_buffer(other), Ok(Some(b)));
+        heap.collect(&[moved]).unwrap();
+        assert_eq!(heap.used(), base + 1024);
+        heap.collect(&[]).unwrap();
+        assert_eq!(heap.used(), 0);
+    }
+
+    #[test]
+    fn byte_ranges_validate_before_any_write() {
+        let mut heap = Heap::new(1 << 16);
+        let p = heap.object().unwrap();
+        let a = heap.byte_buffer(p, 5, None).unwrap();
+        let b = heap.byte_buffer(p, 4, None).unwrap();
+        heap.buffer_bytes_mut(a)
+            .unwrap()
+            .copy_from_slice(&[0, 1, 2, 3, 4]);
+        let before = heap.used();
+        for (src, dst, n) in [
+            (0, 1, 5),
+            (1, 0, 5),
+            (5, 0, 1),
+            (usize::MAX, 0, 1),
+            (0, usize::MAX, 1),
+            (2, 1, usize::MAX),
+        ] {
+            for to in [a, b] {
+                assert_eq!(
+                    heap.copy_buffer_range(a, src, to, dst, n),
+                    Err(StorageError::Kind)
+                );
+            }
+        }
+        assert_eq!(heap.buffer_bytes_mut(a).unwrap(), [0, 1, 2, 3, 4]);
+        assert_eq!(heap.buffer_bytes_mut(b).unwrap(), [0, 0, 0, 0]);
+        heap.copy_buffer_range(a, 5, a, 5, 0).unwrap();
+        heap.copy_buffer_range(a, 0, a, 1, 4).unwrap();
+        assert_eq!(heap.buffer_bytes_mut(a).unwrap(), [0, 0, 1, 2, 3]);
+        heap.copy_buffer_range(a, 2, b, 1, 3).unwrap();
+        assert_eq!(heap.buffer_bytes_mut(b).unwrap(), [0, 1, 2, 3]);
+        assert_eq!(heap.used(), before);
+        let moved = heap.transfer_buffer(b, p, 4, false).unwrap();
+        assert_eq!(
+            heap.copy_buffer_range(b, 0, b, 0, 0),
+            Err(StorageError::Kind)
+        );
+        assert_eq!(
+            heap.copy_buffer_range(a, 0, b, 0, 1),
+            Err(StorageError::Kind)
+        );
+        assert_eq!(heap.buffer_bytes_mut(moved).unwrap(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn transfer_failure_does_not_invalidate_an_existing_view() {
+        for failure in 0..10 {
+            let mut heap = Heap::new(65536);
+            let p = heap.object().unwrap();
+            let b = heap.byte_buffer(p, 6, Some(256)).unwrap();
+            let v = heap.data_view(p, b, 0, None).unwrap();
+            heap.buffer_bytes_mut(b).unwrap()[0] = 42;
+            let old = heap.used();
+            heap.fail_at = Some(failure);
+            match heap.transfer_buffer(b, p, 128, true) {
+                Err(StorageError::Allocation) => {
+                    heap.collect(&[v]).unwrap();
+                    assert_eq!(heap.used(), old);
+                    assert_eq!(heap.view_range(v), Ok(Some(0..6)));
+                    assert_eq!(heap.block(b).unwrap().unwrap().bytes().unwrap()[0], 42);
+                }
+                Ok(h) => {
+                    assert_eq!(heap.block(h).unwrap().unwrap().bytes().unwrap()[0], 42);
+                    assert_eq!(heap.view_range(v), Ok(None));
+                    assert!(failure > 1);
+                    return;
+                }
+                _ => panic!(),
+            }
+        }
+        panic!("expected a successful transfer")
+    }
+
+    #[test]
+    fn detachment_charges_once_and_preserves_aliases() {
+        let mut heap = Heap::new(65536);
+        let mut other = Heap::new(65536);
+        let p = heap.object().unwrap();
+        let b = heap.byte_buffer(p, 4096, Some(8192)).unwrap();
+        let a = heap.data_view(p, b, 0, None).unwrap();
+        let v = heap.data_view(p, b, 1, Some(4)).unwrap();
+        let old = heap.used();
+        let bytes = heap.block(b).unwrap().unwrap().reserved();
+        assert_eq!(other.detach_buffer(b), Err(StorageError::InvalidHandle));
+        assert_eq!(heap.detach_buffer(a), Err(StorageError::Kind));
+        assert_eq!(heap.detach_buffer(p), Err(StorageError::Kind));
+        assert_eq!(heap.used(), old);
+        for _ in 0..2 {
+            heap.detach_buffer(b).unwrap();
+            heap.collect(&[a, v]).unwrap();
+            assert_eq!(heap.used(), old - bytes);
+            assert_eq!(heap.view_buffer(a), Ok(Some(b)));
+            assert_eq!(heap.view_range(a), Ok(None));
+            assert_eq!(heap.view_range(v), Ok(None));
+        }
+        heap.collect(&[]).unwrap();
+        assert_eq!(heap.detach_buffer(b), Err(StorageError::InvalidHandle));
+        assert_eq!(heap.used(), 0);
+    }
+
+    #[test]
+    fn enforced_peak_and_distinct_owners() {
+        let mut a = Heap::new(65536);
+        let mut b = Heap::new(65536);
+        let p = a.object().unwrap();
+        let q = b.object().unwrap();
+        let h = a.byte_buffer(p, 1024, Some(65536)).unwrap();
+        assert_eq!(b.data_view(q, h, 0, None), Err(StorageError::InvalidHandle));
+        let available = a.available();
+        assert_eq!(a.resize_buffer(h, available + 1), Err(StorageError::Limit));
+        assert_eq!(a.block(h).unwrap().unwrap().byte_length(), 1024);
+        a.resize_buffer(h, available).unwrap();
+        assert_eq!(a.stats().peak_bytes, 65536);
+        a.collect(&[]).unwrap();
+        assert_eq!(a.used(), 0);
+    }
+}

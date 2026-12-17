@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "ruvex"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "MIT"
+description = "A bounded parser for a subset of JavaScript expressions from the Ruvex engine project"
+repository = "https://github.com/zz-ai-creator/Ruvex"
+keywords = ["javascript", "parser", "ast", "no-std"]
+categories = ["parser-implementations", "no-std"]
+include = ["src/**", "README.md", "LICENSE"]
+publish = ["crates-io"]
+
+[lints.rust]
+unsafe_code = "forbid"

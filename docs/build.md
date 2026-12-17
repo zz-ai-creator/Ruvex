@@ -1,0 +1,210 @@
+# Build architecture
+
+## Everyday commands
+
+| Goal | Command | Scope |
+| --- | --- | --- |
+| Fast type check | `cargo check --offline --locked` | bytecode, VM, heap, buffer, integer, object and value |
+| Bytecode, VM or storage tests | `cargo code`, `cargo vm`, `cargo mem` | one library test target per command |
+| Byte blocks and view layouts | `cargo buffer` | one independent library with no package dependencies |
+| ArrayBuffer, DataView and Uint8Array | `cargo binary` | only the binary storage integration target |
+| Task-scoped memory operations | `cargo host-memory` | only the opt-in integration target. A direct edit to `crates/vm/src/memory.rs` selects the VM feature in the workspace tool |
+| Multiword arithmetic | `cargo integer` | integer library alone |
+| File codec tests | `cargo image` | bytecode and image only, no VM, compiler or CLI |
+| Parser or compiler tests | `cargo front`, `cargo lower` | frontend only, no runtime |
+| Built-in library alone | `cargo builtins` | library and storage, no VM or compiler |
+| Service boundary | `cargo intrinsics` | engine integration target for built-ins and callbacks |
+| Numeric conversions and reductions | `cargo math` | only the engine Math integration target |
+| Array text and implicit conversion | `cargo array-text` | one engine integration test binary |
+| Array callbacks and searches | `cargo visits` | only the array traversal integration target |
+| Arrays, elisions and rest bindings | `cargo arrays` | only the engine array integration target |
+| Key enumeration, resumption and tracing | `cargo enumeration` | only the enumeration integration target |
+| Statement control, loops, cleanup and prototype tests | `cargo control` | engine control integration target only |
+| Linked Script declarations and lifetime | `cargo scripts` | only the Script group integration target |
+| Function and receiver semantics | `cargo calls` | only the engine call integration target |
+| Register control flow | `cargo flow` | flow and bytecode, without parser, interpreter or CLI |
+| Direct operands and suspended updates | `cargo registers` | the register integration test only |
+| Numeric and Boolean receivers | `cargo wrappers` | one engine integration test binary |
+| BigInt conversion, narrowing and wrappers | `cargo bigints` | one engine integration test binary |
+| String receivers, conversions and UTF-16 operations | `cargo strings` | one engine integration test binary |
+| Bound functions, receivers and construction | `cargo bound` | one engine integration test binary |
+| Function call and apply forwarding | `cargo forwarding` | only the forwarding and resumption integration target |
+| Names and captured default initializers | `cargo function-names` | one engine integration test binary |
+| Operator conversions and interrupted getters | `cargo conversions` | only the conversion integration test binary |
+| Descriptor maps and array length conversion | `cargo descriptors` | one engine integration test binary |
+| Simple direct call elimination | `cargo projections` | one engine integration test binary |
+| Strict tail transfer | `cargo tails` | only the tail call integration target |
+| Engine integration | `cargo engine` | tests of the embedding library, no CLI |
+| Other individual crates | `cargo test --locked -p ruvex-value --lib` | name the package explicitly |
+| Binding and scope behavior | `cargo bindings` | only the engine binding integration target |
+| Symbol keys, conversions and iteration | `cargo symbols` | one engine integration target, including GC between steps |
+| Iterator consumers, protocol reads and cleanup | `cargo iterators` | one integration target with suspension and GC |
+| Data descriptors and own keys | `cargo objects` | object library alone |
+| Object script semantics | `cargo object-scripts` | only the engine object integration target |
+| Primitive property semantics | `cargo properties` | only the engine property integration target |
+| Debugger build | `cargo build --locked -p ruvex-cli --profile inspect` | full debug information in a separate profile |
+| Check declared and resolved dependencies | `python -B tools/workspace.py graph` | guard regular, target, optional, dev and build edges |
+| Check changed packages | `python -B tools/workspace.py check` | Git index, tracked changes, deletions and untracked files |
+| Compile a selected module | `python -B tools/workspace.py build crates/heap/src/arena.rs` | heap and its dependencies |
+| Inspect a build before running it | `python -B tools/workspace.py build crates/vm/src/lib.rs --affected --plan` | print Cargo commands |
+| Test selected unit targets | `python -B tools/workspace.py test crates/vm/src/operations.rs --unit` | VM library tests only |
+| Test a standalone example | `python -B tools/workspace.py test tools/dispatch/examples/activation.rs` | only the example and its dependencies |
+| Test a single integration target | `python -B tools/workspace.py test crates/vm/tests/text_lifetime.rs` | one binary, no consumers |
+| Test one edit and all affected packages | `python -B tools/workspace.py test crates/vm/src/lib.rs --affected` | VM, engine and CLI tests |
+| Audit measured rebuilds | `python -B tools/build_audit.py <sweep-folder> ...` | prove the selector agrees with the observed packages and compiler counts |
+| Time a package against the whole build | `python -B tools/build_probe.py <new-output-folder> --package object` | paired fresh, unchanged and incremental builds |
+| Check the standalone parser | `python -B tools/workspace.py check release/ruvex` | explicit selection of the standalone workspace and its lockfile |
+| Check one independent test host | `python -B tools/workspace.py check tools/conformance/host` | only the selected host manifest and its direct and transitive dependencies |
+| Run one research package | `python -B tools/workspace.py test research/layout` | research lockfile and cache only |
+| Verify each crate independently | `python -B tools/workspace.py isolated` | one check per package with no default features |
+| Integration gate | `cargo verify` | whole shipping workspace with doc and CLI tests |
+| Run a saved register program | `cargo rv run main.rvbc` | CLI and linked engine, using a previously [compiled file](bytecode-files.md) |
+| Product build | `cargo build --locked --release -p ruvex-cli` | release executable |
+
+A local check or test accepts one or more repository-relative paths in place of Git discovery. Omit `--affected` for only the packages owning the edits. Workspace-level changes and unknown paths select the full shipping graph. A Git-based scan excludes research, distribution, tools, documentation and workflows. Explicit paths under `release/ruvex`, `research`, `tools/conformance/host`, `tools/dispatch` and `tools/measurement` select the corresponding independent workspaces, with one Cargo command per manifest. An explicit example source in a standalone package selects the named example from Cargo metadata. A shared example helper selects all examples. An example and an ordinary source in one package select all targets together. A single research package can include its own consumers via `--affected`. Mixed paths select both graphs. A shipping change alone never pulls in an independent workspace. A standalone parser build uses the files in its own package without syncing them or publishing anything. The short library aliases also include `cargo source`, `cargo ir`, `cargo value` and `cargo builtins`. Use `cargo vm-all` for all VM tests. The selector runs all package tests on a source edit and groups selected consumers in one Cargo process. A direct integration target edit selects that test only. Changes to shared helpers under a tests directory select package tests without rebuilding consumers. Use the full gate before integration. There is no build script running Git or Python in the normal Cargo path. The optional tooling uses Python 3.10+.
+
+The toolchain file requests a minimal installation to keep initial setup small. Use `rustup component add rustfmt clippy` for formatting and linting. Install cross targets separately. A compatible newer toolchain can be checked with an explicit Cargo toolchain override. Changing the compiler invalidates its affected artifacts.
+
+## Select a short unit test cycle
+
+Use `--unit` with `test` or `impact` when iterating on shipping source files. The selector groups the chosen libraries and binaries into one Cargo command. A VM edit runs a single library target. Adding `--affected` includes the engine library and the CLI binary. Explicit integration test paths still run their selected targets. Editing a shared test helper selects the complete package test suite. Selection for independent tool workspaces is unchanged.
+
+```text
+python -B tools/workspace.py impact crates/vm/src/initialization.rs --unit --affected
+python -B tools/workspace.py test crates/vm/src/operations.rs --unit --affected
+python -B tools/workspace.py test crates/engine/src/library.rs crates/engine/tests/bigints.rs --unit
+```
+
+The last command links the engine library tests and the BigInt integration target. Omit `--unit` to use the normal package tests. The workspace, isolated-package and release checks retain their full scope.
+
+## Predict an edit before building
+
+```text
+python -B tools/workspace.py impact crates/compiler/src/control.rs
+python -B tools/workspace.py impact crates/engine/tests/scripts.rs
+python -B tools/workspace.py impact crates/flow/src/lib.rs tools/dispatch/src/main.rs --affected
+```
+
+The JSON report uses locked, offline Cargo metadata. It runs no build and reads no target cache. With no paths it uses the current Git change set. Before the first commit pass explicit paths to avoid treating every untracked shipping file as a change. The report shows the packages needed for a fresh local target, the warm targets affected by a source edit locally and in a workspace build, and exact local check and test commands as argument arrays. For a compiler-only edit the local rebuild is compiler. The workspace also rebuilds engine and CLI. A change only to scripts.rs selects one integration test and invalidates no shipping library.
+
+Edits to the root README, contribution guide or docs directory select no Rust targets. An edit inside a crate remains local to the crate even for Markdown, since the crate can embed it. Unknown root inputs still select all shipping packages.
+
+These are conservative package sets under unchanged toolchain, feature and profile settings. Build scripts, changed environment, absent artifacts or an incompatible cache can change actual work. A test binary is not a production library. Separate development workspaces appear under `other_workspaces`. For explicit paths the `check_commands`, `build_commands` and `test_commands` arrays also include the selected tool manifests. The `--affected` flag includes consumers in these commands. The `local_commands` field always describes the direct shipping check. Git discovery never schedules a tool workspace. Use `--plan` on a build, check or test to preview the corresponding Cargo commands. This distinction avoids coupling their manifests to ordinary builds.
+
+## Physical layout
+
+The repository uses a virtual Cargo workspace for the engine and CLI. The [standalone expression parser](../release/ruvex/README.md) under `release/ruvex` has its own workspace and lockfile. Default builds leave it untouched. The research workspace has its own lockfile and target directory. It is excluded from production resolution. CI checks the shipping and research workspaces separately. Infrastructure with a large dependency tree (including Test262, external engines, benchmark data, visualization and fuzzers) lives outside the runtime graph. See [Cargo workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html), [resolver behavior](https://doc.rust-lang.org/cargo/reference/resolver.html) and [profiles](https://doc.rust-lang.org/cargo/reference/profiles.html).
+
+```text
+Cargo.toml, Cargo.lock            shipping workspace, explicit members
+.cargo/                          short everyday commands
+crates/
+  source/                        text, diagnostic spans, identities
+  syntax/                        lexer and parser
+  ir/                            expression regions and register destinations
+  flow/                          control-flow simplification and relocation
+  image/                         standalone verified image codec and disassembler
+  bytecode/                      register format, verification and cost contracts
+  compiler/                      lowering, scheduling, emission
+  buffer/                        unshared byte storage and view layouts
+  integer/                       fallible magnitude operations, conversions and work budget
+  value/                         opaque values and typed handles
+  object/                        own keys and complete data descriptors
+  heap/                          roots, strings, objects and collection
+  vm/                            execution and suspended state
+  intrinsics/                    built-in algorithms
+  engine/                        public instance and host orchestration
+release/ruvex/                   independent distribution workspace
+apps/cli/                        command-line host
+tools/                           dependency checks and external evaluation
+  dispatch/                      separate workspace for register cost and timing
+research/                        isolated disposable architecture experiments
+docs/                            architecture, build and measurement guides
+```
+
+These are ownership boundaries. Create a package when its first executable contract or real implementation lands. Do not add empty compilable shells to give the impression of progress. Avoid crate-per-opcode granularity.
+
+## Maximum direct dependencies
+
+| Consumer | Permitted first-party dependencies |
+| --- | --- |
+| source | none |
+| syntax | source |
+| ir | source |
+| bytecode | none |
+| flow | bytecode |
+| compiler | source, syntax, ir, bytecode, integer, flow |
+| value | none |
+| integer | none |
+| buffer | none |
+| object | none |
+| heap | buffer, object, value |
+| vm | value, heap, bytecode, integer |
+| intrinsics | value, heap |
+| engine | source, value, heap, compiler, bytecode, vm, intrinsics |
+| image | bytecode |
+| cli | engine, image |
+| c, wasm | engine |
+
+The arrows below point from a consumer to a dependency. This high-level view omits redundant direct edges listed in the table.
+
+```mermaid
+flowchart TD
+    Cli[CLI] --> E[Engine]
+    C[Planned C ABI] -.-> E
+    W[Planned WASM host] -.-> E
+    E --> Compiler
+    E --> VM
+    E --> Intrinsics
+    Compiler --> Syntax
+    Compiler --> IR
+    Compiler --> Flow
+    Flow --> Bytecode
+    IR --> Source
+    Syntax --> Source
+    Compiler --> Bytecode
+    Heap --> Buffer[Buffer storage]
+    VM --> Integer
+    Compiler --> Integer
+    VM --> Bytecode
+    VM --> Heap
+    Heap --> Object
+    Heap --> Value
+    Intrinsics --> Value
+    Intrinsics --> Heap
+    VM --> Value
+    Cli --> Image
+    Image --> Bytecode
+    subgraph Independent
+        Study[Research workspace]
+        QA[Black-box tools]
+    end
+```
+
+First-party packages use the ruvex prefix. Bytecode constants are portable descriptors with no GC pointers or runtime crate types. Source identities cross the executable boundary as bounded numeric indices. Heap function records reference immutable code by opaque ID. The VM reports requests containing rooted argument ranges and continuation IDs. The engine drives requests through a small concrete dispatch interface. Intrinsics return results or a request for a guest call, avoiding a VM ↔ built-in dependency cycle. Root ownership stays in the calling agent. Engine tests exercise the cross-crate contract. Leaf tests use hand-built local data and never depend back on the engine or CLI. Dev and build dependencies are also checked. Test runners must use subprocesses for external comparisons.
+
+## Fast edit loop
+
+- Plain cargo check and cargo test at the root select VM and bytecode. Change to the matching crate directory to focus on one member. Use package-specific commands for parsing, GC and other leaf work. Integration and release commands always specify the workspace or an explicit product.
+- A standalone build of the VM must not compile syntax, compiler, intrinsics, engine, C, WebAssembly, CLI, research or benchmarking code. A parser-only build must not compile bytecode, VM, heap, engine or shipping binaries. An edit confined to intrinsics must not invalidate VM code.
+- Use the pinned Rust toolchain, resolver 3, an explicit lockfile and no network during repeatable offline builds once dependencies are fetched. Share a target directory per workspace for a given toolchain, profile and flags. Cross-target artifacts are automatically separated. Isolate instrumentation, PGO and destructive clean-build experiments. Never clean the daily cache to time a build.
+- Incremental, unoptimized development and tests with reduced debug information. Provide a separate full-debug profile. Do not set global target CPU, linker, linker plugin, rustflags or build-script environment changes. Default Release has no explicit cross-crate LTO or PGO overrides. Tune an isolated profile only after measurements.
+- Avoid public generics over the entire interpreter and heap. Use concrete slice APIs and opaque IDs at stable seams. Keep cold diagnostics out of generic paths. Evaluate small inline helpers with code size and rebuild data. No mandatory procedural macros, build scripts, code generators, generated timestamps or C toolchain dependencies in leaf packages.
+- Keep std, diagnostic tracing, external libraries and C ABI opt-in. Core uses no_std plus alloc. Optional features are additive. Compile lean packages in separate cargo invocations so another selected member cannot silently enable std. Keep common features stable while editing.
+- CI runs forced package selection, workspace checks, per-package feature isolation, full tests, documentation tests, lints and target builds. A green default build is not the workspace gate. Check the actual Cargo metadata graph and compile traces, including unexpected feature fan-out. Measure fresh target, no edit, leaf body edit, public interface change, unrelated edit and final link time. Count dirty packages, compiler processes, wall time and artifact bytes. Report checkout and dependency-fetch time separately.
+- Regressions that pull a forbidden crate into a daily command are blockers independent of elapsed time. Keep package edits local to their reverse dependency cone. Investigate repeatable increases over 10% in median incremental wall time on the same machine, reporting the absolute cost too. This is a triage threshold, not a guarantee for all systems.
+
+The [study](../research/README.md) demonstrates isolation and invalidation with real code. Every new production package must repeat the graph and incremental tests as its code arrives.
+
+## Selecting a method table edit
+
+The runtime resolves library methods through the intrinsics package. Check the changed library first and then include the reverse dependencies that execute the methods.
+
+```text
+cargo builtins
+python -B tools/workspace.py impact crates/intrinsics/src/realm.rs --unit --affected
+python -B tools/workspace.py test crates/intrinsics/src/realm.rs --unit --affected
+cargo iterators
+```
+
+The command with `--unit` omits integration targets unless a selected path names one. Use `cargo verify` for full workspace tests. The [evaluation tools](../tools/README.md) build separately.

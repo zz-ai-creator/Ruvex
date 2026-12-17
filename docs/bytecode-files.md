@@ -1,0 +1,70 @@
+# Experimental register program files
+
+The file support gate follows verified in-memory execution. It runs before the wider language and native-code milestones. Keep decoding outside the default VM development graph. The interpreter accepts only verified programs regardless of origin.
+
+## Required checks
+
+- Serialize and load an immutable Program with magic, format version, feature bits, explicit byte order, register slots, 32-bit instruction words, numeric and UTF-16 constant pools, checksum and reserved space for optional debug information.
+- Check file size, item counts, sections, allocation and verification work before execution. Reject corrupt or truncated images, unsupported versions and features, illegal operands and invalid control flow. Rebuild all derived live maps. A checksum detects accidental corruption and grants no trust.
+- Keep the original expression and script entry. Support `ruvex compile main.js -o main.rvbc`, `ruvex run main.rvbc` and `ruvex disasm main.rvbc`.
+- Execute `6 * 7` from the image alone after removing the input file and require output `42`. Exercise branching, unpaired UTF-16 units, bit preservation, round trips, readable disassembly, invalid input and resource limits in automated tests.
+- The format remains experimental. A future format may require recompiling the source. No cross-version compatibility is promised.
+
+## Wire layout
+
+The header contains exactly 48 bytes. Every multibyte integer, floating-point bit pattern and UTF-16 unit uses little-endian order on every host. Fields are packed with no implicit padding.
+
+| Offset | Representation | Meaning |
+| ---: | --- | --- |
+| 0 | 4 bytes | ASCII RVBC |
+| 4 | u16 | Format version 1 |
+| 6 | u8 | Byte order tag 1 |
+| 7 | u8 | Header size 48 |
+| 8 | u32 | Required feature bits for the integer pool (1), extended operators (2), explicit guest exceptions (4), reads (8), object operations (16), updates (32), spread (64), exponentiation (128), function records and operations (256), accessor definitions (512), arrays and variable argument lists (1024), global name access (2048), typeof (4096), protected regions or thrown values (8192), ordinary instanceof (16384), lexical cell renewal (32768), shared Script bindings (65536), closure names in registers (131072), property enumeration (262144), checked reference keys (524288, also requires object operations) |
+| 12 | u16 | Maximum body register count from 1 to 256 |
+| 14 | u16 | Reserved zero |
+| 16 | u32 | Instruction count from 1 to 262,144 |
+| 20 | u32 | Number count up to 65,536 |
+| 24 | u32 | Text count up to 65,536 |
+| 28 | u32 | Total UTF-16 units up to 1,048,576 |
+| 32 | u32 | Reserved debug section length, currently zero |
+| 36 | u32 | Exact total file length |
+| 40 | u32 | Integer count up to 65,536 |
+| 44 | u32 | CRC-32 over header bytes 0 through 43 and the complete payload |
+
+CRC uses reflected polynomial `0xedb88320` with initial and final XOR `0xffffffff`. The checksum field itself is omitted. After the optional function section, the body holds u32 instruction words, binary64 number bit patterns and length-prefixed strings in that order. Each text length is a u32 count of u16 units. There is no terminator. Repeated strings, negative zero and unpaired surrogates are preserved. Opcode numbers follow the declared order of `Op` starting at zero. Any incompatible remapping requires a new format version.
+
+Bit 8 adds the function section immediately after the 48-byte header. Its u32 count is at most 65,536. A zero count has an implicit Script entry and can occur with instructions such as `Receiver`. A nonempty table starts with the Script record, followed by children in increasing start order. Each packed record occupies 14 bytes.
+
+| Offset | Representation | Meaning |
+| ---: | --- | --- |
+| 0 | u32 | First instruction index within the shared word array |
+| 4 | u16 | Register count for this body |
+| 6 | u16 | Lexical parent record index |
+| 8 | u16 | Environment cell count, at most 256 |
+| 10 | u8 | Formal parameter count |
+| 11 | u8 | Strict flag, zero or one |
+| 12 | u8 | Function length, at most the formal count |
+| 13 | u8 | Constructible flag, zero or one |
+
+The Script starts at word zero with parent zero, no parameters and no constructible flag. Every other record points to an earlier parent, preserves inherited strictness and has room for two reserved inputs and all formals. Body bounds end at the next start or the end of the stream. Every branch and implicit fallthrough stays in its owner. Every closure operand identifies a direct child. Register assignment, entry liveness, cell depths and call ranges are verified again at load. The table contains no live frame state.
+
+If present, the integer table follows the text table. Each entry has a u32 limb count followed by that many little-endian u32 limbs in ascending significance. Zero has no limbs. A zero high limb is invalid. Literals encode magnitudes only. Negation is an operation. The total count of limbs is derived from the remaining payload size after subtracting all table lengths and is capped at 262,144. The loader checks that the remaining units are a multiple of four bytes. It validates the inferred total and consumes exactly that many limbs across all entries.
+
+Bit 0 is present exactly when the integer table is nonempty. Bit 1 is required for bitwise operations, shifts and loose equality. Bit 2 is required exactly when any instruction is `Raise`, even in unreachable code. Its A byte encodes TypeError (0), RangeError (1), ReferenceError (2) or SyntaxError (3). B and C must be zero. Bit 3 denotes `Get` with a destination A and two required source registers B and C. Bit 4 covers `NewObject`, `Define`, `Set`, `StrictSet`, `SetPrototype`, `Has`, `Delete`, `StrictDelete` and `ToKey`. Bit 5 covers `ToNumeric`, `Increment` and `Decrement`. Bit 6 covers `Spread` and bit 7 covers `Power`. Bit 8 is required by a nonempty table or any closure, call, construction, cell, arguments or receiver instruction. Bit 9 is required by `Getter` or `Setter`. Bit 10 is required by `NewArray`, `Elide`, `Append`, `Extend`, `Rest`, `CallList` or `ConstructList`. The final three also require bit 8. Bit 11 marks global loads or stores and bit 12 marks `TypeOf`. Bit 13 is required for `Guard` or `Throw`, bit 14 for `InstanceOf`. Bit 15 covers `FreshCells` and `NextCells`, bit 16 covers shared Script names. Bit 17 is required for `NamedClosure`, `GetterClosure` and `SetterClosure`. These instructions also require bit 8. Each consumes a live string in A before replacing it with the closure for function BC. The function table layout stays fixed. The verifier reconstructs handler ownership from the checked words and discards all derived tables when the program is dropped. No heap object, cursor or runtime pointer enters the file. A stream with unknown, missing or redundant feature bits is rejected. Integer instructions and operator extensions were appended after the original set. A program without these features retains the original representation.
+
+The maximum encoded length is 6,160,436 bytes. The reader validates the envelope and checksum before allocating decoded tables. It subtracts each string length from the declared remaining unit count before reserving and demands exact exhaustion of the unit and file budgets. The bytecode verifier then checks instruction structure, data flow and control flow and reconstructs live maps. The file contains no native addresses, persistent heap handles, verifier results or machine code. Verification uses bounded work and additional scratch memory. The encoded size is not an overall process memory limit.
+
+## Cross-platform gate
+
+Build a native CLI and, on a host with the WASI target installed, a separate WebAssembly CLI. Run the producer once. Copy the resulting directory unchanged to each platform. Verification launches only the run command. Every entry must have the producer's SHA-256 before and after execution and the independently specified output. The WebAssembly test runner passes a directory containing only these test files to the local CLI.
+
+```text
+cargo build --offline --locked --release -p ruvex-cli
+python -B tools/portable.py produce target/release/ruvex <new-directory>
+python -B tools/portable.py verify target/release/ruvex <copied-directory>
+cargo build --offline --locked --release --target wasm32-wasip1 -p ruvex-cli
+python -B tools/portable.py wasi target/wasm32-wasip1/release/ruvex.wasm <copied-directory>
+```
+
+Append the native executable suffix where applicable. CI uses one producer job and distributes a single set of images to desktop runners and a WASI consumer. The core also has an independent bare WebAssembly compile check. Success in one environment gives no execution credit to another. Record the actual architecture from each consumer and leave other architectures pending.

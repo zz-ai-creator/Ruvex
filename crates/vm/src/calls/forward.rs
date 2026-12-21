@@ -39,6 +39,8 @@ impl Arguments {
 #[derive(Clone, Copy)]
 pub(crate) struct Forward {
     pub(crate) target: Handle,
+    /// Explicit construction survives redirection, independently of the call opcode.
+    pub(crate) new_target: Option<Handle>,
     pub(crate) receiver: Slot,
     pub(crate) args: Arguments,
 }
@@ -46,6 +48,7 @@ pub(crate) struct Forward {
 impl Forward {
     pub(super) fn trace(self, roots: &mut Vec<Handle>) {
         roots.push(self.target);
+        roots.extend(self.new_target);
         roots.extend(managed_root(&self.receiver));
         roots.extend(self.args.list);
     }
@@ -79,7 +82,7 @@ impl Calls {
 
 impl Task<'_> {
     pub(crate) fn direct_arguments(&mut self, ins: Decoded) -> Result<Arguments, StorageError> {
-        if matches!(ins.op, Op::CallList | Op::ConstructList) {
+        if matches!(ins.op, Op::CallList | Op::ConstructList | Op::SuperList) {
             let (h, count) = list(&self.strings, self.frame.slots()[ins.c as usize])?;
             Ok(Arguments {
                 list: Some(h),
@@ -97,9 +100,17 @@ impl Task<'_> {
 
     pub(super) fn enter_forwarded(&mut self, ins: Decoded, route: Forward) -> Result<(), Failure> {
         match self.strings.call_target(route.target)? {
+            CallTarget::Guest(f)
+                if self.program.functions()[usize::from(f.index)].asynchronous
+                    && !self.program.functions()[usize::from(f.index)].generator
+                    && !(self.calls.in_callback()
+                        && self.calls.interrupted.last().is_some_and(|r| r.async_body)) =>
+            {
+                self.async_entry(ins)
+            }
             CallTarget::Guest(f) => self.forward_guest(ins, route, f),
             CallTarget::Native(code) => self.service(ins, code),
-            CallTarget::Bound(record) => self.bind_step(record, route.args),
+            CallTarget::Bound(record) => self.bind_step(ins, record, route.args),
             CallTarget::Absent => Err(Failure::Thrown(Exception::TypeError)),
         }
     }
@@ -110,8 +121,12 @@ impl Task<'_> {
         function: Callable,
     ) -> Result<(), Failure> {
         let body = self.program.functions()[function.index as usize];
+        if body.class_constructor && !self.calls.constructing(ins.op) {
+            return Err(Failure::Thrown(Exception::TypeError));
+        }
         let callback = self.calls.in_callback();
-        let tail = !callback && self.program.tail_call(self.pc - 1);
+        // A constructor must still apply the base or derived return rule.
+        let tail = !callback && route.new_target.is_none() && self.program.tail_call(self.pc - 1);
         let mut saved = if tail {
             let parent = self.calls.parents.last().ok_or(StorageError::Kind)?;
             self.calls.saved - parent.transferred.as_ref().map_or(0, Inputs::bytes)
@@ -147,15 +162,10 @@ impl Task<'_> {
         for i in 0..route.args.count.min(u32::from(body.parameters)) {
             dest[i as usize + 2] = route.args.get(&self.strings, slots, i)?;
         }
-        let constructed = if self.calls.constructing(ins.op) {
-            let obj = self.construct_receiver(route.target, body.constructible)?;
-            dest[1] = Value::Object(obj);
-            Some(obj)
-        } else {
-            None
-        };
-        let receiver = dest[1];
-        let environment = if body.cells == 0 && function.environment.is_none() {
+        let environment = if function.index == body.parent && function.environment.is_some() {
+            // Dynamically linked Script entries own their prebound directory.
+            function.environment
+        } else if body.cells == 0 && function.environment.is_none() {
             None
         } else {
             Some(self.strings.call_environment(
@@ -165,6 +175,16 @@ impl Task<'_> {
             )?)
         };
 
+        let (constructed, new_target) = if self.calls.constructing(ins.op) {
+            let Some(state) = self.begin_construct(ins, route.target, &body, environment, dest)?
+            else {
+                return Ok(());
+            };
+            state
+        } else {
+            (Construction::Call, None)
+        };
+        let receiver = dest[1];
         // All fallible work precedes this commit. A retry still sees the same route.
         let (service, resume_value) = self.calls.finish_route().unwrap_or((false, false));
         let window = core::mem::replace(&mut self.frame, next);
@@ -190,6 +210,7 @@ impl Task<'_> {
         }
         self.calls.active = Context {
             receiver,
+            new_target,
             environment,
             function: function.index,
             building: None,

@@ -3,33 +3,63 @@
 use super::*;
 
 impl Emitter<'_> {
+    pub(crate) fn acquire_iterator(
+        &mut self,
+        area: Span,
+        cursor: u8,
+        test: u8,
+        input: u8,
+    ) -> Result<(), Error> {
+        let receiver = cursor + 1;
+        let next = self.text_word(area, Op::Text, test, "next")?;
+        self.words.push(Op::Copy.abc(receiver, input, 0));
+        self.words.push(Op::IteratorKey.abc(test, 0, 0));
+        self.words.push(Op::Get.abc(cursor, receiver, test));
+        self.words.push(Op::Call.abc(receiver, cursor, 0));
+        self.words.push(Op::RequireObject.abc(receiver, 0, 0));
+        self.words.push(next);
+        self.words.push(Op::Get.abc(cursor, receiver, test));
+        Ok(())
+    }
+
     #[inline(never)]
     pub(super) fn enumerate(
         &mut self,
-        stmt: Statement,
+        statements: &[Statement],
         index: usize,
-        control: &mut control::Control,
         out: u8,
         area: Span,
     ) -> Result<(), Error> {
-        let Statement::Enumerate { target, source } = stmt else {
+        let stmt = statements[index];
+        let Statement::Enumerate {
+            values,
+            asynchronous,
+            target,
+            source,
+        } = stmt
+        else {
             unreachable!("enumeration header")
         };
-        let width = control.width;
+        let width = self.control.width;
         // Evaluate the source once with a lexical header still
         // uninitialized. Its closure must not see the first key.
-        if matches!(
-            target,
-            EnumerationTarget::Binding(Kind::Let | Kind::Const, _)
-        ) {
-            self.plan.advance(index - 1, stmt);
+        match target {
+            EnumerationTarget::Binding(Kind::Let | Kind::Const, _) => {
+                self.plan.advance(index - 1, stmt)
+            }
+            EnumerationTarget::Pattern(_, start) => self.plan.advance(start, stmt),
+            _ => {}
         }
         let input = self.operand(source, width)?;
         self.plan.advance(index, stmt);
-        let cursor = control.cursors as u8;
-        control.cursors += 1;
-        self.words.push(Op::Enumerate.abc(cursor, input, 0));
-        control.iteration(&mut self.words, out, None, None);
+        let cursor = self.control.cursors as u8;
+        self.control.cursors += if asynchronous {
+            8
+        } else if values {
+            4
+        } else {
+            1
+        };
         let key = self
             .region
             .name(width + 1, area)
@@ -40,11 +70,46 @@ impl Emitter<'_> {
             .name(width + 2, area)
             .ok_or(Error::Limit(area))?
             .register;
-        self.words.push(Op::NextKey.abc(key, cursor, 0));
-        // Empty strings are keys. Only undefined ends a traversal.
-        self.words.push(Op::Empty.abc(test, 0, 0));
-        self.words.push(Op::StrictNe.abc(test, key, test));
-        control.condition(&mut self.words, test);
+        if values {
+            // A call reads a contiguous method/receiver pair. Keep that pair
+            // live across the loop, including when next is later overwritten.
+            if asynchronous {
+                self.acquire_async_iterator(area, cursor, test, input)?;
+            } else {
+                self.acquire_iterator(area, cursor, test, input)?;
+            }
+            let done = self.text_word(area, Op::Text, test, "done")?;
+            let value = self.text_word(area, Op::Text, test, "value")?;
+            self.control.iteration(&mut self.words, out, None, None);
+            self.words.push(Op::Call.abc(key, cursor, 0));
+            if asynchronous {
+                control::await_step(
+                    &mut self.words,
+                    cursor,
+                    key,
+                    test,
+                    done,
+                    value,
+                    control::SyncClose::Next,
+                );
+            }
+            self.words.push(Op::RequireObject.abc(key, 0, 0));
+            self.words.push(done);
+            self.words.push(Op::Get.abc(test, key, test));
+            self.words.push(Op::Not.abc(test, test, 0));
+            self.control.condition(&mut self.words, test);
+            self.words.push(value);
+            self.words.push(Op::Get.abc(key, key, test));
+            self.control.protect_iterator(&mut self.words, cursor + 2);
+        } else {
+            self.words.push(Op::Enumerate.abc(cursor, input, 0));
+            self.control.iteration(&mut self.words, out, None, None);
+            self.words.push(Op::NextKey.abc(key, cursor, 0));
+            // Empty strings are keys. Only undefined ends a traversal.
+            self.words.push(Op::Empty.abc(test, 0, 0));
+            self.words.push(Op::StrictNe.abc(test, key, test));
+            self.control.condition(&mut self.words, test);
+        }
         match target {
             EnumerationTarget::Binding(kind, name) => {
                 if kind != Kind::Var {
@@ -52,21 +117,41 @@ impl Emitter<'_> {
                         self.words.push(Op::FreshCells.abc(0, first, last));
                     }
                 }
-                self.assign_declared(name, key, kind)?;
+                if let Some(Statement::Resource(a)) = statements.get(index + 1) {
+                    self.register_resource(width, area, out, key, *a)?;
+                    self.assign_declared(name, out + 4, kind)?;
+                } else if kind == Kind::Var
+                    && let Some(place) = self.object_lookup(name, width + 1)?
+                {
+                    self.write_scoped_var(name, key, place)?;
+                } else {
+                    self.assign_declared(name, key, kind)?;
+                }
+            }
+            EnumerationTarget::Pattern(kind, start) => {
+                if kind != Kind::Var {
+                    if let Some((first, last)) = self.plan.cell_range() {
+                        self.words.push(Op::FreshCells.abc(0, first, last));
+                    }
+                }
+                self.unpack(statements, start..index, width + 1, area)?;
+            }
+            EnumerationTarget::Assignment { start, end } => {
+                self.assign_pattern(start..end, width + 1, area)?;
             }
             EnumerationTarget::Place(place) => {
                 let node = self.nodes[place];
                 match node.form {
-                    Form::Name => self.store(node.span, key)?,
-                    Form::Property { base, key: field } => {
-                        let receiver = self.emit(base, width + 2)?;
-                        let prop = self.emit(field, width + 3)?;
-                        let op = if self.plan.strict {
-                            Op::StrictSet
+                    Form::Name => {
+                        if let Some(place) = self.object_lookup(node.span, width + 1)? {
+                            self.object_write(node.span, key, place)?;
                         } else {
-                            Op::Set
-                        };
-                        self.words.push(op.abc(receiver, prop, key));
+                            self.store(node.span, key)?
+                        }
+                    }
+                    Form::Property { base, key: field } => {
+                        let r = self.reference(base, field, width + 2)?;
+                        self.words.push(r.set(key, self.plan.strict));
                     }
                     _ => return Err(Error::Unsupported(node.span)),
                 }
@@ -78,12 +163,25 @@ impl Emitter<'_> {
 
     #[inline(never)]
     pub(super) fn declare_script(&mut self, statements: &[Statement]) -> Result<(), Error> {
-        for (kind, span) in self.plan.declarations(self.source, statements)? {
-            let name = span.in_text(self.source).expect("declaration");
-            if self.plan.restricted(name) {
+        // A restricted global function invalidates the entire declaration
+        // phase before any new name becomes observable.
+        if self.plan.evaluation && statements.iter().any(|s|matches!(s,Statement::Function{name,block:false,..} if name.spelling(self.source).is_some_and(|n|self.plan.restricted(n)))){
+            self.words.push(Exception::TypeError.raise());
+            return Ok(())
+        }
+        for (kind, span, function) in self.plan.declarations(self.source, statements)? {
+            let name = span.spelling(self.source).expect("declaration");
+            if !self.plan.shared_binding(name) || self.plan.restricted(name) {
                 continue;
             }
             let tag = match kind {
+                Kind::Var if self.plan.evaluation => {
+                    if function {
+                        4
+                    } else {
+                        3
+                    }
+                }
                 Kind::Var => 0,
                 Kind::Let => 1,
                 Kind::Const => 2,
@@ -92,6 +190,33 @@ impl Emitter<'_> {
             self.words.push(instruction);
         }
 
+        Ok(())
+    }
+}
+
+impl Emitter<'_> {
+    pub(crate) fn acquire_async_iterator(
+        &mut self,
+        area: Span,
+        cursor: u8,
+        test: u8,
+        input: u8,
+    ) -> Result<(), Error> {
+        let receiver = cursor + 1;
+        self.words.push(Op::Copy.abc(receiver, input, 0));
+        self.words.push(Op::AsyncIteratorKey.abc(test, 0, 0));
+        self.words.push(Op::Get.abc(cursor, receiver, test));
+        self.words.push(Op::Null.abc(test, 0, 0));
+        self.words.push(Op::Equal.abc(cursor + 4, cursor, test));
+        self.words
+            .push(Op::IfFalse.branch(cursor + 4, 2).expect("async"));
+        self.words.push(Op::IteratorKey.abc(test, 0, 0));
+        self.words.push(Op::Get.abc(cursor, receiver, test));
+        self.words.push(Op::Call.abc(receiver, cursor, 0));
+        self.words.push(Op::RequireObject.abc(receiver, 0, 0));
+        let next = self.text_word(area, Op::Text, test, "next")?;
+        self.words.push(next);
+        self.words.push(Op::Get.abc(cursor, receiver, test));
         Ok(())
     }
 }

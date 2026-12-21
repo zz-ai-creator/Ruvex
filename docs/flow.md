@@ -26,3 +26,9 @@ The syntax tree summarizes explicit binding writes in postorder, including compu
 The optimizer keeps two 32-bit entries per word and a 256-bit mask per distinct destination. Up to 48 words and eight destinations fit the local buffers. Larger arrays use fallible reusable storage. The handler array doubles as the reachability worklist when there are no surviving handlers. The original word bound applies before compaction. The pass has no recursive graph traversal. Precise loop analysis and general cross-block register allocation remain open.
 
 See the [measurement protocol](../tools/README.md) for the dedicated dispatch study. JS compilation, Rust incremental builds, first execution and warm execution are separate measurements.
+
+## Short-circuit control flow
+
+Each optional link checks the current value before evaluating its key or arguments. Links in a continuous chain share a forward exit. Nested chains and parenthesized expressions have their own exits. A call carries its receiver in the adjacent register even when a getter, an argument or a spread suspends execution. Logical assignment guards the right operand and the store together. The target and converted property key stay live through the taken branch.
+
+The constant pass can simplify loose equality and inequality for known numbers, booleans, null and undefined. This removes redundant nullish guards and leaves an eligible call immediately before a return or a forward jump to it. Unknown values retain their runtime comparisons.

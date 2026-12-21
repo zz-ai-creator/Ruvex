@@ -113,7 +113,10 @@ fn isolated_dynamic_names_and_immutable_globals() {
     );
     assert_eq!(result("x.y()"), Err(Error::Thrown(ReferenceError)));
     assert_eq!(result("function f(){}"), Ok(Undefined));
-    for s in ["RegExp", "Date", "var Math; Math", "function* f(){}"] {
+    assert_eq!(result("function* f(){}"), Ok(Undefined));
+    assert_eq!(result("typeof RegExp==='function'"), Ok(Boolean(true)));
+    assert_eq!(result("typeof Date==='function'"), Ok(Boolean(true)));
+    for s in ["var Math; Math", "function* f(yield){}"] {
         assert!(matches!(result(s), Err(Error::Compile(_))), "{s}");
     }
 }

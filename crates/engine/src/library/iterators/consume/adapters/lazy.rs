@@ -1,6 +1,7 @@
 //! A helper runs one protocol action per debit. A successful yield restores
 //! suspended state. All failed advances exhaust the helper without retry.
 use super::*;
+mod batch;
 
 const START: u64 = 0;
 const YIELDED: u64 = 1;
@@ -24,15 +25,17 @@ fn operation(c: &Invocation<'_>) -> Result<Method, Failure> {
     Method::resolve(code).ok_or(StorageError::Kind.into())
 }
 
-fn end(c: &mut Invocation<'_>, h: Handle) -> Step {
+pub(super) fn end(c: &mut Invocation<'_>, h: Handle) -> Step {
+    let done = result(c, Value::Undefined, true)?;
     c.heap.advance_iterator(h, None)?;
-    result(c, Value::Undefined, true)
+    Ok(done)
 }
 
-fn emit(c: &mut Invocation<'_>, h: Handle, v: Slot) -> Step {
+pub(super) fn emit(c: &mut Invocation<'_>, h: Handle, v: Slot) -> Step {
+    let pair = result(c, v, false)?;
     save(c, CURRENT, Value::Undefined)?;
     c.heap.advance_iterator(h, Some(YIELDED))?;
-    result(c, v, false)
+    Ok(pair)
 }
 
 fn terminate(c: &mut Invocation<'_>, op: Method, h: Handle) -> Step {
@@ -55,6 +58,9 @@ pub(super) fn resume(c: &mut Invocation<'_>, returning: bool) -> Step {
     let Some((Iteration::Helper, fields, state)) = c.heap.iterator_state(h)? else {
         return Err(TYPE);
     };
+    if joint::closing(c) {
+        return joint::unwind(c, fields.map(|_| h));
+    }
     if matches!(c.phase, CLOSING | CLOSED) {
         return unwind(c, h, fields);
     }
@@ -63,6 +69,26 @@ pub(super) fn resume(c: &mut Invocation<'_>, returning: bool) -> Step {
     };
     c.saved = Some(Value::Object(record));
     let op = operation(c)?;
+    if matches!(op, IteratorZip | IteratorZipKeyed) {
+        if c.phase == 0 {
+            if state == RUNNING {
+                return Err(TYPE);
+            }
+            if returning && state == START {
+                c.heap.advance_iterator(h, None)?;
+            } else {
+                c.heap.advance_iterator(h, Some(RUNNING))?;
+            }
+            if returning {
+                return joint::stop(c, None);
+            }
+            // Persist the running state before a row allocation can ask
+            // for collection and a retry of the current service step.
+            c.phase = joint::BEGIN_ROW;
+            return Ok(None);
+        }
+        return joint::row(c, h, op == IteratorZipKeyed);
+    }
     if c.phase == 0 {
         if state == RUNNING {
             return Err(TYPE);
@@ -161,6 +187,7 @@ fn advance(c: &mut Invocation<'_>, h: Handle, op: Method) -> Step {
     let inner = matches!(slot(c, INNER)?, Value::Object(_));
     let arg = slot(c, ACC)?;
     match c.phase {
+        batch::PUSH | batch::COPY | batch::PUBLISH | batch::LAST => return batch::step(c, h, op),
         OPEN_CONCAT => {
             let list = object(arg)?;
             let i = number(slot(c, INDEX)?)? as usize;
@@ -231,6 +258,8 @@ fn advance(c: &mut Invocation<'_>, h: Handle, op: Method) -> Step {
                     save(c, INNER, Value::Undefined)?;
                     save(c, INNER_NEXT, Value::Undefined)?;
                     c.phase = ADVANCE;
+                } else if matches!(op, IteratorChunks | IteratorWindows) {
+                    return batch::exhausted(c, h);
                 } else if op == IteratorConcat {
                     c.phase = OPEN_CONCAT;
                 } else {
@@ -249,11 +278,17 @@ fn advance(c: &mut Invocation<'_>, h: Handle, op: Method) -> Step {
                 return Ok(None);
             };
             let v = value.unwrap_or(Value::Undefined);
+            if matches!(op, IteratorWindows | IteratorChunks) {
+                save(c, CURRENT, v)?;
+                c.phase = batch::PUSH;
+                return Ok(None);
+            }
             if inner || matches!(op, IteratorTake | IteratorDrop | IteratorConcat) {
+                let reply = emit(c, h, v)?;
                 if op == IteratorTake {
                     save(c, ACC, Value::Number(number(arg)? - 1.))?;
                 }
-                return emit(c, h, v);
+                return Ok(reply);
             }
             let i = slot(c, INDEX)?;
             save(c, INDEX, Value::Number(number(i)? + 1.))?;

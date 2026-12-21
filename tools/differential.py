@@ -12,7 +12,7 @@ import struct
 import subprocess
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+from workspace import check_output
 SEED = 65842
 NUMBERS = ["0", "1", "2", "9", "1.25", "1e-305", "1.7976931348623157e308",
            "1e309", "5e-324", "3.141592653589793", "9007199254740993"]
@@ -369,8 +369,7 @@ def driver(spec):
 def run(out, count, engines, suite="primitive"):
     if len(engines) < 2 or len({e.name for e in engines}) != len(engines):
         raise ValueError("provide at least two distinctly named drivers")
-    if out.resolve().is_relative_to(ROOT):
-        raise ValueError("use a directory outside the source tree")
+    check_output(out)
     out.mkdir(parents=True, exist_ok=False)
     cases = {"primitive": corpus, "text": string_cases, "integer": integer_cases, "bits": bit_cases,
              "property": property_cases, "power": power_cases}[suite](count)

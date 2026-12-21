@@ -16,8 +16,16 @@ impl Decoded {
     #[inline]
     pub fn register_effects(self) -> Option<(impl Iterator<Item = u8>, Option<u8>)> {
         let count = match self.op {
-            Op::Call | Op::Construct => u16::from(self.c) + 2,
-            Op::CallList | Op::ConstructList => 2,
+            Op::Call | Op::EvalCall | Op::StrictEvalCall | Op::Construct | Op::SuperCall => {
+                u16::from(self.c) + 2
+            }
+            Op::CallList
+            | Op::EvalList
+            | Op::StrictEvalList
+            | Op::ConstructList
+            | Op::SuperList
+            | Op::GetSuper => 2,
+            Op::SetSuper | Op::StrictSetSuper if self.a == u8::MAX => return None,
             _ => 0,
         };
         if u16::from(self.b) + count > crate::MAX_SLOTS {
@@ -31,33 +39,52 @@ impl Decoded {
         let write = Some(self.a);
         let mut range = 0u16..0;
         let (inputs, dest) = match self.op {
-            Call | Construct => {
+            Call | EvalCall | StrictEvalCall | Construct | SuperCall => {
                 range = u16::from(self.b)..u16::from(self.b) + 2 + u16::from(self.c);
                 ([None; 3], write)
             }
-            CallList | ConstructList => ([Some(self.b), Some(self.b + 1), Some(self.c)], write),
+            ModuleAwait | Yield | YieldResult | HomePrototype => {
+                ([Some(self.a), None, None], write)
+            }
+            SetSuper | StrictSetSuper => {
+                range = u16::from(self.a)..u16::from(self.a) + 2;
+                ([Some(self.b), Some(self.c), None], None)
+            }
+            CallList | EvalList | StrictEvalList | ConstructList | SuperList | GetSuper => {
+                ([Some(self.b), Some(self.b + 1), Some(self.c)], write)
+            }
+            GeneratorStart => ([Some(0), None, None], None),
+            ResumeKind => ([None; 3], write),
             Arguments => ([Some(0), None, None], write),
             NamedClosure | GetterClosure | SetterClosure => ([Some(self.a), None, None], write),
-            Elide | MapArgument | InitCell | StoreCell | StoreGlobal | InitName | StoreName
-            | StoreLoose => ([Some(self.a), None, None], None),
-            Constant | Text | BigInt | Empty | Null | True | False | NewObject | NewArray
-            | Rest | Closure | LoadCell | Receiver | LoadGlobal | LoadName | ProbeName => {
+            BindImport | BindExport => ([Some(self.a), Some(self.b), None], None),
+            RegisterModule | SealNamespace | BindThis | CheckHeritage | Elide | MapArgument
+            | InitCell | StoreCell | StoreGlobal | StrictStoreGlobal | InitName | StoreName
+            | ScopedStore | StoreLoose => ([Some(self.a), None, None], None),
+            ProbeScope => ([self.a.checked_add(1), None, None], write),
+            ScopedPut => ([Some(self.a), self.a.checked_add(1), None], None),
+            Constant | Text | RegExpLiteral | TemplateObject | BigInt | Empty | Null | True
+            | False | NewObject | NewArray | PrivateName | NewTarget | SuperBase | Rest
+            | Closure | LoadCell | Receiver | IteratorKey | UnscopablesKey | AsyncIteratorKey
+            | NewNamespace | ImportMeta | RegisterResource | ModuleJoin | ImportFunction
+            | SyncContinuation | LoadGlobal | ProbeGlobal | MissingGlobal | LoadName
+            | DeleteName | ScopedLoad | ScopedDelete | ScopedResolve | MissingName | ProbeName => {
                 ([None; 3], write)
             }
-            Copy | Negate | Positive | Not | TypeOf | BitNot | ToKey | ToNumeric | Increment
-            | Decrement | Enumerate | NextKey => ([Some(self.b), None, None], write),
+            BoxScope | ObjectFlag | Copy | Negate | Positive | Not | TypeOf | BitNot | ToKey
+            | ToText | ToNumeric | Increment | Decrement | Enumerate | NextKey | ArrayPrefix
+            | GetIndex | GetLiteral => ([Some(self.b), None, None], write),
             Plus | Minus | Times | Power | Quotient | Rem | Less | Greater | AtMost | AtLeast
             | StrictEq | StrictNe | Equal | NotEqual | BitAnd | BitOr | BitXor | ShiftLeft
             | ShiftRight | LogicalRight | Get | Has | ReferenceKey | InstanceOf | Delete
-            | StrictDelete => ([Some(self.b), Some(self.c), None], write),
-            Getter | Setter | Define | Set | StrictSet => {
-                ([Some(self.a), Some(self.b), Some(self.c)], None)
-            }
+            | StrictDelete | PrivateGet | PrivateHas => ([Some(self.b), Some(self.c), None], write),
+            PrivateField | PrivateMethod | PrivateGetter | PrivateSetter | PrivateSet | Inherit
+            | ClassMethod | ClassGetter | ClassSetter | Getter | Setter | Define | Set
+            | StrictSet | SpreadExcept => ([Some(self.a), Some(self.b), Some(self.c)], None),
             SetPrototype | Spread | Append | Extend => ([Some(self.a), Some(self.b), None], None),
-            BeginScript | DeclareName | FreshCells | NextCells | Guard | Jump | Raise => {
-                ([None; 3], None)
-            }
-            Throw | IfFalse | Return => ([Some(self.a), None, None], None),
+            OpenVars | EvalScope | BeginModule | PublishModule | BeginScript | DeclareName
+            | FreshCells | NextCells | Guard | Jump | Raise => ([None; 3], None),
+            Throw | IfTrue | IfFalse | Return | RequireObject => ([Some(self.a), None, None], None),
         };
         (
             inputs.into_iter().flatten().chain(range.map(|x| x as u8)),
@@ -107,7 +134,7 @@ impl Program {
         if ins.falls_through() {
             before.copy_from_slice(self.live_in(pc + 1).expect("validated").0);
         }
-        if matches!(ins.op, Op::Jump | Op::IfFalse) {
+        if matches!(ins.op, Op::Jump | Op::IfFalse | Op::IfTrue) {
             let target = self.live_in(ins.branch_to(pc)).expect("validated");
             for (a, b) in before.iter_mut().zip(target.0) {
                 *a |= *b
@@ -181,7 +208,7 @@ impl Program {
                 exceptional[pc].1 = exceptional[target].0;
                 exceptional[target].0 = pc as u32;
             }
-            if matches!(ins.op, Op::Jump | Op::IfFalse) {
+            if matches!(ins.op, Op::Jump | Op::IfFalse | Op::IfTrue) {
                 let dest = ins.branch_to(pc);
                 reverse[pc].next = reverse[dest].first;
                 reverse[dest].first = pc as u32;

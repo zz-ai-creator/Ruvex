@@ -34,17 +34,49 @@ pub(super) fn reference(view: View<'_>) -> Option<Ref<'_>> {
     }
 }
 
+/// Reduce a ToBigInt operand without losing precision through a Number.
+/// Parsing text consumes the same work budget as explicit BigInt conversion.
+pub(super) fn bits64(value: View<'_>, work: &mut u64, available: usize) -> Result<u64, Failure> {
+    let parsed;
+    let (negative, words) = match value {
+        Value::BigInt { negative, words } => (negative, words),
+        Value::Boolean(flag) => return Ok(u64::from(flag)),
+        Value::String(text) => {
+            parsed =
+                Integer::from_text(text, &mut Budget::new(work, available)).map_err(
+                    |e| match e {
+                        Error::Syntax => Failure::Thrown(Exception::SyntaxError),
+                        _ => Failure::Storage(storage(e)),
+                    },
+                )?;
+            (parsed.negative, &parsed.words[..])
+        }
+        _ => return Err(Failure::Thrown(Exception::TypeError)),
+    };
+    Ok(low_bits(negative, words))
+}
+
+pub(super) fn low_bits(negative: bool, words: &[u32]) -> u64 {
+    let magnitude = u64::from(words.first().copied().unwrap_or(0))
+        | (u64::from(words.get(1).copied().unwrap_or(0)) << 32);
+    if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    }
+}
+
 pub(super) fn arithmetic(
     op: Op,
     x: Slot,
     y: Slot,
-    program: &ruvex_bytecode::Program,
+    program: &crate::Code<'_>,
     heap: &mut Heap,
     work: &mut u64,
 ) -> Result<Slot, Failure> {
     let (Some(a), Some(b)) = (
-        reference(super::view(x, program, heap)),
-        reference(super::view(y, program, heap)),
+        reference(super::view(&x, program, heap)),
+        reference(super::view(&y, program, heap)),
     ) else {
         return Err(Failure::Thrown(Exception::TypeError));
     };
@@ -99,9 +131,23 @@ pub(super) fn compare(
     Ok(a.compare_float(b.numeric(&mut []).expect("primitive numeric conversion")))
 }
 
-/// ECMAScript ToUint32, including non-finite and negative inputs.
-pub(super) fn unsigned(n: f64) -> u32 {
-    ((n % 4294967296.0) as i64) as u32
+pub(super) use ruvex_value::to_uint32 as unsigned;
+
+/// Both primitive register inputs and the results of observable conversions
+/// use this same ToInt32/ToUint32 operation. BigInts never pass through it.
+#[inline]
+pub(super) fn bitwise(op: Op, a: f64, b: f64) -> f64 {
+    let a = unsigned(a);
+    let b = unsigned(b);
+    match op {
+        Op::BitAnd => f64::from((a & b) as i32),
+        Op::BitOr => f64::from((a | b) as i32),
+        Op::BitXor => f64::from((a ^ b) as i32),
+        Op::ShiftLeft => f64::from((a << (b & 31)) as i32),
+        Op::ShiftRight => f64::from((a as i32) >> (b & 31)),
+        Op::LogicalRight => f64::from(a >> (b & 31)),
+        _ => unreachable!("binary bitwise operation"),
+    }
 }
 
 pub(super) fn equal(
@@ -119,5 +165,23 @@ pub(super) fn equal(
         }
         (Value::String(x), Value::String(y)) => Ok(x == y),
         _ => Ok(super::numeric(a, bytes)? == super::numeric(b, bytes)?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsigned;
+
+    #[test]
+    fn to_uint32_matches_modulo_for_all_exponents() {
+        for exponent in 0..=2047u64 {
+            for sign in [0, 1u64 << 63] {
+                for fraction in [0, 1, (1 << 20) - 1, 1 << 31, 0x123456789abcd, (1 << 52) - 1] {
+                    let n = f64::from_bits(sign | (exponent << 52) | fraction);
+                    let reference = ((n % 4294967296.0) as i64) as u32;
+                    assert_eq!(unsigned(n), reference, "{n:?}");
+                }
+            }
+        }
     }
 }

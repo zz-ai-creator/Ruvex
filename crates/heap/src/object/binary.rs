@@ -3,11 +3,15 @@
 use super::*;
 use ruvex_buffer::{Block, Error, View, Width};
 
+mod element;
 mod indexed;
+mod transfer;
+pub use element::Element;
 pub use indexed::NumericKey;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Layout {
-    indexed: bool,
+    indexed: Option<Element>,
     pub(crate) buffer: Handle,
     view: View,
 }
@@ -115,6 +119,26 @@ impl Heap {
             bytes.copy_within(offset..end, target);
             return Ok(());
         }
+        let (input, output) = self.buffer_pair(src, dst)?;
+        let input = input
+            .get(offset..)
+            .and_then(|s| s.get(..len))
+            .ok_or(StorageError::Kind)?;
+        let output = output
+            .get_mut(target..)
+            .and_then(|s| s.get_mut(..len))
+            .ok_or(StorageError::Kind)?;
+        output.copy_from_slice(input);
+        Ok(())
+    }
+
+    // Both slices expire before dispatch. Distinct public handles alone
+    // are insufficient to authorize two mutable arena borrows.
+    fn buffer_pair(
+        &mut self,
+        src: Handle,
+        dst: Handle,
+    ) -> Result<(&[u8], &mut [u8]), StorageError> {
         let (Identity::Memory(a), Identity::Memory(b)) =
             (self.header(src)?.identity, self.header(dst)?.identity)
         else {
@@ -129,20 +153,10 @@ impl Heap {
         else {
             return Err(StorageError::Kind);
         };
-        let input = x[0]
-            .bytes()
-            .map_err(storage)?
-            .get(offset..)
-            .and_then(|s| s.get(..len))
-            .ok_or(StorageError::Kind)?;
-        let output = y[0]
-            .bytes_mut()
-            .map_err(storage)?
-            .get_mut(target..)
-            .and_then(|s| s.get_mut(..len))
-            .ok_or(StorageError::Kind)?;
-        output.copy_from_slice(input);
-        Ok(())
+        Ok((
+            x[0].bytes().map_err(storage)?,
+            y[0].bytes_mut().map_err(storage)?,
+        ))
     }
 
     pub fn buffer_bytes_mut(&mut self, h: Handle) -> Result<&mut [u8], StorageError> {
@@ -214,7 +228,7 @@ impl Heap {
         offset: usize,
         len: Option<usize>,
     ) -> Result<Handle, StorageError> {
-        self.byte_layout(parent, buffer, offset, len, false)
+        self.byte_layout(parent, buffer, offset, len, None)
     }
 
     fn byte_layout(
@@ -223,16 +237,18 @@ impl Heap {
         buffer: Handle,
         offset: usize,
         len: Option<usize>,
-        indexed: bool,
+        indexed: Option<Element>,
     ) -> Result<Handle, StorageError> {
         let block = self.block(buffer)?.ok_or(StorageError::Kind)?;
-        if indexed
-            && len.unwrap_or_else(|| block.max_byte_length().saturating_sub(offset))
+        let width = indexed.map_or(Width::Byte, Element::width);
+        if indexed.is_some()
+            && len
+                .unwrap_or_else(|| block.max_byte_length().saturating_sub(offset) / width as usize)
                 > u32::MAX as usize
         {
             return Err(StorageError::Limit);
         }
-        let view = View::new(block, offset, len, Width::Byte).map_err(storage)?;
+        let view = View::new(block, offset, len, width).map_err(storage)?;
         self.reservation()?;
         let mut state = Vec::new();
         state.try_reserve_exact(1)?;

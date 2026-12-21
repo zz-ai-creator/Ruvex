@@ -5,19 +5,19 @@ use super::*;
 
 const MAX_NODES: usize = 7;
 
-pub(super) fn formal(f: &Function, source: &str, span: Span) -> Option<usize> {
-    let name = span.in_text(source)?;
+pub(super) fn formal(f: &Function, source: &Source, span: Span) -> Option<usize> {
+    let name = span.spelling(source)?;
     if name == "arguments" {
         return None;
     }
     // A supplied value for an earlier duplicate does not initialize the last.
-    f.parameters
+    f.bindings
         .iter()
-        .rposition(|p| p.in_text(source) == Some(name))
+        .rposition(|p| p.spelling(source) == Some(name))
 }
 
-pub(super) fn eligible(f: &Function, source: &str, root: usize) -> bool {
-    fn fits(f: &Function, source: &str, index: usize, temps: u8) -> bool {
+pub(super) fn eligible(f: &Function, source: &Source, root: usize) -> bool {
+    fn fits(f: &Function, source: &Source, index: usize, temps: u8) -> bool {
         let node = f.body.nodes[index];
         match node.form {
             Form::Name => formal(f, source, node.span).is_some(),
@@ -27,7 +27,7 @@ pub(super) fn eligible(f: &Function, source: &str, root: usize) -> bool {
                 bigint: false,
             } => node
                 .span
-                .in_text(source)
+                .spelling(source)
                 .is_some_and(|s| s.len() <= 20 && !s.contains('_')),
             Form::Unary(op, x) => unary_op(op, node.span).is_ok() && fits(f, source, x, temps),
             Form::Binary(op, x, y) => {
@@ -82,7 +82,7 @@ impl Emitter<'_> {
             }
             Form::Numeric { .. } => {
                 let number = span
-                    .in_text(self.source)
+                    .spelling(self.source)
                     .expect("decimal")
                     .parse::<f64>()
                     .map_err(|_| Error::Unsupported(span))?;

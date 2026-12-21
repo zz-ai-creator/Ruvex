@@ -16,6 +16,21 @@ pub(super) struct Spare(Vec<Slot>);
 impl Spare {
     #[inline]
     pub fn take(&mut self, count: usize, limit: usize) -> Result<Window, StorageError> {
+        self.take_with_inputs(count, limit, &[])
+    }
+
+    /// Initialize the paid window from the caller before filling missing
+    /// arguments and locals. The spare never owns live values at entry.
+    #[inline]
+    pub fn take_with_inputs(
+        &mut self,
+        count: usize,
+        limit: usize,
+        inputs: &[Slot],
+    ) -> Result<Window, StorageError> {
+        if inputs.len() > count {
+            return Err(StorageError::Kind);
+        }
         let size = count
             .checked_mul(size_of::<Slot>())
             .ok_or(StorageError::Limit)?;
@@ -26,6 +41,7 @@ impl Spare {
         registers
             .try_reserve_exact(count)
             .map_err(|_| StorageError::Allocation)?;
+        registers.extend_from_slice(inputs);
         registers.resize(count, Value::Undefined);
         Ok(Window { registers })
     }
@@ -63,6 +79,29 @@ impl Window {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+    #[test]
+    fn prefilling_still_charges_full_width_and_clears_missing_arguments() {
+        let mut spare = Spare::default();
+        let mut previous = Window::allocate(9, 1024).unwrap();
+        previous.slots().fill(Value::Null);
+        spare.replace(&mut previous, Window::allocate(1, 1024).unwrap());
+        let args = [Value::Number(1.), Value::Boolean(true)];
+        let limit = 4 * size_of::<Slot>();
+        assert_eq!(
+            spare.take_with_inputs(4, limit - 1, &args).unwrap_err(),
+            StorageError::Limit
+        );
+        assert_eq!(
+            spare.take_with_inputs(1, limit, &args).unwrap_err(),
+            StorageError::Kind
+        );
+        let mut next = spare.take_with_inputs(4, limit, &args).unwrap();
+        assert_eq!(
+            next.slots(),
+            [args[0], args[1], Value::Undefined, Value::Undefined]
+        );
+        assert_eq!(next.payload_bytes(), limit);
+    }
     #[test]
     fn guard_allocation() {
         let bytes = size_of::<Slot>();

@@ -80,7 +80,11 @@ fn errors_and_unavailable_features_do_not_alias() {
     );
     assert_eq!(run("({}).constructor === Object"), Ok(Boolean(true)));
     assert_eq!(
-        run("({}).toLocaleString()"),
+        run("({}).toLocaleString() === '[object Object]'"),
+        Ok(Boolean(true))
+    );
+    assert_eq!(
+        run("({}).__defineGetter__('x', function(){})"),
         Err(Error::Unsupported(Feature::ObjectPrototype))
     );
     assert_eq!(run("~({})"), Ok(Number(-1.)));

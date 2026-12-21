@@ -6,12 +6,14 @@ from pathlib import Path
 
 from run import PIN, INDEX_DIGEST, digest
 
-MATCHES = {"parse-match", "execution-match"}
+MATCHES = {"parse-match", "resolution-match", "execution-match"}
 FAULTS = {"storage-error", "harness-error", "mismatch", "invalid-bytecode", "timeout", "driver-error", "limit", "unrun"}
 
 
 def load(directory):
     summary = json.loads((directory / "summary.json").read_bytes())
+    if "partition" in summary:
+        raise ValueError("merge partitions before comparison")
     ledger = directory / "ledger.jsonl"
     if (summary["index"] != INDEX_DIGEST or summary["pin"] != PIN
             or digest(ledger) != summary["ledger"]):

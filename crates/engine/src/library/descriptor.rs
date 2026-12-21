@@ -5,7 +5,11 @@ mod map;
 pub(super) use map::many;
 use ruvex_heap::{Attributes, Data, Handle, LENGTH, Member, Prototype};
 
-fn field(c: &Invocation<'_>, mut h: Handle, name: &str) -> Result<Option<Slot>, Failure> {
+pub(super) fn field(
+    c: &Invocation<'_>,
+    mut h: Handle,
+    name: &str,
+) -> Result<Option<Slot>, Failure> {
     let mut units = [0u16; 12];
     for (unit, b) in units.iter_mut().zip(name.bytes()) {
         *unit = u16::from(b)
@@ -39,7 +43,7 @@ fn method(c: &Invocation<'_>, item: Option<Slot>) -> Result<Option<Option<Handle
 }
 
 const READ: u8 = 8;
-const FIELDS: [&str; 6] = [
+pub(super) const FIELDS: [&str; 6] = [
     "enumerable",
     "configurable",
     "value",
@@ -53,14 +57,39 @@ const SECOND: u8 = 26;
 const RESIZE: u8 = 32;
 const RESIZE_WRITABLE: u8 = 33;
 
+// Rejection by [[DefineOwnProperty]] is distinct from an abrupt
+// completion during descriptor conversion or validation.
+fn finish(c: &Invocation<'_>, h: Handle, accepted: bool) -> Step {
+    if matches!(
+        Method::resolve(c.code),
+        Some(Method::ReflectDefineProperty | Method::ReflectSet)
+    ) {
+        Ok(Some(Value::Boolean(accepted)))
+    } else if accepted {
+        Ok(Some(Value::Object(h)))
+    } else {
+        Err(TYPE)
+    }
+}
+
+pub(super) fn assign_length(c: &mut Invocation<'_>, h: Handle, v: Slot) -> Step {
+    if c.phase < RESIZE {
+        let Some(n) = size(c, v)? else {
+            return Ok(None);
+        };
+        c.length = u64::from(n);
+        c.phase = RESIZE_WRITABLE;
+    }
+    resize(c, h)
+}
+
 fn resize(c: &mut Invocation<'_>, h: Handle) -> Step {
     match c
         .heap
         .resize_step(h, c.length as u32, c.phase == RESIZE_WRITABLE)?
     {
         Resize::More => Ok(None),
-        Resize::Complete(true) => Ok(Some(Value::Object(h))),
-        Resize::Complete(false) => Err(TYPE),
+        Resize::Complete(ok) => finish(c, h, ok),
     }
 }
 
@@ -95,13 +124,13 @@ fn size(c: &mut Invocation<'_>, v: Slot) -> Result<Option<u32>, Failure> {
     Ok(Some(c.length as u32))
 }
 
-fn capture(
+pub(super) fn capture(
     c: &mut Invocation<'_>,
     source: Handle,
     desc: Handle,
     name: &str,
 ) -> Result<bool, Failure> {
-    let Some(value) = c.descriptor_field(source, name)? else {
+    let Some(value) = c.attribute_field(source, name)? else {
         return Ok(false);
     };
     if let Some(v) = value {
@@ -117,7 +146,7 @@ fn capture(
     Ok(true)
 }
 
-fn validate(c: &Invocation<'_>, desc: Handle) -> Result<(), Failure> {
+pub(super) fn validate(c: &Invocation<'_>, desc: Handle) -> Result<(), Failure> {
     let has = |k| field(c, desc, k).map(|v| v.is_some());
     if (has("get")? || has("set")?) && (has("value")? || has("writable")?) {
         return Err(TYPE);
@@ -129,9 +158,6 @@ pub(super) fn define(c: &mut Invocation<'_>, target: Slot) -> Step {
     let Value::Object(h) = target else {
         return Err(TYPE);
     };
-    if c.protected_global(h) {
-        return Err(UNKNOWN);
-    }
     if c.phase >= RESIZE {
         return resize(c, h);
     }
@@ -177,6 +203,18 @@ pub(super) fn define(c: &mut Invocation<'_>, target: Slot) -> Step {
         }
         _ => return Err(StorageError::Kind.into()),
     };
+    if c.protected_global(h) {
+        // Only physical data properties can use the ordinary descriptor path.
+        let PropertyKey::Text(name) = &key else {
+            return Err(UNKNOWN);
+        };
+        if field(c, desc, "get")?.is_some()
+            || field(c, desc, "set")?.is_some()
+            || (c.global_own(name)?.is_some() && c.heap.own(h, name)?.is_none())
+        {
+            return Err(UNKNOWN);
+        }
+    }
     apply(c, h, desc, key)
 }
 
@@ -195,24 +233,24 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
     };
     match kind {
         ruvex_heap::NumericKey::Ordinary => {}
-        ruvex_heap::NumericKey::Invalid => return Err(TYPE),
+        ruvex_heap::NumericKey::Invalid => return finish(c, h, false),
         ruvex_heap::NumericKey::Element(i) => {
             if c.phase < FIRST
-                && (c.heap.indexed_number(h, i)?.is_none()
+                && (c.heap.indexed_value(h, i)?.is_none()
                     || accessor
                     || [writable, enumerable, configurable].contains(&Some(false)))
             {
-                return Err(TYPE);
+                return finish(c, h, false);
             }
             if let Some(v) = value {
                 c.phase = c.phase.saturating_sub(FIRST);
-                let Some(n) = c.number_step(v)? else {
+                let Some(n) = c.element_step(c.heap.element(h)?.ok_or(TYPE)?, v)? else {
                     c.phase += FIRST;
                     return Ok(None);
                 };
-                c.heap.write_indexed_number(h, i, n)?;
+                c.heap.write_indexed(h, i, n)?;
             }
-            return Ok(Some(Value::Object(h)));
+            return finish(c, h, true);
         }
     }
     let length = if matches!(&key,PropertyKey::Text(k) if k==LENGTH) && c.heap.length(h)?.is_some()
@@ -247,7 +285,7 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
     };
     if let Some(n) = length {
         if attrs.configurable || attrs.enumerable || accessor {
-            return Err(TYPE);
+            return finish(c, h, false);
         }
         c.phase = if attrs.writable {
             RESIZE_WRITABLE
@@ -294,9 +332,5 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
             same,
         )?
     };
-    if ok {
-        Ok(Some(Value::Object(h)))
-    } else {
-        Err(TYPE)
-    }
+    finish(c, h, ok)
 }

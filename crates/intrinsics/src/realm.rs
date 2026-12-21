@@ -33,11 +33,37 @@ methods! {
     Object,
     Array,
     IsArray,
+    ArrayFrom,
+    ArrayOf,
     IsError,
-    Function,
+    Function, AsyncFunctionCtor, GeneratorFunctionCtor, AsyncGeneratorFunctionCtor,
     FunctionPrototype,
+    FunctionText,
     Call,
     Apply,
+    Proxy,
+    ProxyRevocable,
+    Revoke,
+    ProxyCopy,
+    ProxyField,
+    ProxyNextKey,
+    ProxyStrictSet,
+    ProxyStrictDelete,
+    ProxyCallable,
+    ProxyConstructor,
+    ReflectApply,
+    ReflectConstruct,
+    ReflectDefineProperty,
+    ReflectDeleteProperty,
+    ReflectGet,
+    ReflectGetOwnPropertyDescriptor,
+    ReflectGetPrototypeOf,
+    ReflectHas,
+    ReflectIsExtensible,
+    ReflectOwnKeys,
+    ReflectPreventExtensions,
+    ReflectSet,
+    ReflectSetPrototypeOf,
     Bind,
     ThrowTypeError,
     Descriptor,
@@ -57,6 +83,27 @@ methods! {
     Pop,
     ArrayJoin,
     ArrayToString,
+    ArrayAt,
+    ArrayFlat,
+    ArrayFlatMap,
+    ArraySort,
+    ArrayToSorted,
+    ArrayWith,
+    ArrayToReversed,
+    ArrayToSpliced,
+    ArraySlice,
+    ArraySplice,
+    ArrayShift,
+    ArrayUnshift,
+    ArrayFill,
+    ArrayCopyWithin,
+    ArrayReverse,
+    ArrayConcat,
+    ArrayIndexOf,
+    ArrayLastIndexOf,
+    ArrayIncludes,
+    ArrayMap,
+    ArrayFilter,
     ArrayForEach,
     ArraySome,
     ArrayEvery,
@@ -83,6 +130,7 @@ methods! {
     EvalError,
     String,
     Stringify,
+    ParseJson,
     RawJson,
     IsRawJson,
     GetPrototypeOf,
@@ -116,7 +164,7 @@ methods! {
     StartsWith,
     EndsWith,
     IsWellFormed,
-    ToWellFormed,
+    ToWellFormed, UpperCase, LowerCase,
     PadStart,
     PadEnd,
     Repeat,
@@ -133,7 +181,7 @@ methods! {
     AsIntN,
     AsUintN,
     GlobalFinite,
-    GlobalNaN,
+    GlobalNaN, ParseInt, ParseFloat,
     Abs,
     Acos,
     Acosh,
@@ -225,7 +273,7 @@ methods! {
     ToBase64,
     ToHex,
     ArrayKeys, ArrayEntries, ArrayValues, ArrayNext, TypedKeys, TypedEntries, TypedValues, TypedTag,
-    StringIterator, StringNext, IteratorSelf, IteratorDispose, ArraySpecies, HasInstance,
+    StringIterator, StringNext, IteratorSelf, IteratorDispose, AsyncDispose, AsyncDisposeCall, AsyncDisposeDone, ArraySpecies, HasInstance,
     Symbol,
     SymbolFor,
     SymbolKeyFor,
@@ -233,23 +281,64 @@ methods! {
     SymbolDescription,
     SymbolToString,
     SymbolPrimitive,
+    AsyncEntry, AsyncNext, AsyncThrow, SyncContinuation, SyncRejected, SyncDone, SyncValue,
+    Eval, AggregateError, PromiseErrorList, PromiseAll, PromiseAny, PromiseAllSettled, PromiseRace, PromiseAllOk, PromiseAnyErr, PromiseSettledOk, PromiseSettledErr,
+    ModuleAwait,ModuleJoin,ImportCall,ImportResolve,PromiseFinally, PromiseFinallyOk, PromiseFinallyErr, PromiseValue, PromiseThrow, PromiseTry, PromiseJob, PromiseThen, PromiseCatch, PromiseCtor, PromiseResolve, PromiseReject, PromiseWithResolvers, PromiseExecutor, PromiseFulfillFn, PromiseRejectFn,
+    WeakMapCtor, WeakMapSet, WeakMapGet, WeakMapDelete, WeakMapHas, WeakMapGetOrInsert, WeakMapGetOrInsertComputed,
+    WeakSetCtor, WeakSetAdd, WeakSetDelete, WeakSetHas,
+    MapGroupBy, MapGetOrInsert, MapGetOrInsertComputed,
+    SetUnion, SetIntersection, SetDifference, SetSymmetricDifference, SetIsDisjointFrom, SetIsSubsetOf, SetIsSupersetOf,
+    MapCtor, MapSize, MapClear, MapDelete, MapForEach, MapHas, MapGet, MapSet, MapKeys, MapValues, MapEntries, MapNext,
+    SetCtor, SetSize, SetClear, SetDelete, SetForEach, SetHas, SetAdd, SetValues, SetEntries, SetNext,
     Iterator, IteratorConstructor, IteratorTag, SetIteratorConstructor, SetIteratorTag,
-    IteratorToArray, IteratorReduce, IteratorSome, IteratorEvery, IteratorFind, IteratorForEach,
+    IteratorToArray, IteratorReduce, IteratorIncludes, IteratorSome, IteratorEvery, IteratorFind, IteratorForEach,
     IteratorFrom, WrappedNext, WrappedReturn,
-    IteratorDrop, IteratorFilter, IteratorFlatMap, IteratorMap, IteratorTake,
+    IteratorChunks, IteratorWindows, IteratorDrop, IteratorFilter, IteratorFlatMap, IteratorMap, IteratorTake,
     IteratorConcat, HelperNext, HelperReturn,
+    GeneratorNext, GeneratorReturn, GeneratorThrow, GenerateNext, GenerateReturn, GenerateThrow, GenerateOk, GenerateErr, GenerateReturnOk, GenerateReturnErr,
+    IteratorZip, IteratorZipKeyed,
+    ObjectValues, ObjectEntries, ObjectFromEntries, ObjectAssign, ObjectGroupBy,
+    ObjectLocale,
+    NumberLocale,
+    ArrayLocale,
+    TypedLocale,
+    TypedFrom,
+    TypedOf,
+    TypedFill,
+    TypedForEach, TypedEvery, TypedSome, TypedFind, TypedFindIndex, TypedFindLast, TypedFindLastIndex, TypedReduce, TypedReduceRight, TypedAt, TypedIncludes, TypedJoin, TypedMap, TypedFilter, TypedSlice, TypedWith, TypedToReversed, TypedReverse, TypedSort, TypedToSorted,
+    Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+    RegExpHasIndices, RegExpGlobal, RegExpIgnoreCase, RegExpMultiline, RegExpDotAll, RegExpUnicode, RegExpUnicodeSets, RegExpSticky,
+    RegExpText, RegExpSource, RegExpFlags, RegExpTest,
+    Instant, InstantMs, InstantNs, InstantFrom, InstantCompare, InstantEquals, InstantRound, TemporalPending, InstantGetMs, InstantGetNs, InstantString, InstantJSON, InstantValue, DateInstant,
+    DatePrimitive, DateToJSON, DateLocale, DateLocaleDate, DateLocaleTime, Date,DateNow,DateUTC,DateParse,DateValueOf,DateGetTime,DateGetTimezoneOffset,DateToISOString,DateToString,DateToDateString,DateToTimeString,DateToUTCString,DateSetTime,DateGetFullYear,DateSetFullYear,DateGetUTCFullYear,DateSetUTCFullYear,DateGetMonth,DateSetMonth,DateGetUTCMonth,DateSetUTCMonth,DateGetDate,DateSetDate,DateGetUTCDate,DateSetUTCDate,DateGetHours,DateSetHours,DateGetUTCHours,DateSetUTCHours,DateGetMinutes,DateSetMinutes,DateGetUTCMinutes,DateSetUTCMinutes,DateGetSeconds,DateSetSeconds,DateGetUTCSeconds,DateSetUTCSeconds,DateGetMilliseconds,DateSetMilliseconds,DateGetUTCMilliseconds,DateSetUTCMilliseconds,DateGetDay,DateGetUTCDay,
+    RegExp,
+    RegExpInput, RegExpSetInput, RegExpLastMatch, RegExpLastParen, RegExpLeft, RegExpRight, RegExpCapture,
+    RegExpEscape,
+    RegExpExec, StringMatch, RegExpMatch, StringSearch, StringReplace, StringReplaceAll, RegExpSearch, RegExpReplace, RegExpSplit, RegExpMatchAll, RegExpNext, StringMatchAll,
+    AsyncDisposableStack, AsyncStackUse, AsyncStackAdopt, AsyncStackDefer, AsyncStackDispose, AsyncStackDisposed, AsyncStackMove, StackFulfilled, StackRejected,
+    DisposableStack, StackUse, StackAdopt, StackDefer, StackDispose, StackDisposed, StackMove,
+    RegisterResource, ReleaseResource, AwaitResource,
+    EncodeUri, EncodeComponent, DecodeUri, DecodeComponent, Escape, Unescape,
+    ErrorDisplay,
+    SuppressedError,
     Unavailable,
 }
 
 mod binary;
 pub use binary::binary_constructor;
 mod globals;
+mod temporal;
 pub use globals::install_global;
+pub use temporal::instant_prototype;
 mod scalar;
 mod symbols;
 mod tables;
 pub use scalar::scalar_prototype;
-pub use symbols::{adapter_prototype, expose_symbols, iterator_family, iterator_prototype};
+pub use symbols::{
+    adapter_prototype, async_prototype, collection_family, collection_iterator, disposable_family,
+    expose_symbols, generator_family, iterator_family, iterator_prototype, promise_callback,
+    promise_family, regexp_iterator_prototype, species_key, weak_family,
+};
 
 const METHOD: Attributes = Attributes {
     writable: true,
@@ -299,6 +388,22 @@ fn declare(
         arity,
     )
 }
+/// The two public properties can be replaced independently. Neither is
+/// authoritative for the original function when the other is installed.
+fn parser(heap: &mut Heap, owner: Handle, method: Method) -> Result<(), StorageError> {
+    let (name, arity) = if method == Method::ParseInt {
+        ("parseInt", 2)
+    } else {
+        ("parseFloat", 1)
+    };
+    let fun = heap.shared_builtin(
+        &text(name)?,
+        NonZeroU16::new(method as u16).ok_or(StorageError::Kind)?,
+        arity,
+    )?;
+    put(heap, owner, name, Value::Object(fun), METHOD)
+}
+
 fn function(
     heap: &mut Heap,
     owner: Handle,
@@ -317,20 +422,37 @@ fn callable(
     arity: u8,
     method: Method,
 ) -> Result<Handle, StorageError> {
-    let h = heap.builtin(NonZeroU16::new(method as u16).expect("method identity"))?;
-    put(heap, h, "length", Value::Number(arity.into()), INFO)?;
-    let id = heap.insert(text(name)?)?;
-    put(
-        heap,
-        h,
-        "name",
-        Value::String(PayloadKey::Dynamic(id)),
-        INFO,
-    )?;
+    heap.named_builtin(
+        NonZeroU16::new(method as u16).expect("method identity"),
+        text(name)?,
+        arity,
+    )
+}
+
+/// Private per-realm entry points cannot be replaced by assigning to Reflect.
+pub fn internal_method(heap: &mut Heap, method: Method) -> Result<Handle, StorageError> {
+    let registry = heap.realm().ok_or(StorageError::Kind)?.registry;
+    let key = [0, method as u16];
+    if let Some(d) = heap.own(registry, &key)? {
+        let Value::Object(h) = d.value else {
+            return Err(StorageError::Kind);
+        };
+        return Ok(h);
+    }
+    let h = heap.builtin(NonZeroU16::new(method as u16).ok_or(StorageError::Kind)?)?;
+    let mut k = heap.buffer(2)?;
+    k.extend(key);
+    heap.define_initial(registry, k, Data::ordinary(Value::Object(h)))?;
     Ok(h)
 }
 
-const ERRORS: [(&str, Method); 7] = [
+pub fn proxy_revoker(heap: &mut Heap, proxy: Handle) -> Result<Handle, StorageError> {
+    let h = callable(heap, "", 0, Method::Revoke)?;
+    heap.attach_revoker(h, proxy)?;
+    Ok(h)
+}
+
+const ERRORS: [(&str, Method); 9] = [
     ("Error", Method::Error),
     ("TypeError", Method::TypeError),
     ("RangeError", Method::RangeError),
@@ -338,6 +460,8 @@ const ERRORS: [(&str, Method); 7] = [
     ("SyntaxError", Method::SyntaxError),
     ("URIError", Method::URIError),
     ("EvalError", Method::EvalError),
+    ("AggregateError", Method::AggregateError),
+    ("SuppressedError", Method::SuppressedError),
 ];
 
 /// Error construction uses the original prototype even when a global was overwritten.
@@ -381,12 +505,13 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
     heap.set_prototype(object, Prototype::Null)?;
     heap.set_prototype(array, Prototype::Link(object))?;
     let ctor = function(heap, bindings, "Function", 1, Method::Function)?;
+    let function_constructor = ctor;
     let proto = heap.builtin(NonZeroU16::new(Method::FunctionPrototype as u16).expect("method"))?;
     heap.set_prototype(proto, Prototype::Link(object))?;
     put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
-    put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
-    put(heap, proto, "name", Value::String(PayloadKey::Empty), INFO)?;
     put(heap, proto, "length", Value::Number(0.0), INFO)?;
+    put(heap, proto, "name", Value::String(PayloadKey::Empty), INFO)?;
+    put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
     for key in ["caller", "arguments"] {
         if !heap.restrict(proto, text(key)?, true)? {
             return Err(StorageError::Kind);
@@ -427,9 +552,45 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
     heap.defer_methods(json, &tables::JSON)?;
     let registry = heap.object()?;
     heap.set_prototype(registry, Prototype::Null)?;
+    let regexp = heap.object()?;
+    heap.set_prototype(regexp, Prototype::Link(object))?;
+    put(heap, registry, "RegExp", Value::Object(regexp), METHOD)?;
+    declare(heap, regexp, "compile", 2, Method::Unavailable)?;
+    declare(heap, regexp, "toString", 0, Method::RegExpText)?;
+    for (name, display, op) in [
+        ("hasIndices", "get hasIndices", Method::RegExpHasIndices),
+        ("global", "get global", Method::RegExpGlobal),
+        ("ignoreCase", "get ignoreCase", Method::RegExpIgnoreCase),
+        ("multiline", "get multiline", Method::RegExpMultiline),
+        ("dotAll", "get dotAll", Method::RegExpDotAll),
+        ("unicode", "get unicode", Method::RegExpUnicode),
+        ("unicodeSets", "get unicodeSets", Method::RegExpUnicodeSets),
+        ("sticky", "get sticky", Method::RegExpSticky),
+        ("source", "get source", Method::RegExpSource),
+        ("flags", "get flags", Method::RegExpFlags),
+    ] {
+        let getter = callable(heap, display, 0, op)?;
+        if !heap.define_accessor(regexp, text(name)?, Some(getter), None, INFO)? {
+            return Err(StorageError::Kind);
+        }
+    }
+    declare(heap, regexp, "test", 1, Method::RegExpTest)?;
+    declare(heap, regexp, "exec", 1, Method::RegExpExec)?;
     let mut base = None;
     for (name, method) in ERRORS {
-        let ctor = function(heap, bindings, name, 1, method)?;
+        let ctor = function(
+            heap,
+            bindings,
+            name,
+            if method == Method::SuppressedError {
+                3
+            } else if method == Method::AggregateError {
+                2
+            } else {
+                1
+            },
+            method,
+        )?;
         let proto = heap.object()?;
         if let Some((parent, constructor)) = base {
             heap.set_prototype(proto, Prototype::Link(parent))?;
@@ -437,7 +598,7 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
         } else {
             heap.set_prototype(proto, Prototype::Link(object))?;
             declare(heap, ctor, "isError", 1, Method::IsError)?;
-            declare(heap, proto, "toString", 0, Method::Unavailable)?;
+            declare(heap, proto, "toString", 0, Method::ErrorDisplay)?;
             base = Some((proto, ctor));
         }
         let label = heap.insert(text(name)?)?;
@@ -480,6 +641,7 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
         array,
         string,
         function: proto,
+        function_constructor,
     })
 }
 

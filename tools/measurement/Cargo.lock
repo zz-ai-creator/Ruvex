@@ -11,10 +11,15 @@ name = "ruvex-bytecode"
 version = "0.1.0"
 
 [[package]]
+name = "ruvex-calendar"
+version = "0.1.0"
+
+[[package]]
 name = "ruvex-heap"
 version = "0.1.0"
 dependencies = [
  "ruvex-buffer",
+ "ruvex-calendar",
  "ruvex-object",
  "ruvex-value",
 ]

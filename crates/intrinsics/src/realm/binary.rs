@@ -1,9 +1,50 @@
 //! Install the original constructor once. A reassigned global cannot
 //! redirect an internal allocation or change the receiver brand.
 use super::*;
-use ruvex_heap::Namespace;
+use ruvex_heap::{Element, Namespace};
 
-fn getter(heap: &mut Heap, proto: Handle, name: &str, method: Method) -> Result<(), StorageError> {
+impl Method {
+    pub fn element(self) -> Option<Element> {
+        Some(match self {
+            Self::Int8Array => Element::Int8,
+            Self::Uint8Array => Element::Uint8,
+            Self::Uint8ClampedArray => Element::Uint8Clamped,
+            Self::Int16Array => Element::Int16,
+            Self::Uint16Array => Element::Uint16,
+            Self::Int32Array => Element::Int32,
+            Self::Uint32Array => Element::Uint32,
+            Self::Float16Array => Element::Float16,
+            Self::Float32Array => Element::Float32,
+            Self::Float64Array => Element::Float64,
+            Self::BigInt64Array => Element::BigInt64,
+            Self::BigUint64Array => Element::BigUint64,
+            _ => return None,
+        })
+    }
+    pub fn for_element(element: Element) -> Self {
+        match element {
+            Element::Int8 => Self::Int8Array,
+            Element::Uint8 => Self::Uint8Array,
+            Element::Uint8Clamped => Self::Uint8ClampedArray,
+            Element::Int16 => Self::Int16Array,
+            Element::Uint16 => Self::Uint16Array,
+            Element::Int32 => Self::Int32Array,
+            Element::Uint32 => Self::Uint32Array,
+            Element::Float16 => Self::Float16Array,
+            Element::Float32 => Self::Float32Array,
+            Element::Float64 => Self::Float64Array,
+            Element::BigInt64 => Self::BigInt64Array,
+            Element::BigUint64 => Self::BigUint64Array,
+        }
+    }
+}
+
+pub(super) fn getter(
+    heap: &mut Heap,
+    proto: Handle,
+    name: &str,
+    method: Method,
+) -> Result<(), StorageError> {
     let mut label = alloc::string::String::new();
     label.try_reserve_exact(name.len() + 4)?;
     label.push_str("get ");
@@ -24,7 +65,8 @@ pub fn binary_constructor(
     let name = match method {
         ArrayBuffer => "ArrayBuffer",
         DataView => "DataView",
-        Uint8Array => "Uint8Array",
+        TypedArray => "TypedArray",
+        n if n.element().is_some() => n.element().ok_or(StorageError::Kind)?.name(),
         _ => return Err(StorageError::Kind),
     };
     let key = text(name)?;
@@ -41,9 +83,10 @@ pub fn binary_constructor(
         };
         return Ok((ctor, proto));
     }
-    if method == Uint8Array {
+    if method == TypedArray {
         let base = callable(heap, "TypedArray", 0, TypedArray)?;
         let common = heap.namespace(Namespace::TypedArray)?;
+        heap.defer_methods(base, &tables::TYPED_FACTORIES)?;
         put(heap, base, "prototype", Value::Object(common), FIXED)?;
         put(heap, common, "constructor", Value::Object(base), METHOD)?;
         for (key, id) in [
@@ -54,13 +97,7 @@ pub fn binary_constructor(
         ] {
             getter(heap, common, key, id)?;
         }
-        for (name, kind) in [
-            ("values", TypedValues),
-            ("keys", TypedKeys),
-            ("entries", TypedEntries),
-        ] {
-            declare(heap, common, name, 0, kind)?;
-        }
+        heap.defer_methods(common, &tables::TYPED_METHODS)?;
         symbols::values(heap, registry, common)?;
         symbols::species(heap, registry, base)?;
         symbols::getter(
@@ -71,25 +108,29 @@ pub fn binary_constructor(
             "get [Symbol.toStringTag]",
             TypedTag,
         )?;
-        declare(heap, common, "subarray", 2, TypedSubarray)?;
-        declare(heap, common, "set", 1, TypedSet)?;
-        declare(heap, common, "copyWithin", 2, TypedCopyWithin)?;
-        declare(heap, common, "indexOf", 1, TypedIndexOf)?;
-        declare(heap, common, "lastIndexOf", 1, TypedLastIndexOf)?;
+        put(heap, registry, name, Value::Object(base), FIXED)?;
+        return Ok((base, common));
+    }
+    if let Some(kind) = method.element() {
+        let (base, common) = binary_constructor(heap, TypedArray)?;
         let ctor = callable(heap, name, 3, method)?;
         let proto = heap.object()?;
         heap.set_prototype(ctor, Prototype::Link(base))?;
         heap.set_prototype(proto, Prototype::Link(common))?;
         put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
         put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
-        declare(heap, ctor, "fromBase64", 1, FromBase64)?;
-        declare(heap, ctor, "fromHex", 1, FromHex)?;
-        declare(heap, proto, "setFromBase64", 1, SetFromBase64)?;
-        declare(heap, proto, "setFromHex", 1, SetFromHex)?;
-        declare(heap, proto, "toBase64", 0, ToBase64)?;
-        declare(heap, proto, "toHex", 0, ToHex)?;
+        if method == Uint8Array {
+            heap.defer_methods(ctor, &tables::BYTE_FACTORIES)?;
+            heap.defer_methods(proto, &tables::BYTE_METHODS)?;
+        }
         for h in [ctor, proto] {
-            put(heap, h, "BYTES_PER_ELEMENT", Value::Number(1.), FIXED)?;
+            put(
+                heap,
+                h,
+                "BYTES_PER_ELEMENT",
+                Value::Number(kind.size() as f64),
+                FIXED,
+            )?;
         }
         put(heap, registry, name, Value::Object(ctor), FIXED)?;
         return Ok((ctor, proto));
@@ -102,7 +143,6 @@ pub fn binary_constructor(
     })?;
     put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
     put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
-    symbols::tag(heap, registry, proto, name)?;
     if method == ArrayBuffer {
         symbols::species(heap, registry, ctor)?;
         declare(heap, ctor, "isView", 1, BufferIsView)?;
@@ -114,14 +154,7 @@ pub fn binary_constructor(
         ] {
             getter(heap, proto, key, id)?;
         }
-        for (key, n, id) in [
-            ("resize", 1, BufferResize),
-            ("slice", 2, BufferSlice),
-            ("transfer", 0, BufferTransfer),
-            ("transferToFixedLength", 0, BufferTransferFixed),
-        ] {
-            declare(heap, proto, key, n, id)?;
-        }
+        heap.defer_methods(proto, &tables::BUFFER_METHODS)?;
     } else {
         for (key, id) in [
             ("buffer", ViewBuffer),
@@ -130,33 +163,9 @@ pub fn binary_constructor(
         ] {
             getter(heap, proto, key, id)?;
         }
-        for (key, n, id) in [
-            ("getInt8", 1, GetInt8),
-            ("getUint8", 1, GetUint8),
-            ("getInt16", 1, GetInt16),
-            ("getUint16", 1, GetUint16),
-            ("getInt32", 1, GetInt32),
-            ("getUint32", 1, GetUint32),
-            ("getFloat16", 1, GetFloat16),
-            ("getFloat32", 1, GetFloat32),
-            ("getFloat64", 1, GetFloat64),
-            ("getBigInt64", 1, GetBigInt64),
-            ("getBigUint64", 1, GetBigUint64),
-            ("setInt8", 2, SetInt8),
-            ("setUint8", 2, SetUint8),
-            ("setInt16", 2, SetInt16),
-            ("setUint16", 2, SetUint16),
-            ("setInt32", 2, SetInt32),
-            ("setUint32", 2, SetUint32),
-            ("setFloat16", 2, SetFloat16),
-            ("setFloat32", 2, SetFloat32),
-            ("setFloat64", 2, SetFloat64),
-            ("setBigInt64", 2, SetBigInt64),
-            ("setBigUint64", 2, SetBigUint64),
-        ] {
-            declare(heap, proto, key, n, id)?;
-        }
+        heap.defer_methods(proto, &tables::VIEW_METHODS)?;
     }
+    symbols::tag(heap, registry, proto, name)?;
     put(heap, registry, name, Value::Object(ctor), FIXED)?;
     Ok((ctor, proto))
 }

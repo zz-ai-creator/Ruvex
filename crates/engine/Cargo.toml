@@ -17,6 +17,9 @@ name = "host_memory"
 required-features = ["host-memory"]
 
 [dependencies]
+ruvex-calendar.workspace = true
+ruvex-integer.workspace = true
+ruvex-regexp.workspace = true
 ruvex-compiler.workspace = true
 ruvex-bytecode.workspace = true
 ruvex-value.workspace = true

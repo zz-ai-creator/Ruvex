@@ -1,5 +1,18 @@
 //! File operations belong to the CLI. Guest code receives no I/O access.
-use ruvex_engine::{Value, compile_script, evaluate_script, execute};
+use ruvex_engine::{Value, compile_script, execute_with_clock};
+
+fn wall_clock() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_millis() as i64),
+    }
+}
+
+fn evaluate_script(source: &str, fuel: u64, bytes: usize) -> Result<Value, ruvex_engine::Error> {
+    let program = compile_script(source).map_err(ruvex_engine::Error::Compile)?;
+    execute_with_clock(&program, fuel, bytes, Some(wall_clock))
+}
 use std::{
     env,
     ffi::OsStr,
@@ -11,8 +24,7 @@ use std::{
 const FUEL: u64 = 1_000_000;
 const FRAME_BYTES: usize = 65536;
 const SOURCE_BYTES: usize = 65536;
-const USAGE: &str =
-    "use a script, stdin, compile input.js -o output.rvbc, run input.rvbc or disasm input.rvbc";
+const USAGE: &str = "use a script, stdin, compile [--strip-source] input.js -o output.rvbc, run input.rvbc or disasm input.rvbc";
 
 fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -30,10 +42,15 @@ fn file(path: &OsStr, limit: usize) -> Result<Vec<u8>, String> {
     read_limited(File::open(path).map_err(|e| e.to_string())?, limit)
 }
 
-fn compile(src: &OsStr, dest: &OsStr) -> Result<(), String> {
+fn compile(src: &OsStr, dest: &OsStr, strip: bool) -> Result<(), String> {
     let bytes = file(src, SOURCE_BYTES)?;
     let source = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
     let program = compile_script(source).map_err(|e| format!("{e:?}"))?;
+    let program = if strip {
+        program.without_function_text()
+    } else {
+        program
+    };
     let image = ruvex_image::encode(&program).map_err(|e| format!("{e:?}"))?;
     // Do not overwrite a source or a prior output, including hard links.
     let mut out = File::create_new(dest).map_err(|e| format!("cannot create output ({e})"))?;
@@ -50,9 +67,16 @@ impl std::fmt::Write for Listing {
 }
 
 fn host() -> Result<(), String> {
-    let args: Vec<_> = env::args_os().skip(1).take(5).collect();
+    let args: Vec<_> = env::args_os().skip(1).take(6).collect();
     let result = match args.as_slice() {
-        [cmd, src, flag, dest] if cmd == "compile" && flag == "-o" => return compile(src, dest),
+        [cmd, src, flag, dest] if cmd == "compile" && flag == "-o" => {
+            return compile(src, dest, false);
+        }
+        [cmd, strip, src, flag, dest]
+            if cmd == "compile" && strip == "--strip-source" && flag == "-o" =>
+        {
+            return compile(src, dest, true);
+        }
         [cmd, path] if cmd == "run" || cmd == "disasm" => {
             let bytes = file(path, ruvex_image::MAX_BYTES)?;
             let program =
@@ -62,7 +86,7 @@ fn host() -> Result<(), String> {
                 ruvex_image::disassemble(&program, &mut out).map_err(|e| e.to_string())?;
                 return out.0.flush().map_err(|e| e.to_string());
             }
-            execute(&program, FUEL, FRAME_BYTES)
+            execute_with_clock(&program, FUEL, FRAME_BYTES, Some(wall_clock))
         }
         [] => {
             let bytes = read_limited(io::stdin(), SOURCE_BYTES)?;

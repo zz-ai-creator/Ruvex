@@ -1,4 +1,4 @@
-//! Virtual byte elements for integer-indexed objects. An invalid
+//! Virtual numeric elements for integer-indexed objects. An invalid
 //! canonical index stops the prototype search even when detached.
 use super::*;
 
@@ -17,14 +17,39 @@ impl Heap {
         offset: usize,
         len: Option<usize>,
     ) -> Result<Handle, StorageError> {
-        self.byte_layout(parent, buffer, offset, len, true)
+        self.indexed_view(parent, buffer, offset, len, Element::Uint8)
+    }
+
+    pub fn indexed_view(
+        &mut self,
+        parent: Handle,
+        buffer: Handle,
+        offset: usize,
+        len: Option<usize>,
+        element: Element,
+    ) -> Result<Handle, StorageError> {
+        self.byte_layout(parent, buffer, offset, len, Some(element))
+    }
+
+    pub fn element(&self, h: Handle) -> Result<Option<Element>, StorageError> {
+        Ok(match self.memory(h)? {
+            Some(Payload::View(v)) => v[0].indexed,
+            _ => None,
+        })
+    }
+
+    pub fn element_count(&self, h: Handle) -> Result<Option<usize>, StorageError> {
+        let element = self.element(h)?.ok_or(StorageError::Kind)?;
+        Ok(self
+            .view_range(h)?
+            .map(|range| range.len() / element.size()))
     }
 
     /// Subarray uses the original byte offset even if a resize has made
     /// the current observable byteOffset zero.
     pub fn indexed_layout(&self, h: Handle) -> Result<Option<(usize, bool)>, StorageError> {
         Ok(match self.memory(h)? {
-            Some(Payload::View(v)) if v[0].indexed => {
+            Some(Payload::View(v)) if v[0].indexed.is_some() => {
                 Some((v[0].view.offset(), v[0].view.tracks_length()))
             }
             _ => None,
@@ -32,7 +57,7 @@ impl Heap {
     }
 
     pub fn is_indexed(&self, h: Handle) -> Result<bool, StorageError> {
-        Ok(matches!(self.memory(h)?, Some(Payload::View(v)) if v[0].indexed))
+        Ok(self.element(h)?.is_some())
     }
 
     pub fn numeric_key(&self, h: Handle, key: &[u16]) -> Result<NumericKey, StorageError> {
@@ -62,14 +87,14 @@ impl Heap {
             NumericKey::Ordinary => Ok(None),
             NumericKey::Invalid => Ok(Some(false)),
             NumericKey::Element(i) => {
-                let Member::Value(Value::Number(n)) = next.value else {
+                let Member::Value(value) = next.value else {
                     return Ok(Some(false));
                 };
                 let a = next.attributes;
                 if !a.writable || !a.configurable || !a.enumerable {
                     return Ok(Some(false));
                 }
-                self.write_indexed_number(h, i, n).map(Some)
+                self.write_indexed(h, i, value).map(Some)
             }
         }
     }
@@ -78,44 +103,125 @@ impl Heap {
         if !self.is_indexed(h)? {
             return Ok(None);
         }
-        let n = self.view_range(h)?.map_or(0, |r| r.len());
+        let n = self.element_count(h)?.unwrap_or(0);
         Ok(Some(u32::try_from(n).map_err(|_| StorageError::Limit)?))
     }
 
-    pub fn indexed_number(&self, h: Handle, i: u32) -> Result<Option<f64>, StorageError> {
+    pub fn indexed_value(&self, h: Handle, i: u32) -> Result<Option<PropertyValue>, StorageError> {
         let Some(Payload::View(v)) = self.memory(h)? else {
             return Err(StorageError::Kind);
         };
-        let layout = &v[0];
-        if !layout.indexed {
-            return Err(StorageError::Kind);
-        }
-        let block = self.block(layout.buffer)?.ok_or(StorageError::Kind)?;
-        Ok(layout
-            .view
-            .read(block, i as usize)
-            .ok()
-            .map(|b| f64::from(b[0])))
+        self.read_layout(&v[0], i)
     }
 
-    /// Perform after ToNumber, even when the initial index was out of range.
-    /// False indicates an invalid current index, which assignment ignores.
+    // A missing element of an integer-indexed view must not fall through
+    // to the prototype. ArrayBuffer and DataView retain ordinary fields.
+    #[inline]
+    pub(in crate::object) fn read_memory_index(
+        &self,
+        id: Handle,
+        i: u32,
+    ) -> Result<Option<PropertyValue>, StorageError> {
+        match self.lookup(id).ok_or(StorageError::InvalidHandle)? {
+            Payload::View(v) if v[0].indexed.is_some() => Ok(Some(
+                self.read_layout(&v[0], i)?.unwrap_or(Value::Undefined),
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    #[inline]
+    fn read_layout(&self, layout: &Layout, i: u32) -> Result<Option<PropertyValue>, StorageError> {
+        let element = layout.indexed.ok_or(StorageError::Kind)?;
+        let block = self.block(layout.buffer)?.ok_or(StorageError::Kind)?;
+        let Ok(bytes) = layout.view.read(block, i as usize) else {
+            return Ok(None);
+        };
+        let mut bits = [0; 8];
+        bits[..bytes.len()].copy_from_slice(bytes);
+        Ok(Some(element.decode(u64::from_le_bytes(bits))))
+    }
+
+    pub fn indexed_number(&self, h: Handle, i: u32) -> Result<Option<f64>, StorageError> {
+        match self.indexed_value(h, i)? {
+            Some(Value::Number(n)) => Ok(Some(n)),
+            None => Ok(None),
+            _ => Err(StorageError::Kind),
+        }
+    }
+
     pub fn write_indexed_number(
         &mut self,
         h: Handle,
         i: u32,
         n: f64,
     ) -> Result<bool, StorageError> {
+        self.write_indexed(h, i, Value::Number(n))
+    }
+
+    /// Called after the observable conversion, including for invalid indices.
+    pub fn write_indexed(
+        &mut self,
+        h: Handle,
+        i: u32,
+        value: PropertyValue,
+    ) -> Result<bool, StorageError> {
         let Some(Payload::View(v)) = self.memory(h)? else {
             return Err(StorageError::Kind);
         };
         let layout = &v[0];
-        if !layout.indexed {
-            return Err(StorageError::Kind);
+        let element = layout.indexed.ok_or(StorageError::Kind)?;
+        self.write_layout(*layout, element, i, element.bits(value)?)
+    }
+
+    /// Try an existing ordinary field or an already numeric view store.
+    /// The reducer reads immutable BigInt limbs only for a matching view.
+    /// Returning false requests the observable conversion or setter path.
+    #[inline]
+    pub fn store_index_direct(
+        &mut self,
+        h: Handle,
+        i: u32,
+        value: PropertyValue,
+        reduce: impl FnOnce(&Self) -> u64,
+    ) -> Result<bool, StorageError> {
+        if !matches!(value, Value::Number(_)) {
+            self.validate_member(value)?;
         }
+        let head = self.header_mut(h)?;
+        let Identity::Memory(id) = head.identity else {
+            return Ok(Self::replace_value(head.fields.writable_index(i), value));
+        };
+        let layout = match self.lookup(id).ok_or(StorageError::InvalidHandle)? {
+            Payload::View(v) if v[0].indexed.is_some() => v[0],
+            _ => return self.replace_index(h, i, value),
+        };
+        let element = layout.indexed.ok_or(StorageError::Kind)?;
+        let bits = match value {
+            Value::Number(n) if !element.bigint() => element.number_bits(n)?,
+            Value::BigInt { .. } if element.bigint() => reduce(self),
+            _ => return Ok(false),
+        };
+        // An out-of-bounds numeric store succeeds without writing.
+        self.write_layout(layout, element, i, bits)?;
+        Ok(true)
+    }
+
+    #[inline]
+    fn write_layout(
+        &mut self,
+        layout: Layout,
+        element: Element,
+        i: u32,
+        bits: u64,
+    ) -> Result<bool, StorageError> {
+        let bytes = bits.to_le_bytes();
         let (view, buffer) = (layout.view, layout.buffer);
-        let byte = ((n % 256.) as i16) as u8;
-        match view.write(self.block_mut(buffer)?, i as usize, &[byte]) {
+        match view.write(
+            self.block_mut(buffer)?,
+            i as usize,
+            &bytes[..element.size()],
+        ) {
             Ok(()) => Ok(true),
             Err(Error::Detached | Error::OutOfBounds) => Ok(false),
             Err(e) => Err(storage(e)),
@@ -130,6 +236,82 @@ mod indexed_tests {
 
     fn key(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn direct_stores_observe_live_ranges_and_preserve_ordinary_fields() {
+        let mut heap = Heap::new(1 << 18);
+        let p = heap.object().unwrap();
+        let b = heap.byte_buffer(p, 8, Some(16)).unwrap();
+        let v = heap.data_view(p, b, 0, Some(8)).unwrap();
+        let h = heap.indexed_bytes(p, b, 1, Some(3)).unwrap();
+        let big = heap
+            .indexed_view(p, b, 0, None, Element::BigUint64)
+            .unwrap();
+        let number = Value::Number(298.9);
+        let integer = Value::BigInt {
+            negative: true,
+            words: PayloadKey::Small([1, 0]),
+        };
+        let never = |_: &Heap| -> u64 { panic!("unexpected conversion") };
+        for obj in [v, b, p] {
+            assert!(!heap.store_index_direct(obj, 0, number, never).unwrap());
+            heap.create_data_property(obj, key("0"), Value::Null)
+                .unwrap();
+            assert!(heap.store_index_direct(obj, 0, number, never).unwrap());
+            assert_eq!(heap.load_index(obj, 0), Ok(Some(number)));
+        }
+        assert!(!heap.store_index_direct(h, 1, integer, never).unwrap());
+        assert!(!heap.store_index_direct(big, 0, number, never).unwrap());
+        assert!(
+            !heap
+                .store_index_direct(h, 1, Value::Object(p), never)
+                .unwrap()
+        );
+        assert!(
+            heap.store_index_direct(big, 0, integer, |_| u64::MAX)
+                .unwrap()
+        );
+        assert_eq!(heap.load_index(h, 1), Ok(Some(Value::Number(255.))));
+        heap.resize_buffer(b, 3).unwrap();
+        assert!(heap.store_index_direct(h, 1, number, never).unwrap());
+        assert_eq!(heap.load_index(h, 1), Ok(Some(Value::Undefined)));
+        heap.resize_buffer(b, 8).unwrap();
+        assert_eq!(heap.load_index(h, 1), Ok(Some(Value::Number(255.))));
+        assert!(heap.store_index_direct(h, 1, number, never).unwrap());
+        assert_eq!(heap.load_index(h, 1), Ok(Some(Value::Number(42.))));
+        heap.transfer_buffer(b, p, 8, true).unwrap();
+        assert!(heap.store_index_direct(h, 1, number, never).unwrap());
+        assert_eq!(heap.load_index(h, 1), Ok(Some(Value::Undefined)));
+        heap.collect(&[h]).unwrap();
+        assert_eq!(heap.load_index(big, 0), Err(StorageError::InvalidHandle));
+        assert_eq!(
+            heap.store_index_direct(big, 0, integer, never),
+            Err(StorageError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn integer_view_bits_match_remainders_across_exponents() {
+        for exponent in 0..=2047u64 {
+            for sign in [0, 1u64 << 63] {
+                for fraction in [0, 1, 0x123456789abcd, (1 << 52) - 1] {
+                    let x = f64::from_bits(sign | (exponent << 52) | fraction);
+                    for (kind, width) in [
+                        (Element::Uint8, 8),
+                        (Element::Int8, 8),
+                        (Element::Uint16, 16),
+                        (Element::Int16, 16),
+                        (Element::Uint32, 32),
+                        (Element::Int32, 32),
+                    ] {
+                        let modulus = 1u64 << width;
+                        let expected = (x % modulus as f64) as i64 as u64 & (modulus - 1);
+                        assert_eq!(kind.number_bits(x), Ok(expected));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

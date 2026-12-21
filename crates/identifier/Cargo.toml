@@ -1,0 +1,10 @@
+[package]
+license-file.workspace = true
+name = "ruvex-identifier"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

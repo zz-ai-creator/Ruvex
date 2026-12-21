@@ -18,7 +18,7 @@ fn identity() -> Result<u32, StorageError> {
     Err(StorageError::IdentitySpace)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Handle {
     pub(super) owner: u32,
     pub(super) index: u32,
@@ -27,7 +27,11 @@ pub struct Handle {
 
 pub(super) enum Payload {
     Text(Vec<u16>),
+    Promise(Vec<super::object::Promise>),
+    Job(Vec<super::object::Link>),
+    Ordered(Vec<super::object::Ordered>),
     Sequence(Vec<super::sequence::Sequence>),
+    Suspension(Vec<super::object::Suspension>),
     Sum(Vec<ruvex_value::ExactSum>),
     Bytes(Vec<ruvex_buffer::Block>),
     View(Vec<super::object::Layout>),
@@ -36,9 +40,15 @@ pub(super) enum Payload {
     Atom(Vec<u16>),
     Symbol(Option<Handle>),
     Record(Vec<Handle>),
-    Environment(Vec<super::environment::Binding>),
+    // The optional child is a weak hint. The variable table is a strong edge.
+    Environment(
+        Vec<super::environment::Binding>,
+        Option<super::environment::WeakChild>,
+        Option<Handle>,
+    ),
     Shared(Option<super::PropertyValue>),
     Object(super::object::Object),
+    Private(Vec<super::private::Slot>),
     Ephemerons(Vec<(Handle, Handle)>),
 }
 
@@ -46,6 +56,10 @@ impl Payload {
     fn cost(&self) -> Result<usize, StorageError> {
         let payload = match self {
             Self::Text(t) => size_of_val(t.as_slice()),
+            Self::Suspension(state) => state[0].bytes(),
+            Self::Promise(state) => size_of_val(state.as_slice()),
+            Self::Job(state) => size_of_val(state.as_slice()),
+            Self::Ordered(state) => state[0].bytes(),
             Self::Sequence(state) => state[0].bytes()?,
             Self::Bytes(state) => size_of_val(state.as_slice())
                 .checked_add(state[0].reserved())
@@ -59,7 +73,8 @@ impl Payload {
                 .ok_or(StorageError::Limit)?,
             Self::Symbol(_) | Self::Shared(_) => 0,
             Self::Object(o) => o.bytes(),
-            Self::Environment(values) => size_of_val(values.as_slice()),
+            Self::Private(v) => size_of_val(v.as_slice()),
+            Self::Environment(values, ..) => size_of_val(values.as_slice()),
             Self::Record(fields) => size_of_val(fields.as_slice()),
             Self::Ephemerons(pairs) => size_of_val(pairs.as_slice()),
         };
@@ -74,7 +89,7 @@ pub(super) struct Entry {
     pub(super) generation: u32,
     pub(super) roots: u32,
     pub(super) marked: bool,
-    // Gray link during tracing, free-list link only on vacant slots.
+    // Gray stack or pending weak successor during tracing, free list when vacant.
     pub(super) link: u32,
 }
 
@@ -104,9 +119,12 @@ impl HeapStats {
 }
 
 pub struct Heap {
+    pub(super) jobs: super::object::Queue,
+    pub(super) regexp_statics: crate::RegExpStatics,
     pub(super) realm: Option<super::Realm>,
     pub(super) scalar_prototypes: [Option<Handle>; 4],
     pub(super) symbol_constructor: Option<Handle>,
+    pub(super) proxy_allocated: bool,
     random_calls: u64,
     pub(super) entries: Vec<Entry>,
     pub(super) objects: usize,
@@ -125,10 +143,13 @@ impl Heap {
     #[inline]
     pub fn new(limit: usize) -> Self {
         Self {
+            jobs: Default::default(),
             entries: Vec::new(),
             realm: None,
+            regexp_statics: Default::default(),
             scalar_prototypes: [None; 4],
             symbol_constructor: None,
+            proxy_allocated: false,
             random_calls: 0,
             objects: 0,
             atoms: Vec::new(),
@@ -146,6 +167,7 @@ impl Heap {
         self.interval = interval.map_or(usize::MAX, |n| n.get() as usize);
         self.threshold = self.stats.live_entries.saturating_add(self.interval);
     }
+    #[inline]
     pub fn collection_due(&self) -> bool {
         self.stats.live_entries >= self.threshold
     }
@@ -193,6 +215,7 @@ impl Heap {
     pub fn atom_count(&self) -> usize {
         self.atoms.len()
     }
+    #[inline]
     pub(super) fn check(&self, handle: Handle) -> Result<usize, StorageError> {
         let index = handle.index as usize;
         if handle.owner != self.owner
@@ -205,6 +228,7 @@ impl Heap {
         }
         Ok(index)
     }
+    #[inline]
     pub(super) fn lookup(&self, h: Handle) -> Option<&Payload> {
         self.entries[self.check(h).ok()?].payload.as_ref()
     }
@@ -284,7 +308,7 @@ impl Heap {
         slot.roots = u32::from(root);
         self.objects += usize::from(matches!(
             payload,
-            Payload::Object(_) | Payload::Environment(_) | Payload::Symbol(_)
+            Payload::Object(_) | Payload::Environment(..) | Payload::Symbol(_)
         ));
         slot.payload = Some(payload);
         let h = Handle {
@@ -312,7 +336,7 @@ impl Heap {
         }
         self.objects -= usize::from(matches!(
             payload,
-            Payload::Object(_) | Payload::Environment(_) | Payload::Symbol(_)
+            Payload::Object(_) | Payload::Environment(..) | Payload::Symbol(_)
         ));
         self.stats.live_bytes -= bytes;
         self.stats.live_entries -= 1;

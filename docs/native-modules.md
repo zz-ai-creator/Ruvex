@@ -4,6 +4,136 @@
 
 An embedding host can grant [task-scoped memory operations](#task-scoped-memory-operations). The host constructs the runtime and supplies services, permissions, scheduling and shutdown. Ruvex owns the realm, guest values, execution budgets and job ordering. General registration of user-defined native modules remains a design proposal.
 
+## Linked source modules
+
+Pass an explicit table of `ModuleSource { specifier, source }` entries and an
+entry specifier to `ruvex_engine::compile_modules`. Specifiers match exactly.
+The host supplies all sources and resolves paths before compilation. The engine
+performs no file or network access. `compile_module_scripts` also accepts a
+sequence of ordinary scripts to execute before the graph.
+
+The linker walks reachable dependencies, binds named imports to live cells,
+resolves named and star re-exports, and instantiates functions before evaluating
+module bodies. Quoted export names may be empty or contain punctuation.
+For example, `export { count as "item-count" }` can be consumed with
+`import { "item-count" as n } from "counter"`. Escapes are decoded before
+comparison. Unpaired surrogates in export names are rejected. A quoted
+name cannot stand in for a local binding identifier.
+
+A decoded [RVBC](bytecode-files.md) program can run without the
+original source table. Each task creates its own null-prototype `import.meta`
+object per module. No path or URL is attached.
+
+Evaluation currently runs dependencies serially. Top-level await processes
+queued promise jobs in order. A pending await with no runnable jobs reports
+`Feature::PendingModule`. Independent async branches and cyclic async graphs
+still need a full module scheduler. The parser preserves import attributes per request and checks for duplicate
+keys after decoding escapes. The source linker accepts empty attribute lists
+and rejects nonempty ones with `ModuleError::UnsupportedAttributes` before
+evaluating any dependencies. Some declaration forms remain unsupported. Only sources reachable through static requests are linked.
+
+## Dynamic lookup of linked modules
+
+When a linked program contains `import()`, the compiler records each reachable
+module's exact specifier in RVBC. Use logical names suitable for distribution.
+A task registers the namespaces before module evaluation. Each call returns
+a fresh promise. Imports of an evaluating unit wait for its completion, and
+imports of a completed unit reuse its namespace and live bindings. The lookup
+does not run module bodies twice. Awaiting the current module from its own
+top level can leave the graph pending.
+
+Linked names take precedence over host data. Requests outside the linked
+graph use the optional task-local data table. No filesystem loader is implied.
+Independent scheduling of async dependency branches is still outstanding.
+
+## Bundled dynamic sources
+
+Use `compile_module_bundle(prelude, sources, entry)` to include additional
+source modules outside the static dependency graph. This is an opt-in
+distribution format. The supplied source table is the complete set of
+candidate names. No source is fetched at runtime.
+
+When the static graph contains an import expression, bundle compilation
+checks additional sources up front. A supported unit is compiled into a
+private async initializer. Its body runs only on first request, through the
+task's job queue. Concurrent requests share the result, including a thrown
+value or a rejected await. Later requests get fresh promises and reuse the
+same namespace. A definite syntax failure in an independent source is
+reported at import time. An unsupported unit does not grant access to a
+same-named host resource.
+
+Deferred modules can import other bundled sources by exact specifier.
+Side-effect, default, named and namespace imports start their requests in
+declaration order before waiting. A private join preserves request order
+for the results and forwards the first rejection even if an earlier request
+is still pending. The importing body runs only after successful completion. Named imports share read-only aliases of the
+exporter's cells, including across closures and explicit re-exports.
+A rejected dependency prevents its importer's body from executing.
+
+The static resolver determines which star exports name a single binding.
+Two paths to the same cell preserve the name. Conflicting bindings are
+omitted, local exports take precedence, and default is never implicit.
+
+The deferred path uses the import promise protocol. Callable `then` exports
+and cyclic dependencies still need dedicated evaluation semantics. The
+eager root graph continues to evaluate serially. Nonempty attributes remain
+unsupported.
+Budget, storage and verification
+failures can still prevent bundle construction. Preflight adds compilation
+work and compiled units occupy space in the image even when unused.
+
+## Static namespace objects
+
+`import * as ns from "lib"` and `export * as ns from "lib"` refer to the same
+object for a linked module in a task. Namespace creation precedes evaluation.
+Each exported name points to a binding cell. An uninitialized binding raises
+a reference error on read, while membership checks and own-key enumeration
+can observe the name. A star re-export omits ambiguous bindings and does not
+forward the default export. Explicit exports take precedence.
+
+Namespace objects have a null prototype and a non-writable
+`Symbol.toStringTag` of `"Module"`. String keys follow UTF-16 order, including
+numeric names. Export descriptors report writable data properties because
+the exporter can change their values. Assignment through a namespace is
+rejected. These semantics apply to linked source modules. The task-local
+data import API below supplies fixed values.
+
+## Task-local data modules
+
+`Task::configure_imports` accepts an exact, case-sensitive list of host
+data modules before execution. The default empty list rejects unknown
+specifiers with a TypeError through the returned promise. A host with no
+resolver can select `None` to report `Feature::HostBinding` when resolution
+would be needed. No mode searches the filesystem or network.
+
+```rust
+use ruvex_engine::{compile_scripts, DataModule, ExportValue, Task};
+
+let program = compile_scripts(&["import('settings').then(m => m.scale)"]).unwrap();
+let modules = [DataModule {
+    specifier: "settings",
+    exports: &[("scale", ExportValue::Number(1.5))],
+}];
+let mut task = Task::start(&program, 1 << 18).unwrap();
+task.configure_imports(Some(&modules)).unwrap();
+let progress = task.resume(&mut 4096);
+```
+
+The borrowed map supports null, boolean, number and UTF-8 string exports.
+A task accepts up to 256 modules and 64 exports per module. Names are
+limited to 256 bytes and text values to 4,096 bytes. Duplicate specifiers
+or duplicate names within a module fail registration. The VM copies exports
+into managed storage one at a time on first use. The null-prototype object
+has fixed enumerable properties and a Module tag. It is not extensible.
+Each import creates a new promise and reuses the namespace within the task.
+An RVBC image carries no host data map or host exports.
+
+Argument evaluation can throw synchronously. Specifier conversion and
+attribute inspection happen inside the rejection boundary. Data modules
+accept no nonempty attribute list. Source-text linking, live export bindings,
+module namespace exotic descriptors, cycles and top-level await require a
+separate module graph implementation.
+
 ## Ownership and build boundaries
 
 The Ruvex embedding API will provide realm-scoped registration, checked value access, resource handles, callbacks and explicit entry points for pending jobs. A host supplies its own module implementations and drives the runtime. The interpreter and verifier remain pure Rust with `no_std` and optional `alloc`. Keep platform libraries outside the engine dependency graph. Host examples and service tests must build separately from the parser, compiler and VM. The C ABI is a separate embedding surface with its own validation and lifetime rules.

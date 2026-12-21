@@ -12,6 +12,12 @@ class Graph(unittest.TestCase):
         cls.data = ws.metadata()
         cls.graph = ws.validate(cls.data)
 
+    def test_output_boundaries(self):
+        ws.check_output(ws.ROOT / "target/work/run")
+        for relative in ("crates", "target/work/../../tools", "target/workspace", "target/release"):
+            with self.subTest(relative=relative), self.assertRaises(ValueError):
+                ws.check_output(ws.ROOT / relative)
+
     def test_documented_build_boundaries(self):
         guide = (ws.ROOT / "docs/build.md").read_text(encoding="utf8")
         section = guide.split("## Maximum direct dependencies\n", 1)[1].lstrip().split("\n\n", 1)[0]
@@ -50,10 +56,10 @@ class Graph(unittest.TestCase):
                     self.assertIn("lib", {kind for kind, _ in targets[package]})
 
     def test_daily_sets(self):
-        self.assertEqual(ws.closure(self.graph, ws.DEFAULT), {"vm", "value", "bytecode", "heap", "object", "integer", "buffer"})
-        self.assertEqual(ws.closure(self.graph, {"syntax"}), {"syntax", "source"})
+        self.assertEqual(ws.closure(self.graph, ws.DEFAULT), {"vm", "value", "bytecode", "heap", "calendar", "object", "integer", "buffer"})
+        self.assertEqual(ws.closure(self.graph, {"syntax"}), {"syntax", "source", "identifier"})
         self.assertEqual(ws.closure(self.graph, {"compiler"}),
-                         {"ir", "flow", "syntax", "source", "compiler", "bytecode", "integer"})
+                         {"ir", "flow", "syntax", "source", "identifier", "compiler", "bytecode", "integer"})
         self.assertEqual(ws.closure(self.graph, {"flow"}), {"bytecode", "flow"})
         self.assertEqual(ws.closure(self.graph, {"flow"}, reverse=True),
                          {"cli", "engine", "compiler", "flow"})
@@ -72,7 +78,7 @@ class Graph(unittest.TestCase):
         self.assertEqual(ws.closure(self.graph, {"buffer"}, reverse=True),
                          {"buffer", "heap", "intrinsics", "vm", "engine", "cli"})
         self.assertEqual(ws.closure(self.graph, {"object"}), {"object"})
-        self.assertEqual(ws.closure(self.graph, {"heap"}), {"heap", "object", "value", "buffer"})
+        self.assertEqual(ws.closure(self.graph, {"heap"}), {"heap", "calendar", "object", "value", "buffer"})
         self.assertEqual(ws.closure(self.graph, {"image"}), {"image", "bytecode"})
         self.assertEqual(ws.closure(self.graph, {"image"}, reverse=True), {"image", "cli"})
 

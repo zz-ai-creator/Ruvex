@@ -18,396 +18,652 @@ impl Task<'_> {
         let mut effects = initial;
         let mut invoke = None;
         let global = self.calls.global;
-        let mut compute =
-            |strings: &mut Heap, slots: &[Slot], work: &mut u64| -> Result<Slot, Failure> {
-                let registers = slots;
-                let convert = match ins.op {
-                    Get | Delete | StrictDelete | Has | InstanceOf | Getter | Setter | Define
-                    | Set | StrictSet | SetPrototype | Spread | ReferenceKey | ToKey | Append
-                    | Elide | Extend => {
-                        // A failed preflight must not consume a returned value,
-                        // key or conversion phase on retry.
-                        effects = initial;
-                        let mut access = objects::Access {
-                            library: self.library,
-                            heap: strings,
-                            global,
-                            program: self.program,
-                            invoke: &mut invoke,
-                            work,
-                        };
-                        if (ins.op == ReferenceKey
-                            && matches!(slots[y], Value::Null | Value::Undefined))
-                            || (matches!(ins.op, Set | StrictSet)
-                                && matches!(slots[dst], Value::Null | Value::Undefined))
-                        {
-                            return Err(Failure::Thrown(Exception::TypeError));
-                        }
-                        let key = match ins.op {
-                            Get | Delete | StrictDelete => Some(slots[y]),
-                            ReferenceKey | ToKey | Has | Set | StrictSet | Define | Getter
-                            | Setter => Some(slots[x]),
-                            _ => None,
-                        };
-                        let key = match key {
-                            Some(Value::Object(h)) => {
-                                if matches!(ins.op, Get | Delete | StrictDelete)
-                                    && matches!(slots[x], Value::Undefined | Value::Null)
-                                    || ins.op == Has && !matches!(slots[y], Value::Object(_))
-                                {
-                                    return Err(Failure::Thrown(Exception::TypeError));
-                                }
-                                if let Some(v) = effects.saved.filter(|_| effects.native_phase == 1)
-                                {
-                                    v
-                                } else {
-                                    if let Some(lib) = access.library {
-                                        (lib.install)(access.heap)?;
-                                    }
-                                    effects.converting_key = true;
-                                    let Some(v) = access.coerce_primitive(
-                                        h,
-                                        &mut effects,
-                                        objects::Hint::String,
-                                    )?
-                                    else {
-                                        return Ok(Value::Undefined);
-                                    };
-                                    effects.conversion = Default::default();
-                                    effects.converting_key = false;
-                                    if matches!(ins.op, Set | StrictSet) {
-                                        effects.native_phase = 1;
-                                        effects.saved = Some(v);
-                                    }
-                                    v
-                                }
-                            }
-                            Some(v) => v,
-                            None => Value::Undefined,
-                        };
-                        return match ins.op {
-                            Get | Delete | StrictDelete => access.read(ins.op, slots[x], key),
-                            Has => access.read(Has, slots[y], key),
-                            InstanceOf => {
-                                let target = effects.saved.unwrap_or(slots[y]);
-                                if effects.native_phase == 2 {
-                                    let value = effects.value.take().ok_or(StorageError::Kind)?;
-                                    return Ok(Boolean(
-                                        matches!(value, Value::Object(_))
-                                            || view(value, access.program, access.heap).truthy(),
-                                    ));
-                                }
-                                if !matches!(target, Value::Object(_)) {
-                                    return Err(Failure::Thrown(Exception::TypeError));
-                                }
-                                if effects.native_phase < 3
-                                    && let Some(id) =
-                                        access.heap.well_known(&b"hasInstance".map(u16::from))?
-                                {
-                                    let handler = if effects.native_phase == 1 {
-                                        effects.value.take().ok_or(StorageError::Kind)?
-                                    } else {
-                                        let v = access.read(Get, target, Value::Symbol(id))?;
-                                        if access.invoke.is_some() {
-                                            effects.native_phase = 1;
-                                            return Ok(Value::Undefined);
-                                        }
-                                        v
-                                    };
-                                    if !matches!(handler, Value::Null | Value::Undefined) {
-                                        let Value::Object(method) = handler else {
-                                            return Err(Failure::Thrown(Exception::TypeError));
-                                        };
-                                        if !access.heap.is_callable(method)? {
-                                            return Err(Failure::Thrown(Exception::TypeError));
-                                        }
-                                        effects.native_phase = 2;
-                                        *access.invoke = Some(objects::Invoke {
-                                            method,
-                                            argument: objects::Argument::Pass(target, slots[x]),
-                                        });
-                                        return Ok(Value::Undefined);
-                                    }
-                                    effects.native_phase = 3;
-                                }
-                                if let Value::Object(h) = target {
-                                    if let ruvex_heap::CallTarget::Bound(record) =
-                                        access.heap.call_target(h)?
-                                    {
-                                        effects.saved = Some(calls::item(access.heap, record, 0)?);
-                                        effects.native_phase = 0;
-                                        more = true;
-                                        return Ok(Value::Undefined);
-                                    }
-                                }
-                                access.instance_of(slots[x], target, effects.value)
-                            }
-                            ReferenceKey | ToKey => access.convert(key),
-                            Elide | Append => {
-                                access.append(slots[dst], (ins.op == Append).then(|| slots[x]))?;
-                                Ok(slots[dst])
-                            }
-                            Extend => {
-                                more = access.extend(slots[dst], slots[x], &mut effects)?;
-                                Ok(slots[dst])
-                            }
-                            Spread => {
-                                more = access.spread(slots[dst], slots[x], &mut effects)?;
-                                Ok(slots[dst])
-                            }
-                            _ => {
-                                let out = access.write(
-                                    ins.op,
-                                    slots[dst],
-                                    if ins.op == SetPrototype {
-                                        slots[x]
-                                    } else {
-                                        key
-                                    },
-                                    slots[y],
-                                    &mut effects,
-                                )?;
-                                more = effects.resize.is_some();
-                                Ok(out)
-                            }
-                        };
+        let names = self.calls.names;
+        let mut compute = |strings: &mut Heap,
+                           slots: &[Slot],
+                           work: &mut u64|
+         -> Result<Slot, Failure> {
+            let registers = slots;
+            let convert = match ins.op {
+                TemplateObject => {
+                    effects = initial;
+                    if strings.realm().is_none() {
+                        let library = self
+                            .library
+                            .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                        (library.install)(strings)?;
                     }
-                    Not if matches!(slots[x], Value::Object(_)) => return Ok(Boolean(false)),
-                    Negate | Positive | BitNot | ToNumeric | Increment | Decrement
-                        if matches!(slots[x], Value::Object(_)) =>
-                    {
-                        Some(false)
+                    let result = template::step(strings, &self.program, ins.bc(), &mut effects)?;
+                    more = result.is_none();
+                    return Ok(result.unwrap_or(Value::Undefined));
+                }
+                PrivateName => return Ok(Value::Symbol(strings.new_symbol(None)?)),
+                ProbeScope => {
+                    let Value::Object(owner) = slots[dst + 1] else {
+                        return Ok(Value::Undefined);
+                    };
+                    if global == Some(owner) {
+                        return Ok(Value::Undefined);
                     }
-                    StrictEq | StrictNe | Equal | NotEqual
-                        if matches!(slots[x], Value::Object(_))
-                            || matches!(slots[y], Value::Object(_)) =>
-                    {
-                        let equal = match (slots[x], slots[y]) {
-                            (Value::Object(a), Value::Object(b)) => Some(a == b),
-                            (Value::Null | Value::Undefined, _)
-                            | (_, Value::Null | Value::Undefined) => Some(false),
-                            _ if matches!(ins.op, StrictEq | StrictNe) => Some(false),
-                            _ => None,
-                        };
-                        if let Some(equal) = equal {
-                            return Ok(Boolean(equal == matches!(ins.op, StrictEq | Equal)));
-                        }
-                        Some(true)
+                    let name = self.program.text(ins.bc()).ok_or(StorageError::Kind)?;
+                    return Ok(strings
+                        .scope_candidate(owner, name)?
+                        .unwrap_or(Value::Undefined));
+                }
+                PrivateField | PrivateMethod | PrivateGetter | PrivateSetter | PrivateGet
+                | PrivateSet | PrivateHas => {
+                    return private_access(ins, strings, slots, &mut invoke);
+                }
+                ImportMeta => {
+                    let lib = self
+                        .library
+                        .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                    (lib.install)(strings)?;
+                    let registry = strings.realm().ok_or(StorageError::Kind)?.registry;
+                    let key = [0, 1, ins.bc()];
+                    if let Some(field) = strings.own(registry, &key)? {
+                        return Ok(field.value);
                     }
-                    Plus | Minus | Times | Power | Quotient | Rem | Less | Greater | AtLeast
-                    | AtMost | BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight
-                        if matches!(slots[x], Value::Object(_))
-                            || matches!(slots[y], Value::Object(_)) =>
-                    {
-                        Some(true)
+                    let meta = strings.object()?;
+                    strings.set_prototype(meta, ruvex_heap::Prototype::Null)?;
+                    let mut name = strings.buffer(3)?;
+                    name.extend(key);
+                    strings.define_initial(
+                        registry,
+                        name,
+                        ruvex_heap::Data::ordinary(Value::Object(meta)),
+                    )?;
+                    return Ok(Value::Object(meta));
+                }
+                RegisterResource => {
+                    let lib = self
+                        .library
+                        .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                    return Ok(Value::Object((lib.register_resource)(strings)?));
+                }
+                ModuleJoin => {
+                    let lib = self
+                        .library
+                        .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                    return Ok(Value::Object((lib.module_join)(strings)?));
+                }
+                ImportFunction => {
+                    let lib = self
+                        .library
+                        .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                    return Ok(Value::Object((lib.import_function)(strings)?));
+                }
+                SyncContinuation => {
+                    let lib = self
+                        .library
+                        .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                    return Ok(Value::Object((lib.sync_continuation)(strings)?));
+                }
+                BoxScope => {
+                    return enumeration::box_scope(
+                        strings,
+                        &self.program,
+                        self.library,
+                        slots[usize::from(ins.b)],
+                    );
+                }
+                ObjectFlag => {
+                    return Ok(Value::Boolean(matches!(
+                        slots[usize::from(ins.b)],
+                        Value::Object(_)
+                    )));
+                }
+                IteratorKey | AsyncIteratorKey | UnscopablesKey => {
+                    let lib = self
+                        .library
+                        .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                    if ins.op == UnscopablesKey {
+                        (lib.iterator_key)(strings, false)?;
+                        return Ok(Value::Symbol(
+                            strings
+                                .well_known(&b"unscopables".map(u16::from))?
+                                .ok_or(StorageError::Kind)?,
+                        ));
                     }
-                    _ => None,
-                };
-                let pair;
-                let (slots, x, y): (&[Slot], usize, usize) = if let Some(binary) = convert {
+                    return Ok(Value::Symbol((lib.iterator_key)(
+                        strings,
+                        ins.op == AsyncIteratorKey,
+                    )?));
+                }
+                RequireObject => {
+                    return match slots[dst] {
+                        v @ Value::Object(_) => Ok(v),
+                        _ => Err(Failure::Thrown(Exception::TypeError)),
+                    };
+                }
+                HomePrototype | GetSuper | SetSuper | StrictSetSuper | Get | GetIndex
+                | GetLiteral | Delete | StrictDelete | Has | InstanceOf | Getter | ClassMethod
+                | ClassGetter | ClassSetter | Setter | Define | Set | StrictSet | SetPrototype
+                | Spread | SpreadExcept | ReferenceKey | ToKey | Append | Elide | Extend => {
+                    // A failed preflight must not consume a returned value,
+                    // key or conversion phase on retry.
                     effects = initial;
                     let mut access = objects::Access {
                         library: self.library,
                         heap: strings,
                         global,
-                        program: self.program,
+                        names,
+                        program: &self.program,
                         invoke: &mut invoke,
                         work,
                     };
-                    let right = if binary { slots[y] } else { Value::Undefined };
-                    let hint = if matches!(ins.op, Plus | Equal | NotEqual) {
-                        objects::Hint::Default
-                    } else if matches!(ins.op, Less | Greater | AtMost | AtLeast) {
-                        objects::Hint::Number
-                    } else {
-                        objects::Hint::Numeric
-                    };
-                    let mut result = access.operands(slots[x], right, hint, &mut effects);
-                    // Only a pristine inherited method needs the default realm.
-                    // Retry from the paid reply, without repeating a getter.
-                    if matches!(result, Err(Failure::Unsupported(Feature::ObjectCoercion)))
-                        && access.heap.realm().is_none()
+                    if (ins.op == ReferenceKey
+                        && matches!(slots[y], Value::Null | Value::Undefined))
+                        || (matches!(ins.op, Set | StrictSet | SetSuper | StrictSetSuper)
+                            && matches!(slots[dst], Value::Null | Value::Undefined))
                     {
-                        if let Some(library) = self.library {
-                            (library.install)(access.heap)?;
-                            effects = initial;
-                            result = access.operands(slots[x], right, hint, &mut effects);
-                        }
-                    }
-                    let Some(values) = result? else {
-                        return Ok(Value::Undefined);
-                    };
-                    pair = values;
-                    (&pair, 0, 1)
-                } else {
-                    (slots, x, y)
-                };
-                if !matches!(
-                    ins.op,
-                    TypeOf | Not | StrictEq | StrictNe | Equal | NotEqual
-                ) && (matches!(slots[x], Value::Symbol(_))
-                    || (!matches!(
-                        ins.op,
-                        Negate | Positive | BitNot | Increment | Decrement | ToNumeric
-                    ) && matches!(slots[y], Value::Symbol(_))))
-                {
-                    return Err(Failure::Thrown(Exception::TypeError));
-                }
-                let read = |i: usize| view(slots[i], self.program, strings);
-                let number = |i: usize| match slots[i] {
-                    Number(n) => Ok(n),
-                    _ => numeric(read(i), strings.available()),
-                };
-                let value = match ins.op {
-                    Constant | Text | BigInt | Empty | Null | True | False | Copy => {
-                        unreachable!("handled before effect setup")
-                    }
-                    TypeOf => {
-                        let word = match slots[x] {
-                            Value::Undefined => "undefined",
-                            Value::Boolean(_) => "boolean",
-                            Value::Number(_) => "number",
-                            Value::String(_) => "string",
-                            Value::BigInt { .. } => "bigint",
-                            Value::Symbol(_) => "symbol",
-                            Value::Object(h) if strings.is_callable(h)? => "function",
-                            Value::Object(_) | Value::Null => "object",
-                        };
-                        Value::String(Key::Dynamic(strings.insert(calls::word(word)?)?))
-                    }
-                    NewArray | Extend | Append | Elide | NewObject | Get | Getter | Setter
-                    | Define | Set | StrictSet | SetPrototype | Has | InstanceOf | Delete
-                    | StrictDelete | Spread | ReferenceKey | ToKey => {
-                        unreachable!("object operation")
-                    }
-                    Negate if matches!(slots[x], Value::BigInt { .. }) => {
-                        let Value::BigInt { negative, words } = slots[x] else {
-                            unreachable!()
-                        };
-                        Value::BigInt {
-                            negative: !negative && read(x).truthy(),
-                            words,
-                        }
-                    }
-                    Positive if matches!(slots[x], Value::BigInt { .. }) => {
                         return Err(Failure::Thrown(Exception::TypeError));
                     }
-                    Negate => Number(-number(x)?),
-                    Positive => Number(number(x)?),
-                    Not => Boolean(!read(x).truthy()),
-                    ToNumeric if matches!(slots[x], Value::BigInt { .. }) => slots[x],
-                    ToNumeric => Number(number(x)?),
-                    BitNot | Increment | Decrement if matches!(slots[x], Value::BigInt { .. }) => {
-                        return integer::arithmetic(
-                            ins.op,
-                            slots[x],
-                            slots[x],
-                            self.program,
-                            strings,
-                            work,
-                        );
-                    }
-                    Increment => Number(number(x)? + 1.0),
-                    Decrement => Number(number(x)? - 1.0),
-                    BitNot => Number(f64::from(!integer::unsigned(number(x)?) as i32)),
-                    Plus if matches!(slots[x], Value::String(_))
-                        || matches!(slots[y], Value::String(_)) =>
+                    const PROXY_REPLY: u8 = u8::MAX;
+                    if matches!(
+                        ins.op,
+                        Has | Delete | StrictDelete | Set | StrictSet | SetSuper | StrictSetSuper
+                    ) && effects.native_phase == PROXY_REPLY
                     {
-                        let spare = self.previous.take().and_then(|key| {
-                            (convert.is_none()
-                                && !registers.iter().any(|v| managed_root(v) == Some(key)))
-                            .then(|| strings.take_overwritten(key))
-                            .flatten()
-                        });
-                        let (text, reused) = joined(
-                            view(slots[x], self.program, strings),
-                            view(slots[y], self.program, strings),
-                            strings,
-                            spare,
-                            work,
-                        )?;
-                        let result = strings.insert(text)?;
-                        if reused {
-                            self.reused = self.reused.saturating_add(1);
+                        let Some(Boolean(ok)) = effects.value else {
+                            return Err(StorageError::Kind.into());
+                        };
+                        if !ok && matches!(ins.op, StrictSet | StrictSetSuper | StrictDelete) {
+                            return Err(Failure::Thrown(Exception::TypeError));
                         }
-                        Value::String(Key::Dynamic(result))
+                        return Ok(if matches!(ins.op, Has | Delete | StrictDelete) {
+                            Boolean(ok)
+                        } else {
+                            slots[dst]
+                        });
                     }
-                    Plus | Minus | Times | Power | Quotient | Rem | BitAnd | BitOr | BitXor
-                    | ShiftLeft | ShiftRight | LogicalRight
-                        if matches!(slots[x], Value::BigInt { .. })
-                            || matches!(slots[y], Value::BigInt { .. }) =>
+                    let key = match ins.op {
+                        Get | GetSuper | Delete | StrictDelete => Some(slots[y]),
+                        ReferenceKey | ToKey | Has | Set | StrictSet | SetSuper
+                        | StrictSetSuper | ClassMethod | ClassGetter | ClassSetter | Define
+                        | Getter | Setter => Some(slots[x]),
+                        _ => None,
+                    };
+                    let key = match key {
+                        Some(Value::Object(h)) => {
+                            if matches!(ins.op, Get | GetSuper | Delete | StrictDelete)
+                                && matches!(slots[x], Value::Undefined | Value::Null)
+                                || ins.op == Has && !matches!(slots[y], Value::Object(_))
+                            {
+                                return Err(Failure::Thrown(Exception::TypeError));
+                            }
+                            if let Some(v) = effects.saved.filter(|_| effects.native_phase == 1) {
+                                v
+                            } else {
+                                if let Some(lib) = access.library {
+                                    (lib.install)(access.heap)?;
+                                }
+                                effects.converting_key = true;
+                                let Some(v) = access.coerce_primitive(
+                                    h,
+                                    &mut effects,
+                                    objects::Hint::String,
+                                )?
+                                else {
+                                    return Ok(Value::Undefined);
+                                };
+                                effects.conversion = Default::default();
+                                effects.converting_key = false;
+                                if matches!(ins.op, Set | StrictSet | SetSuper | StrictSetSuper) {
+                                    effects.native_phase = 1;
+                                    effects.saved = Some(v);
+                                }
+                                v
+                            }
+                        }
+                        Some(v) => v,
+                        None => Value::Undefined,
+                    };
+                    if matches!(ins.op, Define | Spread | SpreadExcept) {
+                        let source = if ins.op == Define {
+                            slots[dst]
+                        } else {
+                            slots[x]
+                        };
+                        if let Value::Object(h) = source
+                            && access.heap.is_proxy(h)?
+                        {
+                            if effects.value.is_some() {
+                                return Ok(slots[dst]);
+                            }
+                            let library = access
+                                .library
+                                .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                            let method = (library.reflect)(access.heap, ins.op)?;
+                            let args = if ins.op == Define {
+                                [source, key, slots[y]]
+                            } else {
+                                [
+                                    source,
+                                    slots[dst],
+                                    if ins.op == SpreadExcept {
+                                        slots[y]
+                                    } else {
+                                        Value::Undefined
+                                    },
+                                ]
+                            };
+                            *access.invoke = Some(objects::Invoke {
+                                method,
+                                argument: objects::Argument::Visit(Value::Undefined, args),
+                            });
+                            return Ok(slots[dst]);
+                        }
+                    }
+                    let base = match ins.op {
+                        Delete | StrictDelete => slots[x],
+                        Has => slots[y],
+                        Set | StrictSet | SetSuper | StrictSetSuper => slots[dst],
+                        _ => Value::Undefined,
+                    };
+                    let original = base;
+                    let base = if !matches!(base, Value::Object(_))
+                        && matches!(ins.op, Set | StrictSet)
+                        && access.heap.has_proxies()
                     {
-                        return integer::arithmetic(
-                            ins.op,
+                        access.primitive_set_base(base, key)?
+                    } else {
+                        base
+                    };
+                    if let Value::Object(h) = base
+                        && access.proxy_path(h, key, matches!(ins.op, Delete | StrictDelete))?
+                    {
+                        let library = access
+                            .library
+                            .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                        let method = (library.reflect)(access.heap, ins.op)?;
+                        let argument = if matches!(ins.op, Has | Delete | StrictDelete) {
+                            objects::Argument::Pair(Value::Undefined, [base, key])
+                        } else {
+                            let receiver = if matches!(ins.op, SetSuper | StrictSetSuper) {
+                                slots[dst + 1]
+                            } else {
+                                original
+                            };
+                            objects::Argument::Fold([base, key, slots[y], receiver])
+                        };
+                        *access.invoke = Some(objects::Invoke { method, argument });
+                        effects.native_phase = PROXY_REPLY;
+                        return Ok(Value::Undefined);
+                    }
+                    return match ins.op {
+                        HomePrototype => access.home_prototype(slots[dst]),
+                        GetSuper => access.read_with_receiver(Get, slots[x], key, slots[x + 1]),
+                        SetSuper | StrictSetSuper => {
+                            access.write_super(
+                                ins.op,
+                                slots[dst],
+                                slots[dst + 1],
+                                key,
+                                slots[y],
+                                &mut effects,
+                            )?;
+                            more = effects.resize.is_some();
+                            Ok(slots[dst])
+                        }
+                        Get | Delete | StrictDelete => access.read(ins.op, slots[x], key),
+                        GetIndex => access.read(Get, slots[x], Number(f64::from(ins.c))),
+                        GetLiteral => access.read(
+                            Get,
                             slots[x],
-                            slots[y],
-                            self.program,
-                            strings,
-                            work,
-                        );
+                            Value::String(Key::Literal(self.program.literal(self.pc - 1, ins.c))),
+                        ),
+                        Has => access.read(Has, slots[y], key),
+                        InstanceOf => {
+                            let target = effects.saved.unwrap_or(slots[y]);
+                            if effects.native_phase == 2 {
+                                let value = effects.value.take().ok_or(StorageError::Kind)?;
+                                return Ok(Boolean(
+                                    matches!(value, Value::Object(_))
+                                        || view(&value, access.program, access.heap).truthy(),
+                                ));
+                            }
+                            if !matches!(target, Value::Object(_)) {
+                                return Err(Failure::Thrown(Exception::TypeError));
+                            }
+                            if effects.native_phase < 3
+                                && let Some(id) =
+                                    access.heap.well_known(&b"hasInstance".map(u16::from))?
+                            {
+                                let handler = if effects.native_phase == 1 {
+                                    effects.value.take().ok_or(StorageError::Kind)?
+                                } else {
+                                    let v = access.read(Get, target, Value::Symbol(id))?;
+                                    if access.invoke.is_some() {
+                                        effects.native_phase = 1;
+                                        return Ok(Value::Undefined);
+                                    }
+                                    v
+                                };
+                                if !matches!(handler, Value::Null | Value::Undefined) {
+                                    let Value::Object(method) = handler else {
+                                        return Err(Failure::Thrown(Exception::TypeError));
+                                    };
+                                    if !access.heap.is_callable(method)? {
+                                        return Err(Failure::Thrown(Exception::TypeError));
+                                    }
+                                    effects.native_phase = 2;
+                                    *access.invoke = Some(objects::Invoke {
+                                        method,
+                                        argument: objects::Argument::Pass(target, slots[x]),
+                                    });
+                                    return Ok(Value::Undefined);
+                                }
+                                effects.native_phase = 3;
+                            }
+                            if let Value::Object(h) = target {
+                                if let ruvex_heap::CallTarget::Bound(record) =
+                                    access.heap.call_target(h)?
+                                {
+                                    effects.saved = Some(calls::item(access.heap, record, 0)?);
+                                    effects.native_phase = 0;
+                                    more = true;
+                                    return Ok(Value::Undefined);
+                                }
+                            }
+                            if access.heap.has_proxies() {
+                                let lib = access
+                                    .library
+                                    .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                                let method = (lib.reflect)(access.heap, InstanceOf)?;
+                                effects.native_phase = 2;
+                                *access.invoke = Some(objects::Invoke {
+                                    method,
+                                    argument: objects::Argument::Pass(target, slots[x]),
+                                });
+                                return Ok(Value::Undefined);
+                            }
+                            access.instance_of(slots[x], target, effects.value)
+                        }
+                        ReferenceKey | ToKey => access.convert(key),
+                        Elide | Append => {
+                            access.append(slots[dst], (ins.op == Append).then(|| slots[x]))?;
+                            Ok(slots[dst])
+                        }
+                        Extend => {
+                            more = access.extend(slots[dst], slots[x], &mut effects)?;
+                            Ok(slots[dst])
+                        }
+                        Spread | SpreadExcept => {
+                            let excluded = if ins.op == SpreadExcept {
+                                let Value::Object(h) = slots[y] else {
+                                    return Err(Failure::Thrown(Exception::TypeError));
+                                };
+                                Some(h)
+                            } else {
+                                None
+                            };
+                            more = access.spread(slots[dst], slots[x], excluded, &mut effects)?;
+                            Ok(slots[dst])
+                        }
+                        _ => {
+                            let out = access.write(
+                                ins.op,
+                                slots[dst],
+                                if ins.op == SetPrototype {
+                                    slots[x]
+                                } else {
+                                    key
+                                },
+                                slots[y],
+                                &mut effects,
+                            )?;
+                            more = effects.resize.is_some();
+                            Ok(out)
+                        }
+                    };
+                }
+                Not if matches!(slots[x], Value::Object(_)) => return Ok(Boolean(false)),
+                Negate | Positive | BitNot | ToNumeric | Increment | Decrement | ToText
+                    if matches!(slots[x], Value::Object(_)) =>
+                {
+                    Some(false)
+                }
+                StrictEq | StrictNe | Equal | NotEqual
+                    if matches!(slots[x], Value::Object(_))
+                        || matches!(slots[y], Value::Object(_)) =>
+                {
+                    let equal = match (slots[x], slots[y]) {
+                        (Value::Object(a), Value::Object(b)) => Some(a == b),
+                        (Value::Null | Value::Undefined, _)
+                        | (_, Value::Null | Value::Undefined) => Some(false),
+                        _ if matches!(ins.op, StrictEq | StrictNe) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(equal) = equal {
+                        return Ok(Boolean(equal == matches!(ins.op, StrictEq | Equal)));
                     }
-                    BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight => {
-                        let a = integer::unsigned(number(x)?);
-                        let b = integer::unsigned(number(y)?);
-                        let n = match ins.op {
-                            BitAnd => f64::from((a & b) as i32),
-                            BitOr => f64::from((a | b) as i32),
-                            BitXor => f64::from((a ^ b) as i32),
-                            ShiftLeft => f64::from((a << (b & 31)) as i32),
-                            ShiftRight => f64::from((a as i32) >> (b & 31)),
-                            LogicalRight => f64::from(a >> (b & 31)),
-                            _ => unreachable!(),
-                        };
-                        Number(n)
-                    }
-                    Equal | NotEqual => Boolean(
-                        integer::equal(read(x), read(y), work, strings.available())?
-                            == (ins.op == Equal),
-                    ),
-                    Plus => Number(number(x)? + number(y)?),
-                    Minus => Number(number(x)? - number(y)?),
-                    Times => Number(number(x)? * number(y)?),
-                    Power => Number(ruvex_value::exponentiate(number(x)?, number(y)?)),
-                    Quotient => Number(number(x)? / number(y)?),
-                    Rem => Number(number(x)? % number(y)?),
-                    Less | Greater | AtMost | AtLeast => {
-                        let relation = match (read(x), read(y)) {
-                            (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
-                            (a @ Value::BigInt { .. }, b) => integer::compare(
-                                integer::reference(a).unwrap(),
-                                b,
-                                work,
-                                strings.available(),
-                            )?,
-                            (a, b @ Value::BigInt { .. }) => integer::compare(
-                                integer::reference(b).unwrap(),
-                                a,
-                                work,
-                                strings.available(),
-                            )?
-                            .map(core::cmp::Ordering::reverse),
-                            _ => number(x)?.partial_cmp(&number(y)?),
-                        };
-                        Boolean(relation.is_some_and(|ord| match ins.op {
-                            Less => ord.is_lt(),
-                            Greater => ord.is_gt(),
-                            AtMost => ord.is_le(),
-                            _ => ord.is_ge(),
-                        }))
-                    }
-                    StrictEq => Boolean(read(x) == read(y)),
-                    StrictNe => Boolean(read(x) != read(y)),
-                    Call | Construct | CallList | ConstructList | Rest | Closure | NamedClosure
-                    | GetterClosure | SetterClosure | Receiver | Arguments | MapArgument
-                    | LoadCell | InitCell | StoreCell | LoadGlobal | StoreGlobal | BeginScript
-                    | DeclareName | InitName | LoadName | ProbeName | StoreName | StoreLoose
-                    | Jump | IfFalse | Return | Raise | Guard | Throw | FreshCells | NextCells
-                    | Enumerate | NextKey => {
-                        unreachable!("control handled separately")
-                    }
-                };
-                Ok(value)
+                    Some(true)
+                }
+                Plus | Minus | Times | Power | Quotient | Rem | Less | Greater | AtLeast
+                | AtMost | BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight
+                    if matches!(slots[x], Value::Object(_))
+                        || matches!(slots[y], Value::Object(_)) =>
+                {
+                    Some(true)
+                }
+                _ => None,
             };
+            let pair;
+            let (slots, x, y): (&[Slot], usize, usize) = if let Some(binary) = convert {
+                effects = initial;
+                let mut access = objects::Access {
+                    library: self.library,
+                    heap: strings,
+                    global,
+                    names,
+                    program: &self.program,
+                    invoke: &mut invoke,
+                    work,
+                };
+                let right = if binary { slots[y] } else { Value::Undefined };
+                let hint = if ins.op == ToText {
+                    objects::Hint::String
+                } else if matches!(ins.op, Plus | Equal | NotEqual) {
+                    objects::Hint::Default
+                } else if matches!(ins.op, Less | Greater | AtMost | AtLeast) {
+                    objects::Hint::Number
+                } else {
+                    objects::Hint::Numeric
+                };
+                let mut result = access.operands(slots[x], right, hint, &mut effects);
+                // Only a pristine inherited method needs the default realm.
+                // Retry from the paid reply, without repeating a getter.
+                if matches!(result, Err(Failure::Unsupported(Feature::ObjectCoercion)))
+                    && access.heap.realm().is_none()
+                {
+                    if let Some(library) = self.library {
+                        (library.install)(access.heap)?;
+                        effects = initial;
+                        result = access.operands(slots[x], right, hint, &mut effects);
+                    }
+                }
+                let Some(values) = result? else {
+                    return Ok(Value::Undefined);
+                };
+                pair = values;
+                (&pair, 0, 1)
+            } else {
+                (slots, x, y)
+            };
+            if !matches!(
+                ins.op,
+                TypeOf | Not | StrictEq | StrictNe | Equal | NotEqual
+            ) && (matches!(slots[x], Value::Symbol(_))
+                || (!matches!(
+                    ins.op,
+                    Negate | Positive | BitNot | Increment | Decrement | ToNumeric | ToText
+                ) && matches!(slots[y], Value::Symbol(_))))
+            {
+                return Err(Failure::Thrown(Exception::TypeError));
+            }
+            let read = |i: usize| view(&slots[i], &self.program, strings);
+            let number = |i: usize| match slots[i] {
+                Number(n) => Ok(n),
+                _ => numeric(read(i), strings.available()),
+            };
+            let value = match ins.op {
+                Constant | Text | BigInt | Empty | Null | True | False | Copy => {
+                    unreachable!("handled before effect setup")
+                }
+                RegExpLiteral | TemplateObject => unreachable!("template operation"),
+                ToText if matches!(slots[x], Value::String(_)) => slots[x],
+                ToText => {
+                    let units = text::key_units(read(x), work, strings.available())?;
+                    Value::String(Key::Dynamic(strings.insert(units)?))
+                }
+                TypeOf => {
+                    let word = match slots[x] {
+                        Value::Undefined => "undefined",
+                        Value::Boolean(_) => "boolean",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::BigInt { .. } => "bigint",
+                        Value::Symbol(_) => "symbol",
+                        Value::Object(h) if strings.is_callable(h)? => "function",
+                        Value::Object(_) | Value::Null => "object",
+                    };
+                    Value::String(Key::Dynamic(strings.insert(calls::word(word)?)?))
+                }
+                PrivateName | PrivateField | PrivateMethod | PrivateGetter | PrivateSetter
+                | PrivateGet | PrivateSet | PrivateHas | HomePrototype | GetSuper | SetSuper
+                | StrictSetSuper | NewArray | Extend | Append | Elide | NewObject | Get
+                | GetIndex | GetLiteral | ClassMethod | ClassGetter | ClassSetter | Getter
+                | Setter | Define | Set | StrictSet | SetPrototype | Has | InstanceOf | Delete
+                | StrictDelete | Spread | SpreadExcept | ReferenceKey | ToKey => {
+                    unreachable!("object operation")
+                }
+                Negate if matches!(slots[x], Value::BigInt { .. }) => {
+                    let Value::BigInt { negative, words } = slots[x] else {
+                        unreachable!()
+                    };
+                    Value::BigInt {
+                        negative: !negative && read(x).truthy(),
+                        words,
+                    }
+                }
+                Positive if matches!(slots[x], Value::BigInt { .. }) => {
+                    return Err(Failure::Thrown(Exception::TypeError));
+                }
+                Negate => Number(-number(x)?),
+                Positive => Number(number(x)?),
+                Not => Boolean(!read(x).truthy()),
+                ToNumeric if matches!(slots[x], Value::BigInt { .. }) => slots[x],
+                ToNumeric => Number(number(x)?),
+                BitNot | Increment | Decrement if matches!(slots[x], Value::BigInt { .. }) => {
+                    return integer::arithmetic(
+                        ins.op,
+                        slots[x],
+                        slots[x],
+                        &self.program,
+                        strings,
+                        work,
+                    );
+                }
+                Increment => Number(number(x)? + 1.0),
+                Decrement => Number(number(x)? - 1.0),
+                BitNot => Number(f64::from(!integer::unsigned(number(x)?) as i32)),
+                Plus if matches!(slots[x], Value::String(_))
+                    || matches!(slots[y], Value::String(_)) =>
+                {
+                    let spare = self.previous.take().and_then(|key| {
+                        (convert.is_none()
+                            && !registers.iter().any(|v| managed_root(v) == Some(key)))
+                        .then(|| strings.take_overwritten(key))
+                        .flatten()
+                    });
+                    let (text, reused) = joined(
+                        view(&slots[x], &self.program, strings),
+                        view(&slots[y], &self.program, strings),
+                        strings,
+                        spare,
+                        work,
+                    )?;
+                    let result = strings.insert(text)?;
+                    if reused {
+                        self.reused = self.reused.saturating_add(1);
+                    }
+                    Value::String(Key::Dynamic(result))
+                }
+                Plus | Minus | Times | Power | Quotient | Rem | BitAnd | BitOr | BitXor
+                | ShiftLeft | ShiftRight | LogicalRight
+                    if matches!(slots[x], Value::BigInt { .. })
+                        || matches!(slots[y], Value::BigInt { .. }) =>
+                {
+                    return integer::arithmetic(
+                        ins.op,
+                        slots[x],
+                        slots[y],
+                        &self.program,
+                        strings,
+                        work,
+                    );
+                }
+                BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight => {
+                    Number(integer::bitwise(ins.op, number(x)?, number(y)?))
+                }
+                Equal | NotEqual => Boolean(
+                    integer::equal(read(x), read(y), work, strings.available())?
+                        == (ins.op == Equal),
+                ),
+                Plus => Number(number(x)? + number(y)?),
+                Minus => Number(number(x)? - number(y)?),
+                Times => Number(number(x)? * number(y)?),
+                Power => Number(ruvex_value::exponentiate(number(x)?, number(y)?)),
+                Quotient => Number(number(x)? / number(y)?),
+                Rem => Number(number(x)? % number(y)?),
+                Less | Greater | AtMost | AtLeast => {
+                    let relation = match (read(x), read(y)) {
+                        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+                        (a @ Value::BigInt { .. }, b) => integer::compare(
+                            integer::reference(a).unwrap(),
+                            b,
+                            work,
+                            strings.available(),
+                        )?,
+                        (a, b @ Value::BigInt { .. }) => integer::compare(
+                            integer::reference(b).unwrap(),
+                            a,
+                            work,
+                            strings.available(),
+                        )?
+                        .map(core::cmp::Ordering::reverse),
+                        _ => number(x)?.partial_cmp(&number(y)?),
+                    };
+                    Boolean(relation.is_some_and(|ord| match ins.op {
+                        Less => ord.is_lt(),
+                        Greater => ord.is_gt(),
+                        AtMost => ord.is_le(),
+                        _ => ord.is_ge(),
+                    }))
+                }
+                StrictEq => Boolean(read(x) == read(y)),
+                StrictNe => Boolean(read(x) != read(y)),
+                CheckHeritage | Inherit | NewTarget | SuperBase | SuperCall | SuperList
+                | BindThis | EvalCall | StrictEvalCall | EvalList | StrictEvalList | Call
+                | Construct | CallList | ConstructList | Rest | Closure | NamedClosure
+                | GetterClosure | SetterClosure | Receiver | Arguments | RegisterModule
+                | BeginModule | PublishModule | NewNamespace | BindImport | BindExport
+                | SealNamespace | MapArgument | LoadCell | InitCell | StoreCell | LoadGlobal
+                | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal | EvalScope
+                | OpenVars | BeginScript | DeclareName | InitName | LoadName | DeleteName
+                | ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut
+                | MissingName | ProbeName | StoreName | StoreLoose | Jump | IfTrue | IfFalse
+                | Return | Raise | Guard | Throw | FreshCells | ModuleAwait | GeneratorStart
+                | Yield | YieldResult | ResumeKind | NextCells | Enumerate | NextKey
+                | RequireObject | ProbeScope | BoxScope | ObjectFlag | UnscopablesKey
+                | IteratorKey | AsyncIteratorKey | ImportMeta | RegisterResource | ModuleJoin
+                | ImportFunction | SyncContinuation | ArrayPrefix => {
+                    unreachable!("control handled separately")
+                }
+            };
+            Ok(value)
+        };
         // The supported allocating operators have no guest-visible work
         // before publication. Retry resource preflight once, with the
         // original sources still live and the logical word already paid.
@@ -415,16 +671,44 @@ impl Task<'_> {
             && (matches!(
                 ins.op,
                 TypeOf
+                    | GetIndex
+                    | GetLiteral
+                    | IteratorKey
+                    | AsyncIteratorKey
+                    | BoxScope
+                    | UnscopablesKey
+                    | ImportMeta
+                    | RegisterResource
+                    | ModuleJoin
+                    | ImportFunction
+                    | SyncContinuation
                     | Append
                     | Extend
                     | Getter
                     | Setter
+                    | PrivateName
+                    | PrivateField
+                    | PrivateMethod
+                    | PrivateGetter
+                    | PrivateSetter
+                    | PrivateGet
+                    | PrivateSet
+                    | HomePrototype
+                    | GetSuper
+                    | SetSuper
+                    | StrictSetSuper
+                    | ClassMethod
+                    | ClassGetter
+                    | ClassSetter
                     | Define
                     | Set
                     | StrictSet
                     | Spread
+                    | SpreadExcept
                     | ReferenceKey
                     | ToKey
+                    | ToText
+                    | TemplateObject
                     | Increment
                     | Decrement
             ) || (matches!(
@@ -445,14 +729,16 @@ impl Task<'_> {
                 || matches!(slots[y], Value::String(_) | Value::BigInt { .. }))));
         if scheduled {
             self.calls
-                .collect(self.program, self.pc - 1, slots, &mut self.strings)?;
+                .collect(&self.program, self.pc - 1, slots, &mut self.strings)?;
         }
         let mut value = compute(&mut self.strings, slots, &mut self.integer_work);
         // Materialize the default prototypes only upon the first read
         // of an inherited method. Own properties and primitive scripts
         // keep their existing allocation path.
-        if ins.op == Get
-            && matches!(value, Err(Failure::Unsupported(Feature::ObjectPrototype)))
+        if matches!(
+            ins.op,
+            Get | GetIndex | GetLiteral | HomePrototype | GetSuper | SetSuper | StrictSetSuper
+        ) && matches!(value, Err(Failure::Unsupported(Feature::ObjectPrototype)))
             && self.strings.realm().is_none()
         {
             if let Some(library) = self.library {
@@ -466,7 +752,7 @@ impl Task<'_> {
             && self.strings.used() != 0
         {
             self.calls
-                .collect(self.program, self.pc - 1, slots, &mut self.strings)?;
+                .collect(&self.program, self.pc - 1, slots, &mut self.strings)?;
             self.integer_work = work_before;
             value = compute(&mut self.strings, slots, &mut self.integer_work);
         }
@@ -482,7 +768,18 @@ impl Task<'_> {
             return Ok(());
         }
         if initial.value.is_some()
-            || matches!(ins.op, Spread | Extend | Set | StrictSet | InstanceOf)
+            || matches!(
+                ins.op,
+                TemplateObject
+                    | Spread
+                    | SpreadExcept
+                    | Extend
+                    | Set
+                    | StrictSet
+                    | SetSuper
+                    | StrictSetSuper
+                    | InstanceOf
+            )
         {
             *self.calls.effects() = Default::default();
         }
@@ -494,4 +791,76 @@ impl Task<'_> {
         slots[dst] = output;
         Ok(())
     }
+}
+
+fn private_access(
+    ins: Decoded,
+    heap: &mut Heap,
+    slots: &[Slot],
+    invoke: &mut Option<objects::Invoke>,
+) -> Result<Slot, Failure> {
+    use Op::*;
+    use objects::{Argument, Invoke};
+    use ruvex_heap::PrivateElement::*;
+    const TYPE: Failure = Failure::Thrown(Exception::TypeError);
+    let [a, b, c] = [ins.a, ins.b, ins.c].map(|r| slots[usize::from(r)]);
+    let (receiver, key) = match ins.op {
+        PrivateGet => (b, c),
+        PrivateHas => (c, b),
+        _ => (a, b),
+    };
+    let (Value::Object(h), Value::Symbol(k)) = (receiver, key) else {
+        return Err(TYPE);
+    };
+    match ins.op {
+        PrivateHas => return Ok(Value::Boolean(heap.private_element(h, k)?.is_some())),
+        PrivateGet => match heap.private_element(h, k)?.ok_or(TYPE)? {
+            Field(value) => return Ok(value),
+            Method(method) => return Ok(Value::Object(method)),
+            Accessor {
+                get: Some(method), ..
+            } => {
+                *invoke = Some(Invoke {
+                    method,
+                    argument: Argument::Get(receiver),
+                })
+            }
+            _ => return Err(TYPE),
+        },
+        PrivateSet => match heap.private_element(h, k)?.ok_or(TYPE)? {
+            Field(_) => {
+                if !heap.write_private(h, k, c)? {
+                    return Err(TYPE);
+                }
+            }
+            Accessor {
+                set: Some(method), ..
+            } => {
+                *invoke = Some(Invoke {
+                    method,
+                    argument: Argument::Set(receiver, c),
+                })
+            }
+            _ => return Err(TYPE),
+        },
+        _ => {
+            let member = match (ins.op, c) {
+                (PrivateField, v) => Field(v),
+                (PrivateMethod, Value::Object(m)) if heap.is_callable(m)? => Method(m),
+                (PrivateGetter, Value::Object(m)) if heap.is_callable(m)? => Accessor {
+                    get: Some(m),
+                    set: None,
+                },
+                (PrivateSetter, Value::Object(m)) if heap.is_callable(m)? => Accessor {
+                    get: None,
+                    set: Some(m),
+                },
+                _ => return Err(TYPE),
+            };
+            if !heap.add_private(h, k, member)? {
+                return Err(TYPE);
+            }
+        }
+    }
+    Ok(receiver)
 }

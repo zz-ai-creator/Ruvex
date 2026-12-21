@@ -284,3 +284,383 @@ fn initial_fields_are_checked_and_cannot_overwrite_an_existing_value() {
     assert_eq!(heap.own(a, &[98]), Ok(None));
     assert_eq!(heap.used(), charged);
 }
+
+#[test]
+fn private_tables_trace_keys_and_values_only_while_reachable() {
+    let mut h = new_heap();
+    let receiver = h.object().unwrap();
+    let key = h.new_symbol(None).unwrap();
+    let other = new_heap().new_symbol(None).unwrap();
+    let child = h.object().unwrap();
+    let field = PrivateElement::Field(PropertyValue::Object(child));
+    assert_eq!(h.add_private(receiver, other, field), Err(InvalidHandle));
+    assert!(h.add_private(receiver, key, field).unwrap());
+    assert!(!h.add_private(receiver, key, field).unwrap());
+    h.collect(&[receiver]).unwrap();
+    assert_eq!(h.private_element(receiver, key), Ok(Some(field)));
+    assert!(
+        h.write_private(receiver, key, PropertyValue::Object(receiver))
+            .unwrap()
+    );
+    h.collect(&[receiver]).unwrap();
+    assert_eq!(h.private_element(child, key), Err(InvalidHandle));
+    assert_eq!(h.collect(&[]).unwrap().live_entries, 0);
+}
+
+#[test]
+fn private_addition_retries_without_installing_a_partial_brand() {
+    let mut h = new_heap();
+    let receiver = h.object().unwrap();
+    let field = PrivateElement::Field(PropertyValue::Object(receiver));
+    let limit = h.limit;
+    for _ in 0..2 {
+        let key = h.new_symbol(None).unwrap();
+        let charge = h.stats().live_bytes;
+        h.limit = charge;
+        assert_eq!(h.add_private(receiver, key, field), Err(Limit));
+        assert_eq!(h.private_element(receiver, key), Ok(None));
+        assert_eq!(h.stats().live_bytes, charge);
+        h.limit = limit;
+        assert!(h.add_private(receiver, key, field).unwrap());
+    }
+}
+
+#[test]
+fn ordered_collections_trace_live_pairs_only() {
+    use ruvex_value::Value;
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let map = h.collection(CollectionKind::Map, proto).unwrap();
+    let key = text_key(&mut h, 65);
+    let value = text_key(&mut h, 66);
+    let k = Value::String(PayloadKey::Dynamic(key));
+    let v = Value::String(PayloadKey::Dynamic(value));
+    h.collection_put(map, 1, k, v, |_, _| false).unwrap();
+    h.collect(&[map]).unwrap();
+    assert!(h.get(key).is_some() && h.get(value).is_some());
+    assert!(
+        !h.collection_put(map, 1, k, Value::Object(map), |_, x| x == k)
+            .unwrap()
+    );
+    h.collect(&[map]).unwrap();
+    assert!(h.get(key).is_some() && h.get(value).is_none());
+    assert!(h.collection_delete(map, 1, |_, x| x == k).unwrap());
+    h.collect(&[map]).unwrap();
+    assert!(h.get(key).is_none());
+    h.collect(&[]).unwrap();
+    assert_eq!(h.stats().live_bytes, 0);
+}
+
+#[test]
+fn ordered_collisions_and_compaction_preserve_live_cursors() {
+    use ruvex_value::Value::Number;
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let set = h.collection(CollectionKind::Set, proto).unwrap();
+    for n in 0..8 {
+        let k = Number(n as f64);
+        assert!(
+            h.collection_put(set, 3, k, Number(99.), |_, x| x == k)
+                .unwrap()
+        );
+    }
+    let (cursor, k, v) = h.collection_next(set, 0).unwrap().unwrap();
+    assert_eq!((k, v), (Number(0.), Number(0.)));
+    let before = h.stats().live_bytes;
+    for n in [0, 4, 7, 1, 5, 6] {
+        assert!(
+            h.collection_delete(set, 3, |_, x| x == Number(n as f64))
+                .unwrap()
+        );
+    }
+    for n in [0, 8, 9] {
+        h.collection_put(set, 3, Number(n as f64), Number(0.), |_, _| false)
+            .unwrap();
+    }
+    assert_eq!(h.stats().live_bytes, before);
+    let mut pos = cursor;
+    for n in [2, 3, 0, 8, 9] {
+        let (next, key, _) = h.collection_next(set, pos).unwrap().unwrap();
+        assert_eq!(key, Number(n as f64));
+        assert_eq!(
+            h.collection_get(set, 3, |_, x| x == key).unwrap(),
+            Some(key)
+        );
+        pos = next;
+    }
+    assert!(h.collection_next(set, pos).unwrap().is_none());
+    h.collection_clear(set).unwrap();
+    h.collection_put(set, 3, Number(42.), Number(0.), |_, _| false)
+        .unwrap();
+    assert_eq!(h.collection_next(set, pos).unwrap().unwrap().1, Number(42.));
+}
+
+#[test]
+fn failed_collection_growth_does_not_publish_entries() {
+    use ruvex_value::Value::Number;
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let set = h.collection(CollectionKind::Set, proto).unwrap();
+    for n in 0..4 {
+        h.collection_put(set, n, Number(n as f64), Number(0.), |_, _| false)
+            .unwrap();
+    }
+    let before = h.stats();
+    h.fail_at = Some(0);
+    assert_eq!(
+        h.collection_put(set, 4, Number(4.), Number(0.), |_, _| false),
+        Err(Allocation)
+    );
+    assert_eq!(h.stats().live_bytes, before.live_bytes);
+    assert!(h.stats().requested_bytes > before.requested_bytes);
+    assert_eq!(
+        h.collection_info(set).unwrap(),
+        Some((CollectionKind::Set, 4))
+    );
+    assert_eq!(
+        h.collection_get(set, 1, |_, _| true).unwrap(),
+        Some(Number(1.))
+    );
+}
+
+#[test]
+fn weak_collections_reach_a_fixpoint_without_rooting_cycles() {
+    use ruvex_value::Value::Object;
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let tail = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let head = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let a = h.object().unwrap();
+    let b = h.object().unwrap();
+    let c = h.object().unwrap();
+    h.collection_put(tail, 0, Object(b), Object(c), |_, _| false)
+        .unwrap();
+    h.collection_put(head, 0, Object(a), Object(b), |_, _| false)
+        .unwrap();
+    h.collection_put(tail, 0, Object(c), Object(a), |_, _| false)
+        .unwrap();
+    h.collect(&[tail, head, a]).unwrap();
+    assert!(h.check(c).is_ok());
+    assert_eq!(
+        h.collection_get(tail, 0, |_, k| k == Object(b)).unwrap(),
+        Some(Object(c))
+    );
+    h.collect(&[tail, head]).unwrap();
+    for key in [a, b, c] {
+        assert_eq!(h.check(key), Err(InvalidHandle));
+    }
+    assert_eq!(
+        h.collection_info(tail).unwrap(),
+        Some((CollectionKind::WeakMap, 0))
+    );
+    h.collect(&[]).unwrap();
+    assert_eq!(h.stats().live_bytes, 0);
+}
+
+#[test]
+fn weak_sweep_preserves_collisions_symbols_and_primitive_values() {
+    use ruvex_value::Value;
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let map = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let key = h.new_symbol(None).unwrap();
+    let dead = h.object().unwrap();
+    let text = text_key(&mut h, 42);
+    let value = Value::String(PayloadKey::Dynamic(text));
+    for (k, v) in [
+        (Value::Object(dead), Value::Object(dead)),
+        (Value::Symbol(key), value),
+        (Value::Object(proto), Value::Boolean(false)),
+    ] {
+        h.collection_put(map, 3, k, v, |_, _| false).unwrap();
+    }
+    assert_eq!(h.collect_with_work(&[map], 0), Err(Work));
+    assert_eq!(
+        h.collection_info(map).unwrap(),
+        Some((CollectionKind::WeakMap, 3))
+    );
+    h.collect(&[map, key.into()]).unwrap();
+    assert!(h.check(dead).is_err());
+    assert_eq!(
+        h.collection_get(map, 3, |_, k| k == Value::Symbol(key))
+            .unwrap(),
+        Some(value)
+    );
+    assert_eq!(h.get(text), Some([42].as_slice()));
+    h.collect(&[map]).unwrap();
+    assert!(h.get(text).is_none());
+    assert_eq!(
+        h.collection_get(map, 3, |_, k| k == Value::Object(proto))
+            .unwrap(),
+        Some(Value::Boolean(false))
+    );
+    assert_eq!(h.collection_next(map, 0), Err(Kind));
+}
+
+#[test]
+fn keyed_storage_plateaus_under_repeated_mutation_and_weak_sweeps() {
+    use ruvex_value::Value::{Number, Object};
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let map = h.collection(CollectionKind::Map, proto).unwrap();
+    let weak = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let mut steady = None;
+    let mut cursor = 0;
+    for round in 0..512 {
+        for i in 0..64 {
+            let key = h.object().unwrap();
+            let hash = i % 8;
+            h.collection_put(map, hash, Number(i as f64), Object(key), |_, k| {
+                k == Number(i as f64)
+            })
+            .unwrap();
+            h.collection_put(weak, hash, Object(key), Number(round as f64), |_, k| {
+                k == Object(key)
+            })
+            .unwrap();
+        }
+        h.collect(&[map, weak]).unwrap();
+        assert_eq!(
+            h.collection_info(weak).unwrap(),
+            Some((CollectionKind::WeakMap, 64))
+        );
+        for i in 0..64 {
+            let (next, key, value) = h.collection_next(map, cursor).unwrap().unwrap();
+            assert_eq!(key, Number(i as f64));
+            assert_eq!(
+                h.collection_get(weak, i % 8, |_, k| k == value).unwrap(),
+                Some(Number(round as f64))
+            );
+            assert!(h.collection_delete(map, i % 8, |_, k| k == key).unwrap());
+            cursor = next;
+        }
+        h.collect(&[map, weak]).unwrap();
+        assert_eq!(
+            h.collection_info(weak).unwrap(),
+            Some((CollectionKind::WeakMap, 0))
+        );
+        let state = (
+            h.stats().live_bytes,
+            h.stats().peak_bytes,
+            h.allocated_slots(),
+        );
+        assert_eq!(*steady.get_or_insert(state), state);
+    }
+}
+
+#[test]
+fn interrupted_ephemeron_pass_never_discards_reachable_values() {
+    use ruvex_value::Value::Object;
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let weak = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let key = h.object().unwrap();
+    let value = h.object().unwrap();
+    h.collection_put(weak, 1, Object(key), Object(value), |_, _| false)
+        .unwrap();
+    let mut failures = 0;
+    for budget in 0..512 {
+        match h.collect_with_work(&[weak, key], budget) {
+            Err(Work) => {
+                failures += 1;
+                assert_eq!(
+                    h.collection_get(weak, 1, |_, _| true).unwrap(),
+                    Some(Object(value))
+                );
+                assert!(h.check(value).is_ok());
+            }
+            Ok(stats) => {
+                assert!(stats.weak_passes >= 2 && failures > 0);
+                h.collect(&[weak]).unwrap();
+                assert!(h.check(value).is_err());
+                return;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    panic!("weak trace never completed")
+}
+
+#[test]
+fn reverse_weak_chain_marks_in_linear_work() {
+    use ruvex_value::Value::Object;
+    let mut h = Heap::new(32 << 20);
+    let proto = h.object().unwrap();
+    let map = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let keys: alloc::vec::Vec<_> = (0..4097).map(|_| h.object().unwrap()).collect();
+    for i in (1..keys.len()).rev() {
+        h.collection_put(
+            map,
+            i as u64,
+            Object(keys[i - 1]),
+            Object(keys[i]),
+            |_, _| false,
+        )
+        .unwrap();
+    }
+    let stats = h
+        .collect_with_work(&[map, keys[0]], keys.len() * 32)
+        .unwrap();
+    assert_eq!(stats.weak_passes, 2);
+    assert!(keys.iter().all(|&k| h.check(k).is_ok()));
+    h.collect(&[map]).unwrap();
+    assert!(keys.iter().all(|&k| h.check(k).is_err()));
+}
+
+#[test]
+fn cancelled_weak_trace_leaves_no_pending_links() {
+    use ruvex_value::Value::Object;
+    for budget in 0..512 {
+        let mut h = new_heap();
+        let proto = h.object().unwrap();
+        let map = h.collection(CollectionKind::WeakMap, proto).unwrap();
+        let key = h.object().unwrap();
+        let value = h.object().unwrap();
+        let trigger = h.object().unwrap();
+        let tail = h.object().unwrap();
+        h.collection_put(map, 1, Object(key), Object(value), |_, _| false)
+            .unwrap();
+        h.collection_put(map, 2, Object(trigger), Object(tail), |_, _| false)
+            .unwrap();
+        match h.collect_with_work(&[map, trigger], budget) {
+            Ok(_) => {
+                assert!(h.check(value).is_err());
+                assert!(h.check(tail).is_ok());
+                return;
+            }
+            Err(Work) => {
+                assert!(h.collection_delete(map, 1, |_, _| true).unwrap());
+                h.collect(&[map, key]).unwrap();
+                assert!(h.check(value).is_err());
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    panic!("trace never completed");
+}
+
+#[test]
+fn shared_weak_keys_unlock_all_values_and_cycles() {
+    use ruvex_value::Value::Object;
+    let mut h = new_heap();
+    let proto = h.object().unwrap();
+    let a = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let b = h.collection(CollectionKind::WeakMap, proto).unwrap();
+    let seed = h.object().unwrap();
+    let key = h.object().unwrap();
+    let left = h.object().unwrap();
+    let right = h.object().unwrap();
+    for (map, hash, k, v) in [
+        (a, 1, key, left),
+        (b, 1, key, right),
+        (a, 2, left, key),
+        (b, 2, seed, key),
+    ] {
+        h.collection_put(map, hash, Object(k), Object(v), |_, _| false)
+            .unwrap();
+    }
+    h.collect(&[a, b, seed]).unwrap();
+    assert!([key, left, right].iter().all(|&k| h.check(k).is_ok()));
+    h.collect(&[a, b]).unwrap();
+    assert!([key, left, right].iter().all(|&k| h.check(k).is_err()));
+}

@@ -24,10 +24,48 @@ The [method tables](../crates/intrinsics/src/realm/tables.rs) store immutable UT
 
 First observation of a deferred method creates a callable and stores its identity in the original field. The callable’s length and name use ordinary descriptors, as do eagerly installed constructors. Managed byte counts include the fields and dynamic labels. They exclude the shared read-only tables, allocator slack and runtime code. A declaration alone does not imply support for calling the method.
 
+The ArrayBuffer, DataView and typed array method tables use the same checked layout. Native function objects reuse constant spellings for `name` and `length` while keeping values and attributes local to the realm. The private registry retains the original array iterator and [array stringifier](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-%typedarray%.prototype.tostring). In particular, replacing `Array.prototype.toString` before the first typed array is created cannot change the initial value on the shared typed array prototype.
+
+## Global object and URI functions
+
+In a Script, the initial value of `globalThis` is the global receiver. Replacing
+that property leaves the receiver unchanged. Own data property checks see
+shared Script variables and supported global built-ins. Lexical declarations
+stay private. Deleting a configurable lazy binding releases its value and
+prevents reinstallation. A later assignment can create an enumerable
+property on the global receiver. Full global key enumeration and
+reconfiguration of global accessors remain incomplete.
+
+`encodeURI` preserves reserved delimiters and `#`. `encodeURIComponent`
+escapes them. `decodeURI` preserves the original spelling of their percent
+escapes, including hex digit case. Invalid UTF-8 escapes and unpaired
+surrogates during encoding raise `URIError`. The legacy `escape` and
+`unescape` functions operate on UTF-16 code units. The implementation
+coerces the input once and measures output length before allocation.
+
+## Numeric prefixes
+
+The global `parseInt` and `parseFloat` functions initially share identities
+with their respective properties on `Number`. Replacing or deleting one
+property leaves the other intact, even if the other owner is installed later.
+
+`parseInt` converts its first argument to a string before converting the
+radix. It accepts bases 2 through 36, infers hexadecimal from a leading
+`0x` or `0X` when appropriate, and stops at the first invalid digit.
+A bounded unsigned accumulator retains up to 1024 bits. The integer
+conversion rounds once to binary64, then applies the sign to preserve
+negative zero. `parseFloat` consumes the longest decimal prefix or
+`Infinity`. An exponent marker without digits is left outside the prefix.
+
 ## Supported calls
 
 - `Function.prototype.call`, `apply` and [bind](calls.md#bound-functions) use the same register call boundary.
-- Object construction for nullish arguments, existing objects, numbers, booleans and strings. Array construction accepts a length or items.
+- Object construction for nullish arguments, existing objects, numbers, booleans and strings. Array construction accepts a length or items. [Array.from, Array.of, map and filter](arrays.md#creating-and-transforming-arrays) also support user-supplied result constructors within the active realm.
+- Reflect.get and Reflect.set accept a separate receiver. Reflect.has follows the prototype chain without invoking accessors. Reflect.ownKeys includes non-enumerable names and symbols. The descriptor, deletion, prototype and extensibility methods operate on supported objects. A rejected operation can return false while exceptions from conversions and accessors propagate. [Proxy operations](proxy.md) can suspend during trap lookup, trap execution and validation. Cross-realm construction remains open.
+- [Reflect.apply and Reflect.construct](calls.md#reflective-calls) forward array-like inputs through the same register call paths as ordinary functions and constructors.
+- [Array.prototype.shift, unshift, fill, copyWithin and reverse](arrays.md#moving-elements-in-place) use strict writes and deletions on boxed receivers.
+- [Array.prototype.slice, splice and concat](arrays.md#copying-and-splicing) preserve holes and use the current realm's species constructors.
+- [Array.prototype.at, includes, indexOf and lastIndexOf](arrays.md#array-search-and-relative-indexing) support generic array-like receivers and sparse arrays.
 - [Array.isArray](https://tc39.es/ecma262/2026/#sec-array.isarray) checks the storage kind. Inheriting Array.prototype alone does not turn an object into an array.
 - [Object.hasOwn](https://tc39.es/ecma262/2026/#sec-object.hasown) checks the receiver before converting a key. Ordinary string-hint key conversion can invoke user getters and methods. [Object.keys](https://tc39.es/ecma262/2026/#sec-object.keys) enumerates own enumerable string names without invoking the corresponding getters. String indices use UTF-16 units.
 - [Object.defineProperty](https://tc39.es/ecma262/2026/#sec-object.defineproperty) collects the six descriptor fields in order into a private null-prototype record. Getter effects can alter later fields. Data and accessor definitions distinguish absent fields from explicit undefined. Sparse length reduction uses the same descending deletion steps as assignment. [Object.freeze](https://tc39.es/ecma262/2026/#sec-object.freeze) prevents extension and visits each own field, preserving accessor identity and severing mapped parameter aliases.
@@ -38,9 +76,17 @@ First observation of a deferred method creates a callable and stores its identit
 
 A service step borrows the caller window, the verified program and the current heap. A pending getter resumes the same read with its reply. An accepted setter advances its cursor before guest entry. Intermediate arrays, descriptor snapshots, converted keys and saved results remain roots. Explicit register inputs and the return destination survive variable arity calls. Each extra visit to the call instruction pays another unit. An unsupported operation exits explicitly. A JavaScript error, a storage fault and exhausted fuel are separate outcomes.
 
-A [linked Script group](scripts.md) shares this service inside one verified program. Loading further independent programs into a live realm remains open. Other open work includes callable built-ins used as implicit getter or setter callbacks, boxing for the remaining primitive types, full coercion of object lengths, full Function and Object prototype behavior, remaining static methods and Proxy. Some known methods have callable identities but lack algorithms. Calling them reports an unsupported result. No Test262 harness is injected by these services. Initialization currently creates a bounded group of objects in one step. Allocation cost and worst-case work per step still require measurement.
+A [linked Script group](scripts.md) shares this service inside one verified program. Loading further independent programs into a live realm remains open. Other open work includes callable built-ins used as implicit getter or setter callbacks, boxing for the remaining primitive types, full coercion of object lengths, full Function and Object prototype behavior, remaining static methods and interactions with host objects. Some known methods have callable identities but lack algorithms. Calling them reports an unsupported result. No Test262 harness is injected by these services. Initialization currently creates a bounded group of objects in one step. Allocation cost and worst-case work per step still require measurement.
 
 ## String receivers and UTF-16 operations
+
+Default `toUpperCase` and `toLowerCase` use Rust scalar mappings and preserve
+unpaired surrogates. For the final sigma rule, the scan skips case-ignorable
+characters using the same Unicode ranges as regular expressions. A mapping
+can expand to several scalars. Conversion measures the result before allocation
+and retains the original string when no units change. Locale-specific case
+conversion is separate.
+
 
 Calling String returns text. Constructing it or boxing a primitive string through Object produces a [String exotic object](https://tc39.es/ecma262/2026/#sec-string-exotic-objects). String.prototype carries the empty string. String.prototype.valueOf and toString require a primitive string or a branded receiver. Inheriting from that prototype alone does not grant the brand.
 
@@ -57,13 +103,45 @@ Each box has a fixed, non-enumerable length. Its [indexed properties](https://tc
 | [split](https://tc39.es/ecma262/2026/#sec-string.prototype.split) | Handle a string separator or undefined. Even a zero limit observes separator conversion. Emit at most one piece per continuation. |
 | [String.raw](https://tc39.es/ecma262/2026/#sec-string.raw) | Read the raw collection, its length, indexed segments and substitutions in order. Call the function directly with a template-like object. |
 
-Calls into guest getters and conversion methods can suspend. Completed operands remain traced across interruption. A scan or buffer copy within one step can still take time proportional to the input or requested result. Split checks the `Symbol.split` method on an object separator before receiver conversion. Regular expressions, other string protocol hooks, tagged template syntax, Unicode normalization and case mapping remain open.
+Calls into guest getters and conversion methods can suspend. Completed operands remain traced across interruption. A scan or buffer copy within one step can still take time proportional to the input or requested result. Split checks the `Symbol.split` method on an object separator before receiver conversion. Regular expressions, other string protocol hooks, Unicode normalization and case mapping remain open.
 
 Run `cargo builtins` for data algorithms and `cargo strings` for receiver behavior, observable conversions, interruption and collection. Use `cargo intrinsics` for the surrounding library boundary.
 
+### Search and replacement
+
+String search and replacement consult the corresponding well-known symbol
+before coercing the receiver. For a regular expression, `replaceAll`
+first checks for the global flag. Empty string searches advance one UTF-16
+unit. Global regular expressions advance by code point in Unicode modes.
+
+The default regular expression search restores the previous `lastIndex`
+after normal execution, before reading the result index. An exception from
+`exec` skips restoration. Replacement collects all match objects before
+calling a replacement function. Capture reads and conversions can suspend.
+The template scanner supports numbered and named captures, the matched text,
+prefix, suffix and literal dollar signs. Returned callback strings are
+inserted verbatim. The final allocation is bounded by the task heap.
+
+### Regular expression splitting and iteration
+
+The default `Symbol.split` and `Symbol.matchAll` methods select a constructor
+through `Symbol.species`. Splitting adds the sticky flag, checks the result
+limit after every substring and capture, and advances after an empty match.
+The match iterator copies the original last index to its matcher. Each
+`next` observes the current `exec` and can suspend during an accessor,
+call or conversion. Empty matches advance by code point in Unicode modes.
+Exhaustion releases the private matcher record while preserving the iterator
+brand. String `matchAll` requires a global regular expression. Calling the
+symbol method directly also supports a single match.
+
+In non-Unicode patterns, decimal escape interpretation depends on the
+total capture count, including forward references. Escaped parentheses
+and parentheses in character classes do not introduce captures. Legacy
+octal interpretation is confined to non-Unicode patterns.
+
 ## Strings, JSON and callable prototypes
 
-Primitive JSON.stringify escapes control characters and unpaired surrogates. [JSON.rawJSON](https://tc39.es/ecma262/2026/#sec-json.rawjson) validates a single primitive without rounding its digits or normalizing escapes. A branded null-prototype object retains the original text as a frozen, enumerable field. Copying a field does not copy the brand. General object and array serialization, replacers, revivers and JSON.parse remain open.
+[JSON.stringify](json.md) escapes control characters and unpaired surrogates. [JSON.rawJSON](https://tc39.es/ecma262/2026/#sec-json.rawjson) validates a single primitive without rounding its digits or normalizing escapes. A branded null-prototype object retains the original text as a frozen, enumerable field. Copying a field does not copy the brand. The parser and serializer retain explicit traversal state across revivers, hooks and replacers.
 
 Function.prototype is callable and linked to Object.prototype. Ordinary callables inherit restricted access to caller and arguments. This implementation does not expose active frames through legacy non-strict introspection. Dynamic Function construction remains unsupported. [Error.isError](https://tc39.es/ecma262/2026/#sec-error.iserror) checks internal error identity independently of prototype changes. Object.is, getPrototypeOf and own-name enumeration operate within the represented value set. Reflection over incomplete intrinsic surfaces still needs coverage.
 
@@ -75,7 +153,7 @@ The supported subset includes [Object.getOwnPropertyDescriptor](https://tc39.es/
 
 Register built-in properties in enumeration order during realm installation. Where identity need not be shared with an alias, keep the method code and arity in a deferred data slot. A value read materializes the function, name and length once. Publish only after every allocation succeeds. Attribute queries and key enumeration do not require function objects. Redefinition, deletion, freezing and first observation must all respect the same descriptor. Aliases and restricted accessors share the original object. Use `cargo mem` for allocation failure and retry tests and `cargo forwarding` for observable identity.
 
-A function-valued descriptor only establishes identity and shape. Invocation of methods without an algorithm, including many array and string methods, remains unsupported. Other gaps include async iteration and proxy traps.
+A function-valued descriptor only establishes identity and shape. Invocation of methods without an algorithm, including many array and string methods, remains unsupported. Other gaps include dynamic generator construction and interactions between proxies and unimplemented built-ins.
 
 ## Defining multiple properties
 
@@ -92,7 +170,11 @@ Arithmetic, bitwise and relational operations on supported ordinary objects use 
 
 A getter can provide a callable method. If the method returns an object, lookup continues with the next method. An exception stops the sequence. The original register operands and the completed left value remain traced during calls. Returning from a getter or method resumes the operator at its own instruction. Strict equality, two object identities and comparisons with null or undefined bypass user conversion. The [loose equality](https://tc39.es/ecma262/2026/#sec-islooselyequal) path can convert an object compared with a primitive number, boolean, string or BigInt.
 
-The `Symbol.toPrimitive` hook receives the operation hint and must return a primitive. Date semantics and the complete prototype library are pending. Run `cargo conversions` for operators, callback order, collection and exception recovery.
+The `Symbol.toPrimitive` hook receives the operation hint and must return a primitive. The Date implementation uses UTC for local operations and supports ISO timestamps and its own UTC and local output forms. Locale-specific formatting remains incomplete. The CLI supplies Unix milliseconds for current-time operations. Embedders can opt in via `Task::set_wall_clock` or `execute_with_clock`. Without a clock, current-time requests report an unsupported host binding. Explicit dates require no clock.
+
+`Date.prototype.toTemporalInstant()` converts a valid timestamp to an exact nanosecond instant. The partial `Temporal.Instant` API supports construction, epoch factories and accessors, ISO parsing with explicit offsets, comparison, equality, rounding and default UTC serialization. The parser validates annotation syntax without consulting a time-zone database. Other Temporal families currently have configurable placeholder getters reporting an unsupported feature. Their descriptors are provisional. Duration arithmetic, zone conversion and formatting options remain incomplete.
+
+ Run `cargo conversions` for operators, callback order, collection and exception recovery.
 
 ## Object integrity
 
@@ -133,7 +215,7 @@ Run `cargo wrappers` for direct and bound calls, constructor conversion, strict 
 
 The [receiver check](https://tc39.es/ecma262/2026/#sec-thisbigintvalue) accepts a primitive or a branded box. BigInt.prototype is an ordinary object. It lacks the boxed payload, as does an ordinary object inheriting from it. Tag lookup follows the prototype chain and observes changes to `Symbol.toStringTag`. Decimal output supplies the non-Intl locale fallback. Other radices from 2 through 36 use bit extraction or division in groups.
 
-For a root BigInt or object, [JSON serialization](https://tc39.es/ecma262/2026/#sec-serializejsonproperty) reads toJSON and calls a callable result with the original receiver and the empty property name. A getter and the method can suspend independently. A returned BigInt still throws TypeError. The result is saved across subsequent wrapper conversion. Recursive traversal and replacers remain open.
+For a root BigInt or object, [JSON serialization](https://tc39.es/ecma262/2026/#sec-serializejsonproperty) reads toJSON and calls a callable result with the original receiver and the empty property name. A getter and the method can suspend independently. A returned BigInt still throws TypeError. The result is saved across subsequent wrapper conversion. [Nested traversal and replacers](json.md) use the same hook order for members and array elements.
 
 Run `cargo bigints` for ordinary execution and single-unit resumption with forced collection. The [integer implementation](memory.md#integer-implementation) describes the separate work budget.
 
@@ -165,10 +247,23 @@ Run `cargo symbols` for comparisons of continuous execution with single-unit bud
 
 ### Iterator consumption boundary
 
+See [template literals](templates.md) for the interaction between tagged calls, raw strings and interpolation.
+
+See [joint iteration and object methods](iteration.md) for multi-source cleanup, property enumeration, record construction and grouping.
+
 [Iterator.prototype.toArray](https://tc39.es/ecma262/2026/multipage/control-abstraction-objects.html#sec-iterator.prototype.toarray), `reduce`, `forEach`, `every`, `some` and `find` read the iterator's next method directly. [Math.sumPrecise](https://tc39.es/ecma262/2026/multipage/numbers-and-dates.html#sec-math.sumprecise) first calls the iterable's symbol method. Until well-known symbols are observable an ordinary array of own numeric data can be summed directly. A hole or accessor causes the unobservable numeric prefix to be discarded and the protocol to run from the start. A getter can install or replace a return method during iteration.
 
 The iterator and original next method survive guest calls. A result's done property is read before value. On exhaustion the value getter is skipped. A failure in next, done or value propagates directly. A rejected input, a failing consumer callback or an early match can require [IteratorClose](https://tc39.es/ecma262/2026/multipage/abstract-operations.html#sec-iteratorclose). A pending throw takes precedence over failures looking up or calling return. On normal early completion a present return method must return an object. A task limit or unsupported feature cannot be intercepted as a JavaScript exception.
 
 [Iterator.from](https://tc39.es/ecma262/2026/multipage/control-abstraction-objects.html#sec-iterator.from) preserves matching iterator identities and otherwise wraps the captured pair. [Iterator.concat](https://tc39.es/ecma262/2026/multipage/control-abstraction-objects.html#sec-iterator.concat) acquires open methods before any source is advanced. Map, filter, take, drop and flatMap use a private traced cursor. Returning before the first advance completes the helper before cleanup. A suspended yield resumes with the helper marked as executing, rejecting recursive entry until the next yield or completion. An active flatMap closes its inner iterator before the outer iterator. Drop skips discarded values without invoking their value getters.
 
-Run `cargo iterators` to compare continuous execution with one-unit budgets and collection at every pause. The helper implementation is specific to synchronous iterators. Class-based subclassing, language-level for-of closing, user-defined generators and async iteration remain open.
+The optional `chunks(size)` and `windows(size, undersized)` helpers extend
+the edition 17 surface. Both require a numeric integer from 1 through
+4,294,967,295 and validate it before reading `next`. They allocate only for
+values actually consumed. Chunks transfer each group to its caller, including
+a final incomplete group. Windows retain a private circular buffer and copy
+one element per paid step to a fresh array. The default `"only-full"` skips
+short input. With `"allow-partial"`, a nonempty input shorter than the window
+produces one array. Exhaustion after a full window produces no trailing suffix.
+
+Run `cargo iterators` to compare continuous execution with one-unit budgets and collection at every pause. The helper implementation is specific to synchronous iterators. [Synchronous for-of loops](control.md#synchronous-value-iteration) use the same guest-visible methods. Class-based subclassing and complete asynchronous iterator support remain open.

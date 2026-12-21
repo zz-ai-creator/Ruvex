@@ -44,7 +44,13 @@ impl Access<'_> {
             }
         }
     }
-    pub(super) fn read_symbol(&mut self, op: Op, base: Slot, key: Symbol) -> Result<Slot, Failure> {
+    pub(super) fn read_symbol(
+        &mut self,
+        op: Op,
+        base: Slot,
+        key: Symbol,
+        receiver: Slot,
+    ) -> Result<Slot, Failure> {
         if matches!(op, Op::Delete | Op::StrictDelete) {
             let ok = if let Value::Object(h) = base {
                 if self.global == Some(h) {
@@ -74,7 +80,7 @@ impl Access<'_> {
             } => {
                 *self.invoke = Some(Invoke {
                     method,
-                    argument: Argument::Get(base),
+                    argument: Argument::Get(receiver),
                 });
                 Ok(Value::Undefined)
             }
@@ -93,8 +99,9 @@ impl Access<'_> {
             return Err(PROTOTYPE);
         }
         let mut attrs = Attributes::ORDINARY;
+        attrs.enumerable = !matches!(op, Op::ClassMethod | Op::ClassGetter | Op::ClassSetter);
         let member = match op {
-            Op::Getter | Op::Setter => {
+            Op::Getter | Op::Setter | Op::ClassGetter | Op::ClassSetter => {
                 let Value::Object(method) = value else {
                     return Err(TYPE);
                 };
@@ -102,7 +109,7 @@ impl Access<'_> {
                     Some(Member::Accessor { get, set }) => (get, set),
                     _ => (None, None),
                 };
-                if op == Op::Getter {
+                if matches!(op, Op::Getter | Op::ClassGetter) {
                     get = Some(method)
                 } else {
                     set = Some(method)
@@ -110,7 +117,7 @@ impl Access<'_> {
                 attrs.writable = false;
                 Member::Accessor { get, set }
             }
-            Op::Define => Member::Value(value),
+            Op::Define | Op::ClassMethod => Member::Value(value),
             _ => {
                 match lookup_symbol(self.heap, self.global, h, key)? {
                     Found::Accessor { set, .. } => {

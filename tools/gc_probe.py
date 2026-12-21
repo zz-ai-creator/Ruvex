@@ -8,7 +8,7 @@ import subprocess
 from time import perf_counter
 
 from paired import compare, quantile
-from workspace import ROOT
+from workspace import check_output
 
 POLICIES = (0, 64, 256, 1024, "reuse")
 WIDTHS = (1, 128)
@@ -34,8 +34,7 @@ def observation(data):
 
 def run(binary, out, reverse):
     deadline = perf_counter() + 260
-    if out.resolve().is_relative_to(ROOT):
-        raise ValueError("keep raw timing outside the repository")
+    check_output(out)
     out.mkdir(parents=True, exist_ok=False)
     identity = sha256(binary.read_bytes()).hexdigest()
     trials = {(w, i): {} for w in WIDTHS for i in POLICIES}

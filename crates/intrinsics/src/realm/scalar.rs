@@ -51,8 +51,8 @@ pub fn scalar_prototype(heap: &mut Heap, value: Scalar) -> Result<Handle, Storag
         ] {
             declare(heap, ctor, key, 1, method)?;
         }
-        declare(heap, ctor, "parseFloat", 1, Method::Unavailable)?;
-        declare(heap, ctor, "parseInt", 2, Method::Unavailable)?;
+        declare(heap, ctor, "parseFloat", 1, Method::ParseFloat)?;
+        declare(heap, ctor, "parseInt", 2, Method::ParseInt)?;
         for (key, n) in [
             ("MAX_VALUE", f64::MAX),
             ("MIN_VALUE", f64::from_bits(1)),
@@ -89,7 +89,7 @@ pub fn scalar_prototype(heap: &mut Heap, value: Scalar) -> Result<Handle, Storag
     )?;
     declare(heap, proto, "valueOf", 0, read)?;
     if kind == Method::Number {
-        declare(heap, proto, "toLocaleString", 0, Method::Unavailable)?;
+        declare(heap, proto, "toLocaleString", 0, Method::NumberLocale)?;
     }
     heap.publish_scalar(proto, ctor, text(name)?, METHOD)?;
     Ok(proto)

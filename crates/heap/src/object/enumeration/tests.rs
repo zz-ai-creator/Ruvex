@@ -1,6 +1,6 @@
 use super::*;
 use crate::Attributes;
-use EnumerationStep::{Done, Key, Pending};
+use EnumerationStep::{Done, Key, Pending, ProxyField, ProxyNames, ProxyParent};
 use alloc::vec;
 
 fn put(h: &mut Heap, object: Handle, name: &[u16]) {
@@ -18,7 +18,7 @@ fn next(h: &mut Heap, cursor: Handle) -> Option<Vec<u16>> {
             Done => return None,
             Key(PayloadKey::Empty) => return Some(Vec::new()),
             Key(PayloadKey::Dynamic(id)) => return Some(h.get(id).unwrap().to_vec()),
-            Key(_) => unreachable!(),
+            Key(_) | ProxyNames(_) | ProxyParent(_) | ProxyField(..) => unreachable!(),
         }
     }
     panic!("no progress")

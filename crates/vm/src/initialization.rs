@@ -5,6 +5,7 @@ use ruvex_bytecode::{Decoded, Exception};
 use ruvex_heap::Handle;
 
 enum Creation<'a> {
+    RegExp(u16),
     Record,
     Array,
     Field(Handle, &'a [u16], Slot),
@@ -14,6 +15,7 @@ impl Creation<'_> {
     #[inline]
     fn apply(&self, heap: &mut Heap) -> Result<Slot, Failure> {
         let object = match *self {
+            Self::RegExp(index) => heap.regexp_literal(index, super::calls::word("lastIndex")?)?,
             Self::Record => heap.object()?,
             Self::Array => heap.array()?,
             Self::Field(h, key, value) => {
@@ -29,8 +31,18 @@ impl Creation<'_> {
 
 impl Task<'_> {
     pub(super) fn initialize(&mut self, ins: Decoded) -> Result<Option<Slot>, Failure> {
+        if ins.op == Op::RegExpLiteral {
+            let library = self
+                .library
+                .ok_or(Failure::Unsupported(super::Feature::ObjectPrototype))?;
+            if self.strings.realm().is_none() {
+                (library.install)(&mut self.strings)?;
+            }
+            (library.install_global)(&mut self.strings, &b"RegExp".map(u16::from))?;
+        }
         let slots = self.frame.slots();
         let creation = match ins.op {
+            Op::RegExpLiteral => Creation::RegExp(ins.bc()),
             Op::NewObject => Creation::Record,
             Op::NewArray => Creation::Array,
             Op::Define => {
@@ -39,7 +51,7 @@ impl Task<'_> {
                 else {
                     return Ok(None);
                 };
-                if self.calls.global == Some(h) {
+                if self.calls.global == Some(h) || self.strings.is_proxy(h)? {
                     return Ok(None);
                 }
                 let key = self.program.text(k).expect("verified property name");
@@ -56,7 +68,7 @@ impl Task<'_> {
             }
         }
         self.calls
-            .collect(self.program, self.pc - 1, slots, &mut self.strings)?;
+            .collect(&self.program, self.pc - 1, slots, &mut self.strings)?;
         creation.apply(&mut self.strings).map(Some)
     }
 }

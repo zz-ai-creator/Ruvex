@@ -1,6 +1,8 @@
 //! Ordinary reflection observes own descriptors, without invoking accessors.
 use super::*;
+mod operations;
 use alloc::vec::Vec;
+pub(super) use operations::operation;
 use ruvex_heap::{Attributes, Data, Handle, LENGTH, Member, PayloadKey};
 
 fn checked(c: &Invocation<'_>, target: Slot) -> Result<(), Failure> {
@@ -16,6 +18,13 @@ pub(super) fn test(c: &mut Invocation<'_>, key: Slot, method: Method) -> Step {
     let Some(key) = c.name_step(key)? else {
         return Ok(None);
     };
+    if let (Value::Object(h), PropertyKey::Text(name)) = (c.receiver, &key)
+        && c.protected_global(h)
+    {
+        return Ok(Some(Value::Boolean(c.global_own(name)?.is_some_and(|d| {
+            method == Method::HasOwnProperty || d.attributes.enumerable
+        }))));
+    }
     checked(c, c.receiver)?;
     let yes = match (c.receiver, key) {
         (Value::Object(h), PropertyKey::Symbol(id)) => c
@@ -99,7 +108,7 @@ fn record(c: &mut Invocation<'_>, d: Data<Member>) -> Result<Slot, Failure> {
     Ok(Value::Object(out))
 }
 
-fn reflect(c: &mut Invocation<'_>, mut d: Data<Member>) -> Result<Slot, Failure> {
+pub(super) fn reflect(c: &mut Invocation<'_>, mut d: Data<Member>) -> Result<Slot, Failure> {
     if d.value == Member::Restricted {
         let method = Some(c.heap.realm().ok_or(UNKNOWN)?.thrower);
         d.value = Member::Accessor {
@@ -111,12 +120,24 @@ fn reflect(c: &mut Invocation<'_>, mut d: Data<Member>) -> Result<Slot, Failure>
 }
 
 pub(super) fn one(c: &mut Invocation<'_>, target: Slot) -> Step {
-    checked(c, target)?;
+    if matches!(target, Value::Null | Value::Undefined) {
+        return Err(TYPE);
+    }
     let Some(key) = c.name_step(c.argument(1)?)? else {
         return Ok(None);
     };
     let field = if let Value::Object(h) = target {
-        c.heap.observed_key(h, &key)?
+        if c.protected_global(h) {
+            let PropertyKey::Text(name) = &key else {
+                return Err(UNKNOWN);
+            };
+            c.global_own(name)?.map(|d| Data {
+                value: Member::Value(d.value),
+                attributes: d.attributes,
+            })
+        } else {
+            c.heap.observed_key(h, &key)?
+        }
     } else if let PropertyKey::Text(name) = key {
         text_field(c, target, &name)?
     } else {
@@ -271,10 +292,13 @@ fn inherited_tag(c: &Invocation<'_>, mut h: Handle) -> Result<Option<&'static st
         if let Some(kind) = c.heap.namespace_kind(h)? {
             return Ok(Some(match kind {
                 Namespace::Math => "[object Math]",
+                Namespace::Reflect => "[object Reflect]",
                 Namespace::Json => "[object JSON]",
                 Namespace::ArrayBuffer => "[object ArrayBuffer]",
                 Namespace::DataView => "[object DataView]",
-                Namespace::TypedArray if c.heap.is_indexed(receiver)? => "[object Uint8Array]",
+                Namespace::TypedArray if c.heap.is_indexed(receiver)? => {
+                    c.heap.element(receiver)?.ok_or(TYPE)?.tag()
+                }
                 Namespace::TypedArray => return Ok(None),
             }));
         }
@@ -286,6 +310,16 @@ fn inherited_tag(c: &Invocation<'_>, mut h: Handle) -> Result<Option<&'static st
 }
 
 pub(super) fn tag(c: &mut Invocation<'_>) -> Step {
+    if c.phase == 0
+        && let Value::Object(h) = c.receiver
+        && c.heap.is_proxy(h)?
+    {
+        let Some(Value::Boolean(array)) = proxy::is_array(c, c.receiver)? else {
+            return Ok(None);
+        };
+        c.saved = Some(Value::Boolean(array));
+        c.phase = 1;
+    }
     let observable = c.heap.well_known(&b"toStringTag".map(u16::from))?;
     if !matches!(c.receiver, Value::Null | Value::Undefined)
         && let Some(key) = observable
@@ -325,8 +359,11 @@ pub(super) fn tag(c: &mut Invocation<'_>) -> Step {
             Value::BigInt { .. } if observable.is_none() => "[object BigInt]",
             Value::BigInt { .. } => "[object Object]",
             Value::Symbol(_) => "[object Object]",
+            Value::Object(h) if c.heap.date_value(h)?.is_some() => "[object Date]",
+            Value::Object(h) if c.heap.regexp_source(h)?.is_some() => "[object RegExp]",
             Value::Object(h) if c.heap.is_arguments(h)? => "[object Arguments]",
             Value::Object(h) if c.heap.is_callable(h)? => "[object Function]",
+            Value::Object(_) if c.saved == Some(Value::Boolean(true)) => "[object Array]",
             Value::Object(h) if c.heap.length(h)?.is_some() => "[object Array]",
             Value::Object(h) if c.heap.error_code(h)?.is_some() => "[object Error]",
             Value::Object(h) if c.heap.string_data(h)?.is_some() => "[object String]",

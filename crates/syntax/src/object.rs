@@ -10,7 +10,124 @@ pub enum FieldKind {
     Setter,
 }
 
+pub(super) struct MemberKey {
+    pub at: u32,
+    pub key: usize,
+    pub kind: FieldKind,
+    pub accessor: Option<FieldKind>,
+    pub proto_name: bool,
+    pub generator: bool,
+    pub asynchronous: bool,
+}
+
 impl Parser<'_> {
+    pub(super) fn member_key(&mut self, depth: u16, class: bool) -> Result<MemberKey, Error> {
+        let mut kind = FieldKind::Named;
+        let mut asynchronous = false;
+        if script::identifier_prefix(self.tail()) == Some("async") {
+            let old = (self.pos, self.newline_at);
+            self.pos += 5;
+            self.skip()?;
+            if self.newline_at == Some(self.pos)
+                || self.tail().starts_with(['(', ':', ',', '}', ';', '='])
+            {
+                (self.pos, self.newline_at) = old;
+            } else {
+                asynchronous = true;
+            }
+        }
+        let generator = self.take("*");
+        if generator {
+            self.skip()?;
+        }
+        let mut accessor = None;
+        if !asynchronous
+            && !generator
+            && let Some(word @ ("get" | "set")) = script::identifier_prefix(self.tail())
+        {
+            let getter = word == "get";
+            let initial = (self.pos, self.newline_at);
+            self.pos += 3;
+            self.skip()?;
+            if self.tail().starts_with([':', ',', '}', '(', '=', ';']) {
+                (self.pos, self.newline_at) = initial;
+            } else {
+                accessor = Some(if getter {
+                    FieldKind::Getter
+                } else {
+                    FieldKind::Setter
+                });
+            }
+        }
+        let at = self.pos as u32;
+        let mut setter = false;
+        let key = if class && self.tail().starts_with('#') {
+            self.private_identifier()?
+        } else if self.take("[") {
+            kind = FieldKind::Computed;
+            let index = self.expr(0, depth + 1)?;
+            if !self.take("]") {
+                return Err(self.error(ErrorKind::Expected));
+            }
+            index
+        } else if self.tail().starts_with(['\'', '"']) {
+            self.quoted(None)?;
+            let literal = &self.s[at as usize..self.pos];
+            setter = string_units(literal)?
+                .into_iter()
+                .eq("__proto__".encode_utf16());
+            self.push(at, Form::String)?
+        } else if self
+            .tail()
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+            || (self.tail().starts_with('.')
+                && self
+                    .tail()
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(u8::is_ascii_digit))
+        {
+            let form = self.numeric_token()?;
+            self.push(at, form)?
+        } else {
+            let name = script::identifier_prefix(self.tail())
+                .ok_or_else(|| self.error(ErrorKind::Expected))?;
+            setter = identifier::matches(name, "__proto__");
+            self.pos += name.len();
+            self.push(at, Form::Key)?
+        };
+        self.skip()?;
+        if (generator || asynchronous) && !self.tail().starts_with('(') {
+            return Err(self.error(ErrorKind::InvalidBinding));
+        }
+        Ok(MemberKey {
+            generator,
+            asynchronous,
+            at,
+            key,
+            kind,
+            accessor,
+            proto_name: setter,
+        })
+    }
+
+    pub(super) fn accessor(&mut self, at: u32, depth: u16, tag: FieldKind) -> Result<usize, Error> {
+        let method = self.function(at, depth + 1, FunctionKind::Method)?;
+        let Form::Function(id) = self.nodes[method].form else {
+            unreachable!()
+        };
+        if self.functions[id].rest
+            || self.functions[id].arity() != usize::from(tag == FieldKind::Setter)
+        {
+            return Err(Error {
+                at,
+                kind: ErrorKind::InvalidBinding,
+            });
+        }
+        Ok(method)
+    }
     pub(super) fn object(&mut self, start: u32, depth: u16) -> Result<usize, Error> {
         let mut last = None;
         let mut proto = false;
@@ -38,76 +155,19 @@ impl Parser<'_> {
                 }
                 continue;
             }
-            let mut kind = FieldKind::Named;
-            let mut accessor = None;
-            if let Some(word @ ("get" | "set")) = script::identifier_prefix(self.tail()) {
-                let getter = word == "get";
-                let initial = (self.pos, self.newline_at);
-                self.pos += 3;
-                self.skip()?;
-                if self.tail().starts_with([':', ',', '}', '(']) {
-                    (self.pos, self.newline_at) = initial;
-                } else {
-                    accessor = Some(if getter {
-                        FieldKind::Getter
-                    } else {
-                        FieldKind::Setter
-                    });
-                }
-            }
-            let at = self.pos as u32;
-            let mut setter = false;
-            let key = if self.take("[") {
-                kind = FieldKind::Computed;
-                let index = self.expr(0, depth + 1)?;
-                if !self.take("]") {
-                    return Err(self.error(ErrorKind::Expected));
-                }
-                index
-            } else if self.tail().starts_with(['\'', '"']) {
-                self.quoted(None)?;
-                let literal = &self.s[at as usize..self.pos];
-                setter = string_units(literal)?
-                    .into_iter()
-                    .eq("__proto__".encode_utf16());
-                self.push(at, Form::String)?
-            } else if self
-                .tail()
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_digit)
-                || (self.tail().starts_with('.')
-                    && self
-                        .tail()
-                        .as_bytes()
-                        .get(1)
-                        .is_some_and(u8::is_ascii_digit))
-            {
-                let form = self.numeric_token()?;
-                self.push(at, form)?
-            } else {
-                let name = script::identifier_prefix(self.tail())
-                    .ok_or_else(|| self.error(ErrorKind::Expected))?;
-                setter = name == "__proto__";
-                self.pos += name.len();
-                self.push(at, Form::Key)?
-            };
-            self.skip()?;
+            let method_start = at;
+            let MemberKey {
+                at,
+                key,
+                mut kind,
+                accessor,
+                proto_name: setter,
+                generator,
+                asynchronous,
+            } = self.member_key(depth, false)?;
             let value = if let Some(tag) = accessor {
                 kind = tag;
-                let method = self.function(at, depth + 1, FunctionKind::Method)?;
-                let Form::Function(id) = self.nodes[method].form else {
-                    unreachable!()
-                };
-                if self.functions[id].rest
-                    || self.functions[id].parameters.len() != usize::from(tag == FieldKind::Setter)
-                {
-                    return Err(Error {
-                        at,
-                        kind: ErrorKind::InvalidBinding,
-                    });
-                }
-                method
+                self.accessor(method_start, depth, tag)?
             } else if self.take(":") {
                 if setter {
                     if proto {
@@ -118,7 +178,14 @@ impl Parser<'_> {
                 }
                 self.expr(0, depth + 1)?
             } else if self.tail().starts_with('(') {
-                self.function(at, depth + 1, FunctionKind::Method)?
+                self.function_context(
+                    method_start,
+                    depth + 1,
+                    FunctionKind::Method,
+                    true,
+                    generator,
+                    asynchronous,
+                )?
             } else if kind == FieldKind::Named
                 && matches!(self.nodes[key].form, Form::Key)
                 && self.tail().starts_with([',', '}'])
@@ -143,6 +210,8 @@ impl Parser<'_> {
                     kind,
                 },
             )?);
+            // Methods and accessors finish at their closing brace.
+            self.skip()?;
             if self.take("}") {
                 break;
             }

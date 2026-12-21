@@ -14,6 +14,15 @@ import resume
 
 
 class WireTests(unittest.TestCase):
+    def test_graph_and_phase(self):
+        payload = run.module_packet(bytes([run.MODULE]), "test/a.js", {"a.js": b"x", "b.js": b"y"})
+        self.assertEqual(payload, bytes([run.GRAPH | run.MODULE]) + struct.pack("<II", 1, 6)
+                         + b"./a.js" + struct.pack("<I", 6) + b"./b.js" + struct.pack("<I", 1) + b"y")
+        case = dict(phase="resolution", error="SyntaxError")
+        self.assertEqual(run.classify(case, "resolution-SyntaxError"), "resolution-match")
+        self.assertEqual(run.classify(case, "parse-SyntaxError"), "mismatch")
+        self.assertEqual(run.classify(case, "runtime-SyntaxError"), "mismatch")
+
     @unittest.skipUnless(shutil.which("node"), "optional reference engine")
     def test_reference_grants_are_realm_local(self):
         node = shutil.which("node")
@@ -114,6 +123,18 @@ class WireTests(unittest.TestCase):
             driver.side_effect = subprocess.TimeoutExpired("example", 1)
             self.assertEqual(run.probe("example", batch, perf_counter()+1)[0][0], "timeout")
             self.assertEqual(run.probe("example", batch, perf_counter()-1)[0][0], "unrun")
+
+    def test_split_preserves_order_and_reports_individual_timeout(self):
+        batch = [({"path": p}, "strict", p.encode()) for p in "abc"]
+        splits = []
+        def host(args, *, input, timeout, capture_output):
+            if b"b" in input:
+                raise subprocess.TimeoutExpired("example", timeout)
+            return subprocess.CompletedProcess(args, 0, b"normal 1" if input == b"a" else b"runtime-TypeError 2")
+        with patch.object(subprocess, "run", side_effect=host):
+            answers = run.probe("example", batch, perf_counter()+2, splits)
+        self.assertEqual(answers, [("normal", 1), ("timeout", 0), ("runtime-TypeError", 2)])
+        self.assertEqual([s["size"] for s in splits], [3, 2])
 
     def test_dropped_modes_and_regressions(self):
         before = {("a", "strict"): "execution-match", ("a", "sloppy"): "unsupported"}

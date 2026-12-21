@@ -1,47 +1,109 @@
-//! Byte elements with live bounds. Save observable conversions across
+//! Numeric elements with live bounds. Save observable conversions across
 //! calls and keep temporary lists inside the traced heap.
 use super::*;
+use ruvex_heap::Element;
 
-fn allocate(c: &mut Invocation<'_>, length: u64) -> Result<Handle, Failure> {
-    let len = size(length)?;
+pub(super) fn allocate(
+    c: &mut Invocation<'_>,
+    length: u64,
+    kind: Element,
+) -> Result<Handle, Failure> {
+    let len = size(length)?.checked_mul(kind.size()).ok_or(RANGE)?;
     if len > c.heap.byte_block_limit() || length > u64::from(u32::MAX) {
         return Err(RANGE);
     }
-    let (_, proto) = standard::binary_constructor(c.heap, Uint8Array)?;
+    let proto = match c.prototype {
+        Some(h) => h,
+        None => standard::binary_constructor(c.heap, Method::for_element(kind))?.1,
+    };
     let (_, parent) = standard::binary_constructor(c.heap, ArrayBuffer)?;
     let b = c.heap.byte_buffer(parent, len, None)?;
-    Ok(c.heap.indexed_bytes(proto, b, 0, None)?)
+    Ok(c.heap.indexed_view(proto, b, 0, None, kind)?)
 }
 
-pub(super) fn construct(c: &mut Invocation<'_>, first: Slot) -> Step {
-    let Value::Object(h) = first else {
+pub(super) fn construct(c: &mut Invocation<'_>, first: Slot, kind: Element) -> Step {
+    // An object input needs the prototype before any observable source
+    // reads. For a primitive, ToIndex precedes prototype lookup instead.
+    let numeric = if matches!(first, Value::Object(_)) {
+        None
+    } else {
         let Some(n) = index(c, first)? else {
             return Ok(None);
         };
-        return Ok(Some(Value::Object(allocate(c, n)?)));
+        Some(n)
     };
+    if c.alternate_target.is_some() && c.prototype.is_none() {
+        let Some(p) = prototype(c, Method::for_element(kind))? else {
+            return Ok(None);
+        };
+        c.prototype = Some(p);
+    }
+    if let Some(n) = numeric {
+        return Ok(Some(Value::Object(allocate(c, n, kind)?)));
+    }
+    let h = object(first)?;
     if c.heap.block(h)?.is_some() {
-        return with_buffer(c, h);
+        return with_buffer(c, h, kind);
     }
-    if let Some(n) = c.heap.indexed_length(h)? {
-        let range = c.heap.view_range(h)?.ok_or(TYPE)?;
-        let src = c.heap.view_buffer(h)?.ok_or(TYPE)?;
-        let out = allocate(c, n.into())?;
-        let dst = c.heap.view_buffer(out)?.ok_or(TYPE)?;
-        c.heap.copy_buffer(src, range.start, dst, range.len())?;
-        return Ok(Some(Value::Object(out)));
+    if let Some(input) = c.heap.element(h)? {
+        let n = c.heap.element_count(h)?.ok_or(TYPE)?;
+        if input.bigint() != kind.bigint() {
+            return Err(TYPE);
+        }
+        if c.output.is_none() {
+            c.output = Some(allocate(c, n as u64, kind)?);
+            c.cursor = 0;
+        }
+        let out = c.output.ok_or(StorageError::Kind)?;
+        let stop = n.min(
+            c.cursor
+                .saturating_add(4096 / input.size().max(kind.size())),
+        );
+        movement::copy_elements(c.heap, h, out, c.cursor, c.cursor, stop - c.cursor)?;
+        c.cursor = stop;
+        return Ok((stop == n).then_some(Value::Object(out)));
     }
-    if c.heap.length(h)?.is_some() {
-        return with_array(c, h);
+    // The iterator method is acquired once. A list is exhausted before
+    // the first conversion, while array-like sources convert as they read.
+    const LIST: u8 = 32;
+    const LIKE: u8 = 64;
+    if c.phase < LIST {
+        if c.phase == 0 && c.heap.length(h)?.is_some() && iterators::array_iteration(c.heap, h)? {
+            c.phase = LIST;
+        } else {
+            let Some(values) = iterators::consume::iterable_list(c, first)? else {
+                return Ok(None);
+            };
+            c.cursor = 0;
+            if let Value::Object(list) = values {
+                c.saved = Some(Value::Object(list));
+                c.length = u64::from(c.heap.length(list)?.ok_or(TYPE)?.value);
+                c.output = Some(allocate(c, c.length, kind)?);
+                c.phase = LIST;
+            } else {
+                c.phase = LIKE;
+            }
+        }
     }
-    with_like(c, h)
+    let mode = if c.phase >= LIKE { LIKE } else { LIST };
+    c.phase -= mode;
+    let result = if mode == LIST {
+        with_array(c, h, kind)
+    } else {
+        with_like(c, h, kind)
+    };
+    c.phase += mode;
+    result
 }
 
-fn with_buffer(c: &mut Invocation<'_>, h: Handle) -> Step {
+fn with_buffer(c: &mut Invocation<'_>, h: Handle, kind: Element) -> Step {
     if c.cursor == 0 {
         let Some(n) = index(c, c.argument(1)?)? else {
             return Ok(None);
         };
+        if n % kind.size() as u64 != 0 {
+            return Err(RANGE);
+        }
         c.length = n;
         c.cursor = 1;
         c.phase = 0;
@@ -60,18 +122,25 @@ fn with_buffer(c: &mut Invocation<'_>, h: Handle) -> Step {
     let offset = size(c.length)?;
     let count = count.map(size).transpose()?;
     let free = len.checked_sub(offset).ok_or(RANGE)?;
-    if count.is_some_and(|n| n > free) {
+    if count.is_some_and(|n| n > free / kind.size())
+        || (count.is_none()
+            && !c.heap.block(h)?.ok_or(TYPE)?.resizable()
+            && free % kind.size() != 0)
+    {
         return Err(RANGE);
     }
-    let (_, proto) = standard::binary_constructor(c.heap, Uint8Array)?;
+    let proto = match c.prototype {
+        Some(h) => h,
+        None => standard::binary_constructor(c.heap, Method::for_element(kind))?.1,
+    };
     Ok(Some(Value::Object(
-        c.heap.indexed_bytes(proto, h, offset, count)?,
+        c.heap.indexed_view(proto, h, offset, count, kind)?,
     )))
 }
 
 // Default array iteration obtains the entire list before ToNumber runs.
 // Getters can change length between visits.
-fn with_array(c: &mut Invocation<'_>, h: Handle) -> Step {
+fn with_array(c: &mut Invocation<'_>, h: Handle, kind: Element) -> Step {
     if c.output.is_none() {
         c.output = Some(c.heap.array()?);
     }
@@ -90,7 +159,7 @@ fn with_array(c: &mut Invocation<'_>, h: Handle) -> Step {
         } else {
             c.saved = Some(Value::Object(out));
             c.length = c.cursor as u64;
-            c.output = Some(allocate(c, c.length)?);
+            c.output = Some(allocate(c, c.length, kind)?);
             c.cursor = 0;
         }
         return Ok(None);
@@ -102,16 +171,16 @@ fn with_array(c: &mut Invocation<'_>, h: Handle) -> Step {
     let ruvex_heap::Member::Value(v) = item.value else {
         return Err(StorageError::Kind.into());
     };
-    let Some(n) = c.number_step(v)? else {
+    let Some(n) = c.element_step(kind, v)? else {
         return Ok(None);
     };
-    c.heap.write_indexed_number(out, c.cursor as u32, n)?;
+    c.heap.write_indexed(out, c.cursor as u32, n)?;
     c.cursor += 1;
     c.phase = 0;
     Ok(None)
 }
 
-fn with_like(c: &mut Invocation<'_>, h: Handle) -> Step {
+fn with_like(c: &mut Invocation<'_>, h: Handle, kind: Element) -> Step {
     if let Some(out) = c.output {
         if c.cursor as u64 == c.length {
             return Ok(Some(Value::Object(out)));
@@ -122,10 +191,10 @@ fn with_like(c: &mut Invocation<'_>, h: Handle) -> Step {
             };
             c.saved = Some(v);
         }
-        let Some(n) = c.number_step(c.saved.ok_or(StorageError::Kind)?)? else {
+        let Some(n) = c.element_step(kind, c.saved.ok_or(StorageError::Kind)?)? else {
             return Ok(None);
         };
-        c.heap.write_indexed_number(out, c.cursor as u32, n)?;
+        c.heap.write_indexed(out, c.cursor as u32, n)?;
         c.saved = None;
         c.cursor += 1;
     } else {
@@ -140,71 +209,10 @@ fn with_like(c: &mut Invocation<'_>, h: Handle) -> Step {
         };
         c.length = (n as u64).min((1 << 53) - 1);
         c.saved = None;
-        c.output = Some(allocate(c, c.length)?);
+        c.output = Some(allocate(c, c.length, kind)?);
     }
     c.phase = 0;
     Ok(None)
-}
-
-pub(super) fn subarray(c: &mut Invocation<'_>, first: Slot) -> Step {
-    let h = object(c.receiver)?;
-    let (base, tracks) = c.heap.indexed_layout(h)?.ok_or(TYPE)?;
-    let end = c.argument(1)?;
-    if c.cursor == 0 {
-        c.length = u64::from(c.heap.indexed_length(h)?.ok_or(TYPE)?);
-        c.cursor = 1;
-    }
-    if c.cursor == 1 {
-        let Some(n) = c.number_step(first)? else {
-            return Ok(None);
-        };
-        let start = relative(n, c.length as usize);
-        c.saved = Some(Value::Number(start as f64));
-        c.cursor = 2;
-        c.phase = 0;
-        return Ok(None);
-    }
-    let Some(Value::Number(start)) = c.saved else {
-        return Err(StorageError::Kind.into());
-    };
-    let start = start as usize;
-    let auto = tracks && matches!(end, Value::Undefined);
-    if c.cursor == 2 {
-        let len = c.length as usize;
-        let last = if matches!(end, Value::Undefined) {
-            len
-        } else {
-            let Some(n) = c.number_step(end)? else {
-                return Ok(None);
-            };
-            relative(n, len)
-        };
-        c.length = last.saturating_sub(start) as u64;
-        c.cursor = 3;
-        c.phase = 0;
-        return Ok(None);
-    }
-    let Some(ctor) = c.descriptor_field(h, "constructor")? else {
-        return Ok(None);
-    };
-    let (original, proto) = standard::binary_constructor(c.heap, Uint8Array)?;
-    match ctor {
-        None | Some(Value::Undefined) => {}
-        Some(Value::Object(v)) if v == original => {}
-        Some(Value::Object(v)) if c.heap.is_callable(v)? => return Err(UNKNOWN),
-        Some(Value::Object(_)) => {}
-        _ => return Err(TYPE),
-    }
-    let buffer = c.heap.view_buffer(h)?.ok_or(TYPE)?;
-    let offset = base.checked_add(start).ok_or(RANGE)?;
-    let remaining = attached(c.heap, buffer)?.checked_sub(offset).ok_or(RANGE)?;
-    let len = (!auto).then_some(c.length as usize);
-    if len.is_some_and(|n| n > remaining) {
-        return Err(RANGE);
-    }
-    Ok(Some(Value::Object(
-        c.heap.indexed_bytes(proto, buffer, offset, len)?,
-    )))
 }
 
 pub(super) fn search(c: &mut Invocation<'_>, first: Slot, reverse: bool) -> Step {
@@ -213,7 +221,7 @@ pub(super) fn search(c: &mut Invocation<'_>, first: Slot, reverse: bool) -> Step
         if !c.heap.is_indexed(h)? {
             return Err(TYPE);
         }
-        c.length = c.heap.view_range(h)?.ok_or(TYPE)?.len() as u64;
+        c.length = c.heap.element_count(h)?.ok_or(TYPE)? as u64;
         if c.length == 0 {
             return Ok(Some(Value::Number(-1.)));
         }
@@ -254,8 +262,12 @@ pub(super) fn search(c: &mut Invocation<'_>, first: Slot, reverse: bool) -> Step
         c.cursor += 1;
         c.cursor - 1
     };
-    if let Value::Number(wanted) = first
-        && c.heap.indexed_number(h, i as u32)? == Some(wanted)
+    if let Some(item) = c.heap.indexed_value(h, i as u32)?
+        && match (item, first) {
+            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::BigInt { .. }, Value::BigInt { .. }) => c.same(item, first),
+            _ => false,
+        }
     {
         return Ok(Some(Value::Number(i as f64)));
     }

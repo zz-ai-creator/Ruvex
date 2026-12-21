@@ -29,7 +29,7 @@ pub(in crate::library) fn call(c: &mut Invocation<'_>, first: Slot, method: Meth
         None
     } else {
         let h = object(c.receiver)?;
-        if !c.heap.is_indexed(h)? {
+        if c.heap.element(h)? != Some(ruvex_heap::Element::Uint8) {
             return Err(TYPE);
         }
         Some(h)

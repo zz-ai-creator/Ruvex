@@ -24,8 +24,13 @@ impl Inputs {
 }
 
 impl Task<'_> {
-    pub(super) fn transfer(&mut self, ins: Decoded, function: Callable) -> Result<(), Failure> {
-        let body = self.program.functions()[function.index as usize];
+    #[inline]
+    pub(super) fn transfer(
+        &mut self,
+        ins: Decoded,
+        function: Callable,
+        body: &ruvex_bytecode::Function,
+    ) -> Result<(), Failure> {
         let caller = self.calls.parents.last_mut().ok_or(StorageError::Kind)?;
         let at = usize::from(ins.b);
         let slots = self.frame.slots();
@@ -46,6 +51,22 @@ impl Task<'_> {
             self.enter_tail(function.index, body.start, None);
             return Ok(());
         }
+        self.transfer_inputs(ins, function, body, read_actuals)
+    }
+
+    // Keep list reads and snapshot allocation off the direct transfer path.
+    fn transfer_inputs(
+        &mut self,
+        ins: Decoded,
+        function: Callable,
+        body: &ruvex_bytecode::Function,
+        read_actuals: bool,
+    ) -> Result<(), Failure> {
+        let caller = self.calls.parents.last_mut().ok_or(StorageError::Kind)?;
+        let at = usize::from(ins.b);
+        let slots = self.frame.slots();
+        let width = usize::from(body.slots);
+        let count = usize::from(body.parameters.min(ins.c)) + 2;
         let list = if ins.op == Op::CallList {
             Some(list(&self.strings, slots[ins.c as usize])?)
         } else {
@@ -86,9 +107,11 @@ impl Task<'_> {
             }
             Some(window)
         } else if slots.len() < width {
-            let mut window = self.calls.spare.take(width, limit)?;
-            window.slots()[..count].copy_from_slice(&slots[at..at + count]);
-            Some(window)
+            Some(
+                self.calls
+                    .spare
+                    .take_with_inputs(width, limit, &slots[at..at + count])?,
+            )
         } else {
             None
         };
@@ -118,6 +141,7 @@ impl Task<'_> {
     fn enter_tail(&mut self, function: u16, start: u32, environment: Option<Handle>) {
         self.calls.active = Context {
             receiver: self.frame.slots()[1],
+            new_target: None,
             environment,
             function,
             effects: Default::default(),

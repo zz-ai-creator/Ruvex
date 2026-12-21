@@ -1,10 +1,39 @@
 name: Check
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+  schedule:
+    - cron: '17 3 * * 1'
+
+concurrency:
+  group: check-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      shipping: ${{ steps.plan.outputs.shipping }}
+      research: ${{ steps.plan.outputs.research }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python -B tools/validation.py >> "$GITHUB_OUTPUT"
+
   shipping:
+    needs: scope
+    if: needs.scope.outputs.shipping == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -26,10 +55,17 @@ jobs:
       - run: cargo host-memory --release
       - run: python -B tools/build_probe.py "$RUNNER_TEMP/ruvex-build" --rounds 1 --all-edits
         shell: bash
-      - run: python -B tools/build_audit.py "$RUNNER_TEMP/ruvex-build"
+      - run: python -B tools/build_audit.py "$RUNNER_TEMP/ruvex-build" > "$RUNNER_TEMP/ruvex-build/audit.json"
         shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-audit-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/ruvex-build/*.json*
+          if-no-files-found: error
+          retention-days: 30
 
   checks:
+    needs: linux-cli
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +101,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: cargo build --release -p ruvex-cli --locked --offline
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-cli
+          path: target/release
+      - run: chmod +x target/release/ruvex
       - run: python -B tools/documentation.py target/release/ruvex
       - run: python -B tools/differential.py "$RUNNER_TEMP/expressions" --engine Ruvex expression target/release/ruvex --engine V8 console node
       - run: python -B tools/differential.py "$RUNNER_TEMP/text" --suite text --engine Ruvex expression target/release/ruvex --engine V8 console node
@@ -115,6 +155,18 @@ jobs:
           python -B tools/object_gate.py "$RUNNER_TEMP/math" --suite math
           python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/enumeration" --suite enumeration
           python -B tools/object_gate.py "$RUNNER_TEMP/enumeration" --suite enumeration
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/iteration" --suite iteration
+          python -B tools/object_gate.py "$RUNNER_TEMP/iteration" --suite iteration
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/patterns" --suite patterns
+          python -B tools/object_gate.py "$RUNNER_TEMP/patterns" --suite patterns
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/assignments" --suite assignments
+          python -B tools/object_gate.py "$RUNNER_TEMP/assignments" --suite assignments
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/parameters" --suite parameters
+          python -B tools/object_gate.py "$RUNNER_TEMP/parameters" --suite parameters
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/classes" --suite classes
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/prefix" --suite prefix
+          python -B tools/object_gate.py "$RUNNER_TEMP/classes" --suite classes
+          python -B tools/object_gate.py "$RUNNER_TEMP/prefix" --suite prefix
           python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/array-text" --suite array-text
           python -B tools/object_gate.py "$RUNNER_TEMP/array-text" --suite array-text
           python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/bigints" --suite bigints
@@ -128,6 +180,38 @@ jobs:
           python -m venv "$RUNNER_TEMP/number-reference"
           ng="$RUNNER_TEMP/number-reference/bin/python"
           "$ng" -m pip install --only-binary=:all: --require-hashes --no-deps -r tools/number-reference.txt
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/heritage" --suite heritage --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/heritage" --suite heritage
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/home" --suite home
+          python -B tools/object_gate.py "$RUNNER_TEMP/home" --suite home
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/fields" --suite fields --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/fields" --suite fields
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/private" --suite private --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/private" --suite private
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/identifiers" --suite identifiers --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/identifiers" --suite identifiers
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/short-circuit" --suite short-circuit --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/short-circuit" --suite short-circuit
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/generators" --suite generators --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/generators" --suite generators
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/array-creation" --suite array-creation --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/array-creation" --suite array-creation
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/array-search" --suite array-search --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/array-search" --suite array-search
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/array-copy" --suite array-copy --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/array-copy" --suite array-copy
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/array-movement" --suite array-movement --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/array-movement" --suite array-movement
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/reflect-calls" --suite reflect-calls --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/reflect-calls" --suite reflect-calls
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/proxy" --suite proxy --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/proxy" --suite proxy
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/joint-iteration" --suite joint-iteration --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/joint-iteration" --suite joint-iteration
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/templates" --suite templates --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/templates" --suite templates
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/nested-proxy" --suite nested-proxy --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/nested-proxy" --suite nested-proxy
           python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/integrity" --suite integrity --numeric-reference "$ng"
           python -B tools/object_gate.py "$RUNNER_TEMP/integrity" --suite integrity
       - uses: actions/setup-node@v4
@@ -135,13 +219,39 @@ jobs:
           node-version: "24.24.0"
       - name: Verify integer-indexed writes after observable resize
         run: |
+          ng="$RUNNER_TEMP/number-reference/bin/python"
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/elements" --suite elements --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/elements" --suite elements
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/view-access" --suite view-access --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/view-access" --suite view-access
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/function-text" --suite function-text --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/function-text" --suite function-text
+          python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/property-access" --suite property-access --numeric-reference "$ng"
+          python -B tools/object_gate.py "$RUNNER_TEMP/property-access" --suite property-access
           python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/indexed" --suite indexed
           python -B tools/object_gate.py "$RUNNER_TEMP/indexed" --suite indexed
           python -B tools/bindings.py target/release/ruvex "$RUNNER_TEMP/movement" --suite movement
           python -B tools/object_gate.py "$RUNNER_TEMP/movement" --suite movement
           python -B tools/object_gate.py "$RUNNER_TEMP" --matrix target/release/ruvex
 
+  linux-cli:
+    needs: scope
+    if: needs.scope.outputs.shipping == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo build --offline --locked --release -p ruvex-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-cli
+          path: target/release/ruvex
+          if-no-files-found: error
+          retention-days: 1
+
   images:
+    needs: linux-cli
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -150,7 +260,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: cargo build --offline --locked --release -p ruvex-cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-cli
+          path: target/release
+      - run: chmod +x target/release/ruvex
       - run: python -B tools/portable.py produce target/release/ruvex "${{ runner.temp }}/programs"
       - uses: actions/upload-artifact@v4
         with:
@@ -177,7 +291,15 @@ jobs:
         with:
           name: portable-programs
           path: ${{ runner.temp }}/programs
-      - run: cargo build --offline --locked --release -p ruvex-cli
+      - if: runner.os != 'Linux'
+        run: cargo build --offline --locked --release -p ruvex-cli
+      - if: runner.os == 'Linux'
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-cli
+          path: target/release
+      - if: runner.os == 'Linux'
+        run: chmod +x target/release/ruvex
       - run: python -B tools/portable.py verify target/release/ruvex${{ runner.os == 'Windows' && '.exe' || '' }} "${{ runner.temp }}/programs"
       - if: runner.os == 'Linux'
         uses: actions/setup-node@v4
@@ -190,6 +312,8 @@ jobs:
           python -B tools/portable.py wasi target/wasm32-wasip1/release/ruvex.wasm "${{ runner.temp }}/programs"
 
   research:
+    needs: scope
+    if: needs.scope.outputs.research == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -200,3 +324,91 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain
       - run: cargo test --offline --locked --workspace
+
+  conformance-inputs:
+    needs: scope
+    if: needs.scope.outputs.shipping == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - run: |
+          mkdir -p target/work/input
+          curl --fail --retry 3 "$(jq -r .url tools/conformance/pin.json)" -o target/work/input/tests.tar.gz
+          python -B tools/conformance/inventory.py target/work/input/tests.tar.gz target/work/input/index
+          cargo build --locked --offline --release --manifest-path tools/conformance/host/Cargo.toml --target-dir target
+          cp target/release/ruvex-conformance target/work/input/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input/
+          retention-days: 1
+
+  conformance:
+    needs: conformance-inputs
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input
+      - run: |
+          base=target/work/input
+          chmod +x "$base/ruvex-conformance"
+          python -B tools/conformance/run.py "$base/tests.tar.gz" "$base/index/cases.jsonl" "$base/ruvex-conformance" target/work/report --partition ${{ matrix.part }} 8 || test -s target/work/report/summary.json
+          if jq -e '(.results.timeout // 0) + (.results.unrun // 0) > 0' target/work/report/summary.json; then
+            mv target/work/report target/work/first
+            python -B tools/conformance/retry.py "$base/tests.tar.gz" "$base/index/cases.jsonl" "$base/ruvex-conformance" target/work/first target/work/report
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ledger-${{ matrix.part }}
+          path: target/work/report/
+          retention-days: 1
+
+  inventory:
+    needs: conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ledger-*
+          path: target/work/parts
+      - run: |
+          python -B tools/conformance/merge.py target/work/input/index/cases.jsonl target/work/merged target/work/parts/ledger-* || test -s target/work/merged/summary.json
+          jq .results target/work/merged/summary.json >> "$GITHUB_STEP_SUMMARY"
+          jq -e '[.results | .unrun, .timeout, ."driver-error", ."harness-error", ."storage-error", ."invalid-bytecode"] | all(. == null or . == 0)' target/work/merged/summary.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-summary
+          path: target/work/merged/
+          if-no-files-found: error
+          retention-days: 30

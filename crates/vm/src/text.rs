@@ -1,23 +1,37 @@
 use super::window::{Key, Slot};
 use alloc::vec::Vec;
-use ruvex_bytecode::Program;
+
 use ruvex_heap::{Heap, StorageError};
 use ruvex_value::{Decimal, Value, View};
 
-pub(crate) fn view<'a>(slot: Slot, program: &'a Program, store: &'a Heap) -> View<'a> {
+pub(crate) fn string<'a>(key: Key, program: &'a crate::Code<'a>, store: &'a Heap) -> &'a [u16] {
+    match key {
+        Key::Empty => &[],
+        Key::Literal(id) => program.text(id).expect("verified string constant"),
+        Key::Unit(id, i) => core::slice::from_ref(&store.get(id).expect("traced text")[i as usize]),
+        Key::Dynamic(id) => store.get(id).expect("task-owned string"),
+        Key::Small(_) => unreachable!("integer key as string"),
+    }
+}
+
+pub(crate) fn view<'a>(slot: &'a Slot, program: &'a crate::Code<'a>, store: &'a Heap) -> View<'a> {
+    if let Value::BigInt {
+        negative,
+        words: Key::Small(words),
+    } = slot
+    {
+        let len = if words[1] == 0 { 1 } else { 2 };
+        return Value::BigInt {
+            negative: *negative,
+            words: &words[..len],
+        };
+    }
     slot.primitive().expect("primitive operand").map_payloads(
-        |key| match key {
-            Key::Empty => &[][..],
-            Key::Literal(id) => program.text(id).expect("verified string constant"),
-            Key::Unit(id, i) => {
-                core::slice::from_ref(&store.get(id).expect("traced text")[i as usize])
-            }
-            Key::Dynamic(id) => store.get(id).expect("task-owned string"),
-        },
+        |key| string(key, program, store),
         |key| match key {
             Key::Empty => &[][..],
             Key::Literal(id) => program.integer(id).expect("verified integer constant"),
-            Key::Unit(..) => unreachable!("code unit as integer"),
+            Key::Unit(..) | Key::Small(_) => unreachable!("invalid integer key"),
             Key::Dynamic(id) => store.integer(id).expect("task-owned integer"),
         },
     )

@@ -6,7 +6,7 @@ use core::num::NonZeroU16;
 use ruvex_bytecode::Decoded;
 use ruvex_heap::{Attributes, Data, Prototype};
 
-pub const FIRST_CODE: u16 = u16::MAX - 2;
+pub const FIRST_CODE: u16 = u16::MAX - 3;
 const TYPE: Failure = Failure::Thrown(Exception::TypeError);
 const ABSENT: Failure = Failure::Unsupported(Feature::HostBinding);
 
@@ -15,10 +15,13 @@ const ABSENT: Failure = Failure::Unsupported(Feature::HostBinding);
 pub enum MemoryOperation {
     DetachArrayBuffer = FIRST_CODE,
     Collect,
+    EmitText,
     /// Accessing this explicitly reserved name signals a missing host
     /// capability, even inside a guest exception handler.
     Unavailable,
 }
+
+pub type TextSink<'a> = dyn Fn(&[u16]) + Sync + 'a;
 
 pub struct MemoryNamespace<'a> {
     pub name: &'a str,
@@ -70,7 +73,10 @@ impl MemoryNamespace<'_> {
                     return Err(StorageError::Kind);
                 }
             } else {
-                let arity = u8::from(op == MemoryOperation::DetachArrayBuffer);
+                let arity = u8::from(matches!(
+                    op,
+                    MemoryOperation::DetachArrayBuffer | MemoryOperation::EmitText
+                ));
                 heap.defer_builtin(namespace, key, code, arity)?;
             }
         }
@@ -79,6 +85,12 @@ impl MemoryNamespace<'_> {
 }
 
 impl<'p> Task<'p> {
+    /// Borrow a synchronous observer for an explicitly exported text operation.
+    /// The observer must bound its own work and cannot retain guest storage.
+    pub fn set_text_sink(&mut self, sink: &'p TextSink<'p>) {
+        self.sink = Some(sink);
+    }
+
     /// This variant reserves FIRST_CODE through u16::MAX for host operations.
     /// The selected library must leave these codes unassigned.
     pub fn configured_with_memory(
@@ -94,7 +106,8 @@ impl<'p> Task<'p> {
         Ok(task)
     }
 
-    pub(super) fn memory_binding(&mut self, key: &[u16]) -> Result<Option<Data<Slot>>, Failure> {
+    pub(super) fn memory_binding(&mut self, id: u16) -> Result<Option<Data<Slot>>, Failure> {
+        let key = self.program.text(id).ok_or(StorageError::Kind)?;
         let Some(spec) = self.memory else {
             return Ok(None);
         };
@@ -139,15 +152,27 @@ impl Task<'_> {
         if operation == MemoryOperation::Unavailable {
             return Err(ABSENT);
         }
-        if !self.calls.in_callback() && matches!(ins.op, Op::Construct | Op::ConstructList) {
+        if !self.calls.in_callback()
+            && matches!(
+                ins.op,
+                Op::Construct | Op::ConstructList | Op::SuperCall | Op::SuperList
+            )
+        {
             return Err(TYPE);
         }
         match operation {
+            MemoryOperation::EmitText => {
+                let sink = self.sink.ok_or(ABSENT)?;
+                let Value::String(key) = input.get(&self.strings, self.frame.slots(), 0)? else {
+                    return Err(TYPE);
+                };
+                sink(text::string(key, &self.program, &self.strings));
+            }
             MemoryOperation::Collect => {
                 // The call is paid, but its destination is not yet live.
                 // Keep the input and suspended routes until the trace ends.
                 self.calls.collect(
-                    self.program,
+                    &self.program,
                     self.pc - 1,
                     self.frame.slots(),
                     &mut self.strings,

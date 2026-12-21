@@ -86,3 +86,107 @@ fn global_keys_follow_declaration_order_and_hide_lexical_names() {
         check(source);
     }
 }
+
+#[test]
+fn iterable_bindings_and_observable_order() {
+    for src in [
+        "let sum=0;for(const x of [20,22])sum+=x;sum",
+        "let sum=0;for(let x of [41,,])sum+=x===undefined?1:x;sum",
+        "let a=[40];let s=0;for(let x of a){s+=x;if(x===40)a.push(2)}s",
+        "let a=[];for(let x of [40,2])a.push(()=>x);a[0]()+a[1]()",
+        "let a=[];for(const x of [40,2])a.push(()=>x);a[0]()+a[1]()",
+        "let a=[];for(var x of [2,21])a.push(()=>x);a[0]()+a[1]()",
+        "let x=42;try{for(let x of x){}}catch(e){e instanceof ReferenceError&&x}",
+        "let f;for(const k of (f=()=>k,[1])){}try{f()}catch(e){e instanceof ReferenceError&&42}",
+        "let x=1;for(x of [42]){}x",
+        "let a={};let i=0;for(a[i++] of [40,2]){}a[0]+a[1]",
+        "let n=0;let a={set x(v){n+=v}};for(a.x of [37,5]){}n",
+        "let s=0;for(let x of new Uint8Array([40,2]))s+=x;s",
+        "let n=0;for(let x of 'a\\uD83C\\uDF31')n+=21;n",
+        "function f(){let n=0;for(let x of arguments)n+=x;return n}f(40,2)",
+        "let s=0;for(let x of Iterator.from([20,1]).map(v=>v*2))s+=x;s",
+        "let Symbol=0;for(let v of [42])v",
+        "let k=Symbol.iterator;Symbol=undefined;let a={};a[k]=()=>[42].values();for(const v of a)v",
+        "let b=0;for(let x of [1,2])for(let y in {a:1,b:1})for(let z of [3,4])b+=x*z;b",
+        "let sum=0;for(let x of [1,2,3]){if(x===2)continue;sum+=x}sum+38",
+        "for(let x of [1,2,42])x",
+        "for(const of of [42])of",
+        "let async;for((async) of [42]);async",
+        "let async={};for(async.x of [42]);async.x",
+        "var let={};for((let).x of [42]);let.x",
+        "let x=0;for(x of (0,[42])){}x",
+        "let s=0;for(const x of [42])try{x=1}catch(e){if(e instanceof TypeError)s=x}s",
+        "let p=Object.create([40,2]);let n=0;for(let x of p)n+=x;n",
+        "let n=0;let a={};a[Symbol.iterator]=function(){n++;return [40,1].values()};for(let x of a)n+=x;n",
+        "let i=0;let a={get next(){i++;return function(){return {done:i++>1,value:39}}}};a[Symbol.iterator]=()=>a;for(let x of a){}i+39",
+        "let i=0;let a={next(){this.next=1;return {done:++i>1,value:40}}};a[Symbol.iterator]=()=>a;for(let x of a){}i+40",
+        "let n=0;let a={next(){return {done:{},get value(){throw 0}}}};a[Symbol.iterator]=()=>a;for(let x of a)n++;n+42",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn iterator_cleanup_abrupt_and_normal() {
+    for src in [
+        "let n=0;let a={next(){return {}},return(){n++;return 0}};a[Symbol.iterator]=()=>a;try{for(let x of a)throw 41}catch(e){e+n}",
+        "let a={next(){return {}},get return(){throw 42}};a[Symbol.iterator]=()=>a;try{for(let x of a)break}catch(e){e}",
+        "let n=0;let a={next(){return {}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;let x=1;for(let k of a){try{break}finally{if(n===0){n=1;continue}}}n+40",
+        "let n=0;let a={next(){return {value:1}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;for(let x of a)break;n+41",
+        "let n=0;let a={next(){return {value:1}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;for(const x of a){if(++n===1)continue;break}n+39",
+        "let n=0;let a={next(){return {done:true}},get return(){n++;throw 1}};a[Symbol.iterator]=()=>a;for(let x of a){}n+42",
+        "let n=0;let a={next(){return {value:1}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;function f(){for(let x of a)return 41}f()+n",
+        "let n=0;let a={next(){return {value:1}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;function f(b){for(let x of a){if(b)break;return 20}return 20}f(true)+f(false)+n",
+        "let n=0;let a={next(){return {value:1}},return(){n++;throw 3}};a[Symbol.iterator]=()=>a;try{for(let x of a)throw 41}catch(e){e+n}",
+        "let n=0;let a={next(){return {value:1}},get return(){n++;throw 3}};a[Symbol.iterator]=()=>a;try{for(let x of a)throw {k:41}}catch(e){e.k+n}",
+        "let n=0;let a={next(){return {value:1}},return(){throw 42}};a[Symbol.iterator]=()=>a;try{for(let x of a)break}catch(e){e}",
+        "let n=0;let a={next(){return {value:1}},return(){throw 42}};a[Symbol.iterator]=()=>a;function f(){for(let x of a)return 1}try{f()}catch(e){e}",
+        "let a={next(){return {}},return(){return 0}};a[Symbol.iterator]=()=>a;try{for(let x of a)break}catch(e){e instanceof TypeError&&42}",
+        "let a={next(){return {}},return:null};a[Symbol.iterator]=()=>a;for(let x of a)break;42",
+        "let a={next(){return {}},return:1};a[Symbol.iterator]=()=>a;try{for(let x of a)break}catch(e){e instanceof TypeError&&42}",
+        "let n=0;let a={next(){return {}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;let o={set x(v){throw 41}};try{for(o.x of a){}}catch(e){e+n}",
+        "let n=0;let a={next(){return {}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;try{for(const x of a){x=1}}catch(e){e instanceof TypeError&&41+n}",
+        "let s='';let a={next(){return {}},return(){s+='r';return {}}};a[Symbol.iterator]=()=>a;try{for(let x of a)try{break}finally{s+='i'}}finally{s+='o'}s==='iro'&&42",
+        "let n=0;let a={next(){return {}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;for(let x of a){switch(x){default:break}if(++n===1)continue;break}n+39",
+        "let n=0;let a={next(){return {}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;function f(){for(let x of a)for(let y of a)return 40}f()+n",
+        "let n=0;let a={next(){return {}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;function f(){try{for(let x of a)try{return 39}finally{n++}}finally{n++}}f()+n",
+        "let n=0;let a={next(){return {}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;for(let x of a){try{if(++n===1)continue;break}finally{n+=2}}n+35",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn iterator_failures_before_binding() {
+    for src in [
+        "try{for(const x of null){}}catch(e){e instanceof TypeError&&42}",
+        "try{for(const x of {}){}}catch(e){e instanceof TypeError&&42}",
+        "let a={};a[Symbol.iterator]=()=>42;try{for(let x of a){}}catch(e){e instanceof TypeError&&42}",
+        "let a={next(){return 42}};a[Symbol.iterator]=()=>a;try{for(let x of a){}}catch(e){e instanceof TypeError&&42}",
+        "let n=0;let a={get next(){throw 42},return(){n++;return {}}};a[Symbol.iterator]=()=>a;try{for(let x of a){}}catch(e){e+n}",
+        "let n=0;let a={next(){throw 42},return(){n++;return {}}};a[Symbol.iterator]=()=>a;try{for(let x of a){}}catch(e){e+n}",
+        "let n=0;let a={next(){return {get done(){throw 42}}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;try{for(let x of a){}}catch(e){e+n}",
+        "let n=0;let a={next(){return {get value(){throw 42}}},return(){n++;return {}}};a[Symbol.iterator]=()=>a;try{for(let x of a){}}catch(e){e+n}",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn invalid_value_loop_heads_are_rejected() {
+    for src in [
+        "for(let a,b of []){}",
+        "for(let a=1 of []){}",
+        "for(var a=1 of []){}",
+        "for(const a=1 of []){}",
+        "for(let a of []){var a}",
+        "'use strict';for(eval of []){}",
+        "for(a of [],[]){}",
+        "for(async of []){}",
+        "for(let.x of []){}",
+        "for(let of []){}",
+        "for((1+2) of []){}",
+    ] {
+        assert!(ruvex_engine::compile_script(src).is_err(), "{src}");
+    }
+}

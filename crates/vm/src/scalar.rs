@@ -1,14 +1,14 @@
 //! Operations which cannot allocate, suspend, run guest code or fail.
 //! The caller has already debited the instruction. A miss enters ordinary
 //! operand conversion with the original registers and the same debit.
-use super::{Key, Op, Program, Slot, Value};
+use super::{Key, Op, Slot, Value};
 use ruvex_bytecode::Decoded;
 
 #[inline]
 pub(super) fn evaluate(
     ins: Decoded,
     slots: &[Slot],
-    program: &Program,
+    program: &crate::Code<'_>,
     heap: &ruvex_heap::Heap,
 ) -> Option<Slot> {
     use Op::*;
@@ -40,6 +40,16 @@ pub(super) fn evaluate(
         Negate | Positive | ToNumeric => {
             let Number(a) = slots[x] else { return None };
             Number(if ins.op == Negate { -a } else { a })
+        }
+        BitNot if !heap.collection_due() => {
+            let Number(a) = slots[x] else { return None };
+            Number(f64::from(!super::integer::unsigned(a) as i32))
+        }
+        BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight => {
+            let (Number(a), Number(b)) = (slots[x], slots[y]) else {
+                return None;
+            };
+            Number(super::integer::bitwise(ins.op, a, b))
         }
         Plus | Minus | Times | Quotient | Rem | StrictEq | StrictNe | Equal | NotEqual | Less
         | AtMost | Greater | AtLeast => {

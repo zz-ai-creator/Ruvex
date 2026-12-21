@@ -6,8 +6,10 @@ use ruvex_heap::{Handle, Heap};
 
 mod access;
 pub(super) mod codec;
+mod factory;
 mod indexed;
 mod movement;
+mod transform;
 const RANGE: Failure = Failure::Thrown(Exception::RangeError);
 
 fn object(value: Slot) -> Result<Handle, Failure> {
@@ -37,28 +39,82 @@ fn attached(heap: &Heap, h: Handle) -> Result<usize, Failure> {
 }
 
 pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
-    if matches!(method, ArrayBuffer | DataView | Uint8Array) && !c.construct {
+    if let Some(kind) = method.element() {
+        if !c.construct {
+            return Err(TYPE);
+        }
+        return indexed::construct(c, first, kind);
+    }
+    if matches!(method, ArrayBuffer | DataView) && !c.construct {
         return Err(TYPE);
     }
     match method {
         ArrayBuffer => create(c, first),
         TypedArray => Err(TYPE),
-        TypedSubarray => indexed::subarray(c, first),
+        TypedForEach => visit::typed(c, first, ArrayForEach),
+        TypedEvery => visit::typed(c, first, ArrayEvery),
+        TypedSome => visit::typed(c, first, ArraySome),
+        TypedFind => visit::typed(c, first, ArrayFind),
+        TypedFindIndex => visit::typed(c, first, ArrayFindIndex),
+        TypedFindLast => visit::typed(c, first, ArrayFindLast),
+        TypedFindLastIndex => visit::typed(c, first, ArrayFindLastIndex),
+        TypedReduce => visit::typed(c, first, ArrayReduce),
+        TypedReduceRight => visit::typed(c, first, ArrayReduceRight),
+        TypedAt | TypedIncludes | TypedJoin | TypedLocale => {
+            if c.output.is_none() {
+                let h = object(c.receiver)?;
+                if !c.heap.is_indexed(h)? {
+                    return Err(TYPE);
+                }
+                let size = c.heap.element_count(h)?.ok_or(TYPE)?;
+                c.output = Some(h);
+                c.saved = Some(Value::Number(size as f64));
+                if matches!(method, TypedJoin | TypedLocale) {
+                    c.cursor = 1
+                } else {
+                    c.phase = 1
+                }
+            }
+            if matches!(method, TypedJoin | TypedLocale) {
+                array_text::join(
+                    c,
+                    if method == TypedLocale {
+                        Value::Undefined
+                    } else {
+                        first
+                    },
+                    method == TypedLocale,
+                )
+            } else {
+                visit::search(
+                    c,
+                    if method == TypedAt {
+                        ArrayAt
+                    } else {
+                        ArrayIncludes
+                    },
+                    first,
+                )
+            }
+        }
+        TypedMap | TypedFilter | TypedSlice | TypedWith | TypedToReversed | TypedReverse
+        | TypedSort | TypedToSorted => transform::call(c, first, method),
+        TypedSubarray => transform::call(c, first, method),
+        TypedFrom | TypedOf => factory::call(c, first, method),
         TypedSet => movement::set(c, first),
-        TypedCopyWithin => movement::copy_within(c, first),
+        TypedCopyWithin | TypedFill => movement::range(c, first, method == TypedFill),
         TypedIndexOf | TypedLastIndexOf => indexed::search(c, first, method == TypedLastIndexOf),
-        Uint8Array => indexed::construct(c, first),
         TypedBuffer | TypedByteLength | TypedLength | TypedOffset => {
             let h = object(c.receiver)?;
-            if !c.heap.is_indexed(h)? {
-                return Err(TYPE);
-            }
+            let kind = c.heap.element(h)?.ok_or(TYPE)?;
             if method == TypedBuffer {
                 return Ok(Some(Value::Object(c.heap.view_buffer(h)?.ok_or(TYPE)?)));
             }
             let range = c.heap.view_range(h)?.unwrap_or(0..0);
             Ok(Some(Value::Number(if method == TypedOffset {
                 range.start
+            } else if method == TypedLength {
+                range.len() / kind.size()
             } else {
                 range.len()
             } as f64)))
@@ -132,6 +188,18 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
     }
 }
 
+fn prototype(c: &mut Invocation<'_>, method: Method) -> Result<Option<Handle>, Failure> {
+    if let Some(target) = c.alternate_target {
+        let Some(parent) = c.property_field(target, &b"prototype".map(u16::from))? else {
+            return Ok(None);
+        };
+        if let Some(Value::Object(h)) = parent {
+            return Ok(Some(h));
+        }
+    }
+    Ok(Some(standard::binary_constructor(c.heap, method)?.1))
+}
+
 fn create(c: &mut Invocation<'_>, first: Slot) -> Step {
     if c.cursor == 0 {
         let Some(n) = index(c, first)? else {
@@ -152,19 +220,30 @@ fn create(c: &mut Invocation<'_>, first: Slot) -> Step {
         c.cursor = 2;
         return Ok(None);
     }
-    let maximum = match c.saved {
-        None | Some(Value::Undefined) => None,
-        Some(v) => {
-            let Some(max) = index(c, v)? else {
-                return Ok(None);
-            };
-            if max < c.length {
-                return Err(RANGE);
+    if c.cursor == 2 {
+        let maximum = match c.saved {
+            None | Some(Value::Undefined) => None,
+            Some(v) => {
+                let Some(max) = index(c, v)? else {
+                    return Ok(None);
+                };
+                if max < c.length {
+                    return Err(RANGE);
+                }
+                Some(size(max)?)
             }
-            Some(size(max)?)
-        }
+        };
+        c.saved = maximum.map(|n| Value::Number(n as f64));
+        c.cursor = 3;
+    }
+    let Some(proto) = prototype(c, ArrayBuffer)? else {
+        return Ok(None);
     };
-    let (_, proto) = standard::binary_constructor(c.heap, ArrayBuffer)?;
+    let maximum = match c.saved {
+        Some(Value::Number(v)) => Some(v as usize),
+        None => None,
+        _ => return Err(StorageError::Kind.into()),
+    };
     let len = size(c.length)?;
     if maximum.unwrap_or(len) > c.heap.byte_block_limit() {
         return Err(RANGE);
@@ -189,27 +268,39 @@ fn view(c: &mut Invocation<'_>, buffer: Handle) -> Step {
         c.phase = 0;
         return Ok(None);
     }
-    let length = c.argument(2)?;
-    let len = if matches!(length, Value::Undefined) {
-        None
-    } else {
-        let Some(n) = index(c, length)? else {
-            return Ok(None);
+    if c.cursor == 1 {
+        let length = c.argument(2)?;
+        let len = if matches!(length, Value::Undefined) {
+            None
+        } else {
+            let Some(n) = index(c, length)? else {
+                return Ok(None);
+            };
+            let Some(Value::Number(available)) = c.saved else {
+                return Err(StorageError::Kind.into());
+            };
+            if n > available as u64 {
+                return Err(RANGE);
+            }
+            Some(size(n)?)
         };
-        let Some(Value::Number(available)) = c.saved else {
-            return Err(StorageError::Kind.into());
-        };
-        if n > available as u64 {
-            return Err(RANGE);
-        }
-        Some(size(n)?)
+        c.saved = len.map(|n| Value::Number(n as f64));
+        c.cursor = 2;
+    }
+    let Some(proto) = prototype(c, DataView)? else {
+        return Ok(None);
+    };
+    // A prototype getter can invalidate the range checked above.
+    let len = match c.saved {
+        Some(Value::Number(v)) => Some(v as usize),
+        None => None,
+        _ => return Err(StorageError::Kind.into()),
     };
     let offset = size(c.length)?;
     let remaining = attached(c.heap, buffer)?.checked_sub(offset).ok_or(RANGE)?;
     if len.is_some_and(|n| n > remaining) {
         return Err(RANGE);
     }
-    let (_, proto) = standard::binary_constructor(c.heap, DataView)?;
     Ok(Some(Value::Object(
         c.heap.data_view(proto, buffer, offset, len)?,
     )))
@@ -275,7 +366,8 @@ fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot) -> Step {
     }
     if c.cursor == 4 {
         let ctor = c.output.ok_or(StorageError::Kind)?;
-        if let Some(key) = c.heap.well_known(&b"species".map(u16::from))? {
+        {
+            let key = standard::species_key(c.heap)?;
             let Some(species) = c.symbol_field(ctor, Value::Object(ctor), key)? else {
                 return Ok(None);
             };

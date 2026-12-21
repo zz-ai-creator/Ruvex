@@ -140,3 +140,57 @@ fn compile_remove_source_and_execute() {
     fs::remove_file(&src).unwrap();
     fs::remove_dir(temp).unwrap();
 }
+
+#[test]
+fn optional_source_survives_without_a_file_and_can_be_stripped() {
+    let temp = std::env::temp_dir().join(format!("ruvex-text-{}", std::process::id()));
+    fs::create_dir(&temp).unwrap();
+    let source = temp.join("input.js");
+    fs::write(&source,"/*outside*/function f(){/*inside*/return 41}f() + (String(f).indexOf('[native code]')<0?1:0)").unwrap();
+    assert!(
+        call(&temp, &["compile", "input.js", "-o", "normal.rvbc"])
+            .status
+            .success()
+    );
+    assert!(
+        call(
+            &temp,
+            &[
+                "compile",
+                "--strip-source",
+                "input.js",
+                "-o",
+                "stripped.rvbc"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !call(
+            &temp,
+            &[
+                "compile",
+                "--strip-source",
+                "input.js",
+                "-o",
+                "bad.rvbc",
+                "extra"
+            ]
+        )
+        .status
+        .success()
+    );
+    fs::remove_file(&source).unwrap();
+    for (name, expected, retained) in [("normal.rvbc", "42", true), ("stripped.rvbc", "41", false)]
+    {
+        let bytes = fs::read(temp.join(name)).unwrap();
+        assert_eq!(bytes.windows(6).any(|w| w == b"inside"), retained);
+        assert!(!bytes.windows(7).any(|w| w == b"outside"));
+        let result = call(&temp, &["run", name]);
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
+        fs::remove_file(temp.join(name)).unwrap();
+    }
+    fs::remove_dir(temp).unwrap();
+}

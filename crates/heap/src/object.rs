@@ -1,15 +1,25 @@
 //! Task-scoped data records. Only pool offsets and checked identities enter
 //! stored values. Dynamic keys own their UTF-16 units. Fixed keys may borrow static data.
 mod binary;
+mod generator;
+pub(crate) use generator::Suspension;
+pub use generator::{GeneratorFrame, GeneratorState};
 mod symbols;
 pub(super) use binary::Layout;
-pub use binary::NumericKey;
+pub use binary::{Element, NumericKey};
 pub use symbols::PropertyKey;
 mod enumeration;
 pub(super) use enumeration::Enumeration;
 pub use enumeration::EnumerationStep;
 mod functions;
+mod proxy;
 pub use functions::MethodTable;
+mod ordered;
+mod promise;
+pub use ordered::CollectionKind;
+pub(crate) use ordered::Ordered;
+pub use promise::{Job, Settlement};
+pub(crate) use promise::{Link, Promise, Queue};
 mod iterator;
 pub use iterator::Iteration;
 mod string;
@@ -33,6 +43,8 @@ pub enum PayloadKey {
     Dynamic(Handle),
     /// One code unit in a traced, immutable text payload.
     Unit(Handle, u32),
+    /// A nonzero immutable integer magnitude, least significant limb first.
+    Small([u32; 2]),
 }
 pub type PropertyValue = Value<PayloadKey, PayloadKey, Handle>;
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +69,7 @@ pub type FieldView<'a> = (FieldName<'a>, Data<Member>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Namespace {
     Math,
+    Reflect,
     Json,
     ArrayBuffer,
     TypedArray,
@@ -78,6 +91,7 @@ pub struct Realm {
     pub array: Handle,
     pub string: Handle,
     pub function: Handle,
+    pub function_constructor: Handle,
 }
 
 struct Header {
@@ -88,6 +102,7 @@ struct Header {
     has_getters: bool,
     // Conservative after a mapped field is removed or reconfigured.
     has_mappings: bool,
+    module_namespace: bool,
     arguments: bool,
     implicit_iterator: bool,
     raw_json: bool,
@@ -95,7 +110,7 @@ struct Header {
 
 // A fallibly allocated, single header keeps the common arena entry as
 // small as its flat-text representation on every supported target.
-pub(super) struct Object(Vec<Header>);
+pub(super) struct Object(Vec<Header>, pub(super) Option<crate::private::Link>);
 impl Object {
     pub fn bytes(&self) -> usize {
         size_of::<Header>() + self.0[0].fields.bytes()
@@ -103,7 +118,9 @@ impl Object {
     pub fn edge(&self, owner: u32, index: usize) -> Option<Option<Handle>> {
         if index == 0 {
             match self.0[0].identity {
-                Identity::Text(id) => return Some(id),
+                Identity::Text(id) => {
+                    return Some(id);
+                }
                 Identity::Iterating(index, generation, _) => {
                     return Some(Some(Handle {
                         owner,
@@ -112,7 +129,19 @@ impl Object {
                     }));
                 }
                 Identity::Symbol(id) => return Some(Some(id.into())),
-                Identity::Memory(h) | Identity::Integer(_, h) | Identity::Enumeration(h) => {
+                Identity::RegExpIterator(h)
+                | Identity::Promise(h)
+                | Identity::Collection(h)
+                | Identity::Memory(h)
+                | Identity::RegExpDynamic(h)
+                | Identity::Proxy(h, _)
+                | Identity::NamedBuiltin(h, _)
+                | Identity::Captured(h, _)
+                | Identity::Revoker(h, _)
+                | Identity::Integer(_, h)
+                | Identity::Enumeration(h)
+                | Identity::AsyncGenerator(h)
+                | Identity::Generator(h) => {
                     return Some(Some(h));
                 }
                 _ => {}
@@ -134,9 +163,16 @@ impl Object {
         let Some(data) = fields.data_at(i) else {
             // Accessor pairs may use both value edges. Trace key identities
             // separately, after the physical fields, with one edge per key.
-            let key_index = (index - 2) - 2 * fields.physical_count();
-            let (id, _) = fields.symbol_at(key_index)?;
-            return Some(Some(Handle::from(crate::Symbol(id))));
+            let mut key_index = (index - 2) - 2 * fields.physical_count();
+            if let Some(link) = self.1 {
+                if key_index == 0 {
+                    return Some(Some(link.handle(owner)));
+                }
+                key_index -= 1;
+            }
+            return fields
+                .symbol_at(key_index)
+                .map(|(id, _)| Some(Handle::from(crate::Symbol(id))));
         };
         Some(match data.value {
             Member::Accessor { get, set } => {
@@ -165,6 +201,46 @@ impl Heap {
         Ok(h)
     }
 
+    pub fn regexp_literal(&mut self, index: u16, key: Vec<u16>) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if let Some(r) = self.realm() {
+            let Some(Data {
+                value: Value::Object(proto),
+                ..
+            }) = self.own(r.registry, &[82, 101, 103, 69, 120, 112])?
+            else {
+                return Err(StorageError::Kind);
+            };
+            self.set_prototype(h, Prototype::Link(proto))?;
+        }
+        self.header_mut(h)?.identity = Identity::RegExpLiteral(index);
+        self.define_initial(
+            h,
+            key,
+            Data {
+                value: Value::Number(0.0),
+                attributes: crate::Attributes {
+                    writable: true,
+                    configurable: false,
+                    enumerable: false,
+                },
+            },
+        )?;
+        Ok(h)
+    }
+    pub fn regexp_dynamic(&mut self, raw: Handle, key: Vec<u16>) -> Result<Handle, StorageError> {
+        self.get(raw).ok_or(StorageError::InvalidHandle)?;
+        let h = self.regexp_literal(0, key)?;
+        self.header_mut(h)?.identity = Identity::RegExpDynamic(raw);
+        Ok(h)
+    }
+    pub fn regexp_source(&self, h: Handle) -> Result<Option<PayloadKey>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::RegExpLiteral(index) => Some(PayloadKey::Literal(index)),
+            Identity::RegExpDynamic(raw) => Some(PayloadKey::Dynamic(raw)),
+            _ => None,
+        })
+    }
     pub fn namespace_kind(&self, h: Handle) -> Result<Option<Namespace>, StorageError> {
         Ok(match self.header(h)?.identity {
             Identity::Namespace(kind) => Some(kind),
@@ -254,12 +330,14 @@ impl Heap {
             fields,
             has_getters: false,
             has_mappings: false,
+            module_namespace: false,
             arguments: false,
             implicit_iterator: false,
             raw_json: false,
         });
-        self.publish(Payload::Object(Object(cells)), false)
+        self.publish(Payload::Object(Object(cells, None)), false)
     }
+    #[inline]
     fn header(&self, h: Handle) -> Result<&Header, StorageError> {
         match self.lookup(h) {
             Some(Payload::Object(o)) => Ok(&o.0[0]),
@@ -267,6 +345,7 @@ impl Heap {
             None => Err(StorageError::InvalidHandle),
         }
     }
+    #[inline]
     fn header_mut(&mut self, h: Handle) -> Result<&mut Header, StorageError> {
         let i = self.check(h)?;
         match self.entries[i].payload.as_mut() {
@@ -290,6 +369,7 @@ impl Heap {
             || self.prototype(realm.string)? != Prototype::Link(realm.object)
             || self.prototype(realm.function)? != Prototype::Link(realm.object)
             || !self.is_callable(realm.function)?
+            || !self.is_callable(realm.function_constructor)?
             || !self.is_callable(realm.thrower)?
             || self.length(realm.string)?.is_some()
             || realm.object == realm.bindings
@@ -379,6 +459,30 @@ impl Heap {
         Ok(())
     }
 
+    /// Share the original function across independently mutable owners.
+    /// Do not allocate or root it during construction of either owner.
+    pub fn shared_builtin(
+        &mut self,
+        key: &[u16],
+        code: core::num::NonZeroU16,
+        arity: u8,
+    ) -> Result<Handle, StorageError> {
+        let registry = self.realm().ok_or(StorageError::Kind)?.registry;
+        if let Some(d) = self.own(registry, key)? {
+            let Value::Object(h) = d.value else {
+                return Err(StorageError::Kind);
+            };
+            return Ok(h);
+        }
+        let mut label = self.buffer(key.len())?;
+        label.extend_from_slice(key);
+        let h = self.named_builtin(code, label, arity)?;
+        let mut k = self.buffer(key.len())?;
+        k.extend_from_slice(key);
+        self.define_initial(registry, k, Data::ordinary(Value::Object(h)))?;
+        Ok(h)
+    }
+
     /// Resolve a method only when an actual value is required. All allocation
     /// precedes publication so a retry sees either the slot or the whole value.
     pub fn observed_member(
@@ -394,13 +498,17 @@ impl Heap {
         else {
             return Ok(data);
         };
-        // The original array iterator also belongs to arguments and to
-        // the symbol protocol. Materialize it in the private registry first
-        // so deletion or replacement of the public slot cannot destroy it.
-        let fun = if let Some(r) = self.realm()
-            && h == r.array
+        // Retain shared originals in the private registry. Replacing a
+        // public slot must not affect a later lookup on another prototype.
+        let fun = if self.realm().is_some()
+            && (key == b"parseInt".map(u16::from) || key == b"parseFloat".map(u16::from))
+        {
+            self.shared_builtin(key, code, arity)?
+        } else if let Some(r) = self.realm()
             && h != r.registry
-            && key == b"values".map(u16::from)
+            && ((h == r.array && key == b"values".map(u16::from))
+                || (key == b"toString".map(u16::from)
+                    && (h == r.array || self.namespace_kind(h)? == Some(Namespace::TypedArray))))
         {
             let Some(Data {
                 value: Member::Value(Value::Object(fun)),
@@ -411,33 +519,9 @@ impl Heap {
             };
             fun
         } else {
-            let fun = self.builtin(code)?;
             let mut label = self.buffer(key.len())?;
             label.extend_from_slice(key);
-            let id = self.insert(label)?;
-            for (name, value) in [
-                (LENGTH, Value::Number(arity.into())),
-                (
-                    &b"name".map(u16::from),
-                    Value::String(PayloadKey::Dynamic(id)),
-                ),
-            ] {
-                let mut k = self.buffer(name.len())?;
-                k.extend_from_slice(name);
-                self.define_initial(
-                    fun,
-                    k,
-                    Data {
-                        value,
-                        attributes: crate::Attributes {
-                            writable: false,
-                            enumerable: false,
-                            configurable: true,
-                        },
-                    },
-                )?;
-            }
-            fun
+            self.named_builtin(code, label, arity)?
         };
         let mut k = self.buffer(key.len())?;
         k.extend_from_slice(key);
@@ -449,6 +533,125 @@ impl Heap {
         Ok(Some(next))
     }
 
+    /// Try to replace an existing writable own data value. A miss leaves the
+    /// receiver intact for the full descriptor and prototype algorithm.
+    pub fn replace_data(
+        &mut self,
+        h: Handle,
+        key: &[u16],
+        value: PropertyValue,
+    ) -> Result<bool, StorageError> {
+        self.validate_member(value)?;
+        let head = self.header_mut(h)?;
+        Ok(Self::replace_value(head.fields.writable(key), value))
+    }
+    /// Revalidate the receiver, literal spelling, descriptor and value.
+    #[inline]
+    pub fn replace_hint(
+        &mut self,
+        h: Handle,
+        key: &[u16],
+        value: PropertyValue,
+        hint: &mut u8,
+    ) -> Result<bool, StorageError> {
+        if !matches!(
+            value,
+            Value::Number(_) | Value::Boolean(_) | Value::Undefined | Value::Null
+        ) {
+            self.validate_member(value)?;
+        }
+        let head = self.header_mut(h)?;
+        Ok(Self::replace_value(
+            head.fields.writable_hinted(key, hint),
+            value,
+        ))
+    }
+    pub fn replace_index(
+        &mut self,
+        h: Handle,
+        index: u32,
+        value: PropertyValue,
+    ) -> Result<bool, StorageError> {
+        self.validate_member(value)?;
+        let head = self.header_mut(h)?;
+        Ok(Self::replace_value(
+            head.fields.writable_index(index),
+            value,
+        ))
+    }
+    #[inline]
+    fn replace_value(field: Option<&mut Member>, value: PropertyValue) -> bool {
+        if let Some(Member::Value(old)) = field {
+            *old = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Get by canonical integer key. A typed array answers even when the
+    /// element is absent, since the index must not reach the prototype.
+    /// Other misses need the ordinary descriptor and proxy protocol.
+    #[inline]
+    pub fn load_index(&self, h: Handle, index: u32) -> Result<Option<PropertyValue>, StorageError> {
+        let head = self.header(h)?;
+        if let Identity::Memory(id) = head.identity
+            && let Some(value) = self.read_memory_index(id, index)?
+        {
+            return Ok(Some(value));
+        }
+        Ok(Self::own_value(head.fields.indexed(index)))
+    }
+
+    /// A stored own element may be read without allocating its decimal
+    /// spelling. Exotic, inherited and mapped elements use ordinary lookup.
+    #[inline]
+    pub fn direct_index(
+        &self,
+        h: Handle,
+        index: u32,
+    ) -> Result<Option<PropertyValue>, StorageError> {
+        Ok(Self::own_value(self.header(h)?.fields.indexed(index)))
+    }
+    #[inline]
+    /// A side-effect-free candidate for an object-environment read.
+    /// Reject exotic objects and chains where @@unscopables may be observable.
+    pub fn scope_candidate(
+        &self,
+        h: Handle,
+        key: &[u16],
+    ) -> Result<Option<PropertyValue>, StorageError> {
+        let object = self.header(h)?;
+        if !matches!(object.identity, Identity::Ordinary)
+            || object.module_namespace
+            || object.arguments
+            || object.fields.length().is_some()
+            || object.fields.symbol_at(0).is_some()
+        {
+            return Ok(None);
+        }
+        match self.prototype(h)? {
+            Prototype::Null | Prototype::Intrinsic => {}
+            Prototype::Link(parent) if self.realm().is_some_and(|r| r.object == parent) => {
+                if self.header(parent)?.fields.symbol_at(0).is_some()
+                    || !matches!(self.prototype(parent)?, Prototype::Null)
+                {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+        Ok(Self::own_value(object.fields.get(key)))
+    }
+    fn own_value(data: Option<&Data<Member>>) -> Option<PropertyValue> {
+        match data {
+            Some(Data {
+                value: Member::Value(v),
+                ..
+            }) => Some(*v),
+            _ => None,
+        }
+    }
     /// Probe direct data for a verified literal read. A miss must go through
     /// ordinary lookup, including virtual indices and mapped arguments.
     #[inline]
@@ -463,13 +666,24 @@ impl Heap {
                 return Ok(Some(Value::Number(length.value.into())));
             }
         }
-        Ok(match fields.get(key) {
-            Some(Data {
-                value: Member::Value(value),
-                ..
-            }) => Some(*value),
-            _ => None,
-        })
+        Ok(Self::own_value(fields.get(key)))
+    }
+
+    /// The hint carries no object, prototype, or descriptor identity.
+    #[inline]
+    pub fn load_hint(
+        &self,
+        h: Handle,
+        key: &[u16],
+        hint: &mut u8,
+    ) -> Result<Option<PropertyValue>, StorageError> {
+        let fields = &self.header(h)?.fields;
+        if key == LENGTH {
+            if let Some(length) = fields.length() {
+                return Ok(Some(Value::Number(length.value.into())));
+            }
+        }
+        Ok(Self::own_value(fields.hinted(key, hint)))
     }
 
     /// Find the next present array index without reading any property value.
@@ -515,8 +729,8 @@ impl Heap {
                 NumericKey::Invalid => return Ok(None),
                 NumericKey::Element(i) => {
                     return Ok(self
-                        .indexed_number(h, i)?
-                        .map(|v| Data::ordinary(Member::Value(Value::Number(v)))));
+                        .indexed_value(h, i)?
+                        .map(|v| Data::ordinary(Member::Value(v))));
                 }
             }
         }
@@ -535,7 +749,7 @@ impl Heap {
         if let Member::Mapped { environment, index } = data.value {
             data.value = Member::Value(
                 self.cell(environment, 0, index)?
-                    .ok_or(StorageError::Kind)?,
+                    .ok_or(StorageError::UninitializedBinding)?,
             );
         }
         Ok(data)
@@ -563,6 +777,87 @@ impl Heap {
             },
             |_, _| false,
         )
+    }
+    /// Separate linked source names from metadata, symbols and host data.
+    pub fn source_module_key(&self, specifier: &[u16]) -> Result<Vec<u16>, StorageError> {
+        let mut key = self.buffer(specifier.len().checked_add(2).ok_or(StorageError::Limit)?)?;
+        key.extend([0, 2]);
+        key.extend_from_slice(specifier);
+        Ok(key)
+    }
+    pub fn is_module_namespace(&self, h: Handle) -> Result<bool, StorageError> {
+        Ok(self.header(h)?.module_namespace)
+    }
+    pub fn namespace_has(&self, h: Handle, key: &[u16]) -> Result<Option<bool>, StorageError> {
+        let head = self.header(h)?;
+        Ok(head
+            .module_namespace
+            .then(|| head.fields.get(key).is_some()))
+    }
+    pub fn namespace_key(&self, h: Handle, i: usize) -> Result<Option<&[u16]>, StorageError> {
+        let head = self.header(h)?;
+        Ok(if head.module_namespace {
+            head.fields.field(i).map(|(k, _)| k)
+        } else {
+            None
+        })
+    }
+    pub fn module_namespace(&mut self) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        let head = self.header_mut(h)?;
+        head.fields = Properties::lexical();
+        head.module_namespace = true;
+        head.parent = Prototype::Null;
+        Ok(h)
+    }
+    pub fn bind_import(
+        &mut self,
+        dest: Handle,
+        slot: u8,
+        namespace: Handle,
+        name: &[u16],
+    ) -> Result<bool, StorageError> {
+        let head = self.header(namespace)?;
+        if !head.module_namespace || head.fields.extensible() {
+            return Ok(false);
+        }
+        let Some(Member::Mapped { environment, index }) = head.fields.get(name).map(|d| d.value)
+        else {
+            return Ok(false);
+        };
+        self.alias_import(dest, slot, environment, index)?;
+        Ok(true)
+    }
+
+    pub fn bind_export(
+        &mut self,
+        h: Handle,
+        key: Vec<u16>,
+        environment: Handle,
+        index: u8,
+    ) -> Result<(), StorageError> {
+        let head = self.header(h)?;
+        if !head.module_namespace || !head.fields.extensible() || head.fields.get(&key).is_some() {
+            return Err(StorageError::Kind);
+        }
+        self.cell(environment, 0, index)?;
+        if !self.install(
+            h,
+            key,
+            Data {
+                value: Member::Mapped { environment, index },
+                attributes: crate::Attributes {
+                    writable: true,
+                    enumerable: true,
+                    configurable: false,
+                },
+            },
+            |_, _| false,
+        )? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.has_mappings = true;
+        Ok(())
     }
     pub fn map_argument(
         &mut self,
@@ -710,6 +1005,16 @@ impl Heap {
         method: Handle,
         getter: bool,
     ) -> Result<bool, StorageError> {
+        self.install_accessor(h, key, method, getter, true)
+    }
+    pub fn install_accessor(
+        &mut self,
+        h: Handle,
+        key: Vec<u16>,
+        method: Handle,
+        getter: bool,
+        enumerable: bool,
+    ) -> Result<bool, StorageError> {
         if !self.is_callable(method)? {
             return Err(StorageError::Kind);
         }
@@ -732,7 +1037,7 @@ impl Heap {
                 value: Member::Accessor { get, set },
                 attributes: crate::Attributes {
                     writable: false,
-                    enumerable: true,
+                    enumerable,
                     configurable: true,
                 },
             },
@@ -751,11 +1056,11 @@ impl Heap {
             if let Some(count) = self.indexed_length(h)? {
                 if index < count as usize {
                     let value = self
-                        .indexed_number(h, index as u32)?
+                        .indexed_value(h, index as u32)?
                         .ok_or(StorageError::Kind)?;
                     return Ok(Some((
                         FieldName::index(index as u32),
-                        Data::ordinary(Member::Value(Value::Number(value))),
+                        Data::ordinary(Member::Value(value)),
                     )));
                 }
                 physical -= count as usize;
@@ -803,6 +1108,11 @@ impl Heap {
             Value::Symbol(id) => {
                 self.symbol_description(id)?;
             }
+            Value::String(PayloadKey::Small(_))
+            | Value::BigInt {
+                words: PayloadKey::Small([0, 0]),
+                ..
+            } => return Err(StorageError::Kind),
             Value::String(PayloadKey::Unit(id, i)) => {
                 self.get(id)
                     .and_then(|s| s.get(i as usize))
@@ -872,6 +1182,11 @@ impl Heap {
     ) -> Result<bool, StorageError> {
         self.validate_member(next.value)?;
         let head = self.header(h)?;
+        if head.module_namespace {
+            return Ok(self.own(h, &key)?.is_some_and(|old| {
+                old.attributes == next.attributes && same(&old.value, &next.value)
+            }));
+        }
         let mapped = if head.has_mappings {
             head.fields.get(&key).copied()
         } else {
@@ -966,7 +1281,7 @@ impl Heap {
             match self.numeric_key(h, key)? {
                 NumericKey::Ordinary => {}
                 NumericKey::Invalid => return Ok(true),
-                NumericKey::Element(i) => return Ok(self.indexed_number(h, i)?.is_none()),
+                NumericKey::Element(i) => return Ok(self.indexed_value(h, i)?.is_none()),
             }
         }
         if self.character_at(head, key).is_some() {
@@ -1009,6 +1324,10 @@ mod tests {
                 .unwrap()
         );
         heap.map_argument(h, key.to_vec(), env, 0).unwrap();
+        assert_eq!(heap.direct_index(h, 0).unwrap(), None);
+        assert!(!heap.replace_data(h, &key, Value::Undefined).unwrap());
+        assert!(!heap.replace_index(h, 0, Value::Undefined).unwrap());
+        assert_eq!(heap.cell(env, 0, 0).unwrap(), Some(Value::Number(1.)));
         assert_eq!(heap.direct_value(h, &key).unwrap(), None);
         assert!(
             heap.create_data_property(h, key.to_vec(), Value::Number(42.))
@@ -1022,6 +1341,54 @@ mod tests {
         );
         assert_eq!(heap.direct_value(h, &key).unwrap(), Some(Value::Null));
         assert_eq!(heap.cell(env, 0, 0).unwrap(), Some(Value::Number(42.)));
+    }
+
+    #[test]
+    fn in_place_writes_retain_flags_validate_edges_and_leave_misses_alone() {
+        let mut heap = Heap::new(8192);
+        let mut other = Heap::new(8192);
+        let owner = heap.array().unwrap();
+        let key = b"2".map(u16::from);
+        let mut attributes = crate::Attributes::FROZEN;
+        attributes.writable = true;
+        let input = Data {
+            value: Value::Null,
+            attributes,
+        };
+        heap.define_initial(owner, key.to_vec(), input).unwrap();
+        let child = heap.object().unwrap();
+        let live = heap.used();
+        heap.limit = live;
+        assert!(
+            heap.replace_data(owner, &key, Value::Object(other.object().unwrap()))
+                .is_err()
+        );
+        assert_eq!(heap.own(owner, &key).unwrap(), Some(input));
+        assert!(!heap.replace_index(owner, 0, Value::Null).unwrap());
+        assert!(heap.replace_index(owner, 2, Value::Object(child)).unwrap());
+        assert_eq!(heap.used(), live);
+        assert_eq!(heap.collect(&[owner]).unwrap().live_entries, 2);
+        assert_eq!(
+            heap.own(owner, &key).unwrap().unwrap().attributes,
+            attributes
+        );
+        assert!(heap.replace_data(owner, &key, Value::Null).unwrap());
+        assert_eq!(heap.collect(&[owner]).unwrap().live_entries, 1);
+        attributes.writable = false;
+        assert!(
+            heap.define(
+                owner,
+                key.to_vec(),
+                Data {
+                    value: Value::Null,
+                    attributes
+                },
+                |_, _| true
+            )
+            .unwrap()
+        );
+        assert!(!heap.replace_index(owner, 2, Value::Undefined).unwrap());
+        assert_eq!(heap.direct_index(owner, 2).unwrap(), Some(Value::Null));
     }
 
     #[test]

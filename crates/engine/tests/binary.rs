@@ -270,3 +270,29 @@ fn bulk_calls_charge_each_additional_chunk() {
         }
     }
 }
+
+#[test]
+fn byte_range_fill() {
+    for s in [
+        "let a=new Uint8Array(9);a.fill(298.4,-3,-1)===a&&a[5]===0&&a[8]===0?a[6]:0",
+        "let b=new ArrayBuffer(6,{maxByteLength:10});let a=new Uint8Array(b);a.fill({valueOf(){b.resize(3);return 42}},-4);a[1]===0?a[2]:0",
+        "let b=new ArrayBuffer(4,{maxByteLength:10});let a=new Uint8Array(b);a.fill(42,{valueOf(){b.resize(8);return 0}});a[3]+a[4]",
+        "let a=new Uint8Array(4);try{a.fill(42,1,{valueOf(){a.buffer.transfer();return 0}})}catch(e){e instanceof TypeError?42:0}",
+        "let n=0;let a=new Uint8Array(6);a.fill({valueOf(){n++;return 39}},{valueOf(){n++;return 1}},{valueOf(){n++;return 3}});n+a[1]",
+        "let a=new Uint8Array(8200);a.subarray(1,8199).fill(-214);a[0]+a[8198]+a[8199]",
+        "let a=new Uint8Array(3);a.fill(0);let r=a.setFromBase64('Kioq#',{lastChunkHandling:'strict'});r.read===4&&r.written===3?a[0]:0",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn view_accessors_recheck_bounds_after_resize() {
+    for key in ["byteLength", "byteOffset"] {
+        for args in ["2", "2,1"] {
+            check(&format!(
+                "let b=new ArrayBuffer(3,{{maxByteLength:4}}),v=new DataView(b,{args});b.resize(1);let ok=false;try{{v.{key}}}catch(e){{ok=e instanceof TypeError}}b.resize(3);ok&&v.byteLength===1&&v.byteOffset===2&&42"
+            ));
+        }
+    }
+}

@@ -20,6 +20,32 @@ import leaf_cases
 import integrity_cases
 import array_text_cases
 import enumeration_cases
+import iteration_cases
+import pattern_cases
+import assignment_cases
+import parameter_cases
+import class_cases
+import heritage_cases
+import field_cases
+import private_cases
+import identifier_cases
+import short_circuit_cases
+import generator_cases
+import array_creation_cases
+import array_search_cases
+import array_copy_cases
+import array_movement_cases
+import reflect_call_cases
+import proxy_cases
+import joint_iteration_cases
+import template_cases
+import element_cases
+import view_access_cases
+import function_text_cases
+import property_access_cases
+import nested_proxy_cases
+import home_cases
+import prefix_cases
 import visit_cases
 import fold_cases
 import symbol_cases
@@ -36,6 +62,32 @@ import descriptor_cases
 
 CORPUS = "b266af54d8ba3824f34950b61b30868bd93b0c2a00c131c1c92e557fd488d09a"
 SUITES = {
+    "identifiers": (identifier_cases, "7acb02b3e300172d5d8038cfb4a676fd0e77030e310028e2bdcc07f98afb6920"),
+    "short-circuit": (short_circuit_cases, "8bab47b9cc7b7970c3acf43afce7624c57aa2777e489a115b512817c66422e61"),
+    "generators": (generator_cases, "436a2b1262d9ed8c028182d736f11e3409b4e3c1b0a68f48209c1317fda765f8"),
+    "array-creation": (array_creation_cases, "3e3192c2122bed77c9c6e1088c16d6de5cd0edeae55e082ed04826a559b3ed1e"),
+    "view-access": (view_access_cases, "af1df44353ea9f3ae3f1c7f24cc8ea80a135590d09f1209903418d3198e5f803"),
+    "function-text": (function_text_cases, "7820be384d92eb7283b977a7c53f38b7bbfdd634b964cbc0657ae26857330a36"),
+    "property-access": (property_access_cases, "da7753497dcd89cb78dc695e91efddfb1d4c62c2fca0ebaf3fb66123ab377910"),
+    "elements": (element_cases, "7643b09d753be3727116607adbb5aab21f7abaf10d2fad801a87abc1bf6c8075"),
+    "templates": (template_cases, "f976e269bf4ed20cbfd9809897e8a8caea02cf5cb61e70ad127c8912f178e7f5"),
+    "joint-iteration": (joint_iteration_cases, "e29568f5b6aa9e85801e6bb4e359beb44283cf59767f1e67c2a5ec0ac43fcf9e"),
+    "nested-proxy": (nested_proxy_cases, "b33f03bdce7b6438587df06519c444d4a8e050a9e9946822bbb1b4913bf6c3d8"),
+    "proxy": (proxy_cases, "264ac99e73ad168367ea2f128cdbd82d6a8bf18e315447aeda5fa142e3972d4a"),
+    "reflect-calls": (reflect_call_cases, "085a62b0e94aac6c4a73fb489aef17f0e953df291170dc4beb4a9ec2cfb6edac"),
+    "array-movement": (array_movement_cases, "9e81c2ac407a17dd60feb3c38298af282dacadf6f7c041ee88dd3db1209d866d"),
+    "array-copy": (array_copy_cases, "e7bf235a3fa3fc19f9d399a5339ac794c760be8a60752326baa15f95475e6278"),
+    "array-search": (array_search_cases, "ca3951ad347a76fd3258acae74199d254c1a3057b1df48394064473d834a2748"),
+    "private": (private_cases, "d7fc7c895497940102d592b74591ec684231283a4b3dd3e02c599f4c56449fba"),
+    "fields": (field_cases, "edbea1d88b6b0adbe16aa26976007a479c44300d958774c7694c1c2d87b58b5c"),
+    "home": (home_cases, "a7f12f18e16008fcde2692d6e72aec1d998b333f0799d4db9453db81d23dbc29"),
+    "heritage": (heritage_cases, "11fb929d06dda192cfe5e903b568235705d796e32a31e14913525c3829e66d33"),
+    "classes": (class_cases, "231e73f1049d604d2783404e396ed3f00bedc1b65588ad56727b0e7666492652"),
+    "prefix": (prefix_cases, "bf21efd9aaa76b18eadc35356c2268aa1044372240f3b88bcc1909d709518973"),
+    "parameters": (parameter_cases, "d38562965fb7f1ec1cea66cf4fd0a03a7de9094d18ad5176233e6408ec543313"),
+    "assignments": (assignment_cases, "fce06414897e3d8a115ce82c8282a12d42ed46e62a2627d6fb89f4188eabc400"),
+    "patterns": (pattern_cases, "d4d23a4d4fab3b7beaacbe801dc70a53d4f3e75f576bafa2cec6b77302919342"),
+    "iteration": (iteration_cases, "5b1ebc6a6f7bb780b0214024892814e406939ba506939ecc449e59379408feb9"),
     "symbols": (symbol_cases, "1333ed4f94cff7401b9684ade33708999f43ca7b778daf78da0ae81df4df20a5"),
     "fold": (fold_cases, "99899101396e1b5b210258114a7e96ba080fe5701a727e3a3c5e2d95de4c1101"),
     "visits": (visit_cases, "4b11db006353b55356698125f28f642b7cfef9bdce14a43e6d3491dcf7261982"),

@@ -2,13 +2,36 @@
 //! callback continuation. Searches visit holes, predicates skip them.
 use super::*;
 use Method::*;
+mod copying;
+pub(super) use copying::{copy, flatten, mutate, sort};
+mod search;
+mod transform;
+pub(super) use search::search;
 
 // Phases 0..=6 belong to the generic numeric conversion.
 const READ: u8 = 7;
 const RECEIVE: u8 = 8;
 
+pub(super) fn typed(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
+    if c.output.is_none() {
+        let Value::Object(h) = c.receiver else {
+            return Err(TYPE);
+        };
+        if !c.heap.is_indexed(h)? {
+            return Err(TYPE);
+        }
+        c.saved = Some(Value::Number(c.heap.element_count(h)?.ok_or(TYPE)? as f64));
+    }
+    walk(c, callback, op, true)
+}
+
 pub(super) fn call(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
+    walk(c, callback, op, false)
+}
+
+fn walk(c: &mut Invocation<'_>, callback: Slot, op: Method, typed: bool) -> Step {
     let base = array_text::receiver(c)?;
+    let creates = matches!(op, ArrayMap | ArrayFilter);
     let fold = matches!(op, ArrayReduce | ArrayReduceRight);
     if c.phase < READ {
         let len = if let Some(len) = c.saved {
@@ -28,6 +51,9 @@ pub(super) fn call(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
             return Err(TYPE);
         }
         c.length = (len as u64).min((1u64 << 53) - 1);
+        if creates {
+            return transform::start(c, base, op);
+        }
         c.phase = READ;
         // None means there is no initial value yet. Explicit undefined
         // remains a real accumulator and must survive every suspension.
@@ -38,7 +64,13 @@ pub(super) fn call(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
         };
         return Ok(None);
     }
+    if creates && !matches!(c.phase, READ | RECEIVE) {
+        return transform::progress(c, base, op);
+    }
     if c.cursor as u64 == c.length {
+        if creates {
+            return transform::result(c);
+        }
         if fold {
             return Ok(Some(c.saved.ok_or(TYPE)?));
         }
@@ -57,6 +89,9 @@ pub(super) fn call(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
     let index = Value::Number(position as f64);
     if c.phase == RECEIVE {
         let result = c.callback_result()?;
+        if creates {
+            return transform::receive(c, op, result);
+        }
         if fold {
             c.saved = Some(result);
         } else {
@@ -74,20 +109,23 @@ pub(super) fn call(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
         }
         c.phase = READ;
     } else {
-        let key = if let Ok(n) = usize::try_from(position) {
-            standard::decimal(n)?
+        let skip =
+            !typed && (creates || fold || matches!(op, ArrayEvery | ArraySome | ArrayForEach));
+        let field = if skip {
+            c.present_field(base, position)?
         } else {
-            c.property_key(index)?
+            c.element_field(base, position)?
         };
-        let Some(field) = c.property_field(base, &key)? else {
+        let Some(field) = field else {
             return Ok(None);
         };
-        if field.is_none() && (fold || matches!(op, ArrayEvery | ArraySome | ArrayForEach)) {
-            c.cursor = if op == ArrayReduceRight {
+        if field.is_none() && skip {
+            let distance = if op == ArrayReduceRight {
                 before_hole(c, base, position)?
             } else {
-                after_hole(c, base)?
+                after_hole(c, base, c.cursor as u64)?
             };
+            c.cursor = usize::try_from(distance).map_err(|_| StorageError::Limit)?;
             return Ok(None);
         }
         let Value::Object(method) = callback else {
@@ -102,7 +140,11 @@ pub(super) fn call(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
             }
             c.saved = Some(element);
         } else {
-            c.saved = Some(element);
+            if op == ArrayFilter {
+                transform::retain(c, element)?;
+            } else if !creates {
+                c.saved = Some(element);
+            }
             c.phase = RECEIVE;
             c.call_three(
                 method,
@@ -119,8 +161,12 @@ pub(super) fn call(c: &mut Invocation<'_>, callback: Slot, op: Method) -> Step {
 /// A missing index has no observable read in a HasProperty traversal.
 /// Cap prototype work per step and stop at the first non-array index.
 /// A fresh search after each callback observes new or deleted properties.
-fn after_hole(c: &Invocation<'_>, mut h: ruvex_heap::Handle) -> Result<usize, Failure> {
-    let next = c.cursor.checked_add(1).ok_or(StorageError::Limit)?;
+fn after_hole(
+    c: &Invocation<'_>,
+    mut h: ruvex_heap::Handle,
+    distance: u64,
+) -> Result<u64, Failure> {
+    let next = distance + 1;
     let Ok(first) = u32::try_from(next) else {
         return Ok(next);
     };
@@ -129,7 +175,7 @@ fn after_hole(c: &Invocation<'_>, mut h: ruvex_heap::Handle) -> Result<usize, Fa
         return Ok(next);
     }
     for _ in 0..16 {
-        if c.protected_global(h) {
+        if c.protected_global(h) || c.heap.is_proxy(h)? {
             return Ok(next);
         }
         if let Some(n) = c.heap.next_own_index(h, first)? {
@@ -139,7 +185,7 @@ fn after_hole(c: &Invocation<'_>, mut h: ruvex_heap::Handle) -> Result<usize, Fa
             best = best.min(n);
         }
         match c.heap.prototype(h)? {
-            ruvex_heap::Prototype::Null => return Ok(best as usize),
+            ruvex_heap::Prototype::Null => return Ok(u64::from(best)),
             ruvex_heap::Prototype::Intrinsic => return Ok(next),
             ruvex_heap::Prototype::Link(parent) => h = parent,
         }
@@ -154,8 +200,8 @@ fn before_hole(
     c: &Invocation<'_>,
     mut h: ruvex_heap::Handle,
     position: u64,
-) -> Result<usize, Failure> {
-    let next = c.cursor.checked_add(1).ok_or(StorageError::Limit)?;
+) -> Result<u64, Failure> {
+    let next = c.length - position;
     let Ok(before) = u32::try_from(position) else {
         return Ok(next);
     };
@@ -164,7 +210,7 @@ fn before_hole(
     }
     let mut best = None;
     for _ in 0..16 {
-        if c.protected_global(h) {
+        if c.protected_global(h) || c.heap.is_proxy(h)? {
             return Ok(next);
         }
         best = best.max(c.heap.previous_own_index(h, before)?);
@@ -174,8 +220,7 @@ fn before_hole(
         match c.heap.prototype(h)? {
             ruvex_heap::Prototype::Null => {
                 let remaining = best.map_or(0, |index| u64::from(index) + 1);
-                return usize::try_from(c.length - remaining)
-                    .map_err(|_| StorageError::Limit.into());
+                return Ok(c.length - remaining);
             }
             ruvex_heap::Prototype::Intrinsic => return Ok(next),
             ruvex_heap::Prototype::Link(parent) => h = parent,

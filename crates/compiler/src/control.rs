@@ -1,10 +1,23 @@
 //! Structured control lowers to ordinary register branches. A finally clause
 //! is emitted once. Two reserved registers per nested clause hold the payload
 //! and the normal (undefined), return (false), throw (true), break (null)
-//! or continue (numeric zero) completion.
+//! or continue (numeric zero) completion. Positive numbers identify labelled
+//! transfers which must resume at a specific enclosing statement.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct Destination {
+    pub target: u16,
+    pub advance: bool,
+    pub constant: u16,
+}
+struct Label {
+    regions: usize,
+    loops: usize,
+    exits: Vec<usize>,
+}
 struct Cleanup {
+    destinations: Vec<Destination>,
     saved: u8,
     guard: usize,
     returns: Vec<usize>,
@@ -27,6 +40,7 @@ struct Selection {
 }
 struct Iteration {
     header: usize,
+    closes: bool,
     step: Option<usize>,
     renew: Option<(u8, u8)>,
     switches: usize,
@@ -36,6 +50,7 @@ struct Iteration {
     exits: Vec<usize>,
 }
 pub(super) struct Control {
+    labels: Vec<Label>,
     loops: Vec<Iteration>,
     selectors: u16,
     pub cursors: u16,
@@ -48,10 +63,114 @@ pub(super) struct Control {
     nesting: u16,
 }
 
-fn marker(words: &mut Vec<u32>) -> usize {
+pub(super) fn marker(words: &mut Vec<u32>) -> usize {
     let pos = words.len();
     words.push(0);
     pos
+}
+
+pub(super) enum SyncClose {
+    Next,
+    Delegate { kind: u8, one: u32, number: u8 },
+    Return,
+}
+
+pub(super) fn await_step(
+    words: &mut Vec<u32>,
+    cursor: u8,
+    out: u8,
+    tmp: u8,
+    done: u32,
+    value: u32,
+    close: SyncClose,
+) {
+    let direct = marker(words);
+    words.push(Op::RequireObject.abc(out, 0, 0));
+    words.push(done);
+    words.push(Op::Get.abc(tmp, out, tmp));
+    words.push(Op::Not.abc(tmp, tmp, 0));
+    words.push(Op::Not.abc(cursor + 6, tmp, 0));
+    words.push(value);
+    words.push(Op::Get.abc(cursor + 7, out, tmp));
+    // The private receiver is true for done, false for a non-closing
+    // return, or the original iterator for a pending next/throw result.
+    if !matches!(close, SyncClose::Return) {
+        words.push(Op::Not.abc(tmp, cursor + 6, 0));
+        let skip = marker(words);
+        if let SyncClose::Delegate { kind, one, number } = close {
+            words.push(one);
+            words.push(Op::StrictNe.abc(tmp, kind, number));
+            words.push(Op::IfFalse.branch(tmp, 1).expect("return"));
+        }
+        words.push(Op::Copy.abc(cursor + 6, cursor + 1, 0));
+        words[skip] = Op::IfFalse
+            .branch(tmp, (words.len() - skip - 1) as i32)
+            .expect("done");
+    }
+    words.push(Op::SyncContinuation.abc(cursor + 5, 0, 0));
+    words.push(Op::Call.abc(out, cursor + 5, 1));
+    words[direct] = Op::IfFalse
+        .branch(cursor + 4, (words.len() - direct - 1) as i32)
+        .expect("direct");
+    await_value(words, out, tmp);
+}
+
+pub(super) fn await_value(words: &mut Vec<u32>, value: u8, mode: u8) {
+    words.push(Op::Yield.abc(value, 0, 0));
+    words.push(Op::ResumeKind.abc(mode, 0, 0));
+    words.push(Op::IfFalse.branch(mode, 1).expect("resume"));
+    words.push(Op::Throw.abc(value, 0, 0));
+}
+
+pub(super) fn close_iterator(
+    words: &mut Vec<u32>,
+    method: u8,
+    out: u8,
+    return_key: u32,
+    throwing: bool,
+) {
+    close_protocol(words, method, out, return_key, throwing, None);
+}
+
+pub(super) fn close_protocol(
+    words: &mut Vec<u32>,
+    method: u8,
+    out: u8,
+    return_key: u32,
+    throwing: bool,
+    sync_keys: Option<[u32; 2]>,
+) {
+    let owner = method + 1;
+    words.push(return_key);
+    words.push(Op::Get.abc(method, owner, out));
+    words.push(Op::Null.abc(out, 0, 0));
+    words.push(Op::Equal.abc(out, method, out));
+    words.push(Op::IfFalse.branch(out, 1).expect("present"));
+    let skip = marker(words);
+    words.push(Op::Call.abc(out, method, 0));
+    if let Some([done, value]) = sync_keys {
+        await_step(words, method, out, method, done, value, SyncClose::Return);
+    }
+    // An existing throw wins before the result type is examined.
+    // Avoid allocating a discarded TypeError at the heap limit.
+    if !throwing {
+        words.push(Op::RequireObject.abc(out, 0, 0));
+    }
+    words[skip] = Op::Jump
+        .branch(0, (words.len() - skip - 1) as i32)
+        .expect("absent");
+}
+
+pub(super) fn patch(
+    area: Span,
+    words: &mut [u32],
+    at: usize,
+    op: Op,
+    reg: u8,
+) -> Result<(), Error> {
+    let offset = i32::try_from(words.len() - at - 1).map_err(|_| Error::Limit(area))?;
+    words[at] = op.branch(reg, offset).ok_or(Error::Limit(area))?;
+    Ok(())
 }
 
 impl Control {
@@ -69,19 +188,50 @@ impl Control {
         let mut cleanup = [false; 128];
         for statement in body {
             match *statement {
+                Statement::Resource(_) => {
+                    cursors += 1;
+                    max_cursors = max_cursors.max(cursors);
+                }
+                Statement::Release(_) => cursors -= 1,
                 Statement::If(_) => branch_count += 1,
                 Statement::Loop { .. } | Statement::Enumerate { .. } => {
-                    if matches!(statement, Statement::Enumerate { .. }) {
-                        cursors += 1;
+                    if let Statement::Enumerate {
+                        values,
+                        asynchronous,
+                        ..
+                    } = *statement
+                    {
+                        cursors += if asynchronous {
+                            8
+                        } else if values {
+                            4
+                        } else {
+                            1
+                        };
+                        if values {
+                            *cleanup.get_mut(depth).ok_or(Error::Limit(area))? = false;
+                            depth += 1;
+                            regions = regions.max(depth);
+                        }
                         max_cursors = max_cursors.max(cursors);
                     }
                     loops += 1;
                     max_loops = max_loops.max(loops);
                 }
                 Statement::EndLoop(_) => loops -= 1,
-                Statement::EndEnumeration => {
+                Statement::EndEnumeration {
+                    values,
+                    asynchronous,
+                } => {
                     loops -= 1;
-                    cursors -= 1;
+                    cursors -= if asynchronous {
+                        8
+                    } else if values {
+                        4
+                    } else {
+                        1
+                    };
+                    depth -= usize::from(values);
                 }
                 Statement::Switch(_) => {
                     selectors += 1;
@@ -107,6 +257,7 @@ impl Control {
             width: base + 2 * peak + max_selectors + max_cursors,
             cursors: base + 2 * peak + max_selectors,
             selectors: base + 2 * peak,
+            labels: Vec::new(),
             loops: Vec::new(),
             selections: Vec::new(),
             area,
@@ -132,10 +283,8 @@ impl Control {
             .map_err(|_| Error::Allocation)?;
         Ok(control)
     }
-    fn patch(&self, words: &mut [u32], at: usize, op: Op, reg: u8) -> Result<(), Error> {
-        let offset = i32::try_from(words.len() - at - 1).map_err(|_| Error::Limit(self.area))?;
-        words[at] = op.branch(reg, offset).ok_or(Error::Limit(self.area))?;
-        Ok(())
+    pub(super) fn patch(&self, words: &mut [u32], at: usize, op: Op, reg: u8) -> Result<(), Error> {
+        patch(self.area, words, at, op, reg)
     }
 
     pub fn branch(&mut self, words: &mut Vec<u32>, test: u8) {
@@ -181,6 +330,7 @@ impl Control {
         }
         self.loops.push(Iteration {
             header: words.len(),
+            closes: false,
             step,
             renew,
             switches: self.selections.len(),
@@ -208,11 +358,21 @@ impl Control {
         Ok(step)
     }
 
-    pub fn end_loop(&mut self, words: &mut Vec<u32>) -> Result<(), Error> {
-        let i = self.loops.pop().expect("loop");
+    fn repeat(&self, words: &mut Vec<u32>) -> Result<(), Error> {
+        let i = self.loops.last().expect("loop");
         let back =
             i32::try_from(words.len() + 1 - i.header).map_err(|_| Error::Limit(self.area))?;
         words.push(Op::Jump.branch(0, -back).ok_or(Error::Limit(self.area))?);
+        Ok(())
+    }
+
+    pub fn end_loop(&mut self, words: &mut Vec<u32>) -> Result<(), Error> {
+        self.repeat(words)?;
+        self.exit_loop(words)
+    }
+
+    fn exit_loop(&mut self, words: &mut [u32]) -> Result<(), Error> {
+        let i = self.loops.pop().expect("loop");
         if let Some((pc, test)) = i.stop {
             self.patch(words, pc, Op::IfFalse, test)?
         }
@@ -220,6 +380,106 @@ impl Control {
             self.patch(words, pc, Op::Jump, 0)?
         }
         Ok(())
+    }
+
+    /// The iterator and its cached next method precede two completion slots.
+    /// Exclude acquisition, next(), done and value from the protected body.
+    pub fn protect_iterator(&mut self, words: &mut Vec<u32>, saved: u8) {
+        self.loops.last_mut().expect("loop").closes = true;
+        self.protect_close(marker(words), saved);
+    }
+
+    pub fn protect_pattern(&mut self, guard: usize, saved: u8) -> Result<(), Error> {
+        self.regions.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.protect_close(guard, saved);
+        Ok(())
+    }
+
+    fn protect_close(&mut self, guard: usize, saved: u8) {
+        self.regions.push(Protected {
+            handler: None,
+            success: None,
+            cleanup: Some(Cleanup {
+                saved,
+                guard,
+                returns: Vec::new(),
+                executing: false,
+                has_return: false,
+                destinations: Vec::new(),
+                breaks: false,
+                continues: false,
+            }),
+        });
+    }
+
+    /// A return sent to a yield inside a destructuring target exits this
+    /// pattern first. Close errors replace that return but never close twice.
+    pub fn return_from_pattern(
+        &mut self,
+        words: &mut Vec<u32>,
+        method: u8,
+        key: u32,
+    ) -> Result<(), Error> {
+        let c = self.regions.pop().expect("pattern").cleanup.expect("close");
+        if !c.has_return {
+            return Ok(());
+        }
+        words.try_reserve(16).map_err(|_| Error::Allocation)?;
+        for j in c.returns {
+            self.patch(words, j, Op::Jump, 0)?;
+        }
+        let skip = marker(words);
+        close_iterator(words, method, method + 3, key, false);
+        self.patch(words, skip, Op::IfFalse, method + 2)?;
+        self.returning(words, c.saved)
+    }
+
+    /// Normal advancement goes straight to the header. A throw preserves its
+    /// original payload even if retrieving or calling return also throws.
+    pub fn finish_iterator(
+        &mut self,
+        words: &mut Vec<u32>,
+        out: u8,
+        return_key: u32,
+        sync_keys: Option<[u32; 2]>,
+    ) -> Result<(), Error> {
+        self.repeat(words)?;
+        let c = self
+            .regions
+            .pop()
+            .expect("iterator")
+            .cleanup
+            .expect("close");
+        let method = c.saved - 2;
+        self.patch(words, c.guard, Op::Guard, c.saved)?;
+        let ignore = marker(words);
+        close_protocol(words, method, out, return_key, true, sync_keys);
+        self.patch(words, ignore, Op::Guard, out)?;
+        words.push(Op::Throw.abc(c.saved, 0, 0));
+
+        if c.breaks || c.has_return || !c.destinations.is_empty() {
+            for jump in c.returns {
+                self.patch(words, jump, Op::Jump, 0)?;
+            }
+            close_protocol(words, method, out, return_key, false, sync_keys);
+            self.resume_labels(words, out, c.saved, &c.destinations)?;
+            if c.has_return {
+                if c.breaks {
+                    // False denotes return and null denotes break.
+                    words.push(Op::Null.abc(out, 0, 0));
+                    words.push(Op::StrictNe.abc(out, c.saved + 1, out));
+                    let skip = marker(words);
+                    self.returning(words, c.saved)?;
+                    self.patch(words, skip, Op::IfFalse, out)?;
+                } else {
+                    self.returning(words, c.saved)?;
+                }
+            }
+            if c.breaks {
+                words.push(Op::Copy.abc(out, c.saved, 0));
+            }
+        }
+        self.exit_loop(words)
     }
 
     pub fn selection(&mut self, words: &mut Vec<u32>, out: u8) {
@@ -265,6 +525,94 @@ impl Control {
     }
     // A switch handles break but never continue. Only cleanups opened
     // inside the selected target are crossed by the transfer.
+    pub fn begin_label(&mut self) -> Result<(), Error> {
+        self.labels.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.labels.push(Label {
+            regions: self.regions.len(),
+            loops: self.loops.len(),
+            exits: Vec::new(),
+        });
+        Ok(())
+    }
+    pub fn end_label(&mut self, words: &mut [u32]) -> Result<(), Error> {
+        for pc in self
+            .labels
+            .pop()
+            .ok_or(Error::Unsupported(self.area))?
+            .exits
+        {
+            self.patch(words, pc, Op::Jump, 0)?;
+        }
+        Ok(())
+    }
+    pub fn labeled(&mut self, words: &mut Vec<u32>, out: u8, d: Destination) -> Result<(), Error> {
+        let label = self
+            .labels
+            .get_mut(d.target as usize)
+            .ok_or(Error::Unsupported(self.area))?;
+        let (outside, exits) = if d.advance {
+            let i = self
+                .loops
+                .get_mut(label.loops)
+                .ok_or(Error::Unsupported(self.area))?;
+            (i.outer_regions + usize::from(i.closes), &mut i.advances)
+        } else {
+            (label.regions, &mut label.exits)
+        };
+        let jumps = if let Some(c) = self
+            .regions
+            .get_mut(outside..)
+            .ok_or(Error::Unsupported(self.area))?
+            .iter_mut()
+            .rev()
+            .filter_map(|r| r.cleanup.as_mut())
+            .find(|c| !c.executing)
+        {
+            let constant = if let Some(existing) = c
+                .destinations
+                .iter()
+                .find(|x| x.target == d.target && x.advance == d.advance)
+            {
+                existing.constant
+            } else {
+                c.destinations
+                    .try_reserve(1)
+                    .map_err(|_| Error::Allocation)?;
+                c.destinations.push(d);
+                d.constant
+            };
+            words.push(Op::Copy.abc(c.saved, out, 0));
+            words.push(Op::Constant.indexed(c.saved + 1, constant));
+            &mut c.returns
+        } else {
+            exits
+        };
+        jumps.try_reserve(1).map_err(|_| Error::Allocation)?;
+        jumps.push(marker(words));
+        Ok(())
+    }
+    fn resume_labels(
+        &mut self,
+        words: &mut Vec<u32>,
+        out: u8,
+        saved: u8,
+        targets: &[Destination],
+    ) -> Result<(), Error> {
+        for &d in targets {
+            if words.len() >= ruvex_bytecode::MAX_WORDS {
+                return Err(Error::Limit(self.area));
+            }
+            words.try_reserve(8).map_err(|_| Error::Allocation)?;
+            words.push(Op::Constant.indexed(out, d.constant));
+            words.push(Op::StrictEq.abc(out, saved + 1, out));
+            let skip = marker(words);
+            words.push(Op::Copy.abc(out, saved, 0));
+            self.labeled(words, out, d)?;
+            self.patch(words, skip, Op::IfFalse, out)?;
+        }
+        Ok(())
+    }
+
     pub fn transfer(
         &mut self,
         words: &mut Vec<u32>,
@@ -280,7 +628,7 @@ impl Control {
         let (outside, exits) = if target_loop && !self.loops.is_empty() {
             let i = self.loops.last_mut().expect("loop");
             (
-                i.outer_regions,
+                i.outer_regions + usize::from(i.closes && advance),
                 if advance {
                     &mut i.advances
                 } else {
@@ -345,11 +693,20 @@ impl Control {
         Ok(())
     }
 
+    pub fn cleanup_register(&self) -> Result<u8, Error> {
+        self.regions
+            .last()
+            .and_then(|r| r.cleanup.as_ref())
+            .filter(|c| c.executing)
+            .map(|c| c.saved)
+            .ok_or(Error::Unsupported(self.area))
+    }
     pub fn boundary(
         &mut self,
         words: &mut Vec<u32>,
         stmt: Statement,
         out: u8,
+        preserve_completion: bool,
     ) -> Result<(), Error> {
         match stmt {
             Statement::Else | Statement::EndIf => {
@@ -375,12 +732,15 @@ impl Control {
                         returns: Vec::new(),
                         executing: false,
                         has_return: false,
+                        destinations: Vec::new(),
                         breaks: false,
                         continues: false,
                     }
                 });
                 let handler = handler.then(|| marker(words));
-                words.push(Op::Empty.abc(out, 0, 0));
+                if !preserve_completion {
+                    words.push(Op::Empty.abc(out, 0, 0));
+                }
                 self.regions.push(Protected {
                     handler,
                     success: None,
@@ -422,7 +782,7 @@ impl Control {
                     self.nesting -= 1;
                     // No pending non-local control transfer. Only the tag can
                     // distinguish normal completion from throwing a falsy value.
-                    if !c.has_return && !c.breaks && !c.continues {
+                    if !c.has_return && !c.breaks && !c.continues && c.destinations.is_empty() {
                         words.push(Op::IfFalse.branch(c.saved + 1, 1).expect("normal cleanup"));
                         words.push(Op::Throw.abc(c.saved, 0, 0));
                         words.push(Op::Copy.abc(out, c.saved, 0));
@@ -435,6 +795,7 @@ impl Control {
                     words.push(Op::IfFalse.branch(out, 2).expect("abrupt"));
                     words.push(Op::Copy.abc(out, c.saved, 0));
                     let done = marker(words);
+                    self.resume_labels(words, out, c.saved, &c.destinations)?;
                     if c.breaks {
                         words.push(Op::Null.abc(out, 0, 0));
                         words.push(Op::StrictEq.abc(out, c.saved + 1, out));

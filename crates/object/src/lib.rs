@@ -59,6 +59,16 @@ enum Name {
 }
 
 impl Name {
+    #[inline]
+    fn matches(&self, key: &[u16]) -> bool {
+        match (self.text(), key) {
+            (Some([a]), [b]) => a == b,
+            (Some([a, b]), [x, y]) => a == x && b == y,
+            (Some(name), _) => name == key,
+            _ => false,
+        }
+    }
+
     fn text(&self) -> Option<&[u16]> {
         match self {
             Self::Owned(s) => Some(s),
@@ -78,6 +88,7 @@ pub struct Properties<V> {
     entries: Vec<Field<V>>,
     key_bytes: usize,
     extensible: bool,
+    lexical: bool,
     // None for ordinary records. An array owns a virtual length descriptor.
     length_writable: Option<bool>,
     length: u32,
@@ -104,6 +115,7 @@ impl<V> Default for Properties<V> {
             entries: Vec::new(),
             key_bytes: 0,
             extensible: true,
+            lexical: false,
             length_writable: None,
             length: 0,
         }
@@ -111,6 +123,13 @@ impl<V> Default for Properties<V> {
 }
 
 impl<V> Properties<V> {
+    /// Namespace strings follow UTF-16 order even for canonical decimal keys.
+    pub fn lexical() -> Self {
+        Self {
+            lexical: true,
+            ..Self::default()
+        }
+    }
     pub fn prevent_extensions(&mut self) {
         self.extensible = false;
     }
@@ -169,23 +188,94 @@ impl<V> Properties<V> {
         self.entries.get(end.checked_sub(1)?)?.index
     }
 
+    /// Canonical indices form a sorted prefix. A dense hit at offset n
+    /// requires no search. A sparse hit still needs a key equality check.
+    #[inline]
+    fn numeric_position(&self, n: u32) -> Option<usize> {
+        let i = n as usize;
+        if self.entries.get(i).is_some_and(|e| e.index == Some(n)) {
+            return Some(i);
+        }
+        let at = self
+            .entries
+            .partition_point(|e| e.index.is_some_and(|k| k < n));
+        self.entries
+            .get(at)
+            .filter(|e| e.index == Some(n))
+            .map(|_| at)
+    }
+    #[inline]
+    pub fn indexed(&self, n: u32) -> Option<&Data<V>> {
+        Some(&self.entries[self.numeric_position(n)?].data)
+    }
+    /// Borrow the value only. An assignment never changes descriptor flags,
+    /// array length, insertion order or key ownership.
+    pub fn writable(&mut self, key: &[u16]) -> Option<&mut V> {
+        let i = self.position(key)?;
+        self.writable_at(i)
+    }
+    #[inline]
+    pub fn writable_index(&mut self, n: u32) -> Option<&mut V> {
+        let i = self.numeric_position(n)?;
+        self.writable_at(i)
+    }
+    fn writable_at(&mut self, i: usize) -> Option<&mut V> {
+        let data = &mut self.entries[i].data;
+        data.attributes.writable.then_some(&mut data.value)
+    }
+    // Positions can change after an insertion, deletion or descriptor
+    // replacement. A hint never proves key identity, presence or access rights.
+    #[inline]
+    fn hinted_position(&self, key: &[u16], hint: &mut u8) -> Option<usize> {
+        let i = usize::from(*hint);
+        if let Some(field) = self.entries.get(i) {
+            if field.key.matches(key) {
+                return Some(i);
+            }
+        }
+        self.refresh_position(key, hint)
+    }
+
+    #[inline(never)]
+    fn refresh_position(&self, key: &[u16], hint: &mut u8) -> Option<usize> {
+        let index = self.position(key)?;
+        if let Ok(offset) = u8::try_from(index) {
+            *hint = offset;
+        }
+        Some(index)
+    }
+
+    /// Read only the current descriptor, even when the hint matches.
+    #[inline]
+    pub fn hinted(&self, key: &[u16], hint: &mut u8) -> Option<&Data<V>> {
+        self.data_at(self.hinted_position(key, hint)?)
+    }
+
+    /// The descriptor must still allow an ordinary data write.
+    #[inline]
+    pub fn writable_hinted(&mut self, key: &[u16], hint: &mut u8) -> Option<&mut V> {
+        let i = self.hinted_position(key, hint)?;
+        self.writable_at(i)
+    }
+
+    #[inline]
     pub fn position(&self, key: &[u16]) -> Option<usize> {
         // Small records can compare canonical names directly, including indices.
         // Larger records keep logarithmic lookup for the numeric prefix.
         if self.entries.len() <= 4 {
-            return self.entries.iter().position(|e| e.key.text() == Some(key));
+            return self.entries.iter().position(|e| e.key.matches(key));
+        }
+        self.search(key)
+    }
+    #[inline(never)]
+    fn search(&self, key: &[u16]) -> Option<usize> {
+        if self.lexical {
+            return self.entries[..self.string_count()]
+                .binary_search_by(|f| f.key.text().expect("text prefix").cmp(key))
+                .ok();
         }
         if let Some(n) = array_index(key) {
-            // Integer keys form a sorted prefix. Large string spreads append
-            // in order, so their duplicate check need not scan that prefix.
-            let i = self
-                .entries
-                .partition_point(|e| e.index.is_some_and(|m| m < n));
-            return self
-                .entries
-                .get(i)
-                .filter(|e| e.index == Some(n))
-                .map(|_| i);
+            return self.numeric_position(n);
         }
         let offset = self.entries.partition_point(|e| e.index.is_some());
         self.entries[offset..]
@@ -254,7 +344,11 @@ impl<V> Properties<V> {
         key: Vec<u16>,
         next: Data<V>,
     ) -> Result<bool, alloc::collections::TryReserveError> {
-        let index = array_index(&key);
+        let index = if self.lexical {
+            None
+        } else {
+            array_index(&key)
+        };
         if let Some(writable) = self.length_writable {
             if key == LENGTH || (!writable && index.is_some_and(|n| n >= self.length)) {
                 return Ok(false);
@@ -264,6 +358,8 @@ impl<V> Properties<V> {
             Some(n) => self
                 .entries
                 .partition_point(|e| e.index.is_some_and(|m| m < n)),
+            None if self.lexical => self.entries[..self.string_count()]
+                .partition_point(|f| f.key.text().expect("text prefix") < key.as_slice()),
             None => self.string_count(),
         };
         self.entries.try_reserve(1)?;
@@ -382,6 +478,106 @@ mod tests {
     use super::*;
     fn key(k: &str) -> Vec<u16> {
         k.encode_utf16().collect()
+    }
+    #[test]
+    fn field_offsets_never_substitute_for_live_own_descriptors() {
+        let mut table = Properties::default();
+        let name = key("rate");
+        for (i, k) in ["size", "rate", "rare", "raw"].into_iter().enumerate() {
+            assert!(
+                table
+                    .define(key(k), Data::ordinary(i), |_, _| false)
+                    .unwrap()
+            );
+        }
+        let mut offset = u8::MAX;
+        assert_eq!(table.hinted(&name, &mut offset).unwrap().value, 1);
+        assert_eq!(offset, 1);
+        assert!(
+            table
+                .define(key("2"), Data::ordinary(90), |_, _| false)
+                .unwrap()
+        );
+        *table.writable_hinted(&name, &mut offset).unwrap() = 42;
+        assert_eq!(offset, 2);
+        assert_eq!(table.get(&key("size")).unwrap().value, 0);
+        assert!(table.delete(&key("size")));
+        assert_eq!(table.hinted(&name, &mut offset).unwrap().value, 42);
+        assert!(
+            table
+                .define(
+                    name.clone(),
+                    Data {
+                        value: 3,
+                        attributes: Attributes::FROZEN
+                    },
+                    |_, _| false
+                )
+                .unwrap()
+        );
+        assert!(table.writable_hinted(&name, &mut offset).is_none());
+        assert_eq!(table.hinted(&name, &mut offset).unwrap().value, 3);
+        let mut other = Properties::default();
+        assert!(
+            other
+                .define(key("rare"), Data::ordinary(99), |_, _| false)
+                .unwrap()
+        );
+        assert!(other.hinted(&name, &mut offset).is_none());
+        assert!(other.writable_hinted(&name, &mut offset).is_none());
+    }
+
+    #[test]
+    fn wide_records_and_shared_offsets_check_entire_utf16_keys() {
+        let mut t = Properties::default();
+        for n in 0..300u16 {
+            assert!(
+                t.define(alloc::vec![0xd800, n], Data::ordinary(n), |_, _| false)
+                    .unwrap()
+            );
+        }
+        let mut offset = 20;
+        for n in [276, 20, 299, 0, 256, 255, 3] {
+            let name = [0xd800, n];
+            assert_eq!(t.hinted(&name, &mut offset).unwrap().value, n);
+            *t.writable_hinted(&name, &mut offset).unwrap() = 42;
+            assert_eq!(t.get(&name).unwrap().value, 42);
+        }
+        assert_eq!(t.get(&[0xd800, 21]).unwrap().value, 21);
+        assert!(t.hinted(&[0xd801, 3], &mut offset).is_none());
+    }
+
+    #[test]
+    fn numeric_positions_survive_holes_and_named_properties() {
+        let mut table = Properties::array();
+        for (idx, k) in ["2", "0", "8", "other", "01", "4294967294", "4294967295"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                table
+                    .define(key(k), Data::ordinary(idx), |_, _| false)
+                    .unwrap()
+            );
+        }
+        let bytes = table.bytes();
+        table.prevent_extensions();
+        assert_eq!(table.indexed(1), None);
+        assert_eq!(table.indexed(u32::MAX), None);
+        assert_eq!(table.writable_index(1), None);
+        assert_eq!(table.writable(LENGTH), None);
+        for i in [0, 2, 8, u32::MAX - 1] {
+            use alloc::string::ToString;
+            let k = key(&i.to_string());
+            assert_eq!(table.indexed(i), table.get(&k));
+            *table.writable_index(i).unwrap() = 42;
+            assert_eq!(table.get(&k).unwrap().value, 42);
+        }
+        *table.writable(&key("other")).unwrap() = 42;
+        assert_eq!(table.get(&key("other")).unwrap().value, 42);
+        assert_eq!(table.get(&key("01")).unwrap().value, 4);
+        assert_eq!(table.length().unwrap().value, u32::MAX);
+        assert_eq!(table.bytes(), bytes);
     }
     #[test]
     fn admission_cannot_publish_an_unpaid_field_or_extend_an_array() {

@@ -8,7 +8,7 @@ The front end emits a bounded list of statement events per body. The compiler lo
 
 A switch evaluates its input once outside the case scope and saves it in a dedicated register. A selector mismatch transfers to the next test. A matching body can fall through directly to the next body without evaluating its selector. A missed search transfers to the default body only after all relevant tests have run. This includes a middle default followed by additional tests. The selector comparisons use strict equality. Lexical bindings in this shared scope use cells because a direct transfer may bypass an initializer. A binding that has not been initialized must still throw on access. An unlabelled break exits the nearest enclosing switch or loop. An unlabelled continue crosses a nested switch to the enclosing loop.
 
-A catch can omit its binding or bind a single identifier. A closure can capture the caught value. For try with both catch and finally, the inner region covers the try block, and the outer region includes the catch path. The compiler emits each cleanup once. It reserves two registers per active cleanup, one payload and one internal tag.
+A catch can omit its binding or accept a name, an array pattern or an object pattern. Pattern initialization runs in the catch parameter scope before the body block starts. A default can see an outer name shadowed by a body declaration. Closures retain the parameter cells. A failure during initialization skips the body and still runs an enclosing finally. For try with both catch and finally, the inner region covers the try block, and the outer region includes the catch path. The compiler emits each cleanup once. It reserves two registers per active cleanup, one payload and one internal tag.
 
 When no return, break or continue crosses a cleanup, the two reachable tags only distinguish normal completion and rethrow. Test the tag even when the payload is false, null or undefined. A cleanup that itself exits abruptly still replaces the pending completion. The [flow pass](flow.md) keeps handler inputs live across a failing instruction even when a successful instruction would overwrite one of them.
 
@@ -40,20 +40,58 @@ While tests precede the body. Do-while tests follow it. Classic for accepts an o
 
 ## Ordinary prototype testing
 
-The current [ordinary instance test](https://tc39.es/ecma262/2026/#sec-ordinaryhasinstance) validates the callable target before returning false for a primitive left operand. For objects it reads the current prototype, resumes a guest getter exactly once if required, rejects non-object prototypes and compares identities along the prototype chain. [Bound functions](calls.md#bound-functions) delegate to the target before the ordinary prototype test. A custom `Symbol.hasInstance` method receives the left value and its result is converted to Boolean. Proxy handling and recursive custom hooks through bound targets remain open.
+The current [ordinary instance test](https://tc39.es/ecma262/2026/#sec-ordinaryhasinstance) validates the callable target before returning false for a primitive left operand. For objects it reads the current prototype, resumes a guest getter exactly once if required, rejects non-object prototypes and compares identities along the prototype chain. [Bound functions](calls.md#bound-functions) delegate to the target before the ordinary prototype test. A custom `Symbol.hasInstance` method receives the left value and its result is converted to Boolean. [Proxy traps](proxy.md) can intercept prototype reads. Recursive custom hooks through bound targets remain open.
 
 ## Focused checks and limits
 
 Use `cargo front`, `cargo lower`, `cargo code`, `cargo image` and `cargo control` for isolated checks. The integration test compares direct execution to one-unit resumption with tracing between steps, including nested cleanups and accessor failures. The [evaluation tools](../tools/README.md) independently compare script outcomes with an external process.
 
-Labels, catch patterns, for-of, destructuring in loop heads, complete error constructors and messages, cancellation within long primitive work and unrestricted dynamic environments remain open. Direct branches use signed 16-bit displacements. Excessive spans, scope counts and register requirements must fail explicitly. No general Script conformance or performance claim follows from these checks.
+Labels, complete error constructors and messages, cancellation within long primitive work and unrestricted dynamic environments remain open. Direct branches use signed 16-bit displacements. Excessive spans, scope counts and register requirements must fail explicitly. No general Script conformance or performance claim follows from these checks.
 
 ## Property enumeration
 
-A [for-in statement](https://tc39.es/ecma262/2026/#sec-for-in-and-for-of-statements) can bind one name with var, let or const or assign to a name or property. The source runs once. Its lexical header remains uninitialized until the first key arrives. Each subsequent body receives a fresh lexical binding when the name is captured. A var uses one binding across iterations. The receiver and index of a property target are evaluated for each delivered key. A null or undefined source skips the body.
+A [for-in statement](https://tc39.es/ecma262/2026/#sec-for-in-and-for-of-statements) accepts a name or binding pattern with var, let or const. It can also assign to a name, a property or a destructuring target. The source runs once. Its lexical header remains uninitialized until the first key arrives. Each subsequent body receives a fresh lexical binding when the name is captured. A var uses one binding across iterations. The receiver and index of a property target are evaluated for each delivered key. A null or undefined source skips the body.
 
 The [iterator](https://tc39.es/ecma262/2026/#sec-for-in-iterator-objects) snapshots names for one object at a time and checks current descriptors before yielding keys. A deleted property can expose an inherited key. A present but non-enumerable property hides that key. Enumeration never calls the getter for an ordinary property. Each snapshot entry and each group of up to 16 comparisons with names from earlier levels consumes another step. Descriptor lookup and copying one long name can still take synchronous work. Deep chains with many names can require quadratic comparisons.
 
-A Script containing an enumeration may expose its top-level names through an alias of the global receiver. Such units use the linked Script binding path. [Global instantiation](https://tc39.es/ecma262/2026/#sec-globaldeclarationinstantiation) preserves the order of the last function declarations followed by the first declarations of other variables. The iterator skips lexical entries without suppressing inherited properties. General global property access, Proxy traps, destructuring and Annex B var initializers remain incomplete.
+A Script containing an enumeration may expose its top-level names through an alias of the global receiver. Such units use the linked Script binding path. [Global instantiation](https://tc39.es/ecma262/2026/#sec-globaldeclarationinstantiation) preserves the order of the last function declarations followed by the first declarations of other variables. The iterator skips lexical entries without suppressing inherited properties. [Proxy enumeration](proxy.md) checks each descriptor after capturing the key list. General global property access and Annex B var initializers remain incomplete.
 
 Use `cargo enumeration` to check direct execution, one-unit resumption and collection between steps. `cargo scripts` checks visibility across separate Script boundaries and `cargo mem` exercises allocation failures. The [register instructions](instructions.md#enumeration-instructions) require no operand stack.
+
+## Synchronous value iteration
+
+A [for-of statement](https://tc39.es/ecma262/2026/#sec-for-in-and-for-of-statements) accepts a name or binding pattern with var, let or const. It can also assign to a name, a property or a destructuring target. The right-hand side is an assignment expression. Parentheses allow a comma expression. The lexical header is uninitialized during evaluation of the source. Each captured lexical binding gets a fresh cell per iteration.
+
+The compiler evaluates the source once, retrieves the intrinsic iterator key and calls the method with the source receiver. It caches the iterator and its next method in adjacent registers. Each iteration calls next, checks the result object and reads done before value. The loop guards the assignment and body. Acquisition, stepping and reading the result fall outside this guard.
+
+Exhaustion and a continue to the same loop skip cleanup. Break, return and guest exceptions use [IteratorClose](https://tc39.es/ecma262/2026/#sec-iteratorclose). The return method is read at exit. A missing or null method needs no call. Its result must otherwise be an object. When a guest exception is already pending, it survives a second guest exception during close. Nested loops close from the inside out. Host limits keep the ordinary task failure policy.
+
+Run `cargo enumeration` for stepwise collection and interruption checks. For example, `cargo rv "let sum=0;for(const n of [40,2])sum+=n;sum"` returns `42`.
+
+## Asynchronous value iteration
+
+Inside async functions, `for await...of` looks up `Symbol.asyncIterator` first.
+A null or undefined method selects the synchronous protocol. The loop caches
+`next` once. On the asynchronous path it awaits each result object and
+passes its value through unchanged. The synchronous path reads `done` before
+`value` and resolves the value through an intermediate promise, including
+the final value. This preserves the extra job turn before resuming the loop.
+
+An early exit retrieves `return` at exit time and awaits the close result.
+An exception from the body takes precedence over a close failure. The loop
+uses eight persistent registers, including the method and receiver, completion
+slots, a protocol flag and the continuation call window. See [async generators](calls.md#async-generators). Complete abrupt completion ordering for synchronous adapters remains open.
+
+## Binding patterns
+
+[Destructuring declarations](https://tc39.es/ecma262/2026/#sec-destructuring-binding-patterns) work in var, let and const statements and in loop headers. Nested targets and defaults are evaluated in binding order. The source runs once with lexical bindings still uninitialized. A default runs only for undefined and can read earlier bindings. Anonymous function defaults for a single name receive that name.
+
+For a flat binding of up to 16 array positions, the compiler can emit a [guarded prefix read](instructions.md#array-prefix-checks). It requires plain bindings or elisions. Assignments, nested targets, defaults and rest always use the iterator protocol at that level. Each execution checks the current array, element descriptors and iterator methods before binding the first name. It skips iteration objects only when their creation, steps and early close have no observable effects.
+
+The general path caches the iterator and next method. Elisions consume a step without reading value. The active flag is cleared while a step is in progress so failures in next, done or value do not close the failing iterator. A subsequent binding error closes any still-active iterator, preserving the original exception. Rest consumes the remaining values into an array. Normal early completion, including an empty pattern, closes an active iterator.
+
+Object patterns reject null and undefined before computing any key. With a rest binding, computed keys are converted once and recorded as own properties of a private exclusion record. [CopyDataProperties](https://tc39.es/ecma262/2026/#sec-copydataproperties) skips those string and symbol keys before reading values. A rest-only pattern uses ordinary spread. Copying retains the existing limits on exotic objects and access to the global receiver.
+
+[Destructuring assignments](https://tc39.es/ecma262/2026/#sec-destructuring-assignment) reuse the binding steps with explicit name or property writes. The compiler keeps the original source in a separate register for the expression result. For a property target it saves the receiver and index before reading the source property or advancing the iterator. Defaults, setters and iterator closing can then suspend without evaluating the target twice. Loop heads accept the same targets.
+
+Run `cargo patterns` for uninterrupted execution, single-instruction resumption with collection and invalid targets. For patterns in ordinary calls, see [formal parameters](calls.md#parameter-patterns).

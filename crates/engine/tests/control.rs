@@ -54,8 +54,8 @@ fn host_failures_do_not_enter_guest_handlers() {
     assert_eq!(t.resume(&mut 5000), Progress::Failed(StorageError::Limit));
     assert_eq!(t.resume(&mut 0), Progress::Failed(StorageError::Limit));
     assert_eq!(
-        evaluate_script("try{Object.entries({})}catch(e){42}", 5000, SPACE),
-        Err(Error::Unsupported(Feature::ObjectPrototype))
+        evaluate_script("try{Function('return 1')}catch(e){42}", 5000, SPACE),
+        Err(Error::Unsupported(Feature::ObjectTransfer))
     );
     let s = "function f(){try{return f()}catch(e){return 42}}f()";
     assert_eq!(
@@ -365,4 +365,26 @@ fn cleanup_routes_only_reachable_completion_kinds() {
     ] {
         every_word(src)
     }
+}
+
+#[test]
+fn void_observes_get_value_then_returns_undefined() {
+    for src in [
+        "let n=41;void n++;n",
+        "let k=0;let a={get x(){k++;return 90}};void a.x===undefined?k+41:0",
+        "let x=0;try{void noSuchName}catch(e){if(e instanceof ReferenceError)x=42}x",
+        "let x=0;try{void late;let late=0}catch(e){if(e instanceof ReferenceError)x=42}x",
+        "let n=0;function f(){throw 42}try{void f()}catch(e){n=e}n",
+        "function f(undefined){return void 3}typeof f(7)==='undefined'?42:0",
+        "let n=0;void ({valueOf(){n++}});n===0?42:0",
+        "void 0===undefined&&(void 2 ?? 42)",
+        "let gen=function*(){return void (yield 10)};let g=gen();g.next();g.next(42).value===undefined?42:0",
+    ] {
+        assert_eq!(
+            evaluate_script(src, 20_000, SPACE),
+            Ok(Value::Number(42.)),
+            "{src}"
+        );
+    }
+    assert!(compile_script("void 3 ** 2").is_err());
 }

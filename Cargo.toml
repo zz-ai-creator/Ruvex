@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/source",
+    "crates/identifier",
+    "crates/regexp",
     "crates/syntax",
     "crates/ir",
     "crates/flow",
@@ -13,6 +15,7 @@ members = [
     "crates/heap",
     "crates/object",
     "crates/buffer",
+    "crates/calendar",
     "crates/vm",
     "crates/intrinsics",
     "crates/engine",
@@ -29,6 +32,9 @@ publish = false
 repository = "https://github.com/zz-ai-creator/Ruvex"
 
 [workspace.dependencies]
+ruvex-calendar = { path = "crates/calendar", default-features = false }
+ruvex-identifier = { path = "crates/identifier", default-features = false }
+ruvex-regexp = { path = "crates/regexp", default-features = false }
 ruvex-buffer = { path = "crates/buffer", default-features = false }
 ruvex-source = { path = "crates/source", default-features = false }
 ruvex-syntax = { path = "crates/syntax", default-features = false }

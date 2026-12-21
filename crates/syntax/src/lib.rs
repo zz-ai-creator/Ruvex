@@ -1,11 +1,20 @@
 //! Bounded parser for the initial expression grammar. Reject unsupported syntax.
 #![no_std]
 extern crate alloc;
+mod classes;
 mod functions;
+mod identifier;
 mod numeric;
+mod regexp;
+mod template;
+pub use template::template_units;
+mod operators;
+pub use identifier::identifier_value;
+use operators::Infix;
 mod object;
 use alloc::vec::Vec;
-pub use functions::{Function, FunctionKind};
+pub use classes::FieldKey;
+pub use functions::{Function, FunctionKind, ParameterPattern};
 pub use object::FieldKind;
 use ruvex_source::Span;
 pub const MAX_BYTES: usize = 65536;
@@ -27,12 +36,107 @@ pub struct Error {
     pub kind: ErrorKind,
 }
 #[derive(Clone, Copy, Debug)]
+pub enum Link {
+    Property(usize),
+    Call(Option<usize>),
+}
+
+impl Link {
+    fn child(self) -> Option<usize> {
+        match self {
+            Self::Property(index) => Some(index),
+            Self::Call(last) => last,
+        }
+    }
+}
+
+impl Form {
+    // These forms cannot be reinterpreted as assignment patterns.
+    fn invalid_place(self) -> bool {
+        matches!(
+            self,
+            Self::Chain { .. }
+                | Self::Function(_)
+                | Self::ImportMeta
+                | Self::NewTarget
+                | Self::Unary(..)
+                | Self::Literal
+                | Self::Numeric { .. }
+                | Self::String
+                | Self::This
+                | Self::RegExp
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum Form {
+    RegExp,
     Literal,
     This,
+    NewTarget,
+    Import,
+    ImportMeta,
+    Super,
     Function(usize),
+    Yield {
+        value: Option<usize>,
+        delegate: bool,
+    },
+    Class {
+        name: Option<Span>,
+        constructor: u16,
+        // Use the same bounded index width as the constructor and children.
+        heritage: Option<u16>,
+        children: (u16, u16),
+        last: Option<u16>,
+        instance: Option<u16>,
+        statics: Option<u16>,
+        keys: u16,
+        private: Option<u16>,
+    },
+    Private,
+    PrivateDecl {
+        previous: Option<u16>,
+        start: u32,
+        first_child: u16,
+        slot: u16,
+    },
+    PrivateMethod {
+        slot: u16,
+    },
+    InstallPrivate {
+        key: u16,
+        slot: u16,
+        kind: FieldKind,
+    },
+    FieldName {
+        previous: Option<usize>,
+        key: usize,
+        index: u16,
+    },
+    InitializeField {
+        name: FieldKey,
+        value: Option<usize>,
+    },
+    StaticBlock {
+        body: usize,
+    },
+    ClassElement {
+        previous: Option<usize>,
+        key: usize,
+        value: usize,
+        kind: FieldKind,
+        is_static: bool,
+    },
     Name,
     Key,
+    PatternStep(Pattern),
+    Unpack {
+        first: usize,
+        end: usize,
+        source: usize,
+    },
     Object {
         last: Option<usize>,
         duplicate: Option<Span>,
@@ -61,6 +165,12 @@ pub enum Form {
         base: usize,
         key: usize,
     },
+    Chain {
+        base: usize,
+        link: Link,
+        optional: bool,
+        continuation: bool,
+    },
     Construct {
         callee: usize,
         last: Option<usize>,
@@ -76,6 +186,14 @@ pub enum Form {
     },
     Array {
         last: Option<usize>,
+    },
+    Template {
+        tag: Option<usize>,
+        last: usize,
+    },
+    Part {
+        previous: Option<usize>,
+        value: Option<usize>,
     },
     Element {
         previous: Option<usize>,
@@ -123,16 +241,34 @@ struct Parser<'a> {
     nodes: Vec<Node>,
     heights: Vec<u16>,
     functions: Vec<Function>,
+    labels: Vec<(Span, bool)>,
     nesting: u16,
     level: u16,
+    super_call: bool,
+    await_reserved: bool,
+    yield_reserved: bool,
+    generator_body: bool,
+    module: bool,
+    async_body: bool,
+    super_property: bool,
+    uses_home: bool,
+    new_target: bool,
     own_strict: bool,
     enumerates: bool,
     newline_at: Option<usize>,
+    // The last non-empty trivia run can end a concise arrow body.
+    trailing: (u32, u32),
     strict: bool,
 }
 
 mod script;
-pub use script::{EnumerationTarget, Kind, Script, Statement, parse_script};
+pub use script::modules::{
+    ExportBinding, ImportAttribute, ImportBinding, ModuleLinks, parse_module,
+};
+pub use script::{
+    EnumerationTarget, EvalContext, Kind, Pattern, Script, Statement, parse_eval_script,
+    parse_lexical_eval, parse_scoped_eval, parse_script,
+};
 
 fn line_terminator(c: char) -> bool {
     matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
@@ -146,27 +282,7 @@ fn white_space(c: char) -> bool {
     )
 }
 
-fn escape_value(tail: &str, digits: usize) -> Option<(u32, usize)> {
-    let (hex, consumed) = if digits == 4 && tail.starts_with('{') {
-        let end = tail.find('}')?;
-        (&tail[1..end], end + 1)
-    } else {
-        (tail.get(..digits)?, digits)
-    };
-    if hex.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for b in hex.bytes() {
-        value = value
-            .checked_mul(16)?
-            .checked_add(char::from(b).to_digit(16)?)?;
-        if value > 0x10ffff {
-            return None;
-        }
-    }
-    Some((value, consumed))
-}
+use ruvex_identifier::escape_value;
 
 /// Decode UTF-16 code units, including lone surrogates. The scanner uses
 /// the same state machine with no output allocation.
@@ -197,13 +313,71 @@ impl<'a> Parser<'a> {
             nodes: Vec::new(),
             heights: Vec::new(),
             functions: Vec::new(),
+            labels: Vec::new(),
             nesting: 0,
             level: 0,
+            super_call: false,
+            await_reserved: false,
+            yield_reserved: false,
+            generator_body: false,
+            module: false,
+            async_body: false,
+            super_property: false,
+            uses_home: false,
+            new_target: false,
             own_strict: false,
             enumerates: false,
             newline_at: None,
+            trailing: (0, 0),
             strict: false,
         })
+    }
+    fn escape_unit(&mut self) -> Result<Option<u32>, Error> {
+        let invalid = ErrorKind::InvalidToken;
+        let e = self
+            .tail()
+            .chars()
+            .next()
+            .ok_or_else(|| self.error(invalid))?;
+        self.pos += e.len_utf8();
+        Ok(Some(match e {
+            'u' | 'x' => {
+                let (value, used) = escape_value(self.tail(), if e == 'u' { 4 } else { 2 })
+                    .ok_or_else(|| self.error(invalid))?;
+                self.pos += used;
+                value
+            }
+            '\r' => {
+                self.take("\n");
+                return Ok(None);
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => return Ok(None),
+            '0' if !self
+                .tail()
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit) =>
+            {
+                0
+            }
+            '0'..='9' => return Err(self.error(ErrorKind::Expected)),
+            't' => 9,
+            'b' => 8,
+            'n' => 10,
+            'v' => 11,
+            'f' => 12,
+            'r' => 13,
+            _ => e as u32,
+        }))
+    }
+    fn push_unit(units: &mut Vec<u16>, value: u32) {
+        if value <= 0xffff {
+            units.push(value as u16)
+        } else {
+            let trail = value - 0x10000;
+            units.push(0xd800 + (trail >> 10) as u16);
+            units.push(0xdc00 + (trail & 1023) as u16);
+        }
     }
     fn quoted(&mut self, mut output: Option<&mut Vec<u16>>) -> Result<(), Error> {
         let quote = self
@@ -229,57 +403,43 @@ impl<'a> Parser<'a> {
             let value = match c {
                 '\r' | '\n' => return Err(self.error(invalid)),
                 '\\' => {
-                    let e = self
-                        .tail()
-                        .chars()
-                        .next()
-                        .ok_or_else(|| self.error(invalid))?;
-                    self.pos += e.len_utf8();
-                    match e {
-                        'u' | 'x' => {
-                            let (value, used) =
-                                escape_value(self.tail(), if e == 'u' { 4 } else { 2 })
-                                    .ok_or_else(|| self.error(invalid))?;
-                            self.pos += used;
-                            value
-                        }
-                        '\r' => {
-                            self.take("\n");
-                            continue;
-                        }
-                        '\n' | '\u{2028}' | '\u{2029}' => continue,
-                        '0' if !self
-                            .tail()
-                            .as_bytes()
-                            .first()
-                            .is_some_and(u8::is_ascii_digit) =>
-                        {
-                            0
-                        }
-                        '0'..='9' => return Err(self.error(ErrorKind::Expected)),
-                        't' => 9,
-                        'b' => 8,
-                        'n' => 10,
-                        'v' => 11,
-                        'f' => 12,
-                        'r' => 13,
-                        _ => e as u32,
-                    }
+                    let Some(unit) = self.escape_unit()? else {
+                        continue;
+                    };
+                    unit
                 }
                 _ => c as u32,
             };
             if let Some(units) = output.as_deref_mut() {
-                if value <= 0xffff {
-                    units.push(value as u16)
-                } else {
-                    let trail = value - 0x10000;
-                    units.push(0xd800 + (trail >> 10) as u16);
-                    units.push(0xdc00 + (trail & 1023) as u16);
-                }
+                Self::push_unit(units, value);
             }
         }
     }
+    #[inline(never)]
     fn skip(&mut self) -> Result<(), Error> {
+        let before = self.pos as u32;
+        self.skip_trivia()?;
+        if self.pos as u32 != before {
+            self.trailing = (before, self.pos as u32);
+        }
+        Ok(())
+    }
+
+    fn skip_trivia(&mut self) -> Result<(), Error> {
+        let bytes = self.s.as_bytes();
+        while let Some(&b) = bytes.get(self.pos) {
+            match b {
+                b' ' | b'\t' => self.pos += 1,
+                b'\n'..=b'\r' | b'/' | 128..=255 => return self.trivia(),
+                b'#' if self.pos == 0 => return self.trivia(),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn trivia(&mut self) -> Result<(), Error> {
         let mut line = false;
         loop {
             if self.tail().starts_with("//") || (self.pos == 0 && self.tail().starts_with("#!")) {
@@ -313,19 +473,15 @@ impl<'a> Parser<'a> {
     }
     fn primary_error(&self) -> Error {
         let raw = self.tail();
-        // At a primary-expression start, an identifier escape must be a
-        // Unicode escape. Only reject known-invalid starts here. Keep
-        // unknown Unicode identifier classes outside the supported subset.
         if raw.starts_with("#!") {
             return self.error(ErrorKind::InvalidToken);
         }
-        if let Some(t) = raw.strip_prefix('#').unwrap_or(raw).strip_prefix('\\') {
-            let Some((cp, _)) = t.strip_prefix('u').and_then(|s| escape_value(s, 4)) else {
-                return self.error(ErrorKind::InvalidToken);
+        let skip = usize::from(raw.starts_with('#'));
+        if let Some(index) = identifier::invalid_offset(&raw[skip..]) {
+            return Error {
+                kind: ErrorKind::InvalidToken,
+                at: (self.pos + skip + index) as u32,
             };
-            if cp < 128 && !matches!(cp as u8,b'a'..=b'z'|b'A'..=b'Z'|b'$'|b'_') {
-                return self.error(ErrorKind::InvalidToken);
-            }
         }
         self.error(ErrorKind::Expected)
     }
@@ -341,6 +497,7 @@ pub fn parse(s: &str) -> Result<Tree, Error> {
     if p.pos != s.len() {
         return Err(p.error(ErrorKind::Trailing));
     }
+    p.check_private()?;
     Ok(Tree {
         enumerates: p.enumerates,
         functions: p.functions,
@@ -367,9 +524,22 @@ impl Parser<'_> {
         }
     }
     fn push(&mut self, start: u32, form: Form) -> Result<usize, Error> {
+        // A method can reference its home through a direct eval in an arrow.
+        if self.super_property
+            && let Form::Call { callee, .. } = form
+            && matches!(self.nodes[callee].form, Form::Name)
+            && identifier::matches(
+                self.nodes[callee].span.in_text(self.s).expect("callee"),
+                "eval",
+            )
+        {
+            self.uses_home = true;
+        }
         let heights = &self.heights;
         let height = 1 + match form {
-            Form::Element {
+            Form::Template { tag, last } => heights[last].max(tag.map_or(0, |i| heights[i])),
+            Form::Part { previous, value }
+            | Form::Element {
                 previous, value, ..
             } => {
                 previous
@@ -377,8 +547,26 @@ impl Parser<'_> {
                     .max(value.map_or(1, |n| heights[n]))
                     - 1
             }
+            Form::Class { heritage, last, .. } => heritage
+                .map_or(0, |n| heights[usize::from(n)])
+                .max(last.map_or(0, |n| heights[usize::from(n)])),
+            Form::FieldName { previous, key, .. } => {
+                heights[key].max(previous.map_or(0, |n| heights[n])) - 1
+            }
+            Form::InitializeField { value, .. } => value.map_or(0, |n| heights[n]),
+            Form::StaticBlock { .. }
+            | Form::Private
+            | Form::PrivateDecl { .. }
+            | Form::PrivateMethod { .. }
+            | Form::InstallPrivate { .. } => 0,
             Form::Array { last } | Form::Object { last, .. } => last.map_or(0, |n| heights[n]),
-            Form::Field {
+            Form::ClassElement {
+                previous,
+                key,
+                value,
+                ..
+            }
+            | Form::Field {
                 previous,
                 key,
                 value,
@@ -392,6 +580,9 @@ impl Parser<'_> {
             Form::Update { place, .. } => heights[place],
             Form::Store { place, rhs, .. } => heights[place].max(heights[rhs]),
             Form::Property { base, key } => heights[base].max(heights[key]),
+            Form::Chain { base, link, .. } => {
+                heights[base].max(link.child().map_or(0, |id| heights[id]))
+            }
             Form::Construct { callee, last } | Form::Call { callee, last } => {
                 heights[callee].max(last.map_or(0, |n| heights[n]))
             }
@@ -401,11 +592,19 @@ impl Parser<'_> {
             } => heights[value].max(previous.map_or(0, |n| heights[n])) - 1,
             Form::Function(_)
             | Form::This
+            | Form::Import
+            | Form::ImportMeta
+            | Form::NewTarget
+            | Form::Super
             | Form::Key
             | Form::Name
             | Form::Literal
             | Form::Numeric { .. }
+            | Form::RegExp
             | Form::String => 0,
+            Form::PatternStep(_) => 0,
+            Form::Unpack { source, .. } => heights[source],
+            Form::Yield { value, .. } => value.map_or(0, |id| heights[id]),
             Form::Unary(_, n) | Form::Assign { rhs: n, .. } => heights[n],
             // Lowering walks a binary left spine iteratively. Measure only
             // the maximum number of nested emitter calls.
@@ -431,25 +630,57 @@ impl Parser<'_> {
         // without recursing down either long chains or argument lists.
         let writes = |id: usize| self.nodes[id].writes_binding;
         let writes_binding = match form {
-            Form::Assign { .. } | Form::Update { .. } | Form::Store { .. } => true,
+            Form::Template { tag, last } => writes(last) || tag.is_some_and(writes),
+            Form::PatternStep(_)
+            | Form::Unpack { .. }
+            | Form::Assign { .. }
+            | Form::Update { .. }
+            | Form::Store { .. } => true,
+            // Guest code can change any captured binding while suspended.
+            Form::Yield { .. } => true,
+            Form::Unary("await", _) => true,
             Form::Unary(_, x) => writes(x),
+            Form::Chain { base, link, .. } => writes(base) || link.child().is_some_and(writes),
             Form::Property { base: a, key: b } | Form::Binary(_, a, b) => writes(a) || writes(b),
             Form::Choice { condition, yes, no } => writes(condition) || writes(yes) || writes(no),
             Form::Call { callee, last } | Form::Construct { callee, last } => {
                 let target = self.nodes[callee];
-                (matches!(target.form, Form::Name) && target.span.in_text(self.s) == Some("eval"))
+                (matches!(target.form, Form::Name)
+                    && identifier::matches(target.span.in_text(self.s).expect("callee"), "eval"))
                     || writes(callee)
                     || last.is_some_and(writes)
             }
+            Form::Class {
+                heritage,
+                last,
+                statics,
+                ..
+            } => {
+                statics.is_some()
+                    || heritage.map(usize::from).is_some_and(writes)
+                    || last.map(usize::from).is_some_and(writes)
+            }
+            Form::FieldName { previous, key, .. } => writes(key) || previous.is_some_and(writes),
+            Form::InitializeField { .. }
+            | Form::StaticBlock { .. }
+            | Form::InstallPrivate { .. } => true,
+            Form::Private | Form::PrivateDecl { .. } | Form::PrivateMethod { .. } => false,
             Form::Array { last } | Form::Object { last, .. } => last.is_some_and(writes),
             Form::Argument {
                 previous, value, ..
             }
             | Form::Spread { previous, value } => writes(value) || previous.is_some_and(writes),
-            Form::Element {
+            Form::Part { previous, value }
+            | Form::Element {
                 previous, value, ..
             } => value.is_some_and(writes) || previous.is_some_and(writes),
-            Form::Field {
+            Form::ClassElement {
+                previous,
+                key,
+                value,
+                ..
+            }
+            | Form::Field {
                 key,
                 value,
                 previous,
@@ -457,10 +688,15 @@ impl Parser<'_> {
             } => writes(key) || writes(value) || previous.is_some_and(writes),
             Form::Function(_)
             | Form::This
+            | Form::Import
+            | Form::ImportMeta
+            | Form::NewTarget
+            | Form::Super
             | Form::Key
             | Form::Name
             | Form::Literal
             | Form::Numeric { .. }
+            | Form::RegExp
             | Form::String => false,
         };
         self.nodes.push(Node {
@@ -482,12 +718,17 @@ impl Parser<'_> {
         prefix: bool,
     ) -> Result<usize, Error> {
         let item = self.nodes[place];
+        if item.form.invalid_place()
+            || matches!(item.form, Form::Call{callee,..} if matches!(self.nodes[callee].form,Form::Import))
+        {
+            return Err(self.error(ErrorKind::InvalidBinding));
+        }
         if !matches!(item.form, Form::Property { .. } | Form::Name) {
             return Err(self.error(ErrorKind::Expected));
         }
         if self.strict
             && matches!(item.form, Form::Name)
-            && matches!(item.span.in_text(self.s), Some("eval" | "arguments"))
+            && identifier::restricted(item.span, self.s)
         {
             return Err(Error {
                 at: item.span.start,
@@ -582,50 +823,236 @@ impl Parser<'_> {
         }
         self.skip()?;
         let start = self.pos as u32;
-        if minimum == 0 && self.arrow_head()? {
-            return self.function_context(start, depth, FunctionKind::Arrow, allow_in);
+        // Arrow lookahead and contextual words must compare the same raw
+        // token. An escaped spelling can never introduce a keyword.
+        let word = script::identifier_prefix(&self.s[self.pos..]);
+        if word == Some("yield") && self.generator_body {
+            if minimum != 0 {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            self.pos += 5;
+            self.skip()?;
+            let empty = self.newline_at == Some(self.pos)
+                || self.tail().is_empty()
+                || self.tail().starts_with([',', ';', ':', ')', ']', '}']);
+            let delegate = !empty && self.take("*");
+            let value = if empty {
+                None
+            } else {
+                Some(self.relation_expr(0, depth + 1, allow_in)?)
+            };
+            return self.push(start, Form::Yield { value, delegate });
+        }
+        if minimum == 0 && word == Some("async") {
+            let old = (self.pos, self.newline_at);
+            self.pos += 5;
+            self.skip()?;
+            let id = script::identifier_prefix(&self.s[self.pos..]);
+            if self.newline_at != Some(self.pos) && self.arrow_head(id)? {
+                let arrow = self.function_context(
+                    start,
+                    depth,
+                    FunctionKind::Arrow,
+                    allow_in,
+                    false,
+                    true,
+                )?;
+                self.skip()?;
+                return Ok(arrow);
+            }
+            (self.pos, self.newline_at) = old;
+        }
+        if minimum == 0 && self.arrow_head(word)? {
+            let arrow =
+                self.function_context(start, depth, FunctionKind::Arrow, allow_in, false, false)?;
+            self.skip()?;
+            return Ok(arrow);
+        }
+        if minimum == 0 && self.tail().starts_with(['[', '{']) && self.pattern_ahead(false)? {
+            let first = self.assignment_pattern(depth)?;
+            let end = self.nodes.len();
+            self.skip()?;
+            if !self.assignment() {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            let source = self.relation_expr(0, depth + 1, allow_in)?;
+            return self.push(start, Form::Unpack { first, end, source });
         }
         let mut post = false;
+        if minimum >= 13
+            && (self.tail().starts_with(['!', '+', '-', '~'])
+                || matches!(word, Some("delete" | "typeof" | "void")))
+        {
+            return Err(self.error(ErrorKind::Expected));
+        }
         let mut unary = false;
-        let mut left = if self.tail().starts_with("++") || self.tail().starts_with("--") {
+        let mut left = if self.tail().starts_with('#') {
+            if !allow_in || minimum > 7 {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            let key = self.private_identifier()?;
+            self.skip()?;
+            if script::identifier_prefix(self.tail()) != Some("in") {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            self.pos += 2;
+            let obj = self.expr(8, depth + 1)?;
+            self.push(start, Form::Binary("#in", key, obj))?
+        } else if self.tail().starts_with("++") || self.tail().starts_with("--") {
             let increment = self.tail().starts_with("++");
             self.pos += 2;
             let place = self.expr(12, depth + 1)?;
             self.update(start, place, increment, true)?
-        } else if script::identifier_prefix(self.tail()) == Some("new") {
+        } else if word == Some("import") {
+            self.pos += 6;
+            self.skip()?;
+            if self.take(".") {
+                self.skip()?;
+                let key = script::identifier_prefix(self.tail());
+                if matches!(key, Some("source" | "defer")) {
+                    return Err(self.error(ErrorKind::Expected));
+                }
+                if !self.module || key != Some("meta") {
+                    return Err(self.error(ErrorKind::InvalidToken));
+                }
+                self.pos += 4;
+                self.push(start, Form::ImportMeta)?
+            } else {
+                if minimum >= 13 || !self.take("(") {
+                    return Err(self.error(ErrorKind::InvalidToken));
+                }
+                let callee = self.push(start, Form::Import)?;
+                let mut last: Option<usize> = None;
+                loop {
+                    self.skip()?;
+                    if self.take(")") {
+                        if last.is_none() {
+                            return Err(self.error(ErrorKind::InvalidToken));
+                        }
+                        break;
+                    }
+                    if self.tail().starts_with("...") || self.tail().starts_with(",") {
+                        return Err(self.error(ErrorKind::InvalidToken));
+                    }
+                    if let Some(i) = last
+                        && matches!(
+                            self.nodes[i].form,
+                            Form::Argument {
+                                previous: Some(_),
+                                ..
+                            }
+                        )
+                    {
+                        return Err(self.error(ErrorKind::InvalidToken));
+                    }
+                    let at = self.pos as u32;
+                    let value = self.expr(0, depth + 1)?;
+                    last = Some(self.push(
+                        at,
+                        Form::Argument {
+                            spread: false,
+                            previous: last,
+                            value,
+                        },
+                    )?);
+                    if self.take(")") {
+                        break;
+                    }
+                    if !self.take(",") {
+                        return Err(self.error(ErrorKind::InvalidToken));
+                    }
+                }
+                self.push(start, Form::Call { callee, last })?
+            }
+        } else if word == Some("new") {
             self.pos += 3;
             self.skip()?;
-            if self.tail().starts_with(['!', '+', '-', '~', '.'])
-                || script::identifier_prefix(self.tail()) == Some("delete")
+            if self.tail().starts_with('.')
+                && !self
+                    .tail()
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(u8::is_ascii_digit)
             {
+                if !self.new_target {
+                    return Err(self.error(ErrorKind::InvalidBinding));
+                }
+                self.pos += 1;
+                self.skip()?;
+                if script::identifier_prefix(self.tail()) != Some("target") {
+                    return Err(self.error(ErrorKind::Expected));
+                }
+                self.pos += 6;
+                self.push(start, Form::NewTarget)?
+            } else {
+                let callee = self.expr(13, depth + 1)?;
+                let last = if self.take("(") {
+                    self.arguments(depth)?
+                } else {
+                    None
+                };
+                self.push(start, Form::Construct { callee, last })?
+            }
+        } else if word == Some("class") {
+            self.class(start, depth, false)?
+        } else if word == Some("function")
+            || (word == Some("async") && self.async_function_ahead()?)
+        {
+            self.function(start, depth, FunctionKind::Expression)?
+        } else if word == Some("super") && !self.super_property {
+            return Err(self.error(ErrorKind::InvalidBinding));
+        } else if self.super_property && word == Some("super") {
+            self.pos += 5;
+            let callee = self.push(start, Form::Super)?;
+            self.skip()?;
+            if self.tail().starts_with("?.") || (!self.super_call && self.tail().starts_with('(')) {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            if self.super_call && minimum != 13 && self.take("(") {
+                let last = self.arguments(depth)?;
+                self.push(start, Form::Call { callee, last })?
+            } else if self.tail().starts_with(['.', '[']) {
+                self.uses_home = true;
+                callee
+            } else {
                 return Err(self.error(ErrorKind::Expected));
             }
-            let callee = self.expr(13, depth + 1)?;
-            let last = if self.take("(") {
-                self.arguments(depth)?
-            } else {
-                None
-            };
-            self.push(start, Form::Construct { callee, last })?
-        } else if script::identifier_prefix(self.tail()) == Some("function") {
-            self.function(start, depth, FunctionKind::Expression)?
-        } else if script::identifier_prefix(self.tail()) == Some("this") {
+        } else if word == Some("this") {
             self.pos += 4;
             self.push(start, Form::This)?
         } else if self.take("[") {
             self.array(start, depth)?
         } else if self.take("{") {
             self.object(start, depth)?
-        } else if script::identifier_prefix(self.tail()) == Some("typeof") {
+        } else if word == Some("await") && self.async_body {
+            if minimum >= 13 {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            self.pos += 5;
+            unary = true;
+            self.skip()?;
+            if self.tail().is_empty() || self.tail().starts_with([';', ':', ',', ')', ']', '}']) {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            let operand = self.expr(12, depth + 1)?;
+            self.push(start, Form::Unary("await", operand))?
+        } else if matches!(word, Some("typeof" | "void")) {
+            let op = if word == Some("void") {
+                "void"
+            } else {
+                "typeof"
+            };
+            self.pos += op.len();
+            unary = true;
+            let value = self.expr(12, depth + 1)?;
+            self.push(start, Form::Unary(op, value))?
+        } else if word == Some("delete") {
             self.pos += 6;
             unary = true;
             let value = self.expr(12, depth + 1)?;
-            self.push(start, Form::Unary("typeof", value))?
-        } else if script::identifier_prefix(self.tail()) == Some("delete") {
-            self.pos += 6;
-            unary = true;
-            let value = self.expr(12, depth + 1)?;
-            if self.strict && matches!(self.nodes[value].form, Form::Name) {
+            if matches!(self.nodes[value].form,Form::Property{key,..} | Form::Chain{link:Link::Property(key),..} if matches!(self.nodes[key].form,Form::Private))
+                || self.strict && matches!(self.nodes[value].form, Form::Name)
+            {
                 return Err(Error {
                     at: start,
                     kind: ErrorKind::InvalidBinding,
@@ -646,6 +1073,11 @@ impl Parser<'_> {
         } else if self.tail().starts_with(['\'', '"']) {
             self.quoted(None)?;
             self.push(start, Form::String)?
+        } else if self.take("/") {
+            self.regexp()?;
+            self.push(start, Form::RegExp)?
+        } else if self.take("`") {
+            self.template(start, depth, None)?
         } else if self
             .s
             .as_bytes()
@@ -661,12 +1093,45 @@ impl Parser<'_> {
             let form = self.numeric_token()?;
             self.push(start, form)?
         } else {
-            let form = self.identifier(true)?;
+            let form = self.consume_identifier(
+                word.ok_or_else(|| self.primary_error())?,
+                true,
+                self.await_reserved,
+            )?;
             self.push(start, form)?
         };
+        // Parentheses enter a fresh expression, so grouping permits mixing
+        // coalescing and boolean operators without exposing a wrapper node.
+        let mut coalescing = None;
+        let mut chain = false;
         loop {
             self.skip()?;
-            if minimum == 13 && !self.tail().starts_with(['.', '[']) {
+            if matches!(
+                self.s.as_bytes().get(self.pos),
+                None | Some(b',' | b';' | b':' | b')' | b']' | b'}')
+            ) {
+                break;
+            }
+            // A following decimal digit starts the true arm of a conditional.
+            let optional = self.tail().starts_with("?.")
+                && !self
+                    .tail()
+                    .as_bytes()
+                    .get(2)
+                    .is_some_and(u8::is_ascii_digit);
+            if chain && self.tail().starts_with('`') {
+                return Err(self.error(ErrorKind::InvalidToken));
+            }
+            if !post && self.take("`") {
+                left = self.template(start, depth, Some(left))?;
+                continue;
+            }
+            if optional && (minimum == 13 || post) {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
+            if (minimum == 13 && !self.tail().starts_with(['.', '[']))
+                || (minimum == 14 && !optional && !self.tail().starts_with(['.', '[', '(']))
+            {
                 break;
             }
             if self.tail().starts_with("++") || self.tail().starts_with("--") {
@@ -682,45 +1147,67 @@ impl Parser<'_> {
             if post && self.tail().starts_with(['.', '[', '(']) {
                 return Err(self.error(ErrorKind::Expected));
             }
-            if self.take(".") {
-                self.skip()?;
-                let at = self.pos as u32;
-                let name = script::identifier_prefix(self.tail())
-                    .ok_or_else(|| self.error(ErrorKind::Expected))?;
-                self.pos += name.len();
-                let key = self.push(at, Form::Key)?;
-                left = self.push(start, Form::Property { base: left, key })?;
-                continue;
-            }
-            if self.take("[") {
-                let key = self.sequence(depth + 1, true)?;
-                if !self.take("]") {
-                    return Err(self.error(ErrorKind::Expected));
+            if optional || matches!(self.tail().as_bytes().first(), Some(b'.' | b'[' | b'(')) {
+                if optional {
+                    self.pos += 2;
+                    self.skip()?;
+                    if self.tail().starts_with('`') {
+                        return Err(self.error(ErrorKind::InvalidToken));
+                    }
                 }
-                left = self.push(start, Form::Property { base: left, key })?;
+                let segment = if self.take("[") {
+                    let key = self.sequence(depth + 1, true)?;
+                    if !self.take("]") {
+                        return Err(self.error(ErrorKind::Expected));
+                    }
+                    Link::Property(key)
+                } else if self.take("(") {
+                    Link::Call(self.arguments(depth)?)
+                } else {
+                    if !optional {
+                        self.pos += 1;
+                    }
+                    self.skip()?;
+                    let key = if self.tail().starts_with('#') {
+                        if matches!(self.nodes[left].form, Form::Super) {
+                            return Err(self.error(ErrorKind::InvalidBinding));
+                        }
+                        self.private_identifier()?
+                    } else {
+                        let at = self.pos as u32;
+                        let name = script::identifier_prefix(self.tail())
+                            .ok_or_else(|| self.error(ErrorKind::Expected))?;
+                        self.pos += name.len();
+                        self.push(at, Form::Key)?
+                    };
+                    Link::Property(key)
+                };
+                let form = if chain || optional {
+                    Form::Chain {
+                        base: left,
+                        link: segment,
+                        optional,
+                        continuation: chain,
+                    }
+                } else {
+                    match segment {
+                        Link::Property(key) => Form::Property { base: left, key },
+                        Link::Call(last) => Form::Call { callee: left, last },
+                    }
+                };
+                chain |= optional;
+                left = self.push(start, form)?;
                 continue;
             }
-            if self.take("(") {
-                let last = self.arguments(depth)?;
-                left = self.push(start, Form::Call { callee: left, last })?;
-                continue;
-            }
-            let compound = [
-                ">>>", "<<", ">>", "+", "-", "**", "*", "/", "%", "|", "&", "^",
-            ]
-            .into_iter()
-            .find(|op| {
-                self.tail()
-                    .strip_prefix(op)
-                    .is_some_and(|s| s.starts_with('='))
-            });
-            if compound.is_some() && minimum > 0 {
+            chain = false;
+            let Some(infix) = operators::infix(self.tail(), allow_in) else {
                 break;
-            }
-            if minimum == 0 && (compound.is_some() || self.assignment()) {
-                if let Some(op) = compound {
-                    self.pos += op.len() + 1
+            };
+            if let Infix::Assign(compound) = infix {
+                if minimum > 0 {
+                    break;
                 }
+                self.pos += compound.map_or(1, |op| op.len() + 1);
                 let target = self.nodes[left];
                 if matches!(target.form, Form::Property { .. }) {
                     let rhs = self.relation_expr(0, depth + 1, allow_in)?;
@@ -733,11 +1220,17 @@ impl Parser<'_> {
                         },
                     );
                 }
+                if target.form.invalid_place()
+                    || matches!(target.form, Form::Call{callee,..} if matches!(self.nodes[callee].form,Form::Import))
+                    || !matches!(target.form, Form::Name)
+                        && matches!(compound, Some("||" | "&&" | "??"))
+                {
+                    return Err(self.error(ErrorKind::InvalidBinding));
+                }
                 if !matches!(target.form, Form::Name) {
                     return Err(self.error(ErrorKind::Expected));
                 }
-                if self.strict && matches!(target.span.in_text(self.s), Some("eval" | "arguments"))
-                {
+                if self.strict && identifier::restricted(target.span, self.s) {
                     return Err(Error {
                         at: target.span.start,
                         kind: ErrorKind::InvalidBinding,
@@ -753,7 +1246,11 @@ impl Parser<'_> {
                     },
                 );
             }
-            if minimum == 0 && self.take("?") {
+            if let Infix::Conditional = infix {
+                if minimum > 0 {
+                    break;
+                }
+                self.pos += 1;
                 let yes = self.expr(0, depth + 1)?;
                 self.skip()?;
                 if !self.take(":") {
@@ -770,49 +1267,8 @@ impl Parser<'_> {
                 )?;
                 continue;
             }
-            let relation = match script::identifier_prefix(self.tail()) {
-                Some("in") if allow_in => Some("in"),
-                Some("instanceof") => Some("instanceof"),
-                _ => None,
-            };
-            if let Some(op) = relation {
-                if minimum > 7 {
-                    break;
-                }
-                self.pos += op.len();
-                let right = self.expr(8, depth + 1)?;
-                left = self.push(start, Form::Binary(op, left, right))?;
-                continue;
-            }
-            let candidates = [
-                ("&&", 2),
-                ("||", 1),
-                ("===", 6),
-                ("!==", 6),
-                ("==", 6),
-                ("!=", 6),
-                (">>>", 8),
-                (">>", 8),
-                ("<<", 8),
-                ("<=", 7),
-                (">=", 7),
-                ("<", 7),
-                (">", 7),
-                ("|", 3),
-                ("^", 4),
-                ("&", 5),
-                ("+", 9),
-                ("-", 9),
-                ("**", 11),
-                ("*", 10),
-                ("/", 10),
-                ("%", 10),
-            ];
-            let Some((op, prec)) = candidates
-                .into_iter()
-                .find(|(op, _)| self.tail().starts_with(op))
-            else {
-                break;
+            let Infix::Binary(op, prec) = infix else {
+                unreachable!()
             };
             if prec < minimum {
                 break;
@@ -820,8 +1276,20 @@ impl Parser<'_> {
             if op == "**" && unary {
                 return Err(self.error(ErrorKind::InvalidToken));
             }
+            if prec <= 2 {
+                let nullish = op == "??";
+                if coalescing.is_some_and(|prior| prior != nullish) {
+                    return Err(self.error(ErrorKind::InvalidToken));
+                }
+                coalescing = Some(nullish);
+            }
             self.pos += op.len();
-            let right = self.relation_expr(prec + u8::from(op != "**"), depth + 1, allow_in)?;
+            let next = match op {
+                "??" => 3,
+                "**" => prec,
+                _ => prec + 1,
+            };
+            let right = self.relation_expr(next, depth + 1, allow_in)?;
             left = self.push(start, Form::Binary(op, left, right))?;
         }
         Ok(left)
@@ -880,12 +1348,11 @@ mod tests {
                 "{src}"
             );
         }
+        assert!(parse_script(r"\u0061").is_ok());
         for src in [
-            "\\u0061",
-            "function* f(){}",
             "'\\123'",
             "a.b =",
-            "let [name] = x;",
+            "function f({ name = class extends {} }) {}",
         ] {
             assert_ne!(
                 parse_script(src).unwrap_err().kind,
@@ -893,6 +1360,43 @@ mod tests {
                 "{src}"
             );
         }
+    }
+    #[test]
+    fn yield_grammar_is_local_to_the_generator_body() {
+        let parsed = parse_script("function* f(){yield* [1];yield 2}").unwrap();
+        assert!(parsed.functions[0].generator);
+        assert!(
+            parse_script("let yield=1; function* g(){function f(yield){return yield}yield f(2)}")
+                .is_ok()
+        );
+        for src in [
+            "function* f(yield){}",
+            "function* g(a=yield 1){}",
+            "class C{*constructor(){}}",
+            "function* f(){let yield=1}",
+            "function* f(){(yield 0)=1}",
+            "function* g(){yield*;}",
+        ] {
+            assert!(parse_script(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn patterns_count_formals_separately_from_bound_names() {
+        let src = "function f({ name }) {}";
+        let tree = parse_script(src).unwrap();
+        let f = &tree.functions[0];
+        assert_eq!(f.arity(), 1);
+        assert_eq!(f.bindings[0].in_text(src), Some("name"));
+        let tree = parse_script("([a,b],{n},[]={},...r)=>n").unwrap();
+        let f = &tree.functions[0];
+        assert_eq!(f.arity(), 4);
+        assert_eq!(f.bindings.len(), 4);
+        assert_eq!(f.patterns[0].bindings_end, 2);
+        assert_eq!(f.patterns[1].bindings_end, 3);
+        assert_eq!(f.patterns[2].bindings_end, 3);
+        assert!(f.defaults[2].is_some());
+        assert_eq!(f.parameter_nodes + 1, f.body.nodes.len());
     }
     #[test]
     fn postfix_operators_continue_across_lines() {

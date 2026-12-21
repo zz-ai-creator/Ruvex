@@ -75,6 +75,40 @@ impl Heap {
         Ok(())
     }
 
+    /// Allocate a native function with a fresh name value and fixed key
+    /// spellings. Both descriptors are installed before the handle escapes.
+    pub fn named_builtin(
+        &mut self,
+        code: NonZeroU16,
+        label: Vec<u16>,
+        arity: u8,
+    ) -> Result<Handle, StorageError> {
+        let fun = self.builtin(code)?;
+        let named = !label.is_empty();
+        let id = self.insert(label)?;
+        if named {
+            self.header_mut(fun)?.identity = Identity::NamedBuiltin(id, code);
+        }
+        self.initial_fields(
+            fun,
+            &[
+                (LENGTH, descriptor(Value::Number(arity.into()), false, true)),
+                (
+                    NAME,
+                    descriptor(Value::String(PayloadKey::Dynamic(id)), false, true),
+                ),
+            ],
+        )?;
+        Ok(fun)
+    }
+
+    pub fn initial_name(&self, fun: Handle) -> Result<&[u16], StorageError> {
+        match self.header(fun)?.identity {
+            Identity::NamedBuiltin(name, _) => self.get(name).ok_or(StorageError::InvalidHandle),
+            _ => Ok(&[]),
+        }
+    }
+
     /// Capture the prototype before any observable length or name lookup.
     /// The caller appends the leading arguments to the private dense record
     /// and publishes the wrapper only after installing its descriptors.
@@ -130,6 +164,26 @@ impl Heap {
         length: u8,
         constructible: bool,
     ) -> Result<Handle, StorageError> {
+        self.make_function(function, name, length, constructible, false)
+    }
+
+    pub fn class_constructor(
+        &mut self,
+        function: Callable,
+        name: PayloadKey,
+        length: u8,
+    ) -> Result<Handle, StorageError> {
+        self.make_function(function, name, length, true, true)
+    }
+
+    fn make_function(
+        &mut self,
+        function: Callable,
+        name: PayloadKey,
+        length: u8,
+        constructible: bool,
+        class: bool,
+    ) -> Result<Handle, StorageError> {
         self.validate_member(Value::String(name))?;
         let h = self.closure(function)?;
         let length = (
@@ -148,7 +202,7 @@ impl Heap {
                 &[
                     length,
                     name,
-                    (PROTOTYPE, descriptor(Value::Object(proto), true, false)),
+                    (PROTOTYPE, descriptor(Value::Object(proto), !class, false)),
                 ],
             )?;
         } else {

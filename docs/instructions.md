@@ -10,6 +10,12 @@ A `Raise` word stores a checked guest exception tag in operand A. Both other byt
 
 For an own data read with a literal name, the interpreter borrows the UTF-16 spelling from the verified program. It inspects the receiver only after handling scalar operations and any active callback. A hit returns the current data value. The interpreter consults the ordinary lookup path for an inherited property, an accessor, a deferred method, a protected global, a missing key or a pending collection. There is no cached descriptor to invalidate. Deletion and membership tests can also borrow literal names. Dynamic keys still use the conversion machinery.
 
+Updates with a literal string or identifier key keep the original text register live through the read, arithmetic and write. A computed reference still checks the receiver and converts the key once before the read.
+
+The `GetLiteral A B C` word reads B with the verified UTF-16 key at text pool index C and writes A. It accepts indices through 255. Wider pool indices use `Text` and `Get`. Both forms retain getter calls and the original receiver. Computed expressions and keys needed for exclusion records keep their explicit evaluation.
+
+The `GetIndex A B C` word uses the unsigned byte C as the numeric key. Only B is a register input. The compiler can issue it for a decimal integer index from 0 to 255. An own data element can be read directly. Holes, inherited properties, accessors and primitive receivers use the ordinary property reader. A suspended getter retains the receiver, receives zero arguments and resumes at the common call continuation.
+
 The `Get A B C` word reads the base in B and key in C and writes A. Both sources must be defined even if A aliases one of them. A failed primitive unit-string allocation may retry after tracing both inputs at the original instruction. Boxed string indices can return a traced view into the immutable text. For verified literal keys, a direct read can return a stored data value or array length. A miss requires ordinary lookup. It cannot establish absence, especially for accessors, mapped parameters, deferred methods and virtual string indices. Prototype-dependent access outside the implemented subset returns an explicit unsupported outcome.
 
 | Instruction | Register effects |
@@ -24,12 +30,26 @@ The `Get A B C` word reads the base in B and key in C and writes A. Both sources
 | `Delete A B C`, `StrictDelete A B C` | Remove key C from base B and write the Boolean into A or throw. |
 | `ToKey A B`, `ToNumeric A B`, `Increment A B`, `Decrement A B` | Convert or update B into A. A separate store commits an update. |
 | `Spread A B` | Read target A and source B. Visit the next own property or UTF-16 unit. |
+| `SpreadExcept A B C` | Use the same copy protocol, skipping own keys of the exclusion record C before invoking any source getter. A, B and C are live inputs. |
 | `Power A B C` | Raise B to C and write A. The integer path also consumes arithmetic work. |
 | `Closure A BC` | Create a callable for a direct child body at index BC and write A. |
 | `Call A B C`, `Construct A B C` | Read the callee, receiver and C actuals from the consecutive window beginning at B. Commit A only after successful return. |
 | `Receiver A` | Bind the active receiver and write A. Arrows read a captured receiver with LoadCell. |
 | `LoadCell A B C` | Read cell C through B parent links into A. |
 | `InitCell A 0 C`, `StoreCell A B C` | Read A and initialize or change a cell. Initialization is local. |
+| `CheckHeritage A`, `Inherit A B C` | Check that A is null or constructible. Inherit links class A to B and its prototype to C, leaving the default constructor parent for null heritage. |
+| `HomePrototype A` | Replace the home object in A with its current prototype or null. B and C are zero. |
+| `GetSuper A B C` | Read key C from base B into A, using B+1 as the receiver for a getter. |
+| `SetSuper A B C`, `StrictSetSuper A B C` | Write C at key B, starting lookup at A with receiver A+1. The strict form throws on rejection. |
+| `SuperBase A B`, `BindThis A B` | Read the active constructor's current parent into A or initialize the receiver from A. B is the lexical distance to a verified derived constructor. |
+| `SuperCall A B C`, `SuperList A B C` | Construct B with the original target in B+1, returning the object in A. C is the direct argument count or the dense list register. |
+| `GeneratorStart` | Read the function in register zero. Save its initial continuation and return a generator to its caller. All operands are zero. |
+| `Yield A` | Suspend with the value in A. On resumption A receives the input. |
+| `ImportFunction A` | Load the realm intrinsic for dynamic import into A. Ordinary Call supplies the evaluated specifier and optional options. The task owns the import map. |
+| `YieldResult A` | In synchronous generators, suspend with the delegate’s result object in A, preserving its identity. In async generators, publish the value in A to the head request. On resumption A receives the input. |
+| `ResumeKind A` | Write the current resume mode to A. Next is 0, return is 1 and throw is 2. |
+| `NewTarget A` | Load the current construction target or undefined into A. Legal only in a function. |
+| `ClassMethod A B C`, `ClassGetter A B C`, `ClassSetter A B C` | Read the target A, key B and value C. Define a non-enumerable, configurable own property. Methods are writable. A getter or setter retains the complementary accessor. All three inputs remain live until the operation completes. |
 | `Getter A B C`, `Setter A B C` | Read receiver A, key B and callable C. Preserve the other half of an existing accessor. |
 | `Arguments A` | Use r0 and the suspended caller's inputs. Materialize the actuals into A, charging separately for setup, each index and publication. |
 | `MapArgument A B C` | Associate an existing argument B of object A with local cell C in a non-strict function with simple formals. |
@@ -38,11 +58,23 @@ The `Get A B C` word reads the base in B and key in C and writes A. Both sources
 | `Append A B` | Read target A and define the next indexed property with B. |
 | `Extend A B` | Read target A and iterable B. Append one yielded value per successful step. |
 | `Rest A B` | Create an independent array in A from the caller's actuals beginning at immediate B. C must be zero. |
+| `OpenVars` | Create the private variable directory for a non-strict activation. All operands are zero. |
+| `DeleteName A BC` | Delete a resolvable configurable name, or return true for an absent name. Write the boolean into A. |
+| `ScopedLoad A BC`, `ScopedStore A BC`, `ScopedDelete A BC` | Resolve a dynamically shadowable cell. BC indexes the lookup descriptor. Store reads A. Load and delete write A. |
+| `ProbeScope A BC` | Read a candidate own data value for the text at BC from the receiver in A+1. Write undefined to A when the lookup requires ordinary observable operations. No guest callbacks run. The compiler uses the full lookup for every falsy result. |
+| `IfTrue A delta` | Branch by a signed 16-bit displacement relative to the next word if A is truthy. Both successors participate in register and control-flow checks. |
+| `BoxScope A B` | Box B for an object environment in A. Null and undefined throw TypeError. |
+| `ObjectFlag A B` | Write whether B is an object, including callable objects. |
+| `UnscopablesKey A` | Load the realm's well-known unscopables symbol. |
+| `ScopedResolve A BC`, `ScopedPut A BC` | Save the binding depth in A before evaluating the right operand. Put reads A and A+1 (the value) and writes to the original environment even if a direct eval introduced a nearer binding. |
+| `EvalScope 0 BC` | Index a UTF-16 scope descriptor immediately before a local EvalCall or EvalList. No register is read or written. |
+| `StrictEvalCall A B C`, `StrictEvalList A B C` | Same register layouts as Call and CallList. Inherit strict mode for a direct call resolving to the intrinsic at a global environment site. |
+| `EvalCall A B C`, `EvalList A B C` | Same operand layouts as Call and CallList. Preserve a possible direct evaluation requiring caller context. The callee is still resolved dynamically. |
 | `CallList A B C`, `ConstructList A B C` | Read callee B, receiver B+1 and dense input list C. Commit A on successful return. |
 
 The [array execution contract](arrays.md) specifies elisions, iterable continuations and length changes. Rest may appear only inside a function whose last input has the specified formal index and whose expected argument count excludes that input. The use iterator includes the full call range, with an exclusive end computed in u16. The verifier bounds every access and branch by the owning body. Only callee, receiver and formal input registers start assigned in a non-root body. An argument index and a cell index are immediate values. Neither denotes a dynamic register. See [register calls](calls.md) for the continuation rules.
 
-Spread retains its logical PC and both live source registers while more input remains. An activation-local cursor advances after each committed property or skipped nonenumerable entry. Each visit and the final end check cost one fuel unit. An empty budget cannot change the cursor. A retry after collection resumes the same unpublished step. For a source that can invoke getters the VM first snapshots keys in enumeration order. It pays for the snapshot incrementally and rechecks the descriptor before each read. The caller keeps the returned value traced until it can define the target property. A getter cannot be replayed by a fuel pause or an allocation retry.
+Spread and SpreadExcept retain their logical PC and all live source registers while more input remains. An activation-local cursor advances after each committed property or skipped nonenumerable entry. Each visit and the final end check cost one fuel unit. An empty budget cannot change the cursor. A retry after collection resumes the same unpublished step. For a source that can invoke getters the VM first snapshots keys in enumeration order. It pays for the snapshot incrementally and rechecks the descriptor before each read. The caller keeps the returned value traced until it can define the target property. A getter cannot be replayed by a fuel pause or an allocation retry.
 
 ## Encoding under evaluation
 
@@ -80,7 +112,7 @@ For each instruction family test explicit operand locations directly, boundary e
 
 ## Global name operations and library calls
 
-LoadGlobal writes register A from the binding named by UTF-16 pool entry BC. StoreGlobal reads register A and updates that binding. Both operands are verified even for unreachable words. An uninstalled or unknown binding cannot grant a capability. TypeOf reads B, writes A and requires zero in C. The compiler handles a missing identifier independently of a binding before initialization.
+LoadGlobal writes register A from the binding named by UTF-16 pool entry BC. StoreGlobal reads register A and updates that binding. StrictStoreGlobal rejects an absent binding. ProbeGlobal yields undefined for a deleted binding. MissingGlobal writes a boolean indicating absence before evaluation of a strict assignment's right hand side. Both operands are verified even for unreachable words. An uninstalled or unknown binding cannot grant a capability. TypeOf reads B, writes A and requires zero in C. The compiler handles a missing identifier independently of a binding before initialization.
 
 [Library calls](intrinsics.md) use ordinary call or constructor inputs, either consecutive registers or a list. [Bound callables](calls.md#bound-functions) can suspend a native operation. The activation counts pending callbacks and the interpreter traces their saved state separately. There is no built-in dispatch opcode that can bypass property lookup or invoke a native address from an image. A pending service call keeps the caller live at that instruction while the next step is unpaid. After a guest getter returns the pending reply is traced separately, including when a fresh closure was returned. The caller destination is committed only when the operation terminates.
 
@@ -92,7 +124,7 @@ For programs with strict nested functions, verification derives one two-byte ret
 
 FreshCells and NextCells require zero in A and an inclusive current-environment range B through C. The verifier checks the bounds against the owning function's cell count. The former clears the bindings. The latter preserves their previous values in independent cells. The instructions neither push operands nor alter the lexical parent. The enclosing control flow determines when to execute them.
 
-BeginScript requires zero A and records a diagnostic ordinal in BC. DeclareName takes a declaration kind in A (0 variable, 1 mutable lexical, 2 immutable lexical). These operations and InitName are restricted to the entry body. All name instructions except BeginScript use a checked UTF-16 pool index in BC. InitName, StoreName and StoreLoose read A. LoadName and ProbeName write A. ProbeName tolerates absent names but still checks initialization. StoreLoose can create an implicit global. The verifier checks register reads and constant bounds independently of guest binding resolution. See [linked Scripts](scripts.md).
+BeginScript requires zero A and records a diagnostic ordinal in BC. DeclareName takes a declaration kind in A (0 variable, 1 mutable lexical, 2 immutable lexical, 3 deletable eval variable, 4 eval function). These operations and InitName are restricted to the entry body. All name instructions except BeginScript use a checked UTF-16 pool index in BC. InitName, StoreName and StoreLoose read A. LoadName, ProbeName and MissingName write A. MissingName checks only resolution, without reading the value or triggering an initialization check. The compiler retains the boolean across evaluation of the right hand side and raises ReferenceError on a missing reference only after normal completion. ProbeName tolerates absent names but still checks initialization. StoreLoose can create an implicit global. The verifier checks register reads and constant bounds independently of guest binding resolution. See [linked Scripts](scripts.md).
 
 ## Closure names
 
@@ -120,3 +152,90 @@ The compiler reserves a distinct register per nested traversal outside the tempo
 `ReferenceKey A, B, C` reads the unconverted key in B and the receiver in C. It rejects a nullish receiver before invoking any key conversion. The result in A is a string or symbol used by the subsequent read and write. An observable getter or conversion method can suspend the instruction before A becomes visible. A may reuse the key register.
 
 Computed compound assignments and updates use this word. Standalone reads, simple writes and computed definitions retain their own evaluation order. The image requires both the object and checked-key feature bits. The loader checks all three register indices, both source live ranges and the exact feature set. Symbol identities are created in the consumer realm and never serialized.
+
+## Synchronous iteration instructions
+
+The [portable feature](bytecode-files.md#wire-layout) is 1048576. Both instructions require zero B and C fields. `IteratorKey A` loads the realm's well-known iterator symbol into register A. Replacing the global Symbol binding does not change its identity. `RequireObject A` reads the value already in A and throws a TypeError for a primitive. It cannot initialize the register.
+
+The [for-of lowering](control.md#synchronous-value-iteration) uses ordinary property reads, calls and guard edges. The current method and receiver occupy a call window. A separate pair holds saved completion data. Liveness covers the iterator, the original thrown value and any pending guest callback during cleanup.
+
+## Array prefix checks
+
+`ArrayPrefix A B C` inspects B and writes a boolean in A. C is an immediate count from 1 to 16. The verifier rejects any other count. The check costs one instruction and makes at most C own element probes. It performs no guest calls and never materializes a realm.
+
+A positive result requires an ordinary array with enough own data elements. The library must certify the intrinsic values iterator, next method and absence of observable return hooks. A VM without that service returns false. The compiler emits only non-observable binding operations and element reads between a successful check and the join. A miss leaves the source intact for ordinary iteration. Subsequent reads remain individually verified even in independently supplied bytecode.
+
+## Linked module operations
+
+`ImportMeta A B` loads the task-local metadata object for unit B into A. C must be zero.
+`ModuleAwait A` reads a value and resumes with the fulfillment value in the
+same register or propagates a rejection. It is restricted to the root body
+with B and C zero. RVBC records the function feature for metadata and the
+suspended-frame feature for module await. See [linked modules](native-modules.md#linked-source-modules).
+
+The root prologue uses `NewNamespace A` to create a tagged module object,
+`BindExport A B C` to associate the string in B with root cell C on A,
+and `SealNamespace A` to prevent extensions. Each instruction consumes a
+dispatch step. The verifier allows these operations in the root and async functions and
+checks register and cell bounds. RVBC requires both object and function
+features. The object retains the environment through mapped property edges.
+
+`BeginModule A Bx` registers a private readiness promise under the specifier
+in text constant Bx. `PublishModule A Bx` publishes the sealed namespace in
+root cell A at normal module completion and settles the waiting reactions.
+Both operations use a cell operand rather than a frame register. The verifier
+checks the root restriction, cell index and text pool bounds.
+
+`RegisterModule A Bx` installs a deferred initializer from register A under
+the exact name in text constant Bx. Only the root may register a module.
+A null initializer marks a syntax failure and undefined marks an unsupported
+unit. A callable initializer is replaced by a task-local pending promise
+before its evaluation job runs. See [bundled dynamic sources](native-modules.md#bundled-dynamic-sources).
+
+`BindImport A B C` links cell C in an async initializer to the export named
+by string register B on namespace A. The verifier checks both registers,
+the cell index and the async body restriction. The environment keeps a
+traced, read-only alias to the original cell, including for re-exports.
+
+`ModuleJoin A` loads the private dependency join function. The compiler
+starts sibling requests before calling it with a packed list of promises.
+The join attaches one reaction per invocation step, retains input order in
+a private null-prototype result array and rejects on the first failure.
+It does not consult the guest's `Promise.all` or iterate the input through
+guest callbacks. The single-dependency path awaits its promise directly.
+
+## Lexical resource management
+
+`RegisterResource A` loads an intrinsic function into register A. The
+compiler calls it with the disposal hint (a Boolean receiver) and the
+initializer value. It looks up the method once before the lexical binding
+is initialized. Its result is a cleanup function held in a traced register
+until the enclosing scope exits. The image stores instructions only.
+Resources, methods and pending completions belong to the running task.
+
+A successful registration opens a protected region. Its finalizer calls
+the cleanup function with the pending completion tag and payload. A
+pending throw becomes the suppressed value if disposal also fails.
+Nested regions unwind in reverse order. For an iteration binding the
+resource region lies inside the iterator's close region. Async cleanup
+uses the ordinary await and resume instructions.
+
+### Evaluation scope descriptors
+
+A descriptor starts with the code unit `S` (strict) or `L` (non-strict).
+Each subsequent record consists of environment depth, cell index, access
+mode (`C` for constant, `I` for a named function's own binding, `M` for an outer mutable binding, `V` for a reusable variable, `L` for a mutable lexical binding or parameter during initialization, `K` for a constant lexical binding), and a nonempty UTF-16 name
+terminated by zero. Depth and index occupy one code unit each and must fit
+in eight bits. The verifier checks ancestry and cell bounds against the
+owning function, including unreachable instructions. The linker rejects
+duplicate names. No native addresses or heap handles are serialized.
+
+### Dynamic name resolution
+
+A scoped lookup descriptor starts with three UTF-16 code units followed
+by the nonempty name. The units encode a nonzero ancestor depth, cell
+index and fallback write mode (0 mutable, 1 read-only, 2 silent assignment
+to a non-strict named function's own binding). The verifier checks the
+fallback cell against function ancestry. Search intervening variable
+directories before using the static cell. Deleting a local shadow makes
+the outer binding visible again.

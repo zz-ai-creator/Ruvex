@@ -53,8 +53,7 @@ def historical(baseline, resumed, candidate):
 
 def audit(archive, inventory, baseline, resumed, candidate, host, output):
     deadline = perf_counter() + 250
-    if output.resolve().is_relative_to(run.ROOT):
-        raise ValueError("store evidence outside the repository")
+    run.check_output(output)
     rows = historical(baseline, resumed, candidate)
     identity = summary(candidate)
     if run.digest(host) != identity["driver"]:

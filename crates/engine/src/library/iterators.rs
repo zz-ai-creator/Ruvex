@@ -3,7 +3,7 @@
 use super::*;
 use ruvex_heap::{Data, Handle, Iteration, PayloadKey};
 
-fn result(c: &mut Invocation<'_>, value: Slot, done: bool) -> Step {
+pub(super) fn result(c: &mut Invocation<'_>, value: Slot, done: bool) -> Step {
     let out = c.heap.object()?;
     for (key, v) in [("value", value), ("done", Value::Boolean(done))] {
         let mut name = c.heap.buffer(key.len())?;
@@ -12,6 +12,46 @@ fn result(c: &mut Invocation<'_>, value: Slot, done: bool) -> Step {
     }
     Ok(Some(Value::Object(out)))
 }
+pub(super) fn resume(c: &mut Invocation<'_>, method: Method, value: Slot) -> Step {
+    use ruvex_heap::GeneratorState::*;
+    use ruvex_vm::services::Resume;
+    let Value::Object(h) = c.receiver else {
+        return Err(TYPE);
+    };
+    let state = c.heap.generator_state(h)?.ok_or(TYPE)?;
+    if state == Executing {
+        return Err(TYPE);
+    }
+    let kind = match method {
+        Method::GeneratorReturn => Resume::Return,
+        Method::GeneratorThrow => Resume::Throw,
+        _ => Resume::Next,
+    };
+    if state == Completed || (state == Start && kind != Resume::Next) {
+        if kind == Resume::Throw {
+            if state == Start {
+                c.heap.close_generator(h)?;
+            }
+            return Err(c.rethrow(value));
+        }
+        let reply = result(
+            c,
+            if kind == Resume::Next {
+                Value::Undefined
+            } else {
+                value
+            },
+            true,
+        )?;
+        if state == Start {
+            c.heap.close_generator(h)?;
+        }
+        return Ok(reply);
+    }
+    c.resume_generator(h, kind, value);
+    Ok(None)
+}
+
 fn done(c: &mut Invocation<'_>, iterator: Handle) -> Step {
     c.heap.advance_iterator(iterator, None)?;
     result(c, Value::Undefined, true)
@@ -21,7 +61,11 @@ fn next(c: &mut Invocation<'_>, text: bool) -> Step {
         return Err(TYPE);
     };
     let (kind, owner, index) = c.heap.iterator_state(iterator)?.ok_or(TYPE)?;
-    if matches!(kind, Iteration::Wrapped | Iteration::Helper) || text != (kind == Iteration::Text) {
+    if matches!(
+        kind,
+        Iteration::Wrapped | Iteration::Helper | Iteration::Map | Iteration::Set
+    ) || text != (kind == Iteration::Text)
+    {
         return Err(TYPE);
     }
     if c.phase == 2 {
@@ -54,9 +98,10 @@ fn next(c: &mut Invocation<'_>, text: bool) -> Step {
         let mut data = c.heap.buffer(width)?;
         data.extend_from_slice(&units[i..i + width]);
         let h = c.heap.insert(data)?;
+        let reply = result(c, Value::String(PayloadKey::Dynamic(h)), false)?;
         c.heap
             .advance_iterator(iterator, Some(index + width as u64))?;
-        return result(c, Value::String(PayloadKey::Dynamic(h)), false);
+        return Ok(reply);
     }
     if c.phase == 0 {
         if c.output.is_none() {
@@ -65,7 +110,7 @@ fn next(c: &mut Invocation<'_>, text: bool) -> Step {
         }
         let Some(len) = (if c.heap.is_indexed(owner)? {
             Some(Value::Number(
-                c.heap.view_range(owner)?.ok_or(TYPE)?.len() as f64
+                c.heap.element_count(owner)?.ok_or(TYPE)? as f64
             ))
         } else {
             c.read_from(Value::Object(owner), None)?
@@ -86,14 +131,18 @@ fn next(c: &mut Invocation<'_>, text: bool) -> Step {
             result(c, Value::Undefined, true)
         };
     }
-    if live {
+    let reply = if kind == Iteration::Keys {
+        result(c, Value::Number(c.length as f64), false)
+    } else {
+        c.phase = 2;
+        element(c, owner, kind)
+    };
+    // Guest accessors run after this step, so the increment is visible on
+    // reentry. A failed allocation retries the same index after collection.
+    if live && !matches!(reply, Err(Failure::Storage(_))) {
         c.heap.advance_iterator(iterator, Some(c.length + 1))?;
     }
-    if kind == Iteration::Keys {
-        return result(c, Value::Number(c.length as f64), false);
-    }
-    c.phase = 2;
-    element(c, owner, kind)
+    reply
 }
 fn element(c: &mut Invocation<'_>, owner: Handle, kind: Iteration) -> Step {
     let Some(val) = c.read_from(Value::Object(owner), Some(c.length))? else {
@@ -111,11 +160,14 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
     use Method::*;
     match method {
         TypedTag => {
-            if !matches!(c.receiver,Value::Object(h) if c.heap.is_indexed(h)?) {
+            let Value::Object(h) = c.receiver else {
                 return Ok(Some(Value::Undefined));
-            }
-            let mut tag = c.heap.buffer(10)?;
-            tag.extend("Uint8Array".encode_utf16());
+            };
+            let Some(kind) = c.heap.element(h)? else {
+                return Ok(Some(Value::Undefined));
+            };
+            let mut tag = c.heap.buffer(kind.name().len())?;
+            tag.extend(kind.name().encode_utf16());
             return Ok(Some(Value::String(PayloadKey::Dynamic(
                 c.heap.insert(tag)?,
             ))));
@@ -239,4 +291,61 @@ pub(super) fn accessor(c: &mut Invocation<'_>, method: Method, input: Slot) -> S
         return Err(TYPE);
     }
     Ok(Some(Value::Undefined))
+}
+
+/// Prove that the implicit values iterator, its next method and its
+/// early close cannot enter JavaScript. Recheck at every binding, including
+/// when a prior call used the same array with an untouched prototype.
+pub(super) fn array_iteration(heap: &ruvex_heap::Heap, h: Handle) -> Result<bool, StorageError> {
+    use ruvex_heap::{Member, Prototype};
+    if heap.symbol_field(h, 0)?.is_some() {
+        return Ok(false);
+    }
+    let Some(r) = heap.realm() else {
+        return Ok(heap.prototype(h)? == Prototype::Intrinsic);
+    };
+    if heap.prototype(h)? != Prototype::Link(r.array) {
+        return Ok(false);
+    }
+    let intrinsic = |member: Option<Data<Member>>, method| -> Result<bool, StorageError> {
+        let code = match member.map(|d| d.value) {
+            Some(Member::Value(Value::Object(f))) => heap.native(f)?,
+            Some(Member::Deferred { code, .. }) => Some(code),
+            _ => None,
+        };
+        Ok(code.and_then(Method::resolve) == Some(method))
+    };
+    if let Some(key) = heap.well_known(&b"iterator".map(u16::from))?
+        && !intrinsic(heap.symbol_member(r.array, key)?, Method::ArrayValues)?
+    {
+        return Ok(false);
+    }
+
+    // Only trust the private registry's identities. The two iterator
+    // prototypes may still be lazy. Never traverse arbitrary guest chains.
+    let close = &b"return".map(u16::from);
+    if heap.member(r.object, close)?.is_some() {
+        return Ok(false);
+    }
+    let Some(Value::Object(ctor)) = heap.direct_value(r.registry, &b"Iterator".map(u16::from))?
+    else {
+        return Ok(true);
+    };
+    let Some(Value::Object(base)) = heap.direct_value(ctor, &b"prototype".map(u16::from))? else {
+        return Ok(false);
+    };
+    if heap.prototype(base)? != Prototype::Link(r.object) || heap.member(base, close)?.is_some() {
+        return Ok(false);
+    }
+    let Some(Value::Object(proto)) =
+        heap.direct_value(r.registry, &b"Array Iterator".map(u16::from))?
+    else {
+        return Ok(true);
+    };
+    Ok(heap.prototype(proto)? == Prototype::Link(base)
+        && heap.member(proto, close)?.is_none()
+        && intrinsic(
+            heap.member(proto, &b"next".map(u16::from))?,
+            Method::ArrayNext,
+        )?)
 }

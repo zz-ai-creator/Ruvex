@@ -28,8 +28,7 @@ def unpack(reply, initial_pc):
 
 def replay(archive, inventory, candidate, host, output):
     deadline = perf_counter() + 255
-    if output.resolve().is_relative_to(run.ROOT):
-        raise ValueError("store evidence outside the repository")
+    run.check_output(output)
     outcomes, details = compare.load(candidate)
     identity = json.loads((candidate / "summary.json").read_bytes())
     if run.digest(host) != identity["driver"]:
@@ -47,7 +46,7 @@ def replay(archive, inventory, candidate, host, output):
     ledger = output / "resume.jsonl"
     counts = Counter()
     with ledger.open("x", encoding="utf8", newline="\n") as log:
-        for case, mode, packet in run.sources(archive, inventory):
+        for case, mode, packet in run.linked_sources(archive, inventory):
             key = case["path"], mode
             if key not in pending:
                 continue

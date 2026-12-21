@@ -1,0 +1,194 @@
+//! Object environment lookup for non-strict with statements.
+use super::*;
+
+impl Emitter<'_> {
+    pub(super) fn scope_reg(&mut self, depth: u16, span: Span) -> Result<u8, Error> {
+        Ok(self
+            .region
+            .name(depth, span)
+            .ok_or(Error::Limit(span))?
+            .register)
+    }
+    // A plain, unfiltered own data read needs no traps or repeated HasProperty.
+    // The full path remains authoritative for misses and falsy values.
+    pub(super) fn read_identifier(
+        &mut self,
+        span: Span,
+        depth: u16,
+        dst: u8,
+    ) -> Result<bool, Error> {
+        if self.objects.is_empty() && self.plan.objects.is_empty() {
+            return Ok(false);
+        }
+        let name = span.spelling(self.source).ok_or(Error::Unsupported(span))?;
+        let source = if let Some(&(reg, scope)) = self.objects.last() {
+            if self.plan.shadows_object(name, scope) {
+                return Ok(false);
+            }
+            (Op::Copy, reg, 0)
+        } else {
+            let obj = &self.plan.objects[0];
+            if self.plan.local_object_barrier(name) || obj.blocked.contains(&name) {
+                return Ok(false);
+            }
+            (Op::LoadCell, obj.depth, obj.index)
+        };
+        let receiver = self.scope_reg(depth + 1, span)?;
+        self.words.try_reserve(3).map_err(|_| Error::Allocation)?;
+        self.words.push(source.0.abc(receiver, source.1, source.2));
+        let probe = self.global(span, Op::ProbeScope, dst)?;
+        self.words.push(probe);
+        let success = self.words.len();
+        self.words.push(0);
+        let place = self
+            .object_lookup(span, depth)?
+            .ok_or(Error::Unsupported(span))?;
+        self.object_read(span, dst, place)?;
+        control::patch(span, &mut self.words, success, Op::IfTrue, dst)?;
+        Ok(true)
+    }
+    pub(super) fn object_lookup(
+        &mut self,
+        span: Span,
+        depth: u16,
+    ) -> Result<Option<(u8, u8)>, Error> {
+        let total = self.objects.len() + self.plan.objects.len();
+        if total == 0 {
+            return Ok(None);
+        }
+        let name = span.spelling(self.source).ok_or(Error::Unsupported(span))?;
+        if self.objects.last().map_or_else(
+            || self.plan.local_object_barrier(name),
+            |&(_, inner)| self.plan.shadows_object(name, inner),
+        ) {
+            return Ok(None);
+        }
+        let base = self.scope_reg(depth + 1, span)?;
+        let key = self.scope_reg(depth + 2, span)?;
+        let test = self.scope_reg(depth + 3, span)?;
+        let filter = self.scope_reg(depth + 4, span)?;
+        if self.words.len() + 16 * total + 12 > ruvex_bytecode::MAX_WORDS {
+            return Err(Error::Limit(span));
+        }
+        let mut done = Vec::new();
+        done.try_reserve(total).map_err(|_| Error::Allocation)?;
+        self.words
+            .try_reserve(16 * total + 12)
+            .map_err(|_| Error::Allocation)?;
+        let text = self.global(span, Op::Text, key)?;
+        self.words.push(text);
+        for i in 0..total {
+            let object = if i < self.objects.len() {
+                let (object, scope) = self.objects[self.objects.len() - 1 - i];
+                if self.plan.shadows_object(name, scope) {
+                    break;
+                }
+                object
+            } else {
+                let obj = &self.plan.objects[i - self.objects.len()];
+                if self.plan.local_object_barrier(name) || obj.blocked.contains(&name) {
+                    break;
+                }
+                self.words
+                    .push(Op::LoadCell.abc(base, obj.depth, obj.index));
+                base
+            };
+            self.words.push(Op::Has.abc(test, key, object));
+            let absent = self.words.len();
+            self.words.push(0);
+            self.words.push(Op::UnscopablesKey.abc(filter, 0, 0));
+            self.words.push(Op::Get.abc(filter, object, filter));
+            self.words.push(Op::ObjectFlag.abc(test, filter, 0));
+            self.words
+                .push(Op::IfFalse.branch(test, 3).expect("no filter"));
+            self.words.push(Op::Get.abc(test, filter, key));
+            self.words.push(Op::Not.abc(test, test, 0));
+            self.words
+                .push(Op::IfFalse.branch(test, 2).expect("excluded"));
+            self.words.push(Op::Copy.abc(base, object, 0));
+            done.push(self.words.len());
+            self.words.push(0);
+            control::patch(span, &mut self.words, absent, Op::IfFalse, test)?;
+        }
+        self.words.push(Op::Empty.abc(base, 0, 0));
+        for at in done {
+            control::patch(span, &mut self.words, at, Op::Jump, 0)?
+        }
+        Ok(Some((base, key)))
+    }
+    pub(super) fn object_read(
+        &mut self,
+        span: Span,
+        dst: u8,
+        (base, key): (u8, u8),
+    ) -> Result<(), Error> {
+        let missing = self.words.len();
+        self.words.push(0);
+        self.checked_get(dst, base, key);
+
+        let done = self.words.len();
+        self.words.push(0);
+        control::patch(span, &mut self.words, missing, Op::IfFalse, base)?;
+        let word = match self.load(span, dst) {
+            Err(Error::Unsupported(_)) => self.global(span, Op::LoadGlobal, dst)?,
+            other => other?,
+        };
+        self.words.push(word);
+        control::patch(span, &mut self.words, done, Op::Jump, 0)
+    }
+    // A proxy or the unscopables getter can change membership after resolution.
+    fn checked_get(&mut self, dst: u8, base: u8, key: u8) {
+        self.words.push(Op::Has.abc(dst, key, base));
+        self.words.push(Op::IfFalse.branch(dst, 2).expect("absent"));
+        self.words.push(Op::Get.abc(dst, base, key));
+        self.words.push(Op::Jump.branch(0, 1).expect("read"));
+        self.words.push(if self.plan.strict {
+            Exception::ReferenceError.raise()
+        } else {
+            Op::Empty.abc(dst, 0, 0)
+        });
+    }
+    pub(super) fn checked_set(&mut self, base: u8, key: u8, src: u8, test: u8) {
+        self.words.push(Op::Has.abc(test, key, base));
+        if self.plan.strict {
+            self.words
+                .push(Op::IfFalse.branch(test, 2).expect("absent"));
+            self.words.push(Op::StrictSet.abc(base, key, src));
+            self.words.push(Op::Jump.branch(0, 1).expect("written"));
+            self.words.push(Exception::ReferenceError.raise());
+        } else {
+            self.words.push(Op::Set.abc(base, key, src));
+        }
+    }
+    pub(super) fn reference_read(&mut self, dst: u8, (base, key): (u8, u8), fallback: u32, op: Op) {
+        self.words.push(
+            Op::IfFalse
+                .branch(base, if op == Op::Get { 6 } else { 2 })
+                .expect("fallback"),
+        );
+        if op == Op::Get {
+            self.checked_get(dst, base, key)
+        } else {
+            self.words.push(op.abc(dst, base, key));
+        }
+        self.words.push(Op::Jump.branch(0, 1).expect("resolved"));
+        self.words.push(fallback);
+    }
+    pub(super) fn object_write(
+        &mut self,
+        span: Span,
+        src: u8,
+        (base, key): (u8, u8),
+    ) -> Result<(), Error> {
+        self.words.push(
+            Op::IfFalse
+                .branch(base, if self.plan.strict { 6 } else { 3 })
+                .expect("fallback"),
+        );
+        self.checked_set(base, key, src, base + 3);
+        let done = self.words.len();
+        self.words.push(0);
+        self.store(span, src)?;
+        control::patch(span, &mut self.words, done, Op::Jump, 0)
+    }
+}

@@ -23,6 +23,7 @@ fn quiet(op: Op) -> bool {
             | Op::Copy
             | Op::Jump
             | Op::IfFalse
+            | Op::IfTrue
             | Op::Return
             | Op::Not
     )
@@ -120,7 +121,7 @@ impl Graph<'_> {
     fn thread(words: &mut [u32]) -> Result<(), Error> {
         for pc in 0..words.len() {
             let i = decode(words[pc])?;
-            if !matches!(i.op, Op::Jump | Op::IfFalse) || words[pc] == NEXT {
+            if !matches!(i.op, Op::Jump | Op::IfFalse | Op::IfTrue) || words[pc] == NEXT {
                 continue;
             }
             let mut next = target(pc, i, words.len())?;
@@ -174,7 +175,7 @@ impl Graph<'_> {
                     pending += 1;
                 }
             };
-            if matches!(i.op, Op::IfFalse | Op::Jump) {
+            if matches!(i.op, Op::IfFalse | Op::IfTrue | Op::Jump) {
                 add(target(pc, i, words.len())?);
             }
             if !matches!(i.op, Op::Jump | Op::Return | Op::Throw | Op::Raise) {
@@ -214,7 +215,10 @@ pub fn direct_catch(region: &mut [u32], payload: u8) -> Option<usize> {
     let mut initialized = false;
     for &word in &region[2..last] {
         let i = Decoded::decode(word)?;
-        if word == 0 || !quiet(i.op) || matches!(i.op, Op::Jump | Op::IfFalse | Op::Return) {
+        if word == 0
+            || !quiet(i.op)
+            || matches!(i.op, Op::Jump | Op::IfFalse | Op::IfTrue | Op::Return)
+        {
             return None;
         }
         if !initialized {

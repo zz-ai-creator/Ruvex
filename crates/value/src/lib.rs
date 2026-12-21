@@ -3,6 +3,20 @@
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+/// ECMAScript ToUint32, including non-finite and negative inputs.
+#[inline]
+pub fn to_uint32(n: f64) -> u32 {
+    // Truncation to i64 followed by narrowing is exact below 2^63.
+    // The cast alone saturates outside this range, so reduce first there.
+    if n.abs() < 9223372036854775808.0 {
+        (n as i64) as u32
+    } else {
+        ((n % 4294967296.0) as i64) as u32
+    }
+}
+
+mod half;
+pub use half::{f16round, half_bits, half_value};
 mod index;
 pub use index::canonical_numeric_index;
 mod number;

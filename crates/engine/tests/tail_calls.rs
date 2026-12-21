@@ -143,3 +143,38 @@ fn lexical_depth_survives_empty_links() {
         run(src, 12, 1);
     }
 }
+
+#[test]
+fn empty_sibling_activations_bound_allocation_without_aliasing() {
+    for (setup, action) in [
+        ("let x=41;function read(v){return x+v}", "read(1)"),
+        (
+            "function make(x){return function(v){return x+v}}let f=make(39),g=make(1)",
+            "f(1)+g(1)",
+        ),
+        (
+            "class A{get v(){return this.x}}class B extends A{read(){return super.v}}let b=new B();b.x=42",
+            "b.read()",
+        ),
+        (
+            "let a={__proto__:{m(){return this.x}},f(){return super.m()},x:42}",
+            "a.f()",
+        ),
+    ] {
+        let sample = |n: u32| {
+            let src = format!(
+                "(function(){{{setup};let sum=0;for(let i=0;i<{n};i++){{sum+={action}}}return sum/{n}}})()"
+            );
+            let p = compile_script(&src).unwrap();
+            let mut task = Task::start(&p, 1 << 18).unwrap();
+            assert_eq!(
+                task.resume(&mut 500000),
+                Progress::Done(Value::Number(42.)),
+                "{src}"
+            );
+            let s = task.heap_stats();
+            (s.allocations, s.peak_bytes, s.collections)
+        };
+        assert_eq!(sample(2), sample(1024), "{setup}");
+    }
+}

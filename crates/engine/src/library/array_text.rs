@@ -22,6 +22,11 @@ pub(super) fn receiver(c: &mut Invocation<'_>) -> Result<Handle, Failure> {
 }
 
 pub(super) fn to_string(c: &mut Invocation<'_>) -> Step {
+    // Once join is rejected, only resume the intrinsic tag lookup. Both
+    // proxy unwrapping and @@toStringTag may suspend independently.
+    if c.length != 0 {
+        return reflect::tag(c);
+    }
     let base = receiver(c)?;
     let Some(field) = c.descriptor_field(base, "join")? else {
         return Ok(None);
@@ -34,6 +39,7 @@ pub(super) fn to_string(c: &mut Invocation<'_>) -> Step {
             return Ok(None);
         }
     }
+    c.length = 1;
     c.receiver = Value::Object(base);
     reflect::tag(c)
 }
@@ -43,9 +49,36 @@ const CONVERT_LENGTH: usize = 1;
 const SEPARATOR: usize = 2;
 const READ: usize = 3;
 const CONVERT: usize = 4;
+const LOOKUP: usize = 5;
+const CALLED: usize = 6;
+const STRINGIFY: usize = 7;
 const EMPTY: Slot = Value::String(PayloadKey::Empty);
 
-pub(super) fn join(c: &mut Invocation<'_>, separator: Slot) -> Step {
+fn method(c: &mut Invocation<'_>, receiver: Slot, name: &str) -> Result<Option<Handle>, Failure> {
+    let base = match receiver {
+        Value::Object(h) => h,
+        Value::String(_) => c.heap.realm().ok_or(UNKNOWN)?.string,
+        v => standard::scalar_prototype(c.heap, ruvex_heap::Scalar::from_value(v).ok_or(TYPE)?)?,
+    };
+    let Some(field) = c.receiver_field(base, receiver, name)? else {
+        return Ok(None);
+    };
+    if let Some(Value::Object(f)) = field {
+        if c.heap.is_callable(f)? {
+            return Ok(Some(f));
+        }
+    }
+    Err(TYPE)
+}
+
+pub(super) fn object_locale(c: &mut Invocation<'_>) -> Step {
+    if let Some(f) = method(c, c.receiver, "toString")? {
+        c.forward_list(f, c.receiver, None)?;
+    }
+    Ok(None)
+}
+
+pub(super) fn join(c: &mut Invocation<'_>, separator: Slot, locale: bool) -> Step {
     match c.cursor {
         LENGTH => {
             let base = receiver(c)?;
@@ -97,11 +130,26 @@ pub(super) fn join(c: &mut Invocation<'_>, separator: Slot) -> Step {
                 return Ok(None);
             };
             c.saved = Some(value);
-            c.cursor = CONVERT;
+            c.cursor = if locale && !matches!(value, Value::Undefined | Value::Null) {
+                LOOKUP
+            } else {
+                CONVERT
+            };
         }
-        CONVERT => {
+        LOOKUP => {
             let value = c.saved.ok_or(StorageError::Kind)?;
-            let part = if matches!(value, Value::Undefined | Value::Null) {
+            if let Some(f) = method(c, value, "toLocaleString")? {
+                c.call_zero(f, value);
+                c.cursor = CALLED;
+            }
+        }
+        CALLED => {
+            c.saved = Some(c.callback_result()?);
+            c.cursor = STRINGIFY;
+        }
+        CONVERT | STRINGIFY => {
+            let value = c.saved.ok_or(StorageError::Kind)?;
+            let part = if c.cursor == CONVERT && matches!(value, Value::Undefined | Value::Null) {
                 alloc::vec::Vec::new()
             } else {
                 let Some(units) = c.key_step(value)? else {

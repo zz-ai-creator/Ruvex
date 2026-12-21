@@ -72,7 +72,7 @@ impl Access<'_> {
             Value::Object(_) => Err(COERCE),
             Value::BigInt { .. } | Value::Symbol(_) => Err(TYPE),
             _ => Ok(text::numeric(
-                view(value, self.program, self.heap),
+                view(&value, self.program, self.heap),
                 self.heap.available(),
             )?),
         }
@@ -83,7 +83,12 @@ impl Access<'_> {
         value: Slot,
         state: &mut PropertyState,
     ) -> Result<bool, Failure> {
-        if !self.heap.length(h)?.ok_or(TYPE)?.attributes.writable {
+        // Test writability on entry only. Once ToUint32 starts, a callback
+        // making length read-only cannot cancel the second ToNumber.
+        if matches!(state.conversion.phase, primitive::Phase::Start)
+            && state.conversion.first.is_none()
+            && !self.heap.length(h)?.ok_or(TYPE)?.attributes.writable
+        {
             return Ok(false);
         }
         // ArraySetLength applies ToUint32 and then ToNumber to the original
@@ -161,7 +166,7 @@ impl Access<'_> {
         let cursor = state.cursor;
         let (value, advance) = match source {
             Value::String(_) => {
-                let Value::String(s) = view(source, self.program, self.heap) else {
+                let Value::String(s) = view(&source, self.program, self.heap) else {
                     unreachable!()
                 };
                 let Some(&first) = s.get(cursor) else {
@@ -341,7 +346,7 @@ impl Access<'_> {
                 let Some(v) = read(self, state, state.saved.ok_or(kind)?, "done")? else {
                     return Ok(true);
                 };
-                if matches!(v, Value::Object(_)) || view(v, self.program, self.heap).truthy() {
+                if matches!(v, Value::Object(_)) || view(&v, self.program, self.heap).truthy() {
                     return Ok(false);
                 }
                 state.native_phase = VALUE;

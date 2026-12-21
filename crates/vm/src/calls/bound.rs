@@ -7,11 +7,13 @@ pub(super) struct Interrupted {
     service: bool,
     reply: bool,
     construct: bool,
+    pub(super) async_body: bool,
 }
 
 impl Interrupted {
     pub(super) fn trace(&self, roots: &mut Vec<Handle>) {
         roots.extend(self.effects.keys);
+        roots.extend(self.effects.prototype);
         roots.extend(self.effects.value.as_ref().and_then(managed_root));
         roots.extend(self.effects.saved.as_ref().and_then(managed_root));
     }
@@ -24,10 +26,18 @@ impl Calls {
     }
 
     pub(crate) fn constructing(&self, op: Op) -> bool {
-        if self.in_callback() {
+        if self
+            .forwarded()
+            .is_some_and(|route| route.new_target.is_some())
+        {
+            true
+        } else if self.in_callback() {
             self.interrupted.last().is_some_and(|r| r.construct)
         } else {
-            matches!(op, Op::Construct | Op::ConstructList)
+            matches!(
+                op,
+                Op::Construct | Op::ConstructList | Op::SuperCall | Op::SuperList
+            )
         }
     }
 
@@ -81,6 +91,7 @@ impl Task<'_> {
         };
         let next = Forward {
             target: request.method,
+            new_target: None,
             receiver: request.argument.receiver(),
             args: Arguments {
                 list,
@@ -97,17 +108,57 @@ impl Task<'_> {
             .try_reserve(1)
             .map_err(|_| StorageError::Allocation)?;
         let depth = self.calls.depth();
-        let service = self.calls.active.effects.converting_key
+        let service = ins.op == Op::Return
+            || self.calls.active.effects.converting_key
             || self.calls.in_callback()
             || matches!(
                 ins.op,
-                Op::Call | Op::CallList | Op::Construct | Op::ConstructList
+                Op::Call
+                    | Op::CallList
+                    | Op::Construct
+                    | Op::ConstructList
+                    | Op::SuperCall
+                    | Op::SuperList
             );
         self.calls.interrupted.push(Interrupted {
             effects: core::mem::take(&mut self.calls.active.effects),
             service,
-            construct: matches!(request.argument, objects::Argument::Construct(_)),
-            reply: request.argument.returns_value() && (service || ins.op != Op::Get),
+            async_body: false,
+            construct: matches!(request.argument, objects::Argument::Construct(..)),
+            reply: request.argument.returns_value()
+                && (service
+                    || !matches!(
+                        ins.op,
+                        Op::Get | Op::PrivateGet | Op::GetSuper | Op::GetIndex | Op::GetLiteral
+                    )),
+        });
+        self.calls.active.pending_callbacks += 1;
+        self.calls.routes.push((depth, next));
+        self.pc -= 1;
+        Ok(())
+    }
+
+    /// Re-enter the original function with its original arguments. Only this
+    /// internal route may bypass the promise-producing entry point.
+    pub(crate) fn route_async_body(&mut self, next: Forward) -> Result<(), Failure> {
+        if self.calls.interrupted.len() >= MAX_CALLERS {
+            return Err(StorageError::Limit.into());
+        }
+        self.calls
+            .interrupted
+            .try_reserve(1)
+            .map_err(|_| StorageError::Allocation)?;
+        self.calls
+            .routes
+            .try_reserve(1)
+            .map_err(|_| StorageError::Allocation)?;
+        let depth = self.calls.depth();
+        self.calls.interrupted.push(Interrupted {
+            effects: core::mem::take(&mut self.calls.active.effects),
+            service: true,
+            reply: true,
+            construct: false,
+            async_body: true,
         });
         self.calls.active.pending_callbacks += 1;
         self.calls.routes.push((depth, next));
@@ -117,7 +168,12 @@ impl Task<'_> {
 
     /// Visit one wrapper or copy one argument per dispatch. Empty prefixes
     /// and empty suffixes can borrow existing, traced, private inputs.
-    pub(super) fn bind_step(&mut self, record: Handle, actual: Arguments) -> Result<(), Failure> {
+    pub(super) fn bind_step(
+        &mut self,
+        ins: Decoded,
+        record: Handle,
+        actual: Arguments,
+    ) -> Result<(), Failure> {
         let Value::Object(target) = item(&self.strings, record, 0)? else {
             return Err(StorageError::Kind.into());
         };
@@ -160,7 +216,19 @@ impl Task<'_> {
                 count,
             }
         };
+        // A bound constructor substitutes its underlying target only
+        // when new.target is the wrapper currently being unwrapped.
+        let new_target = if let Some(route) = self.calls.forwarded() {
+            route
+                .new_target
+                .map(|h| if h == route.target { target } else { h })
+        } else if matches!(ins.op, Op::SuperCall | Op::SuperList) {
+            Some(self.explicit_target(ins)?.unwrap_or(target))
+        } else {
+            None
+        };
         self.calls.redirect(Forward {
+            new_target,
             target,
             receiver,
             args,

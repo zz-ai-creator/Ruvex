@@ -2,7 +2,7 @@
 //! A callback returns to dispatch before any guest code runs. A missing capability is a distinct exit.
 use super::{Exception, Failure, Feature, Key, Slot, property, text, view};
 use alloc::vec::Vec;
-use ruvex_bytecode::{Op, Program};
+use ruvex_bytecode::Op;
 use ruvex_heap::{Data, Handle, Heap, Member, Prototype};
 use ruvex_value::Value;
 const TYPE: Failure = Failure::Thrown(Exception::TypeError);
@@ -10,6 +10,7 @@ const COERCE: Failure = Failure::Unsupported(Feature::ObjectCoercion);
 const PROTOTYPE: Failure = Failure::Unsupported(Feature::ObjectPrototype);
 
 mod arrays;
+mod home;
 mod primitive;
 mod symbols;
 pub(super) use primitive::{Conversion, Hint};
@@ -53,11 +54,13 @@ pub(super) struct PropertyState {
     pub cursor: usize,
     pub native_phase: u8,
     pub converting_key: bool,
+    pub checking_presence: bool,
     pub saved: Option<Slot>,
     pub native_length: u64,
     pub resize: Option<u32>,
     pub(super) conversion: Conversion,
     pub keys: Option<Handle>,
+    pub prototype: Option<Handle>,
     ready: bool,
     pub value: Option<Slot>,
 }
@@ -73,9 +76,10 @@ pub(super) enum Argument {
     Get(Slot),
     Set(Slot, Slot),
     Pass(Slot, Slot),
-    Construct(Slot),
+    Construct([Slot; 3], u8),
     Pair(Slot, [Slot; 2]),
     Visit(Slot, [Slot; 3]),
+    Four(Slot, [Slot; 4]),
     Fold([Slot; 4]),
 }
 impl Argument {
@@ -85,17 +89,19 @@ impl Argument {
             | Self::Set(v, _)
             | Self::Pass(v, _)
             | Self::Pair(v, _)
-            | Self::Visit(v, _) => *v,
-            Self::Fold(_) | Self::Construct(_) => Value::Undefined,
+            | Self::Visit(v, _)
+            | Self::Four(v, _) => *v,
+            Self::Fold(_) | Self::Construct(..) => Value::Undefined,
         }
     }
     pub fn values(&self) -> &[Slot] {
         match self {
             Self::Get(_) => &[],
-            Self::Pass(_, v) | Self::Set(_, v) | Self::Construct(v) => core::slice::from_ref(v),
+            Self::Pass(_, v) | Self::Set(_, v) => core::slice::from_ref(v),
+            Self::Construct(v, n) => &v[..usize::from(*n)],
             Self::Pair(_, values) => values,
             Self::Visit(_, values) => values,
-            Self::Fold(values) => values,
+            Self::Fold(values) | Self::Four(_, values) => values,
         }
     }
     pub fn returns_value(&self) -> bool {
@@ -113,24 +119,90 @@ pub(super) enum Found {
     Restricted,
     Absent,
 }
-/// A verified literal and own data need no key conversion or property
-/// continuation. Accessors and deferred methods use ordinary lookup.
+#[inline]
+fn canonical_index(n: f64) -> bool {
+    let i = n as u32;
+    i != u32::MAX && f64::from(i) == n
+}
+
+/// A task-local, direct-mapped cache of candidate field positions.
+/// Entries contain no heap references and grant no access on their own.
+#[derive(Clone, Copy)]
+pub(super) struct FieldHints([u8; 64]);
+
+impl FieldHints {
+    pub(super) const EMPTY: Self = Self([0; 64]);
+
+    #[inline]
+    fn at(&mut self, literal: u16) -> &mut u8 {
+        let index = usize::from(literal) % self.0.len();
+        &mut self.0[index]
+    }
+}
+
+/// Only existing writable data or an integer-indexed own store can
+/// bypass the ordinary assignment protocol.
+#[inline]
+pub(super) fn store_direct(
+    heap: &mut Heap,
+    hints: &mut FieldHints,
+    program: &crate::Code<'_>,
+    global: Option<Handle>,
+    base: Slot,
+    key: Slot,
+    value: Slot,
+) -> Result<bool, Failure> {
+    let Value::Object(h) = base else {
+        return Ok(false);
+    };
+    if global == Some(h) {
+        return Ok(false);
+    }
+    Ok(match key {
+        Value::String(Key::Literal(k)) => heap.replace_hint(
+            h,
+            program.text(k).expect("verified property name"),
+            value,
+            hints.at(k),
+        )?,
+        Value::Number(n) if canonical_index(n) => {
+            heap.store_index_direct(h, n as u32, value, |heap| {
+                let Value::BigInt { negative, words } = view(&value, program, heap) else {
+                    unreachable!()
+                };
+                super::integer::low_bits(negative, words)
+            })?
+        }
+        _ => false,
+    })
+}
+
+/// A literal or integral index can select stored data without conversion.
+/// Accessors and deferred methods use ordinary lookup.
 #[inline]
 pub(super) fn own_literal(
     heap: &Heap,
-    program: &Program,
+    hints: &mut FieldHints,
+    program: &crate::Code<'_>,
     global: Option<Handle>,
     base: Slot,
     index: Slot,
 ) -> Result<Option<Slot>, Failure> {
-    let (Value::Object(h), Value::String(Key::Literal(k))) = (base, index) else {
+    let Value::Object(h) = base else {
         return Ok(None);
     };
     if global == Some(h) {
         return Ok(None);
     }
-    let key = program.text(k).expect("verified property name");
-    Ok(heap.direct_value(h, key)?)
+    match index {
+        Value::String(Key::Literal(k)) => Ok(heap.load_hint(
+            h,
+            program.text(k).expect("verified property name"),
+            hints.at(k),
+        )?),
+        Value::Number(n) if canonical_index(n) => Ok(heap.load_index(h, n as u32)?),
+        _ => Ok(None),
+    }
 }
 
 pub(super) fn lookup(
@@ -214,14 +286,27 @@ fn change(
     value: Slot,
 ) -> Result<bool, Failure> {
     let mut next = Data::ordinary(value);
-    if matches!(op, Op::Getter | Op::Setter) {
+    if op == Op::ClassMethod {
+        next.attributes.enumerable = false;
+        return Ok(heap.define(h, key, next, |_, _| false)?);
+    }
+    if matches!(
+        op,
+        Op::Getter | Op::Setter | Op::ClassGetter | Op::ClassSetter
+    ) {
         let Value::Object(method) = value else {
             return Err(TYPE);
         };
         if !heap.is_callable(method)? {
             return Err(TYPE);
         }
-        return Ok(heap.accessor(h, key, method, op == Op::Getter)?);
+        return Ok(heap.install_accessor(
+            h,
+            key,
+            method,
+            matches!(op, Op::Getter | Op::ClassGetter),
+            matches!(op, Op::Getter | Op::Setter),
+        )?);
     }
     match lookup(heap, global, h, &key)? {
         Found::Restricted => return Err(TYPE),
@@ -253,13 +338,28 @@ fn change(
 
 pub(super) struct Access<'a> {
     pub library: Option<&'static super::services::Library>,
-    pub program: &'a Program,
+    pub program: &'a crate::Code<'a>,
     pub heap: &'a mut Heap,
     pub global: Option<Handle>,
+    pub names: Option<Handle>,
     pub work: &'a mut u64,
     pub invoke: &'a mut Option<Invoke>,
 }
 impl Access<'_> {
+    fn element_value(&mut self, h: Handle, value: Slot) -> Result<Slot, Failure> {
+        let kind = self.heap.element(h)?.ok_or(TYPE)?;
+        if kind.bigint() {
+            let bits = super::integer::bits64(
+                view(&value, self.program, self.heap),
+                self.work,
+                self.heap.available(),
+            )?;
+            Ok(kind.decode(bits))
+        } else {
+            Ok(Value::Number(self.number(value)?))
+        }
+    }
+
     fn key(&mut self, index: Slot) -> Result<Vec<u16>, Failure> {
         if let Value::String(Key::Literal(id)) = index {
             return copy_key(self.program.text(id).expect("verified property name"));
@@ -268,7 +368,7 @@ impl Access<'_> {
             return Err(COERCE);
         }
         Ok(text::key_units(
-            view(index, self.program, self.heap),
+            view(&index, self.program, self.heap),
             self.work,
             self.heap.available(),
         )?)
@@ -279,6 +379,7 @@ impl Access<'_> {
         &mut self,
         base: Slot,
         source: Slot,
+        excluded: Option<Handle>,
         state: &mut PropertyState,
     ) -> Result<bool, Failure> {
         let Value::Object(target) = base else {
@@ -318,6 +419,12 @@ impl Access<'_> {
                 let value = if let Some(v) = state.value {
                     v
                 } else {
+                    if let Some(excluded) = excluded {
+                        if self.heap.observed_key(excluded, &key)?.is_some() {
+                            state.cursor += 1;
+                            return Ok(true);
+                        }
+                    }
                     let current = if state.keys.is_some() {
                         self.heap.observed_key(from, &key)?
                     } else {
@@ -347,7 +454,7 @@ impl Access<'_> {
                 (key, value)
             }
             Value::String(_) => {
-                let Value::String(s) = view(source, self.program, self.heap) else {
+                let Value::String(s) = view(&source, self.program, self.heap) else {
                     unreachable!()
                 };
                 let Some(&u) = s.get(cursor) else {
@@ -358,8 +465,15 @@ impl Access<'_> {
                     self.work,
                     self.heap.available(),
                 )?;
+                let key = ruvex_heap::PropertyKey::Text(key);
+                if let Some(excluded) = excluded {
+                    if self.heap.observed_key(excluded, &key)?.is_some() {
+                        state.cursor += 1;
+                        return Ok(true);
+                    }
+                }
                 let v = property::Read::Unit(u).publish(self.heap)?;
-                (ruvex_heap::PropertyKey::Text(key), v)
+                (key, v)
             }
             _ => return Ok(false),
         };
@@ -432,6 +546,30 @@ impl Access<'_> {
         let units = self.key(index)?;
         Ok(Value::String(Key::Dynamic(self.heap.insert(units)?)))
     }
+    pub(super) fn primitive_set_base(&mut self, base: Slot, index: Slot) -> Result<Slot, Failure> {
+        if let Some(library) = self.library {
+            if let Some(scalar) = ruvex_heap::Scalar::from_value(base) {
+                return Ok(Value::Object((library.scalar_prototype)(
+                    self.heap, scalar,
+                )?));
+            }
+            if matches!(base, Value::String(_))
+                && let Some(realm) = self.heap.realm()
+                && matches!(
+                    property::get(
+                        view(&base, self.program, self.heap),
+                        view(&index, self.program, self.heap)
+                    ),
+                    Ok(property::Read::Absent)
+                        | Err(Failure::Unsupported(Feature::PrimitivePrototype))
+                )
+            {
+                return Ok(Value::Object(realm.string));
+            }
+        }
+        Ok(base)
+    }
+
     fn primitive_member(
         &mut self,
         proto: Handle,
@@ -439,6 +577,14 @@ impl Access<'_> {
         index: Slot,
         write: Option<Slot>,
     ) -> Result<Slot, Failure> {
+        if write.is_none() && self.proxy_path(proto, index, false)? {
+            let method = (self.library.ok_or(PROTOTYPE)?.reflect)(self.heap, Op::Get)?;
+            *self.invoke = Some(Invoke {
+                method,
+                argument: Argument::Visit(Value::Undefined, [Value::Object(proto), index, base]),
+            });
+            return Ok(Value::Undefined);
+        }
         let key = self.key(index)?;
         match lookup(self.heap, self.global, proto, &key)? {
             Found::Accessor { get, set } => {
@@ -473,8 +619,8 @@ impl Access<'_> {
             return Err(COERCE);
         }
         let data = property::get(
-            view(base, self.program, self.heap),
-            view(index, self.program, self.heap),
+            view(&base, self.program, self.heap),
+            view(&index, self.program, self.heap),
         );
         if deleting {
             let absent = matches!(
@@ -503,20 +649,92 @@ impl Access<'_> {
         }
         data?.publish(self.heap)
     }
+    /// Check for a proxy only up to the first visible descriptor. A
+    /// shadowed proxy must not receive an operation or observe the key.
+    pub(super) fn proxy_path(
+        &mut self,
+        h: Handle,
+        index: Slot,
+        own_only: bool,
+    ) -> Result<bool, Failure> {
+        if !self.heap.has_proxies() {
+            return Ok(false);
+        }
+        self.proxy_chain(h, index, own_only)
+    }
+    #[cold]
+    fn proxy_chain(&mut self, h: Handle, index: Slot, own_only: bool) -> Result<bool, Failure> {
+        if own_only || self.heap.is_proxy(h)? {
+            return Ok(self.heap.is_proxy(h)?);
+        }
+        if let Value::Symbol(id) = index {
+            self.proxy_lookup(h, &[], Some(id))
+        } else {
+            let name = self.key(index)?;
+            self.proxy_lookup(h, &name, None)
+        }
+    }
+
+    pub(super) fn proxy_lookup(
+        &self,
+        mut h: Handle,
+        name: &[u16],
+        symbol: Option<ruvex_heap::Symbol>,
+    ) -> Result<bool, Failure> {
+        if !self.heap.has_proxies() {
+            return Ok(false);
+        }
+        loop {
+            if self.heap.is_proxy(h)? {
+                return Ok(true);
+            }
+            if let Some(id) = symbol {
+                if self.heap.symbol_member(h, id)?.is_some() {
+                    return Ok(false);
+                }
+            } else if self.heap.member(h, name)?.is_some()
+                || self.heap.numeric_key(h, name)? != ruvex_heap::NumericKey::Ordinary
+            {
+                return Ok(false);
+            }
+            let Prototype::Link(next) = self.heap.prototype(h)? else {
+                return Ok(false);
+            };
+            h = next;
+        }
+    }
+
     pub fn read(&mut self, op: Op, base: Slot, index: Slot) -> Result<Slot, Failure> {
+        self.read_with_receiver(op, base, index, base)
+    }
+    pub(super) fn read_with_receiver(
+        &mut self,
+        op: Op,
+        base: Slot,
+        index: Slot,
+        receiver: Slot,
+    ) -> Result<Slot, Failure> {
+        if op == Op::Get
+            && let Value::Object(h) = base
+            && self.proxy_path(h, index, false)?
+        {
+            let method = (self.library.ok_or(PROTOTYPE)?.reflect)(self.heap, op)?;
+            *self.invoke = Some(Invoke {
+                method,
+                argument: Argument::Visit(Value::Undefined, [base, index, receiver]),
+            });
+            return Ok(Value::Undefined);
+        }
         let deleting = matches!(op, Op::Delete | Op::StrictDelete);
         if matches!(base, Value::Null | Value::Undefined) {
             return Err(TYPE);
         }
         if let Value::Symbol(id) = index {
-            return self.read_symbol(op, base, id);
+            return self.read_symbol(op, base, id, receiver);
         }
         let Value::Object(h) = base else {
             return self.read_primitive(op, base, index, deleting);
         };
-        if self.global == Some(h) {
-            return Err(PROTOTYPE);
-        }
         // Literal names belong to the immutable program. Read, test and
         // delete operations never transfer ownership of the name.
         let converted;
@@ -526,6 +744,36 @@ impl Access<'_> {
             converted = self.key(index)?;
             &converted
         };
+        if self.global == Some(h)
+            && let Some((owner, d)) =
+                super::names::global_data(self.heap, self.library, self.names, h, key)?
+        {
+            if deleting {
+                if d.attributes.configurable && owner != h && Some(owner) != self.names {
+                    let marker = Data {
+                        value: Value::Undefined,
+                        attributes: super::names::DELETED,
+                    };
+                    if !self
+                        .heap
+                        .define(owner, copy_key(key)?, marker, |_, _| false)?
+                    {
+                        return Err(PROTOTYPE);
+                    }
+                    return Ok(Value::Boolean(true));
+                }
+                let ok = d.attributes.configurable && self.heap.delete(owner, key)?;
+                if !ok && op == Op::StrictDelete {
+                    return Err(TYPE);
+                }
+                return Ok(Value::Boolean(ok));
+            }
+            return Ok(if op == Op::Has {
+                Value::Boolean(true)
+            } else {
+                d.value
+            });
+        }
         if deleting {
             let ok = self.heap.delete(h, key)?;
             if !ok && op == Op::StrictDelete {
@@ -533,7 +781,12 @@ impl Access<'_> {
             }
             return Ok(Value::Boolean(ok));
         }
-        let found = lookup(self.heap, self.global, h, key)?;
+        if op == Op::Has
+            && let Some(has) = self.heap.namespace_has(h, key)?
+        {
+            return Ok(Value::Boolean(has));
+        }
+        let found = lookup(self.heap, self.global.filter(|g| *g != h), h, key)?;
         if op == Op::Has {
             return Ok(Value::Boolean(!matches!(
                 found,
@@ -546,7 +799,7 @@ impl Access<'_> {
                 if let Some(method) = get {
                     *self.invoke = Some(Invoke {
                         method,
-                        argument: Argument::Get(Value::Object(h)),
+                        argument: Argument::Get(receiver),
                     });
                 }
                 Ok(Value::Undefined)
@@ -575,8 +828,8 @@ impl Access<'_> {
         if matches!(op, Op::Set | Op::StrictSet) {
             if let (Value::String(_), Some(realm)) = (base, self.heap.realm()) {
                 let own = property::get(
-                    view(base, self.program, self.heap),
-                    view(index, self.program, self.heap),
+                    view(&base, self.program, self.heap),
+                    view(&index, self.program, self.heap),
                 );
                 if matches!(
                     own,
@@ -621,7 +874,29 @@ impl Access<'_> {
             return self.write_primitive(op, base, index, value);
         };
         if self.global == Some(h) {
-            return Err(PROTOTYPE);
+            if !matches!(op, Op::Set | Op::StrictSet) {
+                return Err(PROTOTYPE);
+            }
+            let key = self.key(index)?;
+            if let Some((owner, d)) =
+                super::names::global_data(self.heap, self.library, self.names, h, &key)?
+            {
+                if !d.attributes.writable {
+                    if op == Op::StrictSet {
+                        return Err(TYPE);
+                    }
+                } else if !self
+                    .heap
+                    .define(owner, key, Data { value, ..d }, |_, _| false)?
+                {
+                    return Err(PROTOTYPE);
+                }
+            } else if !change(self.heap, self.invoke, None, op, h, key, value)?
+                && op == Op::StrictSet
+            {
+                return Err(TYPE);
+            }
+            return Ok(base);
         }
         let ok = if let Some(length) = state.resize {
             self.resize(h, length, state)?
@@ -629,7 +904,9 @@ impl Access<'_> {
             prototype(self.heap, h, index)?
         } else {
             let key = self.key(index)?;
-            if op == Op::Define {
+            if matches!(op, Op::Set | Op::StrictSet) && self.heap.is_module_namespace(h)? {
+                false
+            } else if op == Op::Define {
                 self.heap.create_data_property(h, key, value)?
             } else if matches!(op, Op::Set | Op::StrictSet)
                 && let key_kind = self.heap.numeric_key(h, &key)?
@@ -643,9 +920,9 @@ impl Access<'_> {
                 } else {
                     value
                 };
-                let n = self.number(input)?;
+                let n = self.element_value(h, input)?;
                 if let ruvex_heap::NumericKey::Element(i) = key_kind {
-                    self.heap.write_indexed_number(h, i, n)?;
+                    self.heap.write_indexed(h, i, n)?;
                 }
                 true
             } else if matches!(op, Op::Set | Op::StrictSet)

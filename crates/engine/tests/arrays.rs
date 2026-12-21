@@ -167,3 +167,32 @@ fn collection_with_a_temporary_returned_method_or_joined_primitive() {
         assert!(completed > 0)
     }
 }
+
+// The receiver and descriptor cases here install a realm. Its built-in
+// roots remain live after completion, unlike the standalone literal tests.
+#[path = "support/stepped.rs"]
+mod stepped;
+
+#[test]
+fn direct_elements_and_writes_preserve_observable_lookup() {
+    for s in [
+        "let a=[0];a[-0]=42;a[0]",
+        "let a=[2];a[4294967295]=40;a.length===1&&a[0]+a[4294967295]",
+        "let a=[0,2];a[-1]=21;a[0.5]=19;a[1]+a[-1]+a[0.5]",
+        "let a=[0,,2];Object.defineProperty(Array.prototype,1,{get(){return 40}});a[1]+a[2]",
+        "let a=[2,,3];delete a[0];a[2]=42;a[2]",
+        "let a=[0];Object.freeze(a);a[0]=1;a[0]+42",
+        "'use strict';let a=[0];Object.freeze(a);try{a[0]=1}catch(e){e instanceof TypeError&&42}",
+        "let a=[0];Object.seal(a);a[0]=42;a[0]",
+        "let a={x:0};Object.preventExtensions(a);a.x=42;a.x",
+        "let a=Object.create({set x(v){this.y=v}});a.x=42;a.y",
+        "let a=[0];Object.defineProperty(a,0,{set(v){this.y=v},get(){return this.y}});a[0]=42;a[0]",
+        "let a=[40,0];Object.defineProperty(a,1,{get(){delete a[1];a[1]=1;return 2}});a.reduce((x,y)=>x+y)",
+        "function f(x){arguments[0]=42;return x}f(0)",
+        "let a=new Uint8Array([1]);a[0]=298;a[0]",
+        "let a=Object('A');a[0]='B';a[0]==='A'&&42",
+        "let k='x';let a={x:0};a[k]={x:42};a.x.x",
+    ] {
+        stepped::check(s)
+    }
+}

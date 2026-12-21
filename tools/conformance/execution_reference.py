@@ -92,8 +92,7 @@ def parts(packet):
 
 def replay(archive, inventory, candidate, node, output, *, memory=False):
     deadline = perf_counter() + 255
-    if output.resolve().is_relative_to(run.ROOT):
-        raise ValueError("store local evidence outside the repository")
+    run.check_output(output)
     outcomes, actual = compare.load(candidate)
     pending = {k for k, v in outcomes.items() if v in {"execution-match", "mismatch"}
                and not actual[k].startswith("parse-")}

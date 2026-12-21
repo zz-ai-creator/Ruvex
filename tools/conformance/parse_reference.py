@@ -37,8 +37,7 @@ def extract(case, mode, packet):
 
 def replay(archive, inventory, candidate, node, output):
     deadline = perf_counter()+255
-    if output.resolve().is_relative_to(run.ROOT):
-        raise ValueError("store local evidence outside the repository")
+    run.check_output(output)
     outcomes, _ = compare.load(candidate)
     pending = {key for key, value in outcomes.items() if value == "parse-match"}
     if not pending:

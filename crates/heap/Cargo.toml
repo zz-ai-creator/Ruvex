@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ruvex-calendar.workspace = true
 ruvex-buffer.workspace = true
 ruvex-object.workspace = true
 ruvex-value.workspace = true

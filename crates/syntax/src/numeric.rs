@@ -67,10 +67,7 @@ impl Parser<'_> {
             }
         }
         let bigint = integer && self.take("n");
-        if matches!(
-            self.tail().as_bytes().first(),
-            Some(b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_')
-        ) {
+        if super::identifier::follows_number(self.tail()) {
             return Err(self.error(ErrorKind::InvalidToken));
         }
         Ok(Form::Numeric { radix, bigint })

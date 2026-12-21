@@ -11,4 +11,5 @@ workspace = true
 
 
 [dependencies]
+ruvex-identifier.workspace = true
 ruvex-source.workspace = true

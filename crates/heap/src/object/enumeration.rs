@@ -11,6 +11,9 @@ mod tests;
 pub enum EnumerationStep {
     Pending,
     Key(PayloadKey),
+    ProxyNames(Handle),
+    ProxyParent(Handle),
+    ProxyField(Handle, PayloadKey),
     Done,
 }
 
@@ -29,7 +32,7 @@ pub(crate) struct Enumeration {
     position: usize,
     probe: usize,
     scanning: bool,
-    script_names: bool,
+    pub(crate) global: Option<Handle>,
 }
 
 impl Enumeration {
@@ -48,16 +51,25 @@ impl Heap {
     /// The caller boxes a primitive first. Null and undefined require no
     /// cursor. The private state is reachable only from this specific object.
     pub fn start_enumeration(&mut self, owner: Handle) -> Result<Handle, StorageError> {
-        self.new_cursor(owner, false)
+        self.new_cursor(owner, None)
     }
 
     /// A Script dictionary mixes declarative and object-backed bindings.
     /// Only its enumerable entries represent global object properties.
-    pub fn enumerate_script_names(&mut self, names: Handle) -> Result<Handle, StorageError> {
-        self.new_cursor(names, true)
+    pub fn enumerate_script_names(
+        &mut self,
+        names: Handle,
+        global: Handle,
+    ) -> Result<Handle, StorageError> {
+        self.header(global)?;
+        self.new_cursor(names, Some(global))
     }
 
-    fn new_cursor(&mut self, owner: Handle, script_names: bool) -> Result<Handle, StorageError> {
+    fn new_cursor(
+        &mut self,
+        owner: Handle,
+        global: Option<Handle>,
+    ) -> Result<Handle, StorageError> {
         self.header(owner)?;
         self.reservation()?;
         let mut state = Vec::new();
@@ -70,7 +82,7 @@ impl Heap {
             position: 0,
             probe: 0,
             scanning: true,
-            script_names,
+            global,
         });
         let data = self.publish(Payload::Enumeration(state), false)?;
         let object = match self.object() {
@@ -93,6 +105,86 @@ impl Heap {
         &mut rows[0]
     }
 
+    fn proxy_cursor(&self, object: Handle) -> Result<usize, StorageError> {
+        let Identity::Enumeration(data) = self.header(object)?.identity else {
+            return Err(StorageError::Kind);
+        };
+        let index = self.check(data)?;
+        let Some(Payload::Enumeration(rows)) = &self.entries[index].payload else {
+            return Err(StorageError::Kind);
+        };
+        if !self.is_proxy(rows[0].owner.ok_or(StorageError::Kind)?)? {
+            return Err(StorageError::Kind);
+        }
+        Ok(index)
+    }
+
+    pub fn enumerate_proxy_name(
+        &mut self,
+        object: Handle,
+        name: Option<Vec<u16>>,
+    ) -> Result<(), StorageError> {
+        let index = self.proxy_cursor(object)?;
+        if !self.enumeration_mut(index).scanning {
+            return Err(StorageError::Kind);
+        }
+        let Some(units) = name else {
+            self.enumeration_mut(index).scanning = false;
+            return Ok(());
+        };
+        let bytes = size_of::<Name>()
+            .checked_add(size_of_val(&*units))
+            .ok_or(StorageError::Limit)?;
+        self.preflight(bytes)?;
+        self.reservation()?;
+        let c = self.enumeration_mut(index);
+        c.names.try_reserve(1)?;
+        c.names.push(Name {
+            units,
+            visited: false,
+        });
+        c.bytes += bytes;
+        self.charge(bytes);
+        Ok(())
+    }
+    pub fn enumerate_proxy_field(
+        &mut self,
+        object: Handle,
+        present: bool,
+    ) -> Result<(), StorageError> {
+        let index = self.proxy_cursor(object)?;
+        let c = self.enumeration_mut(index);
+        if c.scanning || c.position >= c.names.len() {
+            return Err(StorageError::Kind);
+        }
+        c.advance(present);
+        Ok(())
+    }
+    pub fn enumerate_proxy_parent(
+        &mut self,
+        object: Handle,
+        next: Option<Handle>,
+    ) -> Result<(), StorageError> {
+        let index = self.proxy_cursor(object)?;
+        if let Some(h) = next {
+            self.header(h)?;
+        }
+        let c = self.enumeration_mut(index);
+        if c.scanning || c.position != c.names.len() {
+            return Err(StorageError::Kind);
+        }
+        c.owner = next;
+        c.scanning = true;
+        c.level = c.position;
+        if next.is_none() {
+            c.names = Vec::new();
+            let released = c.bytes - size_of::<Enumeration>();
+            c.bytes = size_of::<Enumeration>();
+            self.stats.live_bytes -= released;
+        }
+        Ok(())
+    }
+
     pub fn advance_enumeration(&mut self, object: Handle) -> Result<EnumerationStep, StorageError> {
         use EnumerationStep::{Done, Key, Pending};
         let Identity::Enumeration(data) = self.header(object)?.identity else {
@@ -106,7 +198,11 @@ impl Heap {
         let Some(owner) = state.owner else {
             return Ok(Done);
         };
+        let proxy = self.is_proxy(owner)?;
         if state.scanning {
+            if proxy {
+                return Ok(EnumerationStep::ProxyNames(owner));
+            }
             let at = state.names.len() - state.level;
             let Some((name, _)) = self.field(owner, at)? else {
                 self.enumeration_mut(index).scanning = false;
@@ -133,14 +229,16 @@ impl Heap {
             return Ok(Pending);
         }
         let Some(name) = state.names.get(state.position) else {
-            let parent = if state.script_names {
-                self.realm()
-                    .map_or(Prototype::Intrinsic, |realm| Prototype::Link(realm.object))
+            if proxy {
+                return Ok(EnumerationStep::ProxyParent(owner));
+            }
+            let parent = if let Some(global) = state.global {
+                Prototype::Link(global)
             } else {
                 self.prototype(owner)?
             };
             let cursor = self.enumeration_mut(index);
-            cursor.script_names = false;
+            cursor.global = None;
             if let Prototype::Link(next) = parent {
                 cursor.owner = Some(next);
                 cursor.level = cursor.position;
@@ -171,11 +269,19 @@ impl Heap {
         }
         // Re-read the descriptor after the previous body. A deleted own key
         // leaves the prototype visible. A non-enumerable one shadows it.
+        if proxy {
+            let mut text = self.buffer(name.units.len())?;
+            text.extend_from_slice(&name.units);
+            return Ok(EnumerationStep::ProxyField(
+                owner,
+                PayloadKey::Dynamic(self.insert(text)?),
+            ));
+        }
         let Some(desc) = self.member(owner, &name.units)? else {
             self.enumeration_mut(index).advance(false);
             return Ok(Pending);
         };
-        if state.script_names && !desc.attributes.enumerable {
+        if state.global.is_some() && !desc.attributes.enumerable {
             // Lexical names do not hide inherited properties.
             self.enumeration_mut(index).advance(false);
             return Ok(Pending);

@@ -141,3 +141,165 @@ fn validate_before_publication() {
     assert_eq!(plain.resume(&mut 100), opted.resume(&mut 100));
     assert_eq!(plain.heap_stats().peak_bytes, opted.heap_stats().peak_bytes);
 }
+
+#[test]
+fn checkpoint_preserves_completion_and_roots_between_steps() {
+    let ns = MemoryNamespace {
+        name: "memory",
+        exports: &[("emit", EmitText)],
+    };
+    let program=compile_scripts(&[
+        "let p=Promise.resolve('a');p.then(x=>{memory.emit(x);return {then(f){f('c')}}}).then(memory.emit);p.then(()=>memory.emit('b'));'o'+'k'"
+    ]).unwrap();
+    let output = std::sync::Mutex::new(Vec::new());
+    let sink = |line: &[u16]| output.lock().unwrap().extend_from_slice(line);
+    let mut task = Task::with_memory(&program, 1 << 18, 1 << 20, &ns).unwrap();
+    task.set_text_sink(&sink);
+    for _ in 0..5000 {
+        assert_eq!(task.resume(&mut 0), Progress::Paused);
+        task.collect().unwrap();
+        match task.resume(&mut 1) {
+            Progress::Paused => continue,
+            Progress::Done(Value::String(s)) => assert_eq!(s, &b"ok".map(u16::from)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(*output.lock().unwrap(), b"abc".map(u16::from));
+        return;
+    }
+    panic!("checkpoint did not drain")
+}
+
+#[test]
+fn recursive_jobs_are_metered() {
+    let program =
+        compile_scripts(&["function again(){Promise.resolve().then(again)}again();42"]).unwrap();
+    let mut t = Task::start(&program, 1 << 18).unwrap();
+    for _ in 0..8 {
+        let mut n = 1000;
+        assert_eq!(t.resume(&mut n), Progress::Paused);
+        assert_eq!(n, 0);
+        t.collect().unwrap();
+        assert!(t.call_depth() < 4);
+    }
+}
+
+#[test]
+fn async_activations_survive_every_paid_step() {
+    let ns = MemoryNamespace {
+        name: "memory",
+        exports: &[("emit", EmitText)],
+    };
+    for src in [
+        "async function* g(){yield await 40;return 2}let a=g();Promise.all([a.next(),a.next()]).then(r=>memory.emit(String(r[0].value+r[1].value)));42",
+        "async function* g(){try{yield 1}finally{await 0}}let a=g();a.next();a.return(Promise.resolve(42)).then(x=>memory.emit(String(x.value)));42",
+        "async function* g(){yield* [40,2]}async function f(){let n=0;for await(let x of g())n+=x;return n}f().then(v=>memory.emit(String(v)));42",
+        "async function f(){let n=0;for await(const v of [Promise.resolve(40),2])n+=v;return n}f().then(v=>memory.emit(String(v)));42",
+        "let p=Promise.resolve(5);async function f(){for await(let x of {[Symbol.asyncIterator](){return {next(){return Promise.resolve({value:p})}}}})return x===p?42:0}f().then(v=>memory.emit(String(v)));42",
+        "let n=1;async function f(){for await(let x of {[Symbol.asyncIterator](){return {next(){return {value:1}},return(){return Promise.resolve().then(()=>{n=42;return {}})}}}})break;return n}f().then(v=>memory.emit(String(v)));42",
+        "async function f(x){let a=await x;return (await Promise.resolve(a))+2}f(40).then(v=>memory.emit(String(v)));42",
+        "async function f(){try{return await Promise.reject(40)}catch(e){return e+await 2}finally{await 1}}f().then(v=>memory.emit(String(v)));42",
+        "async function f(x=(()=>{throw 42})()){}f().catch(e=>memory.emit(String(e)));42",
+        "let f=async(a,...rest)=>await a+rest[0];f.call(null,40,2).then(v=>memory.emit(String(v)));42",
+        "let o={x:40,async m(a){return this.x+await a}};o.m(2).then(v=>memory.emit(String(v)));42",
+        "async function f(x){return x?1+await f(x-1):40}f(2).then(v=>memory.emit(String(v)));42",
+        "async function f(){return await {then(r){r(42)}}}Promise.resolve(1).then(f).then(v=>memory.emit(String(v)));42",
+        "async function f(){let x=Promise.resolve();Object.defineProperty(x,'constructor',{get(){throw 42}});try{await x}catch(e){return e}}f().then(v=>memory.emit(String(v)));42",
+        "async function f(){return await 42}Object.defineProperty(f,'prototype',{get(){throw 1}});f().then(v=>memory.emit(String(v)));42",
+        "async function f(){await 1;return arguments[0]}f(42).then(v=>memory.emit(String(v)));42",
+    ] {
+        let program = compile_scripts(&[src]).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        let output = std::sync::Mutex::new(Vec::new());
+        let sink = |line: &[u16]| output.lock().unwrap().extend_from_slice(line);
+        let mut task = Task::with_memory(&program, 1 << 18, 1 << 20, &ns).unwrap();
+        task.set_text_sink(&sink);
+        for _ in 0..4000 {
+            assert_eq!(task.resume(&mut 0), Progress::Paused);
+            task.collect().unwrap();
+            match task.resume(&mut 1) {
+                Progress::Paused => continue,
+                Progress::Done(Value::Number(42.)) => break,
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            task.resume(&mut 0),
+            Progress::Done(Value::Number(42.)),
+            "{src}"
+        );
+        assert_eq!(*output.lock().unwrap(), b"42".map(u16::from), "{src}");
+    }
+}
+
+#[test]
+fn task_local_imports() {
+    let ns = MemoryNamespace {
+        name: "memory",
+        exports: &[("emit", EmitText)],
+    };
+    use ruvex_engine::{DataModule, ExportValue};
+    let modules = [DataModule {
+        specifier: "lib",
+        exports: &[
+            ("answer", ExportValue::Number(42.)),
+            ("default", ExportValue::Text("hello")),
+        ],
+    }];
+    for src in [
+        "let p=import('lib'),q=import('lib',);Promise.all([p,q]).then(([a,b])=>{if(a===b&&p!==q)memory.emit(String(a.answer))});42",
+        "import('lib',{with:{}},).then(x=>{if(x.default==='hello'&&Object.getPrototypeOf(x)===null&&!Object.isExtensible(x)&&Object.prototype.toString.call(x)==='[object Module]')memory.emit('42')});42",
+        "let s='';import({toString(){s+='a';return 'lib'}},{get with(){s+='b';return {}}}).then(x=>{if(s==='ab')memory.emit('42')});42",
+        "import('missing').catch(e=>{if(e instanceof TypeError)memory.emit('42')});42",
+        "import({toString(){throw 42}}).catch(e=>memory.emit(String(e)));42",
+        "import('lib',{get with(){throw 42}}).catch(e=>memory.emit(String(e)));42",
+        "import('lib',{with:{get type(){throw 42}}}).catch(e=>memory.emit(String(e)));42",
+        "import('lib',{with:{type:'json'}}).catch(e=>{if(e instanceof TypeError)memory.emit('42')});42",
+        "let x=0;try{import((()=>{throw 42})())}catch(e){x=e}memory.emit(String(x));42",
+        "let p=import('lib');p.then(a=>import('lib').then(b=>{if(a===b)memory.emit('42')}));42",
+    ] {
+        let program = compile_scripts(&[src]).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        let output = std::sync::Mutex::new(Vec::new());
+        let sink = |line: &[u16]| output.lock().unwrap().extend_from_slice(line);
+        let mut task = Task::with_memory(&program, 1 << 18, 1 << 20, &ns).unwrap();
+        task.configure_imports(Some(&modules)).unwrap();
+        task.set_text_sink(&sink);
+        for _ in 0..4000 {
+            assert_eq!(task.resume(&mut 0), Progress::Paused);
+            task.collect().unwrap();
+            match task.resume(&mut 1) {
+                Progress::Paused => continue,
+                Progress::Done(Value::Number(42.)) => break,
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            task.resume(&mut 0),
+            Progress::Done(Value::Number(42.)),
+            "{src}"
+        );
+        assert_eq!(*output.lock().unwrap(), b"42".map(u16::from), "{src}");
+    }
+}
+
+#[test]
+fn duplicate_module_names_and_exports_are_rejected() {
+    use ruvex_engine::{DataModule, ExportValue};
+    let p = compile_scripts(&["42"]).unwrap();
+    let names = [
+        DataModule {
+            specifier: "a",
+            exports: &[],
+        },
+        DataModule {
+            specifier: "a",
+            exports: &[],
+        },
+    ];
+    let fields = [DataModule {
+        specifier: "a",
+        exports: &[("k", ExportValue::Null), ("k", ExportValue::Boolean(false))],
+    }];
+    let mut t = Task::start(&p, 1 << 18).unwrap();
+    assert!(t.configure_imports(Some(&names)).is_err());
+    assert!(t.configure_imports(Some(&fields)).is_err());
+    assert_eq!(t.resume(&mut 100), Progress::Done(Value::Number(42.)));
+}

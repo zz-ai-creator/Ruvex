@@ -5,13 +5,21 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+
+def check_output(path):
+    """Permit CI scratch directories or a dedicated, ignored local subtree."""
+    resolved = path.resolve()
+    if resolved.is_relative_to(ROOT) and not resolved.is_relative_to(ROOT / "target" / "work"):
+        raise ValueError("use target/work or an external output directory")
+
+
 ALLOWED = {
-    "source": set(), "syntax": {"source"}, "ir": {"source"}, "bytecode": set(),
-    "integer": set(), "flow": {"bytecode"},
+    "source": set(), "identifier": set(), "syntax": {"source", "identifier"}, "ir": {"source"}, "bytecode": set(),
+    "integer": set(), "regexp": {"identifier"}, "flow": {"bytecode"},
     "compiler": {"integer", "source", "syntax", "ir", "flow", "bytecode"},
-    "buffer": set(), "value": set(), "object": set(), "heap": {"object", "value", "buffer"}, "vm": {"integer", "value", "heap", "bytecode"},
+    "buffer": set(), "value": set(), "object": set(), "calendar": set(), "heap": {"calendar", "object", "value", "buffer"}, "vm": {"integer", "value", "heap", "bytecode"},
     "intrinsics": {"value", "heap"},
-    "engine": {"source", "value", "heap", "compiler", "bytecode", "vm", "intrinsics"},
+    "engine": {"calendar", "integer", "source", "value", "heap", "compiler", "bytecode", "vm", "intrinsics", "regexp"},
     "image": {"bytecode"}, "cli": {"engine", "image"},
 }
 DIRS = {key: ("apps/" if key == "cli" else "crates/") + key for key in ALLOWED}

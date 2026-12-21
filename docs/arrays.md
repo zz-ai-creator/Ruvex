@@ -55,9 +55,65 @@ When an index is absent, a skipping traversal can advance to the nearest indexed
 
 Run `cargo visits` to test full execution and repeated suspension with collection. The [reduction suite](../tools/README.md#array-reduction-conformance) separately checks both directions against an independent result and a reference engine. The sparse tests cover inherited indices, changing elements and very large gaps.
 
+## Array search and relative indexing
+
+[Array.prototype.at](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-array.prototype.at) converts its index even for a receiver of length zero. The search methods first capture length and skip the optional offset conversion when the length is zero. [lastIndexOf](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-array.prototype.lastindexof) distinguishes an omitted offset from explicit undefined.
+
+Both index searches skip absent properties and compare values using strict equality. [includes](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-array.prototype.includes) treats a hole as undefined and allows NaN to match NaN. All three observe inherited elements and modifications made by getters during traversal. Sparse traversal skips a gap only when the preceding lookup and a bounded prototype walk establish that it cannot affect the answer.
+
+The saved distance uses an exact integer in the JavaScript safe range. Property keys above the array-index range still participate in searches on array-like objects. Each observable read resumes through the register call protocol.
+
+## Creating and transforming arrays
+
+[Array.from](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-array.from) validates the optional mapper before reading the input. It captures the iterator method once, constructs the output with no arguments and then opens the iterator. For an array-like input it reads the length once and passes that length to the constructor. A mapper receives a value and its numeric index. Failure in the mapper or element definition closes an active iterator while preserving the original error. A failing iterator step propagates directly. [Array.of](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-array.of) passes the argument count to the constructor and treats every argument as an item, including a single number.
+
+Both factories use an ordinary array when the receiver lacks constructor capability. Elements are own data properties. The final length assignment is observable and can enter a setter or incrementally truncate an existing array returned by the constructor.
+
+The [map](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-array.prototype.map) and [filter](https://tc39.es/ecma262/2026/multipage/indexed-collections.html#sec-array.prototype.filter) methods use the shared traversal described above. They capture the input length before validating the callback. A true array can select a result constructor through [Symbol.species](https://tc39.es/ecma262/2026/multipage/ordinary-and-exotic-objects-behaviours.html#sec-arrayspeciescreate). Map requests the original length and preserves holes. Filter starts with length zero and writes selected values consecutively. Its callback can replace or delete the source entry without changing the value already visited. For both methods the constructor may return a non-array object. The traversal defines individual properties and leaves that object's length management to its own semantics.
+
+A service continuation traces the source, destination, callback inputs and any pending conversion through the same heap as the caller. The next step resumes after the last observable read or call. The conversion of a value for a typed destination can itself call guest code.
+
+## Copying and splicing
+
+Use `cargo array-copy` to check each operation both uninterrupted and with collection between single steps.
+
+- [slice](https://tc39.es/ecma262/2026/#sec-array.prototype.slice) captures the length before converting the bounds. It copies present properties into a new result, including inherited elements. Missing properties advance the destination index without writing an element.
+- [splice](https://tc39.es/ecma262/2026/#sec-array.prototype.splice) copies the removed range before changing the receiver. An omitted delete count differs from explicit `undefined`. When the tail shifts left, it moves in ascending order. When it shifts right, it moves in descending order. A missing source deletes the corresponding destination. If a later write or deletion fails, the completed changes remain visible.
+- [concat](https://tc39.es/ecma262/2026/#sec-array.prototype.concat) checks `Symbol.isConcatSpreadable` for each object in order. With no override, arrays spread and other objects contribute a single element. An operand can change the spreadability of a later operand.
+
+These operations share the species constructor path with map and filter. Copied elements are own data properties on the result. A final strict length assignment can invoke a setter, including when no elements are copied. The receiver, constructor, result and pending conversion values stay reachable across suspended calls.
+
+The implementation uses safe integer indices for array-like objects and a separate length limit for actual arrays. Sparse moves skip only gaps that have neither a readable source along the prototype chain nor an own destination that needs deletion. Each new lookup sees changes made by preceding accessors.
+
+```js
+let items = [1, , 20, 22];
+let removed = items.splice(1, 2, 3);
+let output = removed.slice(1).concat(items.slice(-1));
+output[0] + output[1]
+```
+
+## Moving elements in place
+
+The generic methods below box the receiver once and capture its length before any index conversion. They use strict writes and deletions, so a failed operation can leave a changed prefix or suffix.
+
+- `shift` reads the first value before moving the tail. `unshift` checks the safe-integer length limit before accessing elements. Both assign the final length even when there are no elements to move.
+- `fill` writes the supplied value to each selected index. On a byte array, an object value can trigger a new numeric conversion on every write.
+- `copyWithin` copies backwards only for an overlapping destination starting inside the source range. Disjoint ranges run forward, which matters for getters. Missing source elements delete corresponding targets.
+- `reverse` checks each lower position before reading its upper counterpart. It carries the presence of both properties separately from their values, including explicit `undefined`.
+
+Run `cargo array-movement` for interrupted, sparse, overlapping and abrupt completion cases.
+
+```js
+let xs = [20, 22, 0];
+xs.copyWithin(1, 0, 2);
+xs.shift();
+xs.reverse();
+xs[0] + xs[1]
+```
+
 ## Remaining work
 
-The [standard library call protocol](intrinsics.md) also covers Array.isArray, Array.prototype.push and pop, Object.defineProperty and Object.freeze for the tested subset. Remaining work includes iterator helpers, generic array methods on primitive receivers, array species constructors, Proxy and the remaining Array methods. Retain the entire independent inventory and the existing resource and portability checks.
+The [standard library call protocol](intrinsics.md) also covers Array.isArray, Array.prototype.push and pop, Object.defineProperty and Object.freeze for the tested subset. Remaining work includes generic push and pop on primitive receivers, cross-realm species handling, additional [proxy interactions](proxy.md) and the remaining Array methods. Retain the entire independent inventory and the existing resource and portability checks.
 
 ## Binary storage
 
@@ -78,18 +134,50 @@ The [DataView](https://tc39.es/ecma262/2026/#sec-dataview-objects) getters and s
 
 Use `cargo mem` to test attachment, capacity and reachability, and `cargo binary` to run Scripts with suspension and collection. The [integer-indexed object rules](https://tc39.es/ecma262/2026/#sec-typedarray-exotic-objects) apply to typed arrays. DataView uses explicit byte accessors.
 
-### Integer-indexed byte arrays
+### Typed arrays
 
-The first [typed array](https://tc39.es/ecma262/2026/#sec-typedarray-objects) is `Uint8Array`. Construct one from a length, an existing unshared buffer, another byte array, an ordinary array or an array-like object. A copy of a byte array gets new storage. A buffer argument shares storage. The default array path captures elements before converting them. The array-like path reads and converts each element in sequence. The Uint8Array constructor still needs the generic symbol iteration path.
+The [typed array constructors](https://tc39.es/ecma262/2026/#sec-typedarray-objects) share a common prototype and use little-endian storage for multibyte elements. Byte offsets must be aligned to the element width.
 
-- An indexed byte has no stored property record. Reads, own descriptors, deletion and key enumeration consult the current buffer. Positive in-range indices precede ordinary properties. A canonical numeric key outside the valid range stops lookup, including through the prototype chain. For example, `"01"` can name an ordinary property, `"-0"` cannot, and a numeric expression evaluating to negative zero selects element zero.
+| Bytes | Number elements | BigInt elements |
+|---:|---|---|
+| 1 | Int8, Uint8, Uint8Clamped | |
+| 2 | Int16, Uint16, Float16 | |
+| 4 | Int32, Uint32, Float32 | |
+| 8 | Float64 | BigInt64, BigUint64 |
+
+Construct a view from a length, an unshared buffer, another typed array, an iterable or an array-like object. A buffer argument shares storage. A typed array argument copies the values and rejects a change of numeric domain. Iterable construction collects the values before conversion. Array-like construction interleaves reads and conversions. The inherited `from` and `of` methods check the result of a custom constructor before writing elements.
+
+```js
+let samples = Uint16Array.of(4, 12, 21);
+let tail = samples.subarray(1);
+tail[0] = 20;
+samples.map(x => x * 2).at(-1) // 42
+```
+
+Integer writes wrap to the element width. Uint8Clamped saturates and rounds ties to even. BigInt views preserve all 64 bits across reads, calls and garbage collection. An inline magnitude holds the two words independently of the backing buffer.
+
+- An indexed element has no stored property record. Reads, own descriptors, deletion and key enumeration consult the current buffer. Positive in-range indices precede ordinary properties. A canonical numeric key outside the valid range stops lookup, including through the prototype chain. For example, `"01"` can name an ordinary property, `"-0"` cannot, and a numeric expression evaluating to negative zero selects element zero.
 - Element assignment converts the right-hand side before checking the current bounds. A conversion can grow, shrink or detach a buffer. Descriptor definition checks the index and attributes before converting the requested value. An invalidated typed view reports zero length and offset while retaining its buffer.
 - `subarray` shares storage with the original view. Omitting the end preserves length tracking on a tracking source. Search with `indexOf` or `lastIndexOf` visits individual indices under the instruction budget. The initial implementation limits an indexed view to at most 2³² − 1 elements, subject to the smaller live heap and address-space limits.
 - [set](https://tc39.es/ecma262/2026/#sec-%typedarray%.prototype.set) converts the offset before observing the target range. An array-like source supplies its length once. Each element read and conversion can run guest code. A later failure preserves earlier writes. Typed sources bypass property access and use their live byte ranges.
 - [copyWithin](https://tc39.es/ecma262/2026/#sec-%typedarray%.prototype.copywithin) resolves the arguments against the initial length. A positive copy checks the current range again and respects a shortened tracking view. A zero-length request returns the receiver without a second check.
-- Both bulk operations move up to 4,096 bytes per charged step. The VM keeps a rooted source view and relative positions between steps. Copy direction accounts for absolute byte offsets, including overlapping subarrays. There is no full-length temporary buffer. See the [movement checks](../tools/README.md#bounded-byte-movement).
+- [fill](https://tc39.es/ecma262/2026/#sec-%typedarray%.prototype.fill) converts the value before either boundary. It rechecks the view after those conversions, including for an empty interval. A shortened tracking view limits writes and growth cannot extend the original interval. Each step writes up to 4,096 bytes.
+- The two copy operations move up to 4,096 bytes per charged step. The VM keeps a rooted source view and relative positions between steps. Copy direction accounts for absolute byte offsets, including overlapping subarrays. Same-type copies preserve the original bits. Overlapping copies between different types can require a temporary snapshot charged to the heap. See the [movement checks](../tools/README.md#bounded-byte-movement).
+- `map`, `filter`, `slice` and `subarray` observe species constructors. `with`, `toReversed` and `toSorted` allocate a result of the original element type. Callbacks observe the current element at each visit after the traversal takes its initial length.
+- `sort` and `toSorted` use a stable merge with two private work areas. Comparisons can interrupt execution, run conversions or throw. The algorithm writes the sorted values only after comparisons finish. Effects performed directly by a comparator remain observable.
+- `toLocaleString` invokes each non-nullish element's method using the original receiver. The default uses a comma separator and the engine's decimal formatting. Locale selection and Intl remain out of scope.
 - [Uint8Array codecs](https://tc39.es/ecma262/2026/#sec-uint8array) include `fromHex`, `fromBase64`, `setFromHex`, `setFromBase64`, `toHex` and `toBase64`. Decoders observe the available destination length. A malformed chunk can raise a syntax error after previous chunks have been written. Encoding and decoding use fallible storage and can take time proportional to the input inside one operation.
+
+### Indexed access and copying
+
+Numeric register keys and constant indices can read an element without constructing a decimal property name. A nonnegative integral Number in the index range selects the same slot as its canonical numeric string. Numeric negative zero selects element zero. A missing typed element returns undefined without consulting the prototype. Ordinary properties on ArrayBuffer and DataView still use property lookup.
+
+For a direct store the input must already be a Number for a numeric view or a BigInt for a BigInt view. The interpreter reduces the latter to its low 64 bits. A pending conversion, proxy, string input or mismatched numeric domain takes the general path. In particular a store outside the view still performs observable conversion before ignoring a value.
+
+Each transfer step validates the complete source and destination intervals before borrowing storage. Copies of the same type preserve NaN payloads. The two BigInt formats also preserve the same bits. Other conversions use disjoint slices or a snapshot. A single overlapping element can be staged in eight bytes. No borrowed range survives an interrupt or guest call.
+
+Run `cargo view-access` for the guest scripts and `cargo mem` for the element-pair matrix and backing store checks.
 
 An embedder can opt into [buffer detachment and collection](native-modules.md#task-scoped-memory-operations) during a getter or conversion. The same alias and range checks apply when a call resumes. See the [DataView checks](../tools/README.md#memory-hook-conformance).
 
-Run `cargo value` for canonical numeric spellings, `cargo mem` for aliasing and virtual properties, `cargo builtins` for the codecs and `cargo binary` for the full guest paths. Other element types, remaining typed array methods, general iterable construction, custom typed array species and shared memory are still pending.
+Run `cargo value` for canonical numeric spellings, `cargo mem` for aliasing and virtual properties, `cargo builtins` for the codecs and `cargo binary` for the full guest paths. Run `cargo elements` for element conversions and method behavior across suspension and collection. SharedArrayBuffer, Atomics and cross-realm behavior remain open.

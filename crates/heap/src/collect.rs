@@ -44,7 +44,8 @@ impl Heap {
         trace.spend(value_roots.len())?;
         if let Err(err) = self.trace(value_roots, &mut trace) {
             for slot in &mut self.entries {
-                if slot.marked {
+                // Reset pending weak links too, preserving the free list.
+                if slot.payload.is_some() {
                     slot.marked = false;
                     slot.link = NONE;
                 }
@@ -66,12 +67,20 @@ impl Heap {
         Ok(self.stats)
     }
 
-    fn shade(&mut self, i: usize, t: &mut Trace) {
-        let slot = &mut self.entries[i];
-        if !slot.marked {
+    fn shade(&mut self, mut i: usize, t: &mut Trace) {
+        // Unmarked occupied slots can hold one pending weak successor.
+        // Transfer each link to the mark stack before following it so
+        // cycles terminate. Each successor was paid for at registration.
+        while !self.entries[i].marked {
+            let slot = &mut self.entries[i];
+            let pending = slot.link;
             slot.marked = true;
             slot.link = t.head;
             t.head = i as u32;
+            if pending == NONE {
+                break;
+            }
+            i = pending as usize;
         }
     }
 
@@ -94,7 +103,41 @@ impl Heap {
                         }
                         Some(Some(h)) => Some(h),
                     },
-                    Some(Payload::Environment(values)) => match values.get(cursor) {
+                    Some(Payload::Promise(state)) if cursor == 0 => state[0].edge(),
+                    Some(Payload::Job(job)) => job[0].edge(cursor),
+                    Some(Payload::Ordered(state)) => match state[0].edge(cursor) {
+                        None => break,
+                        Some(None) => {
+                            t.spend(1)?;
+                            cursor += 1;
+                            continue;
+                        }
+                        Some(Some(h)) => Some(h),
+                    },
+                    Some(Payload::Suspension(state)) => match state[0].edge(cursor) {
+                        None => break,
+                        Some(None) => {
+                            t.spend(1)?;
+                            cursor += 1;
+                            continue;
+                        }
+                        Some(Some(h)) => Some(h),
+                    },
+                    Some(Payload::Private(table)) => {
+                        let Some(slot) = table.get(cursor / 3) else {
+                            break;
+                        };
+                        match slot.edge(cursor % 3) {
+                            Some(h) => Some(h),
+                            None => {
+                                t.spend(1)?;
+                                cursor += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Some(Payload::Environment(values, _, table)) => match values.get(cursor) {
+                        None if cursor == values.len() && table.is_some() => *table,
                         None => break,
                         Some(v) => match v.edge() {
                             Some(h) => Some(h),
@@ -108,6 +151,7 @@ impl Heap {
                     Some(Payload::View(v)) if cursor == 0 => Some(v[0].buffer),
                     Some(Payload::Sequence(s)) if cursor == 0 => Some(s[0].owner),
                     Some(Payload::Enumeration(s)) if cursor == 0 => s[0].owner,
+                    Some(Payload::Enumeration(s)) if cursor == 1 => s[0].global,
                     Some(Payload::Shared(v)) if cursor == 0 => super::environment::root(*v),
                     Some(Payload::Record(fields)) => fields.get(cursor).copied(),
                     Some(Payload::Symbol(description)) if cursor == 0 => *description,
@@ -126,15 +170,23 @@ impl Heap {
         let mut weak = false;
         for i in 0..self.entries.len() {
             let e = &self.entries[i];
-            weak |= matches!(e.payload, Some(Payload::Ephemerons(_)));
+            weak |= matches!(e.payload, Some(Payload::Ephemerons(_)))
+                || matches!(&e.payload,Some(Payload::Ordered(t)) if t[0].weak_len()!=0);
             if e.roots != 0 {
                 self.shade(i, t)
             }
         }
         if let Some(r) = self.realm {
-            t.spend(7)?;
+            t.spend(8)?;
             for h in [
-                r.thrower, r.bindings, r.object, r.array, r.registry, r.string, r.function,
+                r.thrower,
+                r.bindings,
+                r.object,
+                r.array,
+                r.registry,
+                r.string,
+                r.function,
+                r.function_constructor,
             ] {
                 let i = self.check(h)?;
                 self.shade(i, t);
@@ -143,7 +195,8 @@ impl Heap {
         for h in self
             .scalar_prototypes
             .into_iter()
-            .chain([self.symbol_constructor])
+            .chain([self.symbol_constructor, self.jobs.root()])
+            .chain(self.regexp_statics.roots())
             .flatten()
         {
             t.spend(1)?;
@@ -161,7 +214,7 @@ impl Heap {
                         | Payload::Integer(_)
                         | Payload::Object(_)
                         | Payload::Symbol(_)
-                        | Payload::Environment(_)
+                        | Payload::Environment(..)
                 )
             ) {
                 return Err(StorageError::Kind);
@@ -179,6 +232,28 @@ impl Heap {
             t.weak_passes += 1;
             for i in 0..self.entries.len() {
                 if !self.entries[i].marked {
+                    continue;
+                }
+                if let Some(Payload::Ordered(tables)) = &self.entries[i].payload {
+                    let n = tables[0].weak_len();
+                    // Reserve marking and the infallible sweep before committing.
+                    t.spend(n.saturating_mul(5))?;
+                    for j in 0..n {
+                        let Some(Payload::Ordered(tables)) = &self.entries[i].payload else {
+                            unreachable!()
+                        };
+                        if let Some((key, Some(value))) = tables[0].association(j) {
+                            let k = self.check(key)?;
+                            let v = self.check(value)?;
+                            if self.entries[k].marked {
+                                self.shade(v, t);
+                            } else if self.entries[k].link == NONE && !self.entries[v].marked {
+                                // Extra associations for this key in other tables
+                                // are picked up by the next fixpoint pass.
+                                self.entries[k].link = v as u32;
+                            }
+                        }
+                    }
                     continue;
                 }
                 let Some(Payload::Ephemerons(values)) = &self.entries[i].payload else {
@@ -209,6 +284,16 @@ impl Heap {
     fn clear_dead_weak(&mut self) {
         self.atoms.retain(|h| self.entries[h.index as usize].marked);
         for i in 0..self.entries.len() {
+            if self.entries[i].marked
+                && matches!(&self.entries[i].payload, Some(Payload::Ordered(t)) if t[0].weak_len()!=0)
+            {
+                let Some(Payload::Ordered(mut tables)) = self.entries[i].payload.take() else {
+                    unreachable!()
+                };
+                tables[0].sweep(|h| self.entries[h.index as usize].marked);
+                self.entries[i].payload = Some(Payload::Ordered(tables));
+                continue;
+            }
             if !self.entries[i].marked
                 || !matches!(self.entries[i].payload, Some(Payload::Ephemerons(_)))
             {

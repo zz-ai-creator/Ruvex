@@ -5,7 +5,14 @@ use super::*;
 use Method::*;
 
 mod adapters;
+mod keyed;
+mod sets;
+pub(in crate::library) use keyed::collection;
+mod factory;
+mod records;
 pub(in crate::library) use adapters::adapter;
+pub(in crate::library) use factory::array_factory;
+pub(in crate::library) use records::objects;
 
 const SOURCE: u8 = 16;
 const OPENED: u8 = 17;
@@ -41,28 +48,10 @@ fn callable(c: &Invocation<'_>, v: Slot) -> Result<Handle, Failure> {
     }
 }
 
-fn slot(c: &Invocation<'_>, i: u8) -> Result<Slot, Failure> {
-    let record = object(c.saved.ok_or(StorageError::Kind)?)?;
-    Ok(c.heap
-        .own(record, &[u16::from(b'0' + i)])?
-        .ok_or(StorageError::Kind)?
-        .value)
-}
-fn save(c: &mut Invocation<'_>, i: u8, v: Slot) -> Result<(), Failure> {
-    let record = object(c.saved.ok_or(StorageError::Kind)?)?;
-    if !c
-        .heap
-        .create_data_property(record, standard::decimal(i.into())?, v)?
-    {
-        return Err(StorageError::Kind.into());
-    }
-    Ok(())
-}
+use scratch::{save, slot};
 
 fn record(c: &mut Invocation<'_>, owner: Handle) -> Step {
-    let fields = c.heap.array()?;
-    standard::append(c.heap, fields, Value::Object(owner))?;
-    c.saved = Some(Value::Object(fields));
+    scratch::begin(c, owner)?;
     c.phase = CAPTURE;
     Ok(None)
 }
@@ -145,7 +134,23 @@ fn close_throw(c: &mut Invocation<'_>, owner: Handle, e: Result<Slot, Exception>
     }
 }
 
-fn acquire(c: &mut Invocation<'_>, source: Slot, direct: bool) -> Step {
+pub(in crate::library) fn iterable_list(c: &mut Invocation<'_>, source: Slot) -> Step {
+    if c.phase < OPENED {
+        standard::install_global(c.heap, &b"Symbol".map(u16::from))?;
+        let Some(method) = iterator_method(c, source)? else {
+            return Ok(None);
+        };
+        if matches!(method, Value::Undefined | Value::Null) {
+            return Ok(Some(Value::Undefined));
+        }
+        c.call_zero(callable(c, method)?, source);
+        c.phase = OPENED;
+        return Ok(None);
+    }
+    run(c, IteratorToArray, source)
+}
+
+pub(in crate::library) fn iterator_method(c: &mut Invocation<'_>, source: Slot) -> Step {
     let proto = match source {
         Value::Object(h) => h,
         Value::String(_) => c.heap.realm().ok_or(UNKNOWN)?.string,
@@ -158,10 +163,17 @@ fn acquire(c: &mut Invocation<'_>, source: Slot, direct: bool) -> Step {
     let Some(method) = c.symbol_field(proto, source, key)? else {
         return Ok(None);
     };
-    if direct && matches!(method, None | Some(Value::Null | Value::Undefined)) {
+    Ok(Some(method.unwrap_or(Value::Undefined)))
+}
+
+fn acquire(c: &mut Invocation<'_>, source: Slot, direct: bool) -> Step {
+    let Some(method) = iterator_method(c, source)? else {
+        return Ok(None);
+    };
+    if direct && matches!(method, Value::Null | Value::Undefined) {
         return record(c, object(source)?);
     }
-    let f = callable(c, method.ok_or(TYPE)?)?;
+    let f = callable(c, method)?;
     c.call_zero(f, source);
     c.phase = OPENED;
     Ok(None)
@@ -179,7 +191,20 @@ pub(in crate::library) fn run(c: &mut Invocation<'_>, op: Method, first: Slot) -
     match c.phase {
         0 => {
             let owner = object(c.receiver)?;
-            if op != IteratorToArray {
+            if op == IteratorIncludes {
+                match c.argument(1)? {
+                    Value::Undefined => {}
+                    Value::Number(n) if n == f64::INFINITY => {}
+                    Value::Number(n) if n.is_nan() || (n.is_finite() && n % 1. != 0.) => {
+                        return error(c, owner, Exception::TypeError);
+                    }
+                    Value::Number(n) if !(0. ..=9_007_199_254_740_991.).contains(&n) => {
+                        return error(c, owner, Exception::RangeError);
+                    }
+                    Value::Number(_) => {}
+                    _ => return error(c, owner, Exception::TypeError),
+                }
+            } else if op != IteratorToArray {
                 match callable(c, first) {
                     Err(Failure::Thrown(kind)) => return error(c, owner, kind),
                     other => {
@@ -214,6 +239,11 @@ pub(in crate::library) fn run(c: &mut Invocation<'_>, op: Method, first: Slot) -
             c.phase = ADVANCE;
         }
         ADVANCE => {
+            if matches!(op, ArrayFrom | MapGroupBy | ObjectGroupBy)
+                && c.length >= factory::MAX_LENGTH
+            {
+                return error(c, owner, Exception::TypeError);
+            }
             let f = callable(c, slot(c, NEXT)?)?;
             c.call_zero(f, iter);
             c.phase = RESULT;
@@ -248,11 +278,22 @@ pub(in crate::library) fn run(c: &mut Invocation<'_>, op: Method, first: Slot) -
 }
 
 fn exhausted(c: &mut Invocation<'_>, op: Method) -> Step {
+    if sets::operation(op) {
+        return sets::finish_set(c);
+    }
+    if matches!(op, MapCtor | SetCtor | WeakMapCtor | WeakSetCtor) {
+        return keyed::complete(c);
+    }
+    if op == ArrayFrom {
+        return factory::complete(c);
+    }
     Ok(Some(match op {
-        IteratorToArray => Value::Object(c.output.ok_or(StorageError::Kind)?),
+        IteratorToArray | MapGroupBy | ObjectGroupBy | ObjectFromEntries => {
+            Value::Object(c.output.ok_or(StorageError::Kind)?)
+        }
         IteratorReduce if c.count < 2 && c.length == 0 => return Err(TYPE),
         IteratorReduce => slot(c, ACC)?,
-        IteratorSome => Value::Boolean(false),
+        IteratorSome | IteratorIncludes => Value::Boolean(false),
         IteratorEvery => Value::Boolean(true),
         IteratorFind | IteratorForEach => Value::Undefined,
         SumPrecise => Value::Number(
@@ -265,9 +306,36 @@ fn exhausted(c: &mut Invocation<'_>, op: Method) -> Step {
 }
 
 fn consume(c: &mut Invocation<'_>, owner: Handle, op: Method, first: Slot, v: Slot) -> Step {
+    if sets::operation(op) {
+        return sets::accept(c, owner, op, v);
+    }
+    if matches!(
+        op,
+        MapCtor | SetCtor | WeakMapCtor | WeakSetCtor | MapGroupBy
+    ) {
+        return keyed::accept(c, owner, op, v);
+    }
+    if op == ArrayFrom {
+        return factory::accept(c, v);
+    }
+    if matches!(op, ObjectGroupBy | ObjectFromEntries) {
+        return records::accept(c, op, v);
+    }
     let index = Value::Number(c.length as f64);
     c.phase = ADVANCE;
     match op {
+        IteratorIncludes => {
+            let skip = match c.argument(1)? {
+                Value::Number(n) => n,
+                _ => 0.,
+            };
+            if c.length as f64 >= skip
+                && (c.same(first, v)
+                    || matches!((first,v),(Value::Number(a), Value::Number(b)) if a == b))
+            {
+                return close(c, owner, Value::Boolean(true), NORMAL);
+            }
+        }
         IteratorToArray => standard::append(c.heap, c.output.ok_or(StorageError::Kind)?, v)?,
         SumPrecise => {
             if c.length >= (1 << 53) - 1 {

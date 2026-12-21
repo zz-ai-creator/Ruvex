@@ -96,6 +96,30 @@ fn precise_sum_observes_the_actual_protocol() {
 }
 
 #[test]
+fn grouping_and_limit_boundaries() {
+    for s in [
+        "let a=Iterator.from([1,2,3]).chunks(2).toArray();a.length===2&&a[1][0]===3&&a[0].length===2&&42",
+        "let i=Iterator.from([1,2,3,4,5]).windows(2);let a=i.next().value;a[1]=0;i.toArray().join(';')==='2,3;3,4;4,5'&&42",
+        "let i=Iterator.from([42]).chunks(4294967295);i.next().value[0]===42&&i.next().done&&42",
+        "Iterator.from([42]).windows(4294967295).next().done&&42",
+        "Iterator.from([42]).windows(4294967295,'allow-partial').next().value[0]",
+        "let it=Iterator.from([1,2,3]).windows(2,'allow-partial');it.toArray().length===2&&42",
+        "let it=Iterator.from([]).windows(2,'allow-partial');it.next().done&&42",
+        "let n=0;try{Iterator.prototype.windows.call({get next(){n++},return(){n+=42;return {}}},1,'bad')}catch(e){if(!(e instanceof TypeError))throw e}n",
+        "Iterator.from([42]).take(2**53).next().value",
+        "Iterator.from([42]).drop(2**53).next().done&&42",
+        "let n=0;let a={next(){return {done:++n>1,value:42}},return(){throw 0}};let it=Iterator.prototype.chunks.call(a,2);it.next().value[0]===42&&it.return().done&&42",
+        "let n=0;try{Iterator.prototype.windows.call({return(){n++;throw 0},get next(){throw 1}},{valueOf(){throw 2}})}catch(e){if(!(e instanceof TypeError))throw e}n===1&&42",
+        "let a=Iterator.from([{}, {}, {}, {}]).windows(2);let x=a.next().value,y=a.next().value;y[1].n=42;let z=a.next().value;x!==y&&y!==z&&x[1]===y[0]&&z[0].n",
+        "let n=0;let a=Iterator.prototype.chunks.call({next(){if(++n===2)throw 1;return {value:1}},return(){n+=1}},2);try{a.next()}catch(e){}a.next().done&&n===2&&42",
+        "let n=0;let i=Iterator.prototype.windows.call({next(){return {value:++n}},return(){n+=40;return {}}},2);i.next();i.return();i.return();n",
+        "let n=0;let i=Iterator.prototype.windows.call({next(){try{i.next()}catch(e){if(e instanceof TypeError)n+=21}return {value:n}}},2);i.next().value[1]",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
 fn wrapping_iteration_and_lazy_order() {
     for s in [
         "Iterator.from([1,2]).map((v,i)=>v+i).reduce((a,b)=>a+b,38)",
@@ -141,6 +165,20 @@ fn active_helper_reentry_and_abrupt_cleanup() {
         "let it=Iterator.from([1]).map(x=>x);try{it.next.call([].values())}catch(e){e instanceof TypeError&&42}",
         "let it=Iterator.from([1]).map(x=>x);try{[].values().next.call(it)}catch(e){e instanceof TypeError&&42}",
         "let n=0;let it=Iterator.prototype.take.call({next(){return {}},return(){n++;throw 41}},1);it.next();try{it.next()}catch(e){it.next().done&&e+n}",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn includes_handles_skips_and_closes() {
+    for s in [
+        "[0,NaN].values().includes(NaN,1)&&42",
+        "try{[].values().includes(0,-0.1)}catch(e){e instanceof TypeError&&42}",
+        "[-0].values().includes(0)&&42",
+        "let it=[1,2].values();!it.includes(1,Infinity)&&it.next().done&&42",
+        "let n=0;let it={next(){return {value:1}},return(){n++;return {}}};Iterator.prototype.includes.call(it,1)&&n===1&&42",
+        "let n=0;let it={get next(){throw 0},return(){n++;return {}}};try{Iterator.prototype.includes.call(it,1,'0')}catch(e){e instanceof TypeError&&n===1&&42}",
     ] {
         check(s)
     }

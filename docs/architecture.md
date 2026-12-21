@@ -78,6 +78,16 @@ The [object initializer](https://tc39.es/ecma262/2026/#sec-object-initializer) l
 
 The independent object crate handles complete data descriptors and [own key ordering](https://tc39.es/ecma262/2026/#sec-ordinaryownpropertykeys). The heap owns handles, mutations, charges and reachability. The VM combines these services with literal lookup, primitive conversion, [assignment semantics](https://tc39.es/ecma262/2026/#sec-ordinarysetwithowndescriptor) and strictness. Simple property assignment retains the evaluated base and raw key across the RHS. Compound operations read once and reuse a converted key. Postfix updates preserve the converted previous number or integer. Short-circuit branches return the selected operand with its original identity. The [instruction contract](instructions.md) describes multi-step spread.
 
+### Literal field positions
+
+Each task keeps 64 one-byte field offsets for literal property access. A literal selects a candidate offset by its string pool index modulo 64. At that position the engine checks the entire UTF-16 key against the current receiver and reads its current descriptor. A collision, a changed position or an unrepresentable offset costs a lookup. The hints retain no handles, property values or prototype assumptions. They are absent from RVBC and need no tracing.
+
+Only an own data value can complete a direct read. Direct writes also require a writable descriptor. Deferred methods, mapped arguments, proxy traps, inherited members and accessors use ordinary execution. An array's virtual length is handled separately. Integer indices on ordinary objects reuse the validated receiver to probe the sorted index prefix. An out-of-range typed array index must still stop before the prototype.
+
+### Numeric registers
+
+Bitwise operators on Number registers share the same low-word conversion and shift semantics as converted operands. Values with magnitude below 2^63 truncate to a signed 64-bit integer before narrowing. Larger inputs and non-finite values take the modulo path to avoid a saturating conversion. Objects still perform observable conversions in order. BigInt operations retain their own arithmetic and work limits. A primitive result consumes the original instruction debit and requires no additional bytecode or RVBC feature.
+
 The grammar for [exponentiation](https://tc39.es/ecma262/2026/#sec-exp-operator) associates to the right and restricts unparenthesized unary bases. [BigInt exponentiation](https://tc39.es/ecma262/2026/#sec-numeric-types-bigint-exponentiate) uses bounded repeated squaring. A negative exponent throws a RangeError. Insufficient storage or arithmetic work is a host limit. The [Number operation](https://tc39.es/ecma262/2026/#sec-numeric-types-number-exponentiate) handles signed zero, infinities and NaN before a finite approximation. The portable implementation uses binary range reduction, paired residuals and fixed-length series. Sampled agreement does not establish correct rounding for all inputs.
 
 ## Register calls and remaining execution boundaries
@@ -85,3 +95,121 @@ The grammar for [exponentiation](https://tc39.es/ecma262/2026/#sec-exp-operator)
 [Register calls](calls.md) use immutable per-body records, traced function identities, explicit return destinations and a separate window per activation. A single interpreter dispatches all bodies. Each invocation can preserve its own pending spread, receiver and environment through accessor callbacks and suspension. The same unit can arrive from source compilation or portable RVBC. The compiler emits the current narrow instructions directly. The verifier reconstructs protected intervals and exceptional edges. General CFG allocation and optimization remain target architecture.
 
 The current global receiver provides identity only. A [linked group of Scripts](scripts.md) has per-Script declarations, a private shared name table, one set of literal pools and task-local intrinsics. Harness sources execute before the test in a fresh task. Independently loaded programs still need a lifetime and linking policy. [Array execution](arrays.md) shares descriptor storage and explicitly named argument lists with the call protocol. Other open work includes symbols as keys, proxies, general iterators, intrinsic methods, inline caches and reentrant conversion.
+
+## Dynamic source execution
+
+The interpreter borrows the initial verified program. All four dynamic
+function constructors compile additional units in the same task. Non-string
+input to intrinsic `eval` passes through unchanged. String evaluation
+compiles a verified Script unit. The register engine executes its entry
+with a fresh environment in the existing realm. Non-strict global variable
+declarations can create deletable bindings. Lexical declarations and strict
+variables stay local. Direct calls inherit strictness at parse time without
+inserting a directive or moving source offsets.
+
+For a potential direct call with local bindings, the compiler allocates
+addressable cells and records the visible names at the call site. Only a
+call resolving directly to the intrinsic uses this metadata. The new entry
+aliases the existing cells by identity, so writes remain visible to escaped
+closures. A fresh iteration keeps its own copied or uninitialized cells.
+Read-only import aliases cannot become mutable through an evaluation scope.
+
+Ordinary functions share their receiver and arguments bindings with
+direct evaluation. Arrow calls inherit the enclosing bindings. Calls whose
+first argument is known to produce a non-string value can use normal
+dispatch because the intrinsic passes that value through unchanged.
+
+Direct calls carry the enclosing new.target and method home cells when
+available. Class fields pass the restriction on arguments through lexical
+arrows. Private identifiers are checked against the visible class scope
+before execution. Indirect calls omit those names. A non-strict function with a potential direct evaluation opens a private
+variable directory. New eval variables survive in this activation and its
+closures. Block renewals share the directory, while separate invocations
+have independent directories. During default parameter initialization the
+parameter bindings participate in declaration conflict checks. Body-only
+bindings stay out of the parameter environment. Existing function variables
+can be reused without resetting their values.
+
+A non-strict `with` statement boxes its operand once. Identifier lookup
+checks each visible object from the inside out using ordinary property
+operations, including proxy traps and the well-known unscopables symbol.
+The selected object and key remain in registers during assignment.
+Functions capture the object by a traced cell. Re-entering the statement
+in a loop renews that cell. A direct eval receives object environments
+through verified scope descriptors. Indirect eval uses the global scope.
+
+Local evaluation remains partial. Super constructor calls, packed private
+keys, and interactions between nested eval, destructuring and object
+environments need further work. The sections
+below distinguish current mechanisms from remaining goals.
+
+### Code ownership
+
+The task owns additional verified programs. Disjoint virtual ranges identify
+instructions, functions and constant pool entries across calls, handlers,
+suspensions and jobs. The interpreter translates references on access.
+Relative jumps and register numbers remain local. An installation leaves
+the caller's instruction words and verifier metadata unchanged.
+Hosts can lower the aggregate code budget with `Task::restrict_dynamic_code`.
+A zero budget prevents installation. Units live until task destruction.
+
+Literal identities that escape a frame must remain meaningful after a call
+returns. Resolve local string, integer and regular expression indices through
+a table of stable task-wide keys before publishing guest values. Include the
+unit in template identity and source lookups. Keep short literal operands
+local even when the task contains more than 256 strings. Guard against
+index overflow before installation. Initially retain units until task
+destruction and cap aggregate code, metadata and literal bytes. Reclamation
+requires tracing every live code reference, including suspended calls and
+unobserved promise reactions.
+
+### Observable semantics
+
+- For `Function`, generator, async and async generator constructors, convert
+  arguments in order, validate the formal parameters and body separately,
+  then check the complete function and its early errors. Create the function
+  in its constructor realm with the appropriate global environment and
+  derived prototype. Keep the specified anonymous function source text.
+- Classify a potential direct eval call in the compiler. At runtime check
+  the resolved reference and intrinsic identity. A replaced function follows
+  ordinary call dispatch. An alias, optional call or comma expression calls
+  intrinsic eval indirectly. A direct call preserves strictness, lexical and
+  variable environments, private names, receiver, super and new.target
+  context as permitted by the calling code.
+- Make potentially visible bindings addressable before register allocation.
+  Retain even otherwise unused bindings and their initialization state.
+  Closures and direct eval share the same mutable cells. Check declaration
+  conflicts before publishing any sloppy eval variable bindings. Strict eval
+  declarations stay local. Preserve empty completion separately from
+  `undefined` when evaluating the last statement.
+- An indirect eval starts with the realm global environment. Both forms
+  execute on the existing register machine and propagate thrown values and
+  completion records through normal call boundaries. Neither form receives
+  new host capabilities.
+
+### Installation and verification
+
+The host policy controls string compilation per realm. The engine supplies
+a compiler service, keeping the interpreter independent of the parser.
+Charge source conversion, parsing, verification, allocation and execution
+to the invoking task. Check cancellation between bounded stages. Keep
+conversion side effects on failure, discard unpublished units, and separate
+syntax errors from resource exhaustion. A cache hit must still check policy
+and context. Cache verified code only, never a closure or an environment.
+Runtime keys and host addresses are excluded from RVBC.
+
+Verify in this order:
+
+1. Load two units with colliding local indices. Return literals, nested
+   closures and regular expressions across units. Exercise catch and finally,
+   collection at every instruction, suspended generators and queued jobs.
+2. Test constructor coercion order, independent parameter parsing, lexical
+   isolation, source identity and prototype selection. Exercise indirect eval
+   against the same global object before enabling direct eval.
+3. Compare direct and indirect evaluation under shadowing, reassignment,
+   temporal dead zones, strict mode, classes and private environments.
+   Include global declaration conflicts, runtime errors and empty completion.
+4. Run the fixed conformance inventory, including disabled-policy,
+   cancellation and allocation failure tests separately. Measure initial
+   compilation, cache hits, ordinary call overhead and retained bytes.
+   Check single-unit execution against the unchanged baseline.

@@ -1,5 +1,6 @@
 //! Primitive String operations use UTF-16 offsets, including lone surrogates.
 use super::*;
+mod casing;
 use alloc::vec::Vec;
 use ruvex_heap::{PayloadKey, text_charge};
 
@@ -90,6 +91,7 @@ fn from_codes(c: &mut Invocation<'_>, points: bool) -> Step {
 }
 
 mod build;
+pub(super) mod replace;
 mod search;
 use standard::utf16;
 
@@ -121,6 +123,9 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
         }
         if c.phase != 10 {
             let sep = c.argument(0)?;
+            if matches!(sep, Value::Object(_)) {
+                standard::install_global(c.heap, &b"Symbol".map(u16::from))?;
+            }
             if let Value::Object(base) = sep
                 && let Some(key) = c.heap.well_known(&b"split".map(u16::from))?
             {
@@ -137,6 +142,12 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
                     Some(Value::Null | Value::Undefined) | None => {}
                     _ => return Err(TYPE),
                 }
+            }
+            if let Value::Object(h) = c.argument(0)?
+                && c.heap.regexp_source(h)?.is_some()
+                && c.heap.well_known(&b"split".map(u16::from))?.is_none()
+            {
+                return Err(UNKNOWN);
             }
             c.phase = 10;
         }
@@ -157,6 +168,7 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
         v
     };
     match method {
+        LowerCase | UpperCase => casing::call(c, value, method == UpperCase),
         Trim | TrimStart | TrimEnd => {
             let (start, end) =
                 utf16::trim_bounds(units(c, value)?, method != TrimEnd, method != TrimStart);

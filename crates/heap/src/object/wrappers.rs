@@ -45,14 +45,33 @@ impl Scalar {
 #[derive(Clone, Copy)]
 pub(super) enum Identity {
     Ordinary,
+    RegExpLiteral(u16),
+    RegExpDynamic(Handle),
     Namespace(Namespace),
     Enumeration(Handle),
+    Generator(Handle),
+    CompletedGenerator,
+    AsyncGenerator(Handle),
     Iterating(u32, u32, [u8; 7]),
+    RegExpIterator(Handle),
+    RegExpIteratorDone,
     Exhausted(Iteration),
+    Collection(Handle),
+    Promise(Handle),
     Memory(Handle),
     Function(CallTarget),
+    // Keep [[InitialName]] independently of the mutable own name descriptor.
+    NamedBuiltin(Handle, core::num::NonZeroU16),
+    // Distinct vacant variants avoid a second tag in every object.
+    Proxy(Handle, Option<core::num::NonZeroU16>),
+    RevokedProxy(Option<core::num::NonZeroU16>),
+    Captured(Handle, core::num::NonZeroU16),
+    Revoker(Handle, core::num::NonZeroU16),
+    SpentRevoker(core::num::NonZeroU16),
     // Retain signed zero and NaN payloads without imposing f64 alignment
     // on every ordinary object.
+    Instant(ruvex_calendar::Instant),
+    Date([u8; 8]),
     Numeric([u8; 8]),
     Logical(bool),
     Symbol(crate::Symbol),
@@ -60,20 +79,68 @@ pub(super) enum Identity {
     // representation so the common header still fits the call target.
     Integer(bool, Handle),
     IntegerLiteral(bool, u16),
+    IntegerSmall(bool, [u32; 2]),
     IntegerZero,
     Text(Option<Handle>),
 }
 impl Identity {
     pub(super) fn call(self) -> CallTarget {
-        if let Self::Function(target) = self {
-            target
-        } else {
-            CallTarget::Absent
+        match self {
+            Self::Function(target) => target,
+            Self::NamedBuiltin(_, code)
+            | Self::Proxy(_, Some(code))
+            | Self::RevokedProxy(Some(code))
+            | Self::Captured(_, code)
+            | Self::Revoker(_, code)
+            | Self::SpentRevoker(code) => CallTarget::Native(code),
+            _ => CallTarget::Absent,
         }
     }
 }
 
 impl Heap {
+    pub fn instant_object(
+        &mut self,
+        parent: Handle,
+        value: ruvex_calendar::Instant,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::Instant(value);
+        Ok(h)
+    }
+    pub fn instant_value(
+        &self,
+        h: Handle,
+    ) -> Result<Option<ruvex_calendar::Instant>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::Instant(t) => Some(t),
+            _ => None,
+        })
+    }
+    pub fn date_object(&mut self, parent: Handle, value: f64) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::Date(value.to_le_bytes());
+        Ok(h)
+    }
+    pub fn date_value(&self, h: Handle) -> Result<Option<f64>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::Date(b) => Some(f64::from_le_bytes(b)),
+            _ => None,
+        })
+    }
+    pub fn set_date_value(&mut self, h: Handle, value: f64) -> Result<(), StorageError> {
+        let Identity::Date(b) = &mut self.header_mut(h)?.identity else {
+            return Err(StorageError::Kind);
+        };
+        *b = value.to_le_bytes();
+        Ok(())
+    }
     pub fn scalar_data(&self, h: Handle) -> Result<Option<Scalar>, StorageError> {
         Ok(match self.header(h)?.identity {
             Identity::Numeric(bits) => Some(Scalar::Number(f64::from_le_bytes(bits))),
@@ -82,6 +149,10 @@ impl Heap {
             Identity::Integer(negative, id) => Some(Scalar::BigInt {
                 negative,
                 words: PayloadKey::Dynamic(id),
+            }),
+            Identity::IntegerSmall(negative, words) => Some(Scalar::BigInt {
+                negative,
+                words: PayloadKey::Small(words),
             }),
             Identity::IntegerLiteral(negative, id) => Some(Scalar::BigInt {
                 negative,
@@ -137,6 +208,7 @@ impl Heap {
             Scalar::BigInt { negative, words } => match words {
                 PayloadKey::Dynamic(id) => Identity::Integer(negative, id),
                 PayloadKey::Literal(id) => Identity::IntegerLiteral(negative, id),
+                PayloadKey::Small(words) => Identity::IntegerSmall(negative, words),
                 PayloadKey::Empty => Identity::IntegerZero,
                 PayloadKey::Unit(..) => unreachable!("validated integer key"),
             },

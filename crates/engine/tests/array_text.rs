@@ -5,6 +5,8 @@ use stepped::check;
 #[test]
 fn generic_join_and_implicit_conversions() {
     for src in [
+        "let n=0,a=[];a.join=null;let p=new Proxy(a,{get(t,k,r){n++;return Reflect.get(t,k,r)}});Array.prototype.toString.call(p)==='[object Array]'&&n===2&&42",
+        "let p=Proxy.revocable([],{get(){p.revoke();return null}});try{Array.prototype.toString.call(p.proxy)}catch(e){e instanceof TypeError&&42}",
         "[42].join.length===1 && [42].toString.length===0 && [42].join.name==='join' && [42].toString.name==='toString' && 42",
         "[].join()===''&&[null,,undefined,0,-0,true,42n].join()===',,,0,0,true,42'&&42",
         "[4,,2].join('')==='42'&&[4,2].join(undefined)==='4,2'&&42",

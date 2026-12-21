@@ -17,6 +17,22 @@ fn explicit_conditional_and_its_dead_test_collapse() {
 }
 
 #[test]
+fn truthy_branches_keep_the_selected_edge_after_compaction() {
+    for (test, want) in [(Op::True, Op::Null), (Op::False, Op::Empty)] {
+        let mut words = vec![
+            test.abc(0, 0, 0),
+            Op::IfTrue.branch(0, 2).unwrap(),
+            Op::Empty.abc(1, 0, 0),
+            Op::Jump.branch(0, 1).unwrap(),
+            Op::Null.abc(1, 0, 0),
+            Op::Return.abc(1, 0, 0),
+        ];
+        Pass::default().simplify(&mut words, 0, &[]).unwrap();
+        assert!(words.contains(&want.abc(1, 0, 0)));
+        Program::verify(2, words, vec![]).unwrap();
+    }
+}
+#[test]
 fn numeric_facts_use_strict_number_equality_and_truth() {
     for (left, right, want) in [
         (0., -0., true),
@@ -41,6 +57,40 @@ fn numeric_facts_use_strict_number_equality_and_truth() {
         );
         assert_eq!(words.len(), if want { 3 } else { 4 });
         Program::verify(2, words, vec![left, right]).unwrap();
+    }
+}
+
+#[test]
+fn known_primitive_equality_can_eliminate_a_nullish_guard() {
+    for (first, second, equal) in [
+        (Op::Null, Op::Empty, true),
+        (Op::Empty, Op::Null, true),
+        (Op::Empty, Op::False, false),
+        (Op::Null, Op::Constant, false),
+        (Op::Constant, Op::False, true),
+        (Op::True, Op::Constant, false),
+    ] {
+        for op in [Op::Equal, Op::NotEqual] {
+            let end = Op::Return.abc(1, 0, 0);
+            let mut words = vec![
+                first.abc(0, 0, 0),
+                second.abc(1, 0, 0),
+                op.abc(1, 0, 1),
+                Op::IfFalse.branch(1, 1).unwrap(),
+                end,
+                end,
+            ];
+            assert!(candidate(&words));
+            Pass::default().simplify(&mut words, 0, &[-0.0]).unwrap();
+            let answer = if equal == (op == Op::Equal) {
+                Op::True
+            } else {
+                Op::False
+            };
+            assert_eq!(words[0], answer.abc(1, 0, 0));
+            assert!(!words.iter().any(|x| *x as u8 == Op::IfFalse as u8));
+            Program::verify(2, words, vec![-0.0]).unwrap();
+        }
     }
 }
 

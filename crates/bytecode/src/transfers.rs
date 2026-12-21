@@ -41,7 +41,7 @@ impl Program {
                 if matches!(ins.op, Op::Arguments | Op::Rest) {
                     inputs[index] = true;
                 }
-                if f.strict {
+                if f.strict && !f.suspends() {
                     returns[pc] = match ins.op {
                         Op::Return => u16::from(ins.a) + 1,
                         Op::Jump if ins.displacement() >= 0 => {
@@ -50,7 +50,12 @@ impl Program {
                                 dest => dest,
                             }
                         }
-                        Op::Call | Op::CallList
+                        Op::Call
+                        | Op::CallList
+                        | Op::EvalCall
+                        | Op::StrictEvalCall
+                        | Op::EvalList
+                        | Op::StrictEvalList
                             if pc + 1 < end
                                 && returns[pc + 1] == u16::from(ins.a) + 1
                                 && self.handler(pc).is_none() =>

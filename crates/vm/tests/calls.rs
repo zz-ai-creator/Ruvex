@@ -13,6 +13,11 @@ fn body(start: u32, slots: u16, parameters: u8, parent: u16, cells: u16) -> Func
         cells,
         strict: false,
         constructible: false,
+        class_constructor: false,
+        derived: false,
+        parameter_patterns: false,
+        generator: false,
+        asynchronous: false,
     }
 }
 #[test]

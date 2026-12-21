@@ -16,15 +16,24 @@ from time import perf_counter
 from inventory import PIN
 
 ROOT = Path(__file__).resolve().parents[2]
+
+def check_output(path):
+    """Permit CI scratch directories or a dedicated, ignored local subtree."""
+    resolved = path.resolve()
+    if resolved.is_relative_to(ROOT) and not resolved.is_relative_to(ROOT / "target" / "work"):
+        raise ValueError("use target/work or an external output directory")
+
+
 INDEX_DIGEST = "12a3c481ae236b0b7e0b0e03dbc1bbb35020a8b9f1e469e68ce4c1af981d3b74"
 MODULE, ASYNC, HOST, RAW = 1, 2, 4, 8
+GRAPH = 16
 STRICT = b'"use strict";\n'
 SHARD = 256
 LIMITS = {"limit", "limit-syntax", "limit-compile", "limit-helper", "limit-link",
           "limit-storage", "limit-allocation", "limit-identity", "limit-work", "limit-fuel"}
 STATUS = LIMITS | {
-    "normal", "runtime-Thrown", "runtime-Test262Error", "runtime-TypeError", "runtime-RangeError", "runtime-ReferenceError", "runtime-SyntaxError",
-    "parse-SyntaxError", "storage-error", "invalid-bytecode", "harness-error", "unsupported-helper-runtime",
+    "normal", "runtime-AsyncIncomplete", "runtime-Thrown", "runtime-Test262Error", "runtime-TypeError", "runtime-RangeError", "runtime-ReferenceError", "runtime-SyntaxError",
+    "resolution-SyntaxError", "parse-SyntaxError", "storage-error", "invalid-bytecode", "harness-error", "unsupported-helper-runtime",
     "unsupported-module", "unsupported-async", "unsupported-host",
     "unsupported-runtime", "unsupported-realm", "unsupported-syntax", "unsupported-harness", "unsupported-compile",
 }
@@ -32,6 +41,38 @@ STATUS = LIMITS | {
 
 def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def module_packet(payload, path, siblings):
+    """Attach only same-directory module identities and unmodified file bytes."""
+    if not payload[0] & MODULE:
+        raise ValueError("graph requires a module")
+    entry = path.rsplit("/", 1)[-1]
+    fields = [("./" + entry).encode()]
+    for name, data in sorted(siblings.items()):
+        if name != entry:
+            fields.extend([("./" + name).encode(), data])
+    return (bytes([payload[0] | GRAPH]) + payload[1:] +
+            struct.pack("<I", len(fields) // 2) +
+            b"".join(struct.pack("<I", len(item)) + item for item in fields))
+
+
+def linked_sources(archive, index):
+    if digest(archive) != PIN["archive_sha256"]:
+        raise ValueError("incorrect archive")
+    fixtures = defaultdict(dict)
+    prefix = "test262-" + PIN["revision"] + "/test/"
+    with tarfile.open(archive, "r|gz") as stream:
+        for member in stream:
+            if (member.isfile() and member.name.startswith(prefix)
+                    and member.name.endswith("_FIXTURE.js")):
+                folder, name = member.name[len(prefix):].rsplit("/", 1)
+                fixtures["test/" + folder][name] = stream.extractfile(member).read()
+    for case, mode, payload in sources(archive, index):
+        if mode == "module":
+            path = case["path"]
+            payload = module_packet(payload, path, fixtures[path.rsplit("/", 1)[0]])
+        yield case, mode, payload
 
 
 def sources(archive, index):
@@ -92,6 +133,10 @@ def classify(case, actual):
         if case["phase"] == "runtime" and case["error"] == actual.removeprefix("runtime-"):
             return "execution-match"
         return "mismatch"
+    if actual == "resolution-SyntaxError":
+        if case["phase"] == "resolution" and case["error"] == "SyntaxError":
+            return "resolution-match"
+        return "mismatch"
     if actual == "parse-SyntaxError":
         if case["phase"] == "parse" and case["error"] == "SyntaxError":
             return "parse-match"
@@ -99,7 +144,7 @@ def classify(case, actual):
     raise ValueError(actual)
 
 
-def probe(host, batch, deadline):
+def probe(host, batch, deadline, splits=None):
     remaining = deadline - perf_counter()
     if remaining <= 0:
         return [("unrun", 0)] * len(batch)
@@ -107,7 +152,15 @@ def probe(host, batch, deadline):
         proc = subprocess.run([host], input=b"".join(t[2] for t in batch),
                               capture_output=True, timeout=min(5.0, remaining))
     except subprocess.TimeoutExpired:
-        return [("timeout", 0)] * len(batch)
+        # A slow shard gives no evidence about any single script. Split it
+        # under the original deadline, without changing guest fuel or order.
+        if len(batch) == 1 or perf_counter() >= deadline:
+            return [("timeout", 0)] * len(batch)
+        if splits is not None:
+            splits.append(dict(first=batch[0][0]["path"], mode=batch[0][1], size=len(batch)))
+        mid = len(batch) // 2
+        return (probe(host, batch[:mid], deadline, splits)
+                + probe(host, batch[mid:], deadline, splits))
     lines = proc.stdout.splitlines()
     if proc.returncode or len(lines) != len(batch):
         return [("driver-error", 0)] * len(batch)
@@ -123,19 +176,30 @@ def probe(host, batch, deadline):
         return [("driver-error", 0)] * len(batch)
 
 
-def evaluate(archive, index, host, output):
+def partitions(entries, number, total):
+    if not 0 <= number < total:
+        raise ValueError("invalid partition")
+    for entry in entries:
+        # Keep all modes of one script together, independent of archive order.
+        if total == 1 or int(hashlib.sha256(entry[0]["path"].encode()).hexdigest(), 16) % total == number:
+            yield entry
+
+
+def evaluate(archive, index, host, output, *, number=0, total=1):
     deadline = perf_counter() + 265
-    if output.resolve().is_relative_to(ROOT):
-        raise ValueError("write raw evidence outside the repository")
+    check_output(output)
     output.mkdir(parents=True, exist_ok=False)
     identity = {"pin": PIN, "index": INDEX_DIGEST, "driver": digest(host), "runner": digest(Path(__file__))}
+    if total != 1:
+        identity["partition"] = [number, total]
     counts, details, modes = Counter(), Counter(), Counter()
     by_scope = defaultdict(Counter)
     batch = []
+    splits = []
     ledger = output / "ledger.jsonl"
 
     def flush():
-        for (case, mode, _), (status, offset) in zip(batch, probe(host, batch, deadline), strict=True):
+        for (case, mode, _), (status, offset) in zip(batch, probe(host, batch, deadline, splits), strict=True):
             outcome = classify(case, status)
             counts[outcome] += 1
             modes[mode] += 1
@@ -149,9 +213,14 @@ def evaluate(archive, index, host, output):
         batch.clear()
 
     with ledger.open("x", encoding="utf8", newline="\n") as log:
-        for entry in sources(archive, index):
+        for entry in partitions(linked_sources(archive, index), number, total):
             batch.append(entry)
-            if len(batch) == SHARD:
+            # Long Unicode scans and URI loops can exceed the process timeout
+            # before a full batch returns. Preserve order and all guest limits.
+            path = entry[0]["path"]
+            slow = path.startswith(("test/built-ins/RegExp/property-escapes/",
+                                    "test/built-ins/decodeURI", "test/built-ins/encodeURI"))
+            if len(batch) >= (min(32, SHARD) if slow else SHARD):
                 flush()
         if batch:
             flush()
@@ -159,7 +228,7 @@ def evaluate(archive, index, host, output):
         raise ValueError("host changed during run")
     summary = {**identity, "ledger": digest(ledger), "total": sum(counts.values()),
                "results": counts, "details": details, "modes": modes, "scopes": by_scope,
-               "conformance": "not-evaluated"}
+               "split_shards": splits, "conformance": "not-evaluated"}
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf8")
     print(json.dumps(summary, indent=2))
     return 1 if any(counts[k] for k in ["mismatch", "harness-error", "storage-error", "invalid-bytecode", "driver-error", "timeout", "unrun"]) else 2
@@ -169,5 +238,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ["archive", "index", "host", "output"]:
         parser.add_argument(key, type=Path)
+    parser.add_argument("--partition", type=int, nargs=2, metavar=("INDEX", "COUNT"), default=[0,1])
     args = parser.parse_args()
-    raise SystemExit(evaluate(args.archive, args.index, args.host.resolve(), args.output))
+    raise SystemExit(evaluate(args.archive, args.index, args.host.resolve(), args.output, number=args.partition[0], total=args.partition[1]))

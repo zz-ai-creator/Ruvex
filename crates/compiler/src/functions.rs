@@ -3,19 +3,20 @@
 use super::*;
 use alloc::collections::VecDeque;
 use bindings::Outer;
+pub mod modules;
 use ruvex_bytecode::Function as Entry;
 use ruvex_syntax::EnumerationTarget;
 
 #[derive(Clone, Copy)]
 struct Part<'s> {
-    source: &'s str,
+    source: &'s Source<'s>,
     nodes: &'s [Node],
     statements: &'s [Statement],
     strict: bool,
     functions: &'s [Function],
 }
 impl<'s> Part<'s> {
-    fn script(source: &'s str, body: &'s ruvex_syntax::Script) -> Self {
+    fn script(source: &'s Source<'s>, body: &'s ruvex_syntax::Script) -> Self {
         Self {
             source,
             nodes: &body.nodes,
@@ -27,12 +28,15 @@ impl<'s> Part<'s> {
     fn limit(self) -> Error {
         Error::Limit(Span {
             start: 0,
-            end: self.source.len() as u32,
+            end: self.source.raw.len() as u32,
         })
     }
 }
 struct Pending<'s> {
-    source: &'s str,
+    objects: Vec<bindings::ObjectScope<'s>>,
+    dynamic_chain: bool,
+    script: u16,
+    source: &'s Source<'s>,
     function: &'s Function,
     outer: Outer<'s>,
     parent: u16,
@@ -48,15 +52,41 @@ pub(super) fn lower<'s>(
 ) -> Result<Program, Error> {
     // Enumeration can observe top-level names through an alias of the
     // global receiver, including one passed to a nested function.
+    fn observes_global(source: &str, nodes: &[Node], functions: &[Function], root: bool) -> bool {
+        nodes.iter().any(|node| match node.form {
+            Form::This => root,
+            Form::Name => node.span.in_text(source).is_some_and(|s| {
+                matches!(s, "globalThis" | "Function" | "eval")
+                    || (s.contains('\\')
+                        && ruvex_syntax::identifier_value(s)
+                            .is_ok_and(|v| v == "globalThis" || v == "Function" || v == "eval"))
+            }),
+            _ => false,
+        }) || functions
+            .iter()
+            .any(|f| observes_global(source, &f.body.nodes, &f.body.functions, false))
+    }
+    // A bare receiver expression cannot observe any variable bindings.
+    let can_read_names = !functions.is_empty()
+        || nodes
+            .iter()
+            .any(|n| matches!(n.form, Form::Name | Form::Property { .. }))
+        || statements
+            .iter()
+            .any(|s| matches!(s, Statement::Declare { .. }));
+    let enumerates =
+        enumerates || (can_read_names && observes_global(source, nodes, functions, true));
+    let source = Source::new(source, nodes, statements, functions)?;
     link(
         &[Part {
-            source,
+            source: &source,
             nodes,
             statements,
             strict,
             functions,
         }],
         enumerates,
+        VecDeque::new(),
     )
 }
 
@@ -77,27 +107,172 @@ pub fn compile_scripts(sources: &[&str]) -> Result<Program, Error> {
         left = left.checked_sub(source.len()).ok_or(fail)?;
         scripts.push(ruvex_syntax::parse_script(source).map_err(Error::Syntax)?);
     }
+    let mut texts = Vec::new();
+    texts
+        .try_reserve_exact(scripts.len())
+        .map_err(|_| Error::Allocation)?;
+    for (raw, script) in sources.iter().zip(&scripts) {
+        texts.push(Source::new(
+            raw,
+            &script.nodes,
+            &script.statements,
+            &script.functions,
+        )?);
+    }
     let mut parts = Vec::new();
     parts
         .try_reserve_exact(scripts.len())
         .map_err(|_| Error::Allocation)?;
-    for (source, script) in sources.iter().zip(&scripts) {
+    for (source, script) in texts.iter().zip(&scripts) {
         parts.push(Part::script(source, script))
     }
-    link(&parts, true)
+    link(&parts, true, VecDeque::new())
 }
 
-fn link<'s>(parts: &[Part<'s>], shared: bool) -> Result<Program, Error> {
+// The intrinsic returns a non-string first argument unchanged. Such calls
+// never require a caller scope, even if the callee is replaced at runtime.
+pub(super) fn may_evaluate(nodes: &[Node], mut last: Option<usize>) -> bool {
+    while let Some(i) = last {
+        let Form::Argument {
+            previous,
+            value,
+            spread,
+        } = nodes[i].form
+        else {
+            return true;
+        };
+        if previous.is_none() {
+            return spread
+                || !matches!(nodes[value].form,
+                Form::Binary(t,..) if !matches!(t,"+"|","|"&&"|"||"|"??"));
+        }
+        last = previous;
+    }
+    false
+}
+
+pub(super) fn global_eval(
+    raw: &str,
+    strict: bool,
+    bindings: Option<&[(alloc::string::String, EvalAccess)]>,
+) -> Result<Program, Error> {
+    let has = |name: &str| bindings.is_some_and(|items| items.iter().any(|(n, _)| n == name));
+    let field = has("[[FieldTarget]]");
+    let script = ruvex_syntax::parse_lexical_eval(
+        raw,
+        ruvex_syntax::EvalContext {
+            strict,
+            field,
+            new_target: field || has("new.target"),
+            super_property: has("super"),
+        },
+        bindings
+            .unwrap_or_default()
+            .iter()
+            .map(|(name, _)| name.as_str()),
+    )
+    .map_err(Error::Syntax)?;
+    let source = Source::new(raw, &script.nodes, &script.statements, &script.functions)?;
+    let mut parent = Vec::new();
+    if let Some(bindings) = bindings {
+        let span = Span { start: 0, end: 0 };
+        parent
+            .try_reserve_exact(bindings.len())
+            .map_err(|_| Error::Allocation)?;
+        for (i, (name, access)) in bindings.iter().enumerate() {
+            if *access == EvalAccess::ObjectEnvironment {
+                continue;
+            }
+            parent.push((
+                name.as_str(),
+                bindings::Cell {
+                    depth: 0,
+                    index: u8::try_from(i).map_err(|_| Error::Limit(span))?,
+                    constant: matches!(
+                        access,
+                        EvalAccess::Constant
+                            | EvalAccess::FunctionName
+                            | EvalAccess::LexicalConstant
+                    ),
+                    identity: *access == EvalAccess::FunctionName,
+                    element: None,
+                },
+            ));
+        }
+        parent.sort_unstable_by_key(|v| v.0);
+        if parent.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::Unsupported(span));
+        }
+    }
+    let count = u16::try_from(bindings.map_or(0, |b| b.len()))
+        .ok()
+        .filter(|&v| v <= 256)
+        .ok_or(Error::Limit(Span { start: 0, end: 0 }))?;
+    let mut plan = Plan::build(
+        &source,
+        &script.nodes,
+        &script.statements,
+        script.strict,
+        &script.functions,
+        None,
+        (parent, true, count, false, true),
+    )?;
+    if let Some(bindings) = bindings {
+        plan.bind_eval_declarations(bindings)?;
+        for (i, (_, kind)) in bindings.iter().enumerate() {
+            if *kind == EvalAccess::ObjectEnvironment {
+                let mut blocked = Vec::new();
+                blocked.try_reserve(i).map_err(|_| Error::Allocation)?;
+                blocked.extend(
+                    bindings[..i]
+                        .iter()
+                        .filter(|(_, k)| *k != EvalAccess::ObjectEnvironment)
+                        .map(|(n, _)| n.as_str()),
+                );
+                plan.objects.try_reserve(1).map_err(|_| Error::Allocation)?;
+                plan.objects.push(bindings::ObjectScope {
+                    depth: 0,
+                    index: i as u8,
+                    blocked,
+                });
+            }
+        }
+    }
+    let mut plans = VecDeque::new();
+    plans.try_reserve(1).map_err(|_| Error::Allocation)?;
+    plans.push_back(plan);
+    link(&[Part::script(&source, &script)], true, plans)
+}
+
+fn link<'s>(parts: &[Part<'s>], shared: bool, plans: VecDeque<Plan<'s>>) -> Result<Program, Error> {
+    link_units(parts, shared, plans, &mut 0, &[], &[])
+}
+
+fn link_units<'s>(
+    parts: &[Part<'s>],
+    shared: bool,
+    mut plans: VecDeque<Plan<'s>>,
+    current: &mut usize,
+    namespaces: &[modules::Namespace<'s>],
+    deferred: &'s [modules::Deferred<'s>],
+) -> Result<Program, Error> {
     let mut queue = VecDeque::<Pending<'s>>::new();
     let mut bodies = Vec::new();
+    let mut spans = Vec::new();
     let mut width = 0;
     let mut entry = Entry {
         strict: !shared && parts[0].strict,
         ..Entry::default()
     };
+    let empty = Source::default();
     let mut emitter = Emitter {
+        objects: Vec::new(),
+        async_generator: false,
+        module_init: Vec::new(),
+        unit_id: 0,
+        control: control::Control::new(0, Span { start: 0, end: 0 }, &[])?,
         plan: Plan::default(),
-        source: "",
+        source: &empty,
         nodes: &[],
         children: &[],
         region: Region::default(),
@@ -109,48 +284,147 @@ fn link<'s>(parts: &[Part<'s>], shared: bool) -> Result<Program, Error> {
         work: ruvex_integer::DEFAULT_WORK,
         first_child: 1,
     };
+    for ns in namespaces {
+        let size = 3 + 2 * ns.exports.len();
+        if emitter.module_init.len() + size > ruvex_bytecode::MAX_WORDS {
+            return Err(Error::Limit(Span { start: 0, end: 0 }));
+        }
+        emitter
+            .module_init
+            .try_reserve(size)
+            .map_err(|_| Error::Allocation)?;
+        emitter.module_init.push(Op::NewNamespace.abc(0, 0, 0));
+        emitter.module_init.push(Op::InitCell.abc(0, 0, ns.cell));
+        for &(name, index) in &ns.exports {
+            let word = emitter.text_word(Span { start: 0, end: 0 }, Op::Text, 1, name)?;
+            emitter.module_init.push(word);
+            emitter.module_init.push(Op::BindExport.abc(0, 1, index));
+        }
+        emitter.module_init.push(Op::SealNamespace.abc(0, 0, 0));
+        if let Some((_, name)) = ns.publish {
+            let begin =
+                emitter.text_word(Span { start: 0, end: 0 }, Op::BeginModule, ns.cell, name)?;
+            emitter
+                .module_init
+                .try_reserve(1)
+                .map_err(|_| Error::Allocation)?;
+            emitter.module_init.push(begin);
+        }
+        entry.slots = 2;
+        width = 2;
+    }
+    queue
+        .try_reserve(deferred.len())
+        .map_err(|_| Error::Allocation)?;
+    emitter
+        .module_init
+        .try_reserve(deferred.len() * 2)
+        .map_err(|_| Error::Allocation)?;
+    for (i, unit) in deferred.iter().enumerate() {
+        if let Some(function) = unit.function {
+            let slot = (queue.len() + 1) as u16;
+            queue.push_back(Pending {
+                script: (parts.len() + i) as u16,
+                source: &unit.source,
+                function,
+                dynamic_chain: false,
+                objects: Vec::new(),
+                outer: Vec::new(),
+                parent: 0,
+            });
+            emitter.module_init.push(Op::Closure.indexed(0, slot));
+        } else {
+            let op = if unit.unsupported {
+                Op::Empty
+            } else {
+                Op::Null
+            };
+            emitter.module_init.push(op.abc(0, 0, 0));
+        }
+        let word =
+            emitter.text_word(Span { start: 0, end: 0 }, Op::RegisterModule, 0, unit.name)?;
+        emitter.module_init.push(word);
+    }
     let mut next = 0;
+    let mut init_pos = None;
     let mut flow = ruvex_flow::Pass::default();
     loop {
-        let (part, function, outer, parent) = if let Some(&part) = parts.get(next) {
-            if shared {
-                if next > 0 {
-                    // A normal completion proceeds to the next declaration phase.
-                    // A thrown completion still exits before that marker.
-                    emitter.words.pop().expect("final return");
+        let (script, part, function, outer, parent, dynamic_chain, objects) =
+            if let Some(&part) = parts.get(next) {
+                if shared && !plans.front().is_some_and(|p| p.evaluation) {
+                    if next > 0 {
+                        // A normal completion proceeds to the next declaration phase.
+                        // A thrown completion still exits before that marker.
+                        emitter.words.pop().expect("final return");
+                    }
+                    emitter
+                        .words
+                        .try_reserve(1)
+                        .map_err(|_| Error::Allocation)?;
+                    emitter.words.push(Op::BeginScript.indexed(0, next as u16));
                 }
-                emitter
-                    .words
-                    .try_reserve(1)
-                    .map_err(|_| Error::Allocation)?;
-                emitter.words.push(Op::BeginScript.indexed(0, next as u16));
-            }
-            next += 1;
-            (part, None, Vec::new(), 0)
-        } else if let Some(p) = queue.pop_front() {
-            (
-                Part::script(p.source, &p.function.body),
-                Some(p.function),
-                p.outer,
-                p.parent,
-            )
+                next += 1;
+                (
+                    (next - 1) as u16,
+                    part,
+                    None,
+                    Vec::new(),
+                    0,
+                    false,
+                    Vec::new(),
+                )
+            } else if let Some(p) = queue.pop_front() {
+                (
+                    p.script,
+                    Part::script(p.source, &p.function.body),
+                    Some(p.function),
+                    p.outer,
+                    p.parent,
+                    p.dynamic_chain,
+                    p.objects,
+                )
+            } else {
+                break;
+            };
+        *current = usize::from(script);
+        let lazy = if parent == 0 && *current >= parts.len() {
+            Some(&deferred[*current - parts.len()])
         } else {
-            break;
+            None
         };
+        emitter.unit_id = script;
         emitter.source = part.source;
         emitter.nodes = part.nodes;
         emitter.children = part.functions;
         emitter.region = Region::default();
         let base = if function.is_none() { entry.cells } else { 0 };
-        emitter.plan = Plan::build(
-            part.source,
-            part.nodes,
-            part.statements,
-            part.strict,
-            part.functions,
-            function,
-            (outer, shared, base),
-        )?;
+        emitter.plan = if function.is_none() && !plans.is_empty() {
+            let plan = plans.pop_front().expect("planned root");
+            if plan.module {
+                init_pos.get_or_insert(emitter.words.len());
+            }
+            plan
+        } else {
+            Plan::build(
+                part.source,
+                part.nodes,
+                part.statements,
+                part.strict,
+                part.functions,
+                function,
+                (outer, shared && lazy.is_none(), base, lazy.is_some(), false),
+            )?
+        };
+        if !objects.is_empty() {
+            emitter.plan.objects = objects;
+        }
+        emitter.plan.reserve_objects(part.statements)?;
+        emitter.plan.dynamic_chain = dynamic_chain || emitter.plan.open_variables;
+        let dependencies = if let Some(unit) = lazy {
+            unit.dependencies(&mut emitter.plan)?
+        } else {
+            Vec::new()
+        };
         let id = u16::try_from(bodies.len()).map_err(|_| part.limit())?;
         emitter.first_child = bodies.len() + 1 + queue.len();
         if emitter.first_child + part.functions.len() > ruvex_bytecode::MAX_CONSTANTS {
@@ -161,14 +435,89 @@ fn link<'s>(parts: &[Part<'s>], shared: bool) -> Result<Program, Error> {
             .map_err(|_| Error::Allocation)?;
         for (i, child) in part.functions.iter().enumerate() {
             queue.push_back(Pending {
+                script,
                 source: part.source,
                 function: child,
                 outer: emitter.plan.child(i, part.source, child)?,
                 parent: id,
+                dynamic_chain: emitter.plan.dynamic_chain,
+                objects: emitter.plan.capture_objects(i)?,
             });
         }
         let start = emitter.words.len();
-        emitter.body(part.statements, function)?;
+        emitter.body(
+            part.statements,
+            function,
+            lazy.map(|u| u.links),
+            &dependencies,
+        )?;
+        if let Some(unit) = lazy {
+            let span = Span { start: 0, end: 0 };
+            let mut exports = Vec::new();
+            exports
+                .try_reserve(unit.links.exports.len() + unit.stars.len())
+                .map_err(|_| Error::Allocation)?;
+            let mut indirect = dependencies.iter().skip(unit.links.imports.len());
+            for e in &unit.links.exports {
+                let name = unit
+                    .links
+                    .name(unit.source.raw, e.exported)
+                    .expect("export name");
+                let binding = unit
+                    .links
+                    .name(unit.source.raw, e.local)
+                    .expect("export binding");
+                let cell = if e.request.is_some() {
+                    indirect.next().ok_or(Error::Unsupported(e.local))?.slot
+                } else {
+                    emitter
+                        .plan
+                        .module_cell(binding)
+                        .or_else(|| emitter.plan.outer(binding).map(|c| c.index))
+                        .ok_or(Error::Unsupported(e.local))?
+                };
+                exports.push((name, cell));
+            }
+            for ((_, name), target) in unit.stars.iter().zip(indirect) {
+                exports.push((name.as_str(), target.slot));
+            }
+            exports.sort_unstable_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            emitter
+                .words
+                .try_reserve(3 + exports.len() * 2)
+                .map_err(|_| Error::Allocation)?;
+            emitter.words.pop().expect("implicit completion");
+            emitter.words.push(Op::NewNamespace.abc(0, 0, 0));
+            for (name, cell) in exports {
+                let word = emitter.text_word(span, Op::Text, 1, name)?;
+                emitter.words.extend([word, Op::BindExport.abc(0, 1, cell)]);
+            }
+            emitter
+                .words
+                .extend([Op::SealNamespace.abc(0, 0, 0), Op::Return.abc(0, 0, 0)]);
+        }
+
+        if function.is_none() && emitter.plan.module {
+            for ns in namespaces {
+                if let Some((unit, name)) = ns.publish
+                    && unit == usize::from(script)
+                {
+                    let publish = emitter.text_word(
+                        Span { start: 0, end: 0 },
+                        Op::PublishModule,
+                        ns.cell,
+                        name,
+                    )?;
+                    emitter
+                        .words
+                        .try_reserve(1)
+                        .map_err(|_| Error::Allocation)?;
+                    let end = emitter.words.pop().expect("module completion");
+                    emitter.words.extend([publish, end]);
+                    break;
+                }
+            }
+        }
         if emitter.words.len() > ruvex_bytecode::MAX_WORDS {
             return Err(part.limit());
         }
@@ -179,38 +528,64 @@ fn link<'s>(parts: &[Part<'s>], shared: bool) -> Result<Program, Error> {
                     ruvex_flow::Error::Malformed => part.limit(),
                 })?;
         }
-        let slots = emitter.region.width();
+        let slots = emitter
+            .region
+            .width()
+            .max(if emitter.plan.evaluation { 2 } else { 0 });
         width = width.max(slots);
         if let Some(f) = function {
             bodies.try_reserve(1).map_err(|_| Error::Allocation)?;
+            if let Some(span) = f.source {
+                spans.try_reserve(1).map_err(|_| Error::Allocation)?;
+                spans.push((script, span.start, core::cmp::Reverse(span.end), id));
+            }
             bodies.push(Entry {
                 start: start as u32,
                 slots,
                 parent,
                 cells: emitter.plan.cells,
-                parameters: f.parameters.len() as u8,
+                parameters: f.arity() as u8,
+                parameter_patterns: !f.patterns.is_empty(),
+                generator: f.generator,
+                asynchronous: f.asynchronous,
+                class_constructor: f.kind.constructor(),
+                derived: f.kind.derived(),
                 length: f
                     .defaults
                     .iter()
-                    .take(f.parameters.len() - usize::from(f.rest))
+                    .take(f.arity() - usize::from(f.rest))
                     .take_while(|v| v.is_none())
                     .count() as u8,
                 strict: part.strict,
-                constructible: matches!(
-                    f.kind,
-                    FunctionKind::Declaration | FunctionKind::Expression
-                ),
+                constructible: !f.generator
+                    && !f.asynchronous
+                    && matches!(f.kind, FunctionKind::Declaration | FunctionKind::Expression)
+                    || f.kind.constructor(),
             });
         } else {
             entry.slots = entry.slots.max(slots);
             entry.cells = emitter.plan.cells;
+            if next == parts.len()
+                && let Some(pos) = init_pos
+            {
+                let n = emitter.module_init.len();
+                emitter
+                    .words
+                    .try_reserve(n)
+                    .map_err(|_| Error::Allocation)?;
+                emitter.words.append(&mut emitter.module_init);
+                emitter.words[pos..].rotate_right(n);
+                if emitter.words.len() > ruvex_bytecode::MAX_WORDS {
+                    return Err(part.limit());
+                }
+            }
             if next == parts.len() && (!queue.is_empty() || entry.cells != 0) {
                 bodies.try_reserve(1).map_err(|_| Error::Allocation)?;
                 bodies.push(entry);
             }
         }
     }
-    Program::verify_unit(
+    let program = Program::verify_unit(
         width,
         emitter.words,
         emitter.pool,
@@ -218,10 +593,54 @@ fn link<'s>(parts: &[Part<'s>], shared: bool) -> Result<Program, Error> {
         emitter.integers,
         bodies,
     )
-    .map_err(Error::Invalid)
+    .map_err(Error::Invalid)?;
+    if spans.is_empty() {
+        return Ok(program);
+    }
+    // A computed key and a class method can overlap even for sibling rows.
+    // Copy each source byte once and leave unrelated Script text out.
+    spans.sort_unstable();
+    let mut text = alloc::string::String::new();
+    let mut ranges = Vec::new();
+    ranges
+        .try_reserve_exact(program.functions().len())
+        .map_err(|_| Error::Allocation)?;
+    ranges.resize(program.functions().len(), (0, 0));
+    let mut previous = None;
+    let mut end = 0;
+    for (script, start, core::cmp::Reverse(stop), id) in spans {
+        let index = usize::from(script);
+        let part = if index < parts.len() {
+            parts[index]
+        } else {
+            let unit = &deferred[index - parts.len()];
+            Part::script(&unit.source, &unit.function.expect("function source").body)
+        };
+        if previous != Some(script) || start > end {
+            previous = Some(script);
+            end = start;
+        }
+        let offset = text.len() as u32 - (end - start);
+        if stop > end {
+            let tail = part
+                .source
+                .raw
+                .get(end as usize..stop as usize)
+                .ok_or_else(|| part.limit())?;
+            text.try_reserve(tail.len())
+                .map_err(|_| Error::Allocation)?;
+            text.push_str(tail);
+            end = stop;
+        }
+        ranges[usize::from(id)] = (offset, offset + (stop - start));
+    }
+    program
+        .with_function_text(ruvex_bytecode::FunctionText { text, ranges })
+        .map_err(Error::Invalid)
 }
 
 mod enumeration;
+mod pattern;
 
 impl Emitter<'_> {
     pub(super) fn named_closure(&mut self, id: usize, dst: u8, name: Span) -> Result<u8, Error> {
@@ -235,6 +654,9 @@ impl Emitter<'_> {
     // Anonymous definition inference changes only the name property. It
     // never introduces the self binding of a named function expression.
     pub(super) fn initializer(&mut self, expr: usize, depth: u16, name: Span) -> Result<u8, Error> {
+        if matches!(self.nodes[expr].form, Form::Class { .. }) {
+            return self.class(expr, depth, Some(classes::Name::Binding(name)));
+        }
         if let Form::Function(id) = self.nodes[expr].form {
             let target = self
                 .region
@@ -246,13 +668,32 @@ impl Emitter<'_> {
         self.emit(expr, depth)
     }
 
+    fn write_scoped_var(
+        &mut self,
+        name: Span,
+        value: u8,
+        (base, key): (u8, u8),
+    ) -> Result<(), Error> {
+        let fallback = self.words.len();
+        self.words.push(0);
+        self.checked_set(base, key, value, base + 3);
+        let done = self.words.len();
+        self.words.push(0);
+        control::patch(name, &mut self.words, fallback, Op::IfFalse, base)?;
+        self.assign_declared(name, value, Kind::Var)?;
+        control::patch(name, &mut self.words, done, Op::Jump, 0)
+    }
     fn assign_declared(&mut self, name: Span, src: u8, kind: Kind) -> Result<(), Error> {
-        let text = name.in_text(self.source).expect("declared");
+        let text = name.spelling(self.source).expect("declared");
         if kind == Kind::Var && self.plan.restricted(text) {
             self.store(name, src)?;
         } else if self.plan.shared_binding(text) {
             let op = if kind == Kind::Var {
-                Op::StoreName
+                if self.plan.strict {
+                    Op::StoreName
+                } else {
+                    Op::StoreLoose
+                }
             } else {
                 Op::InitName
             };
@@ -271,13 +712,64 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn body(&mut self, statements: &[Statement], function: Option<&Function>) -> Result<(), Error> {
+    fn register_resource(
+        &mut self,
+        width: u16,
+        area: Span,
+        out: u8,
+        tmp: u8,
+        asynchronous: bool,
+    ) -> Result<(), Error> {
+        // Register before initializing the lexical binding. The
+        // method getter can observe its temporal dead zone.
+        self.region
+            .name(width + 4, area)
+            .ok_or(Error::Limit(area))?;
+        self.words.push(Op::Copy.abc(out + 4, tmp, 0));
+        self.words.push(Op::RegisterResource.abc(out + 2, 0, 0));
+        self.words
+            .push(if asynchronous { Op::True } else { Op::False }.abc(out + 3, 0, 0));
+        self.words
+            .push(Op::Call.abc(self.control.cursors as u8, out + 2, 1));
+        self.control.cursors += 1;
+        Ok(())
+    }
+
+    fn body(
+        &mut self,
+        statements: &[Statement],
+        function: Option<&Function>,
+        links: Option<&ruvex_syntax::ModuleLinks>,
+        dependencies: &[modules::ImportSlot<'_>],
+    ) -> Result<(), Error> {
+        self.async_generator = function.is_some_and(|f| f.generator && f.asynchronous);
         let area = Span {
             start: 0,
-            end: self.source.len() as u32,
+            end: self.source.raw.len() as u32,
         };
-        let mut control = control::Control::new(self.plan.width(), area, statements)?;
-        let width = control.width;
+        self.control = control::Control::new(self.plan.width(), area, statements)?;
+        let base = self.control.width;
+        let mut count = 0u16;
+        let mut peak = 0;
+        for stmt in statements {
+            match stmt {
+                Statement::With(_) => {
+                    count = count.checked_add(1).ok_or(Error::Limit(area))?;
+                    peak = peak.max(count)
+                }
+                Statement::EndWith => {
+                    count = count.checked_sub(1).ok_or(Error::Unsupported(area))?
+                }
+                _ => {}
+            }
+        }
+        self.objects.clear();
+        self.objects
+            .try_reserve(usize::from(peak))
+            .map_err(|_| Error::Allocation)?;
+        let width = base.checked_add(peak).ok_or(Error::Limit(area))?;
+        // Iteration temporaries must be above all live object-environment registers.
+        self.control.width = width;
         let out = self
             .region
             .name(width, area)
@@ -285,14 +777,67 @@ impl Emitter<'_> {
             .register;
         // Include call setup, captured variables, entry copies and fallthrough.
         let start = self.words.len();
-        let bound = 5 * self.nodes.len()
-            + function.map_or(0, |f| 6 * f.parameters.len())
+        let object_layers = usize::from(peak) + self.plan.objects.len();
+        let object_bound = if object_layers == 0 {
+            0
+        } else {
+            let references = self
+                .nodes
+                .iter()
+                .filter(|node| {
+                    matches!(
+                        node.form,
+                        Form::Name | Form::Assign { .. } | Form::Update { .. }
+                    )
+                })
+                .count()
+                + statements
+                    .iter()
+                    .filter(|s| matches!(s, Statement::Declare { .. }))
+                    .count();
+            references
+                .saturating_mul(16 * object_layers + 16)
+                .min(ruvex_bytecode::MAX_WORDS)
+        };
+        let bound = object_bound
+            + links.map_or(0, |l| 9 + 5 * l.requests.len())
+            + 4 * dependencies.len()
+            + self
+                .nodes
+                .iter()
+                .map(|node| match node.form {
+                    Form::Class {
+                        instance, statics, ..
+                    } => {
+                        16 + 5 * usize::from(instance.is_some())
+                            + 6 * usize::from(statics.is_some())
+                    }
+                    Form::Yield { delegate: true, .. } if self.async_generator => 128,
+                    Form::Yield { .. } if self.async_generator => 18,
+                    Form::Yield { delegate: true, .. } => 64,
+                    Form::Yield { .. } | Form::Unary("await", _) => 12,
+                    Form::PatternStep(ruvex_syntax::Pattern::Array) => 48,
+                    Form::PatternStep(_) => 20,
+                    _ => 5,
+                })
+                .sum::<usize>()
+            + function.map_or(0, |f| {
+                6 * f.arity() + f.patterns.iter().map(|p| 48 * p.steps.len()).sum::<usize>()
+            })
             + 3 * statements.len()
             + statements
                 .iter()
                 .map(|s| match s {
                     Statement::Case(_) | Statement::EndSwitch => 2,
+                    Statement::Resource(_) | Statement::Release(_) => 10,
                     Statement::Finally => 20,
+                    Statement::Pattern(ruvex_syntax::Pattern::Array) => 40,
+                    Statement::Pattern(_) => 16,
+                    Statement::Return(Some(_)) if self.async_generator => 6,
+                    Statement::Enumerate {
+                        asynchronous: true, ..
+                    } => 144,
+                    Statement::Enumerate { values: true, .. } => 56,
                     Statement::Enumerate { .. } => 12,
                     Statement::Continue(_) | Statement::EndLoop(_) => 1,
                     _ => 0,
@@ -307,7 +852,31 @@ impl Emitter<'_> {
         self.words
             .try_reserve(bound)
             .map_err(|_| Error::Allocation)?;
-        self.plan.initialize(&mut self.words, out)?;
+        self.plan.initialize(
+            &mut self.words,
+            out,
+            function.is_some_and(|f| f.kind.derived()),
+        )?;
+        if function.is_some_and(|f| f.kind == FunctionKind::ClassConstructor) {
+            // Base initialization precedes default parameters.
+            self.initialize_instance(width, None, area)?;
+        }
+        if function.is_some_and(|f| f.kind == FunctionKind::DefaultDerived) {
+            // Forward the actual argument list without invoking an Array iterator.
+            let args = self
+                .region
+                .name(width + 2, area)
+                .ok_or(Error::Limit(area))?
+                .register;
+            self.words.push(Op::SuperBase.abc(out, 0, 0));
+            self.words.push(Op::LoadCell.abc(out + 1, 0, 1));
+            self.words.push(Op::Rest.abc(args, 0, 0));
+            self.words.push(Op::SuperList.abc(out, out, args));
+            self.words.push(Op::BindThis.abc(out, 0, 0));
+            self.initialize_instance(width + 1, Some(out), area)?;
+            self.words.push(Op::Return.abc(out, 0, 0));
+            return Ok(());
+        }
         if self.plan.has_script_declarations() {
             self.declare_script(statements)?;
         }
@@ -325,61 +894,104 @@ impl Emitter<'_> {
                     self.words.push(Op::Copy.abc(dst, out, 0));
                 }
             }
-            for (i, default) in f.defaults.iter().enumerate() {
-                let Some(expr) = *default else {
-                    if !(f.rest && i + 1 == f.parameters.len()) {
-                        self.plan.finish_parameter(&mut self.words, i);
-                    }
-                    continue;
-                };
-                let input = (i + 2) as u8;
-                self.words.push(Op::Empty.abc(out, 0, 0));
-                self.words.push(Op::StrictEq.abc(out, input, out));
-                let branch = self.words.len();
-                self.words.push(0);
-                self.plan.initializing = Some(i);
-                self.initializer(expr, width, f.parameters[i])?;
-                self.plan.initializing = None;
-                self.words.push(Op::Copy.abc(input, out, 0));
-                self.words[branch] = Op::IfFalse
-                    .branch(out, (self.words.len() - branch - 1) as i32)
-                    .ok_or(Error::Limit(f.parameters[i]))?;
-                self.plan.finish_parameter(&mut self.words, i);
-            }
-            if f.rest {
-                let index = (f.parameters.len() - 1) as u8;
-                self.words.push(Op::Rest.abc(2 + index, index, 0));
-                self.plan.finish_parameter(&mut self.words, index.into());
+            // Ordinary names arrive in their final registers. Only a
+            // non-simple list needs the initialization prologue.
+            if f.rest || f.parameter_nodes != 0 || !f.patterns.is_empty() {
+                self.unpack_parameters(f, width)?;
             }
             self.plan.copy_body_arguments(&mut self.words);
             self.plan.bind_inputs(&mut self.words, out);
+            // Keep syntax nodes in source order for binding analysis. Install the
+            // private methods and accessors before evaluating any field.
+            if f.kind == FunctionKind::Method {
+                for &stmt in statements {
+                    if let Statement::Expression(expr) = stmt {
+                        if matches!(self.nodes[expr].form, Form::InstallPrivate { .. }) {
+                            self.emit(expr, width)?;
+                        }
+                    }
+                }
+            }
         }
         for &stmt in statements {
-            if let Statement::Function { name, index } = stmt {
+            if let Statement::Function {
+                name,
+                index,
+                block: false,
+            } = stmt
+            {
                 if self
                     .plan
-                    .projection(name.in_text(self.source).expect("function name"))
+                    .projection(name.spelling(self.source).expect("function name"))
                     .is_some()
                 {
                     continue;
                 }
                 self.named_closure(index, out, name)?;
-                self.assign_declared(name, out, Kind::Var)?;
+                self.assign_declared(
+                    name,
+                    out,
+                    if self.plan.module {
+                        Kind::Let
+                    } else {
+                        Kind::Var
+                    },
+                )?;
             }
+        }
+        if function.is_some_and(|f| f.generator || f.asynchronous) {
+            self.words.push(Op::GeneratorStart.abc(0, 0, 0));
+            if let Some(links) = links {
+                self.await_dependencies(links, dependencies, width, area)?;
+            }
+        }
+        if self.plan.module && function.is_none() {
+            self.module_init
+                .try_reserve(self.words.len() - start)
+                .map_err(|_| Error::Allocation)?;
+            self.module_init.extend(self.words.drain(start..));
         }
         let mut completion = false;
         for (index, &stmt) in statements.iter().enumerate() {
             self.plan.advance(index, stmt);
             match stmt {
                 Statement::Enter => {
-                    if control.repeating() {
+                    if self.control.repeating() {
                         if let Some((first, last)) = self.plan.cell_range() {
                             self.words.push(Op::FreshCells.abc(0, first, last));
                         }
                     }
+                    // Keep the preceding completion value live across block entry.
+                    for i in 0..self.plan.block_functions().len() {
+                        let (name, id) = self.plan.block_functions()[i];
+                        let tmp = self
+                            .region
+                            .name(width + 1, name)
+                            .ok_or(Error::Limit(name))?
+                            .register;
+                        self.named_closure(id, tmp, name)?;
+                        self.assign_declared(name, tmp, Kind::Let)?;
+                    }
+                }
+                Statement::Function {
+                    block: true, name, ..
+                } if self.plan.legacy_update(index) => {
+                    let tmp = self
+                        .region
+                        .name(width + 1, name)
+                        .ok_or(Error::Limit(name))?
+                        .register;
+                    let load = self.load(name, tmp)?;
+                    self.words.push(load);
+                    let scope = self.plan.root_scope();
+                    self.assign_declared(name, tmp, Kind::Var)?;
+                    self.plan.restore_scope(scope);
                 }
                 Statement::Exit | Statement::Function { .. } => {}
                 Statement::Expression(expr) => {
+                    if matches!(self.nodes[expr].form, Form::InstallPrivate { .. }) {
+                        continue;
+                    }
                     if function.is_some() {
                         self.discard(expr, width)?;
                     } else {
@@ -394,7 +1006,37 @@ impl Emitter<'_> {
                         self.words.push(Op::Empty.abc(out, 0, 0));
                         out
                     };
-                    control.returning(&mut self.words, result)?;
+                    if self.async_generator && expr.is_some() {
+                        let mode = self
+                            .region
+                            .name(width + 1, area)
+                            .ok_or(Error::Limit(area))?
+                            .register;
+                        self.words.push(Op::Copy.abc(out, result, 0));
+                        control::await_value(&mut self.words, out, mode);
+                        self.control.returning(&mut self.words, out)?;
+                    } else {
+                        self.control.returning(&mut self.words, result)?;
+                    }
+                }
+                Statement::With(expr) => {
+                    let v = self.emit(expr, width)?;
+                    let r = self.scope_reg(base + self.objects.len() as u16, area)?;
+                    self.words.push(Op::BoxScope.abc(r, v, 0));
+                    if let Some(slot) = self.plan.object_slot() {
+                        if self.control.repeating() {
+                            self.words.push(Op::FreshCells.abc(0, slot, slot));
+                        }
+                        self.words.push(Op::InitCell.abc(r, 0, slot));
+                    }
+                    self.objects.push((r, self.plan.scope_id()));
+                    if function.is_none() {
+                        self.words.push(Op::Empty.abc(out, 0, 0));
+                        completion = true
+                    }
+                }
+                Statement::EndWith => {
+                    self.objects.pop().ok_or(Error::Unsupported(area))?;
                 }
                 Statement::If(expr) => {
                     // Only Script observes the normal completion of an if.
@@ -402,29 +1044,68 @@ impl Emitter<'_> {
                         self.words.push(Op::Empty.abc(out, 0, 0));
                     }
                     let test = self.operand(expr, width + u16::from(function.is_none()))?;
-                    control.branch(&mut self.words, test);
+                    self.control.branch(&mut self.words, test);
                     completion = function.is_none();
                 }
                 Statement::Switch(expr) => {
                     self.emit(expr, width)?;
-                    control.selection(&mut self.words, out);
+                    self.control.selection(&mut self.words, out);
                     completion = function.is_none();
                 }
                 Statement::Case(expr) => {
-                    let previous = control.next_case(&mut self.words)?;
+                    let previous = self.control.next_case(&mut self.words)?;
                     let test = expr.map(|expr| self.emit(expr, width + 1)).transpose()?;
-                    control.case_body(&mut self.words, previous, test)?;
+                    self.control.case_body(&mut self.words, previous, test)?;
                 }
-                Statement::Break(span) => control.transfer(&mut self.words, out, span, false)?,
-                Statement::Continue(span) => control.transfer(&mut self.words, out, span, true)?,
+                Statement::Label => self.control.begin_label()?,
+                Statement::EndLabel => self.control.end_label(&mut self.words)?,
+                Statement::LabelJump { target, advance } => {
+                    let constant =
+                        u16::try_from(self.pool.len()).map_err(|_| Error::Limit(area))?;
+                    self.constant(area, 0, f64::from(constant) + 1.0)?;
+                    self.control.labeled(
+                        &mut self.words,
+                        out,
+                        crate::control::Destination {
+                            target,
+                            advance,
+                            constant,
+                        },
+                    )?;
+                }
+                Statement::Break(span) => {
+                    self.control.transfer(&mut self.words, out, span, false)?
+                }
+                Statement::Continue(span) => {
+                    self.control.transfer(&mut self.words, out, span, true)?
+                }
                 Statement::Enumerate { .. } => {
-                    self.enumerate(stmt, index, &mut control, out, area)?;
+                    self.enumerate(statements, index, out, area)?;
                     completion = function.is_none();
                 }
-                Statement::EndEnumeration => {
-                    control.advance(&mut self.words)?;
-                    control.end_loop(&mut self.words)?;
-                    control.cursors -= 1;
+                Statement::EndEnumeration {
+                    values,
+                    asynchronous,
+                } => {
+                    self.control.advance(&mut self.words)?;
+                    if values {
+                        let key = self.text_word(area, Op::Text, out, "return")?;
+                        let keys = if asynchronous {
+                            let method = self.control.cursors as u8 - 8;
+                            Some([
+                                self.text_word(area, Op::Text, method, "done")?,
+                                self.text_word(area, Op::Text, method, "value")?,
+                            ])
+                        } else {
+                            None
+                        };
+                        self.control
+                            .finish_iterator(&mut self.words, out, key, keys)?;
+                        self.control.cursors -= if asynchronous { 8 } else { 4 };
+                    } else {
+                        self.control.end_loop(&mut self.words)?;
+                        self.control.cursors -= 1;
+                    }
                     completion = function.is_none();
                 }
                 Statement::Loop {
@@ -437,28 +1118,33 @@ impl Emitter<'_> {
                     } else {
                         None
                     };
-                    control.iteration(&mut self.words, out, step, renew);
+                    self.control.iteration(&mut self.words, out, step, renew);
                     if let Some(expr) = test {
                         let register = self.operand(expr, width + 1)?;
-                        control.condition(&mut self.words, register)
+                        self.control.condition(&mut self.words, register)
                     }
                     completion = function.is_none();
                 }
                 Statement::EndLoop(tail) => {
-                    if let Some(step) = control.advance(&mut self.words)? {
+                    if let Some(step) = self.control.advance(&mut self.words)? {
                         self.discard(step, width + 1)?;
                     }
                     if let Some(expr) = tail {
                         let register = self.operand(expr, width + 1)?;
-                        control.condition(&mut self.words, register)
+                        self.control.condition(&mut self.words, register)
                     }
-                    control.end_loop(&mut self.words)?;
+                    self.control.end_loop(&mut self.words)?;
                     completion = function.is_none();
                 }
-                Statement::EndSwitch => control.end_selection(&mut self.words)?,
+                Statement::EndSwitch => self.control.end_selection(&mut self.words)?,
                 Statement::Throw(expr) => {
                     let src = self.operand(expr, width)?;
                     self.words.push(Op::Throw.abc(src, 0, 0));
+                }
+                Statement::CatchPattern { start, .. } => {
+                    self.unpack(statements, start..index, width, area)?;
+                    self.words.push(Op::Empty.abc(out, 0, 0));
+                    completion = function.is_none();
                 }
                 Statement::BindCatch(name) => {
                     if let Some(name) = name {
@@ -473,8 +1159,39 @@ impl Emitter<'_> {
                 | Statement::Catch
                 | Statement::Finally
                 | Statement::EndTry => {
-                    control.boundary(&mut self.words, stmt, out)?;
+                    // A resource declaration has an empty completion, unlike
+                    // an explicit try statement, which resets it to undefined.
+                    let preserve = completion
+                        && matches!(stmt, Statement::Try { .. })
+                        && index >= 2
+                        && matches!(statements[index - 2], Statement::Resource(_))
+                        && matches!(statements[index - 1], Statement::Declare { .. });
+                    self.control
+                        .boundary(&mut self.words, stmt, out, preserve)?;
                     completion = function.is_none();
+                }
+                Statement::Pattern(_) => {}
+                Statement::Unpack { start, source } => {
+                    let depth = width + u16::from(completion);
+                    self.plan.advance(start, stmt);
+                    self.emit(source, depth)?;
+                    self.unpack(statements, start..index, depth, area)?;
+                }
+                Statement::Resource(_) => {}
+                Statement::Release(asynchronous) => {
+                    let saved = self.control.cleanup_register()?;
+                    self.control.cursors -= 1;
+                    self.region
+                        .name(width + 2, area)
+                        .ok_or(Error::Limit(area))?;
+                    self.words
+                        .push(Op::Copy.abc(out, self.control.cursors as u8, 0));
+                    self.words.push(Op::Copy.abc(out + 1, saved + 1, 0));
+                    self.words.push(Op::Copy.abc(out + 2, saved, 0));
+                    self.words.push(Op::Call.abc(out, out, 1));
+                    if asynchronous {
+                        control::await_value(&mut self.words, out, out + 1);
+                    }
                 }
                 Statement::Declare { kind, name, init } => {
                     if matches!(statements.get(index+1),Some(Statement::Enumerate{target:EnumerationTarget::Binding(_,binding),..}) if *binding==name)
@@ -483,10 +1200,32 @@ impl Emitter<'_> {
                     }
                     let depth = width + u16::from(completion);
                     if let Some(expr) = init {
+                        if kind == Kind::Var
+                            && let Some(place) = self.object_lookup(name, depth)?
+                        {
+                            let v = self.initializer(expr, depth + 3, name)?;
+                            self.write_scoped_var(name, v, place)?;
+                            continue;
+                        }
                         let tmp = self.initializer(expr, depth, name)?;
-                        self.assign_declared(name, tmp, kind)?;
+                        if let Some(Statement::Resource(asynchronous)) =
+                            index.checked_sub(1).and_then(|i| statements.get(i))
+                        {
+                            self.register_resource(width, area, out, tmp, *asynchronous)?;
+                            self.assign_declared(name, out + 4, kind)?;
+                        } else {
+                            self.assign_declared(name, tmp, kind)?;
+                        }
                     } else if kind == Kind::Let {
-                        let spelling = name.in_text(self.source).expect("declaration");
+                        if index > 0
+                            && matches!(
+                                statements[index - 1],
+                                Statement::Pattern(ruvex_syntax::Pattern::Target(_))
+                            )
+                        {
+                            continue;
+                        }
+                        let spelling = name.spelling(self.source).expect("declaration");
                         if let Some(slot) = self.plan.slot(spelling) {
                             self.words.push(Op::Empty.abc(slot, 0, 0));
                         } else if self.plan.shared_binding(spelling) {
@@ -510,7 +1249,19 @@ impl Emitter<'_> {
                 }
             }
         }
-        if !completion {
+        if self.plan.module && function.is_none() {
+            // The root owns its register window until the task completes. Replace
+            // suspension pairs in place to preserve all branch and handler targets.
+            for word in &mut self.words[start..] {
+                let ins = ruvex_bytecode::Decoded::decode(*word).expect("patched instruction");
+                match ins.op {
+                    Op::Yield => *word = Op::ModuleAwait.abc(ins.a, 0, 0),
+                    Op::ResumeKind => *word = Op::False.abc(ins.a, 0, 0),
+                    _ => {}
+                }
+            }
+        }
+        if !completion || self.plan.module {
             self.words.push(Op::Empty.abc(out, 0, 0));
         }
         self.words.push(Op::Return.abc(out, 0, 0));
@@ -542,7 +1293,7 @@ impl Emitter<'_> {
     pub(super) fn call(
         &mut self,
         callee: usize,
-        mut last: Option<usize>,
+        last: Option<usize>,
         depth: u16,
         dst: u8,
         span: Span,
@@ -551,25 +1302,47 @@ impl Emitter<'_> {
         let target = self.nodes[callee];
         let projection = if op == Op::Call && matches!(target.form, Form::Name) {
             self.plan
-                .projection(target.span.in_text(self.source).expect("callee"))
+                .projection(target.span.spelling(self.source).expect("callee"))
         } else {
             None
         };
         if projection.is_none() {
-            let receiver = self
-                .region
-                .name(depth + 1, span)
-                .ok_or(Error::Limit(span))?
-                .register;
-            if let Form::Property { base, key } = self.nodes[callee].form {
-                self.emit(base, depth + 1)?;
-                let key = self.emit(key, depth + 2)?;
-                self.words.push(Op::Get.abc(dst, receiver, key));
-            } else {
-                self.emit(callee, depth)?;
-                self.words.push(Op::Empty.abc(receiver, 0, 0));
-            }
+            self.call_target(callee, depth, dst, span, op)?;
         }
+        let op = if op == Op::Call
+            && matches!(target.form, Form::Name)
+            && target.span.spelling(self.source) == Some("eval")
+            && may_evaluate(self.nodes, last)
+        {
+            if !self.plan.global_eval_site() {
+                Op::EvalCall
+            } else if self.plan.strict {
+                Op::StrictEvalCall
+            } else {
+                op
+            }
+        } else {
+            op
+        };
+        let word = self.call_arguments(last, depth, dst, span, op, projection)?;
+        if op == Op::EvalCall && projection.is_none() {
+            let scope = self.plan.eval_scope()?;
+            let info = self.text_word(span, Op::EvalScope, 0, &scope)?;
+            self.words.try_reserve(1).map_err(|_| Error::Allocation)?;
+            self.words.push(info);
+        }
+        Ok(word)
+    }
+
+    pub(super) fn call_arguments(
+        &mut self,
+        mut last: Option<usize>,
+        depth: u16,
+        dst: u8,
+        span: Span,
+        op: Op,
+        projection: Option<bindings::Projection>,
+    ) -> Result<u32, Error> {
         let base = self.reverse.len();
         let mut list = false;
         while let Some(i) = last {
@@ -592,8 +1365,14 @@ impl Emitter<'_> {
                 .ok_or(Error::Limit(span))?
                 .register;
             self.elements(base, depth + 2, args)?;
-            let op = if op == Op::Construct {
+            let op = if op == Op::SuperCall {
+                Op::SuperList
+            } else if op == Op::Construct {
                 Op::ConstructList
+            } else if op == Op::StrictEvalCall {
+                Op::StrictEvalList
+            } else if op == Op::EvalCall {
+                Op::EvalList
             } else {
                 Op::CallList
             };

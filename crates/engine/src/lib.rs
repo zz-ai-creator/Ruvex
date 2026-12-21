@@ -1,6 +1,9 @@
 //! Small embedding entry. The register limit accounts for payload bytes only.
 #![no_std]
-pub use ruvex_compiler::{compile, compile_script, compile_scripts};
+pub use ruvex_compiler::{
+    ModuleError, ModuleSource, compile, compile_module_bundle, compile_module_scripts,
+    compile_modules, compile_script, compile_scripts,
+};
 extern crate alloc;
 use alloc::vec::Vec;
 pub use ruvex_value::Value;
@@ -8,7 +11,7 @@ mod library;
 pub use library::Task;
 #[cfg(feature = "host-memory")]
 pub use ruvex_vm::memory::{MemoryNamespace, MemoryOperation};
-pub use ruvex_vm::{Exception, Feature, Progress, format_integer};
+pub use ruvex_vm::{DataModule, Exception, ExportValue, Feature, Progress, format_integer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -53,10 +56,21 @@ pub fn initial_global(name: &str) -> Option<Value> {
 /// Run a verified program independently of its source.
 pub fn execute(
     program: &ruvex_bytecode::Program,
-    mut fuel: u64,
+    fuel: u64,
     frame_bytes: usize,
 ) -> Result<Value, Error> {
+    execute_with_clock(program, fuel, frame_bytes, None)
+}
+
+/// Execute with an optional host clock returning milliseconds since the Unix epoch.
+pub fn execute_with_clock(
+    program: &ruvex_bytecode::Program,
+    mut fuel: u64,
+    frame_bytes: usize,
+    clock: Option<fn() -> i64>,
+) -> Result<Value, Error> {
     let mut task = Task::start(program, frame_bytes).map_err(Error::Storage)?;
+    task.set_wall_clock(clock);
     match task.resume(&mut fuel) {
         Progress::Done(v) => owned(v),
         Progress::Object => Err(Error::Unsupported(Feature::ObjectTransfer)),

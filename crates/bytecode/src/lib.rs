@@ -7,9 +7,14 @@ pub use liveness::LiveIn;
 
 pub const MAX_WORDS: usize = 262_144;
 pub const MAX_SLOTS: u16 = 256;
+/// Upper bound on the number of element probes charged to one array guard.
+pub const MAX_ARRAY_PREFIX: u8 = 16;
 pub const MAX_CONSTANTS: usize = 65_536;
 pub const MAX_LIMBS: usize = 1 << 18;
 pub const MAX_UNITS: usize = 1 << 20;
+/// Aggregate UTF-8 budget shared by all functions, including nested ones.
+pub const MAX_SOURCE_BYTES: usize = 1 << 20;
+pub const MAX_FUNCTION_BYTES: usize = 1 << 16;
 
 // Append-only within this image version. One list defines both the
 // discriminants and the checked decoder, so a new variant cannot be omitted.
@@ -35,7 +40,12 @@ instructions! {
     ToNumeric, Increment, Decrement, Spread, Power, Closure, Call, LoadCell, InitCell, StoreCell, Receiver, Getter, Setter, Construct, Arguments, MapArgument,
     NewArray, Elide, Append, Extend, Rest, CallList, ConstructList, LoadGlobal, StoreGlobal, TypeOf, Guard, Throw, InstanceOf, FreshCells, NextCells,
     BeginScript, DeclareName, InitName, LoadName, ProbeName, StoreName, StoreLoose,
-    NamedClosure, GetterClosure, SetterClosure, Enumerate, NextKey, ReferenceKey,
+    NamedClosure, GetterClosure, SetterClosure, Enumerate, NextKey, ReferenceKey, IteratorKey, RequireObject, SpreadExcept, ArrayPrefix, GetIndex, GetLiteral, ClassMethod, ClassGetter, ClassSetter,
+    CheckHeritage, Inherit, SuperBase, SuperCall, SuperList, BindThis, NewTarget,
+    HomePrototype, GetSuper, SetSuper, StrictSetSuper,
+    PrivateName, PrivateField, PrivateMethod, PrivateGetter, PrivateSetter, PrivateGet, PrivateSet, PrivateHas,
+    GeneratorStart, Yield, YieldResult, ResumeKind,
+    ToText, TemplateObject, RegExpLiteral, AsyncIteratorKey, SyncContinuation, ImportFunction, ModuleAwait, ImportMeta, NewNamespace, BindExport, SealNamespace, PublishModule, BeginModule, RegisterModule, BindImport, ModuleJoin, RegisterResource, MissingName, MissingGlobal, ProbeGlobal, StrictStoreGlobal, EvalCall, EvalList, StrictEvalCall, StrictEvalList, EvalScope, OpenVars, DeleteName, ScopedLoad, ScopedStore, ScopedDelete, ScopedResolve, ScopedPut, BoxScope, ObjectFlag, UnscopablesKey, ProbeScope, IfTrue,
 }
 
 /// Guest error tags are independent of register indexes and host faults.
@@ -61,7 +71,7 @@ impl Op {
     }
     pub fn branch(self, condition: u8, delta: i32) -> Option<u32> {
         match self {
-            Self::IfFalse | Self::Guard => {
+            Self::IfFalse | Self::IfTrue | Self::Guard => {
                 Some(self.indexed(condition, i16::try_from(delta).ok()? as u16))
             }
             Self::Jump if condition == 0 && (-8388608..=8388607).contains(&delta) => {
@@ -146,12 +156,37 @@ pub struct Function {
     pub length: u8,
     pub strict: bool,
     pub constructible: bool,
+    pub class_constructor: bool,
+    pub derived: bool,
+    pub parameter_patterns: bool,
+    pub generator: bool,
+    pub asynchronous: bool,
+}
+
+impl Function {
+    pub fn suspends(self) -> bool {
+        self.generator || self.asynchronous
+    }
+
+    /// A pattern can make a parameter list non-simple without changing length.
+    pub fn allows_mapping(self) -> bool {
+        !self.strict && !self.parameter_patterns && self.parameters == self.length
+    }
 }
 
 mod transfers;
 
+/// Function text is immutable data. It is never parsed or used to authorize code.
+#[derive(Debug)]
+pub struct FunctionText {
+    pub text: alloc::string::String,
+    /// UTF-8 byte offsets, indexed like the function table. (0, 0) means absent.
+    pub ranges: Vec<(u32, u32)>,
+}
+
 #[derive(Debug)]
 pub struct Program {
+    source: Option<FunctionText>,
     transfers: transfers::Transfers,
     slots: u16,
     words: Vec<u32>,
@@ -216,7 +251,11 @@ impl Program {
         if !functions.is_empty() {
             let mut width = 0;
             for (i, f) in functions.iter().enumerate() {
-                if f.length > f.parameters
+                if (f.suspends() && (i == 0 || f.constructible))
+                    || (f.class_constructor && (!f.strict || !f.constructible))
+                    || (f.derived && (!f.class_constructor || f.cells < 3))
+                    || (f.parameter_patterns && f.parameters == 0)
+                    || f.length > f.parameters
                     || f.start as usize >= words.len()
                     || !(1..=MAX_SLOTS).contains(&f.slots)
                     || f.cells > MAX_SLOTS
@@ -244,6 +283,7 @@ impl Program {
             }
         }
         let mut code = Self {
+            source: None,
             transfers: Default::default(),
             functions,
             integers,
@@ -255,6 +295,7 @@ impl Program {
             strings,
         };
         let mut owner = 0;
+        let mut template_units = 0;
         let mut forward = true;
         for (pc, &raw) in code.words.iter().enumerate() {
             let Some(inst) = Decoded::decode(raw) else {
@@ -270,11 +311,54 @@ impl Program {
             {
                 owner += 1;
             }
-            if matches!(inst.op, Op::Jump | Op::IfFalse) && inst.displacement() < 0 {
+            if matches!(inst.op, Op::Jump | Op::IfFalse | Op::IfTrue) && inst.displacement() < 0 {
                 forward = false;
+            }
+            if inst.op == Op::RegExpLiteral {
+                let invalid = Invalid {
+                    pc,
+                    fault: Fault::Pool,
+                };
+                let units = code.text(inst.bc()).ok_or(invalid)?;
+                template_units += units.len();
+                if template_units > MAX_UNITS
+                    || units.len() < 3
+                    || units.first() != Some(&47)
+                    || !units[2..].contains(&47)
+                {
+                    return Err(invalid);
+                }
+            }
+            if inst.op == Op::TemplateObject {
+                let invalid = Invalid {
+                    pc,
+                    fault: Fault::Pool,
+                };
+                let table = code.text(inst.bc()).ok_or(invalid)?;
+                // Bound repeated visits even if many instructions alias a table.
+                template_units += table.len();
+                if template_units > MAX_UNITS
+                    || table.is_empty()
+                    || table.len() % 2 != 0
+                    || table.iter().any(|id| *id >= inst.bc())
+                {
+                    return Err(invalid);
+                }
             }
             code.structure(pc, inst, owner)
                 .map_err(|fault| Invalid { pc, fault })?;
+        }
+        for (idx, f) in code
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.suspends())
+        {
+            let end = code
+                .functions
+                .get(idx + 1)
+                .map_or(code.words.len(), |g| g.start as usize);
+            code.verify_generator(f.start as usize, end)?;
         }
         code.guards()?;
         code.definitions(forward)?;
@@ -282,6 +366,49 @@ impl Program {
         code.plan_transfers()?;
         Ok(code)
     }
+    /// Attach validated source data without changing the executable tables.
+    pub fn with_function_text(mut self, data: FunctionText) -> Result<Self, Invalid> {
+        let invalid = Invalid {
+            pc: 0,
+            fault: Fault::Layout,
+        };
+        if data.text.is_empty()
+            || data.text.len() > MAX_SOURCE_BYTES
+            || data.ranges.len() != self.functions.len()
+            || data.ranges.first() != Some(&(0, 0))
+            || data.ranges.iter().all(|&r| r == (0, 0))
+        {
+            return Err(invalid);
+        }
+        for &(a, b) in &data.ranges {
+            if (a, b) != (0, 0)
+                && (a >= b
+                    || (b - a) as usize > MAX_FUNCTION_BYTES
+                    || data.text.get(a as usize..b as usize).is_none())
+            {
+                return Err(invalid);
+            }
+        }
+        self.source = Some(data);
+        Ok(self)
+    }
+
+    /// Discard all retained function spellings, including nested ones.
+    pub fn without_function_text(mut self) -> Self {
+        self.source = None;
+        self
+    }
+
+    pub fn function_text(&self) -> Option<&FunctionText> {
+        self.source.as_ref()
+    }
+
+    pub fn function_source(&self, index: u16) -> Option<&str> {
+        let data = self.source.as_ref()?;
+        let &(a, b) = data.ranges.get(usize::from(index))?;
+        (a < b).then(|| &data.text[a as usize..b as usize])
+    }
+
     #[inline]
     pub fn functions(&self) -> &[Function] {
         &self.functions
@@ -323,6 +450,79 @@ impl Program {
     pub fn words(&self) -> &[u32] {
         &self.words
     }
+    /// The parameter prologue executes exactly once, in the original call.
+    /// A saved continuation must never reach an instruction reading that caller.
+    fn verify_generator(&self, start: usize, end: usize) -> Result<(), Invalid> {
+        let split = (start..end)
+            .find(|&pc| self.words[pc] as u8 == Op::GeneratorStart as u8)
+            .ok_or(Invalid {
+                pc: start,
+                fault: Fault::Layout,
+            })?;
+        for pc in start..end {
+            let ins = self.at(pc).expect("checked words");
+            use Op::*;
+            let bad = match ins.op {
+                GeneratorStart => pc != split,
+                Yield | YieldResult | ResumeKind | Return => pc < split,
+                Arguments | Rest | MapArgument => pc > split,
+                Jump | Guard | IfFalse | IfTrue => {
+                    let target = (pc as i64 + 1 + i64::from(ins.displacement())) as usize;
+                    (pc > split) != (target > split)
+                }
+                _ => false,
+            };
+            if bad {
+                return Err(Invalid {
+                    pc,
+                    fault: Fault::Layout,
+                });
+            }
+        }
+        Ok(())
+    }
+    fn verify_eval_scope(&self, index: usize, key: u16) -> Result<(), Fault> {
+        let data = self.text(key).ok_or(Fault::Pool)?;
+        let Some((&flag, mut rest)) = data.split_first() else {
+            return Err(Fault::Layout);
+        };
+        if !matches!(flag, 83 | 76) {
+            return Err(Fault::Layout);
+        }
+        let mut count = 0;
+        while !rest.is_empty() {
+            let [depth, cell, kind, tail @ ..] = rest else {
+                return Err(Fault::Layout);
+            };
+            count += 1;
+            if count > 256
+                || *depth > 255
+                || *cell > 255
+                || !matches!(kind, 67 | 77 | 73 | 76 | 75 | 86 | 87)
+            {
+                return Err(Fault::Layout);
+            }
+            let mut at = index;
+            for _ in 0..*depth {
+                if at == 0 {
+                    return Err(Fault::Target);
+                }
+                at = usize::from(self.functions[at].parent);
+            }
+            if self.functions.get(at).is_none_or(|f| *cell >= f.cells) {
+                return Err(Fault::Register);
+            }
+            let n = tail.iter().position(|&c| c == 0).ok_or(Fault::Layout)?;
+            if n == 0
+                || (*kind == 87 && tail[..n] != b"[[With]]".map(u16::from))
+                || char::decode_utf16(tail[..n].iter().copied()).any(|c| c.is_err())
+            {
+                return Err(Fault::Layout);
+            }
+            rest = &tail[n + 1..];
+        }
+        Ok(())
+    }
     fn structure(&self, pc: usize, inst: Decoded, index: usize) -> Result<(), Fault> {
         use Op::*;
         let owner = self
@@ -335,7 +535,9 @@ impl Program {
             .get(index + 1)
             .map_or(self.words.len(), |f| f.start as usize);
         let Decoded { op, a, b, c } = inst;
-        if !matches!(op, Jump | Raise | DeclareName) && u16::from(a) >= owner.slots {
+        if !matches!(op, Jump | Raise | DeclareName | PublishModule | BeginModule)
+            && u16::from(a) >= owner.slots
+        {
             return Err(Fault::Register);
         }
         if inst.falls_through() && pc + 1 >= end {
@@ -352,12 +554,22 @@ impl Program {
                     return Err(Fault::Pool);
                 }
             }
-            Call | Construct => {
+            Call | EvalCall | StrictEvalCall | Construct | SuperCall => {
                 if u16::from(b) + u16::from(c) + 2 > owner.slots {
                     return Err(Fault::Register);
                 }
             }
-            CallList | ConstructList => {
+            SetSuper | StrictSetSuper => {
+                if u16::from(a) + 2 > owner.slots || u16::from(b.max(c)) >= owner.slots {
+                    return Err(Fault::Register);
+                }
+            }
+            HomePrototype => {
+                if b != 0 || c != 0 {
+                    return Err(Fault::Reserved);
+                }
+            }
+            CallList | EvalList | StrictEvalList | ConstructList | SuperList | GetSuper => {
                 if u16::from(b) + 2 > owner.slots || u16::from(c) >= owner.slots {
                     return Err(Fault::Register);
                 }
@@ -365,19 +577,60 @@ impl Program {
             Rest => {
                 if index == 0
                     || c != 0
-                    || b.checked_add(1) != Some(owner.parameters)
+                    || (b.checked_add(1) != Some(owner.parameters)
+                        && !(owner.derived && owner.parameters == 0 && b == 0))
                     || owner.length > b
                 {
                     return Err(Fault::Reserved);
                 }
             }
-            Arguments => {
+            GeneratorStart | Yield | YieldResult | ResumeKind => {
+                if !owner.suspends()
+                    || (!owner.generator && op == YieldResult)
+                    || b != 0
+                    || c != 0
+                    || (op == GeneratorStart && a != 0)
+                {
+                    return Err(Fault::Reserved);
+                }
+            }
+            ModuleAwait => {
+                if index != 0 || b != 0 || c != 0 {
+                    return Err(Fault::Reserved);
+                }
+            }
+            Arguments | NewTarget => {
                 if index == 0 || b != 0 || c != 0 {
                     return Err(Fault::Reserved);
                 }
             }
+            BeginModule | PublishModule => {
+                if index != 0 {
+                    return Err(Fault::Reserved);
+                }
+                if u16::from(a) >= owner.cells {
+                    return Err(Fault::Register);
+                }
+                if self.text(inst.bc()).is_none() {
+                    return Err(Fault::Pool);
+                }
+            }
+            NewNamespace | SealNamespace => {
+                if (index != 0 && !owner.asynchronous) || b != 0 || c != 0 {
+                    return Err(Fault::Reserved);
+                }
+            }
+            BindImport if !owner.asynchronous => return Err(Fault::Reserved),
+            BindExport | BindImport => {
+                if (index != 0 && !owner.asynchronous)
+                    || u16::from(b) >= owner.slots
+                    || u16::from(c) >= owner.cells
+                {
+                    return Err(Fault::Register);
+                }
+            }
             MapArgument => {
-                if index == 0 || owner.strict || owner.length != owner.parameters {
+                if index == 0 || !owner.allows_mapping() {
                     return Err(Fault::Reserved);
                 }
                 if b >= owner.parameters || u16::from(c) >= owner.cells {
@@ -390,6 +643,21 @@ impl Program {
                 }
                 if b > c || u16::from(c) >= owner.cells {
                     return Err(Fault::Register);
+                }
+            }
+            SuperBase | BindThis => {
+                if c != 0 {
+                    return Err(Fault::Reserved);
+                }
+                let mut at = index;
+                for _ in 0..b {
+                    if at == 0 {
+                        return Err(Fault::Target);
+                    }
+                    at = usize::from(self.functions[at].parent);
+                }
+                if self.functions.get(at).is_none_or(|f| !f.derived) {
+                    return Err(Fault::Target);
                 }
             }
             InitCell | StoreCell | LoadCell => {
@@ -421,15 +689,64 @@ impl Program {
                     return Err(Fault::Pool);
                 }
             }
+            ImportMeta => {
+                if c != 0 {
+                    return Err(Fault::Reserved);
+                }
+            }
+            OpenVars => {
+                if index == 0 || owner.cells == 0 || a != 0 || b != 0 || c != 0 {
+                    return Err(Fault::Layout);
+                }
+            }
             BeginScript => {
                 if index != 0 || a != 0 {
                     return Err(Fault::Reserved);
                 }
             }
-            DeclareName | InitName | Text | LoadGlobal | StoreGlobal | LoadName | ProbeName
-            | StoreName | StoreLoose => {
-                if (op == DeclareName && a > 2)
-                    || (matches!(op, DeclareName | InitName) && index != 0)
+            EvalScope | RegisterModule | DeclareName | InitName | Text | RegExpLiteral
+            | TemplateObject | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal
+            | MissingGlobal | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
+            | ScopedResolve | ScopedPut | ProbeScope | MissingName | ProbeName | StoreName
+            | StoreLoose => {
+                if matches!(op, ScopedPut | ProbeScope) && u16::from(a) + 2 > owner.slots {
+                    return Err(Fault::Register);
+                }
+                if matches!(
+                    op,
+                    ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut
+                ) {
+                    let [depth, slot, mode, name @ ..] = self.text(inst.bc()).ok_or(Fault::Pool)?
+                    else {
+                        return Err(Fault::Layout);
+                    };
+                    if name.is_empty() || !(1..=255).contains(depth) || *slot > 255 || *mode > 2 {
+                        return Err(Fault::Layout);
+                    }
+                    let mut at = index;
+                    for _ in 0..*depth {
+                        if at == 0 {
+                            return Err(Fault::Target);
+                        }
+                        at = usize::from(self.functions[at].parent);
+                    }
+                    if *slot >= self.functions[at].cells {
+                        return Err(Fault::Register);
+                    }
+                }
+                if op == EvalScope {
+                    if pc + 1 >= end
+                        || !self
+                            .at(pc + 1)
+                            .is_some_and(|next| matches!(next.op, EvalCall | EvalList))
+                    {
+                        return Err(Fault::Layout);
+                    }
+                    self.verify_eval_scope(index, inst.bc())?;
+                }
+                if (op == EvalScope && a != 0)
+                    || (op == DeclareName && a > 4)
+                    || (matches!(op, RegisterModule | DeclareName | InitName) && index != 0)
                 {
                     return Err(Fault::Reserved);
                 }
@@ -443,13 +760,16 @@ impl Program {
                 }
             }
             Empty | Null | True | False | Return | Throw | NewObject | NewArray | Elide
-            | Receiver => {
+            | PrivateName | Receiver | IteratorKey | AsyncIteratorKey | UnscopablesKey
+            | RegisterResource | ModuleJoin | ImportFunction | SyncContinuation | RequireObject
+            | CheckHeritage => {
                 if b != 0 || c != 0 {
                     return Err(Fault::Reserved);
                 }
             }
-            Copy | Negate | Positive | Not | TypeOf | BitNot | SetPrototype | Spread | Append
-            | Extend | ToKey | ToNumeric | Increment | Decrement | Enumerate | NextKey => {
+            BoxScope | ObjectFlag | Copy | Negate | Positive | Not | TypeOf | BitNot
+            | SetPrototype | Spread | Append | Extend | ToKey | ToText | ToNumeric | Increment
+            | Decrement | Enumerate | NextKey => {
                 if c != 0 {
                     return Err(Fault::Reserved);
                 }
@@ -457,7 +777,18 @@ impl Program {
                     return Err(Fault::Register);
                 }
             }
-            Guard | IfFalse | Jump => {
+            ArrayPrefix | GetIndex | GetLiteral => {
+                if op == GetLiteral && self.text(u16::from(c)).is_none() {
+                    return Err(Fault::Pool);
+                }
+                if op == ArrayPrefix && !(1..=MAX_ARRAY_PREFIX).contains(&c) {
+                    return Err(Fault::Reserved);
+                }
+                if u16::from(b) >= owner.slots {
+                    return Err(Fault::Register);
+                }
+            }
+            Guard | IfTrue | IfFalse | Jump => {
                 if op == Guard && inst.displacement() <= 0 {
                     return Err(Fault::Target);
                 }
@@ -469,7 +800,9 @@ impl Program {
             Plus | Minus | Times | Power | Quotient | Rem | Less | Greater | AtMost | AtLeast
             | StrictEq | StrictNe | Equal | NotEqual | BitAnd | BitOr | BitXor | ShiftLeft
             | ShiftRight | LogicalRight | Get | Has | ReferenceKey | InstanceOf | Delete
-            | StrictDelete | Getter | Setter | Define | Set | StrictSet => {
+            | StrictDelete | Inherit | ClassMethod | ClassGetter | ClassSetter | Getter
+            | Setter | Define | Set | StrictSet | SpreadExcept | PrivateField | PrivateMethod
+            | PrivateGetter | PrivateSetter | PrivateGet | PrivateSet | PrivateHas => {
                 if u16::from(b.max(c)) >= owner.slots {
                     return Err(Fault::Register);
                 }
@@ -598,7 +931,7 @@ impl Program {
                 exceptional.set(reg);
                 send(next, exceptional);
             }
-            if matches!(op, IfFalse | Jump) {
+            if matches!(op, IfFalse | IfTrue | Jump) {
                 send(
                     (pc as i64 + 1 + i64::from(inst.displacement())) as usize,
                     assigned,
@@ -643,6 +976,34 @@ mod tests {
     fn rejected(input: Vec<u32>) -> Fault {
         Program::verify(2, input, vec![]).unwrap_err().fault
     }
+    #[test]
+    fn namespace_operations_check_reserved_fields_and_root_cells() {
+        let done = Return.abc(0, 0, 0);
+        for op in [BeginModule, PublishModule] {
+            assert_eq!(rejected(vec![op.indexed(0, 0), done]), Fault::Register);
+        }
+        for op in [NewNamespace, SealNamespace] {
+            assert_eq!(rejected(vec![op.abc(0, 1, 0), done]), Fault::Reserved);
+            assert_eq!(rejected(vec![op.abc(0, 0, 1), done]), Fault::Reserved);
+        }
+        assert_eq!(
+            rejected(vec![
+                NewNamespace.abc(0, 0, 0),
+                BindExport.abc(0, 0, 0),
+                done
+            ]),
+            Fault::Register
+        );
+        assert_eq!(
+            rejected(vec![
+                NewNamespace.abc(0, 0, 0),
+                BindExport.abc(0, 2, 0),
+                done
+            ]),
+            Fault::Register
+        );
+    }
+
     #[test]
     fn raised_edges_never_reach_a_join() {
         let err = Exception::SyntaxError.raise();

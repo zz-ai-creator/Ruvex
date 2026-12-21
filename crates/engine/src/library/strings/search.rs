@@ -4,6 +4,27 @@ use ruvex_heap::Data;
 
 pub(super) fn find(c: &mut Invocation<'_>, source: Slot, method: Method) -> Step {
     use Method::*;
+    if matches!(method, StartsWith | EndsWith | Includes)
+        && c.output.is_none()
+        && c.phase != 20
+        && let Value::Object(h) = c.argument(0)?
+    {
+        let mut regexp = c.heap.regexp_source(h)?.is_some();
+        if let Some(sym) = c.heap.well_known(&b"match".map(u16::from))? {
+            let Some(flag) = c.symbol_field(h, Value::Object(h), sym)? else {
+                return Ok(None);
+            };
+            if let Some(v) = flag
+                && !matches!(v, Value::Undefined)
+            {
+                regexp = c.truthy(v);
+            }
+        }
+        if regexp {
+            return Err(TYPE);
+        }
+        c.phase = 20;
+    }
     let needle = match (c.argument(0)?, c.output) {
         (v @ Value::String(_), _) => v,
         (_, Some(h)) => Value::String(PayloadKey::Dynamic(h)),

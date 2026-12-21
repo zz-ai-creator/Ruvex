@@ -12,18 +12,25 @@ impl<'s> Plan<'s> {
 
     pub(super) fn prepare_parameters(
         &mut self,
-        source: &'s str,
+        source: &'s Source<'s>,
         f: &Function,
         statements: &[Statement],
     ) -> Result<(), Error> {
         if self.parameter_arguments.is_some() {
-            self.parameter_arguments_cell = Some(self.new_cell(f.parameters[0])?);
+            self.parameter_arguments_cell = Some(
+                self.new_cell(
+                    f.bindings
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| f.patterns[0].span),
+                )?,
+            );
         }
         self.parameter_cells
-            .try_reserve_exact(f.parameters.len())
+            .try_reserve_exact(f.bindings.len())
             .map_err(|_| Error::Allocation)?;
-        for span in &f.parameters {
-            let name = span.in_text(source).expect("formal");
+        for span in &f.bindings {
+            let name = span.spelling(source).expect("formal");
             let mut cell = self.binding(name);
             if cell.is_some()
                 && statements.iter().any(|stmt| match stmt {
@@ -32,7 +39,11 @@ impl<'s> Plan<'s> {
                         kind: Kind::Var,
                         ..
                     }
-                    | Statement::Function { name: n, .. } => n.in_text(source) == Some(name),
+                    | Statement::Function {
+                        name: n,
+                        block: false,
+                        ..
+                    } => n.spelling(source) == Some(name),
                     _ => false,
                 })
             {
@@ -54,6 +65,7 @@ impl<'s> Plan<'s> {
                 index,
                 constant: false,
                 identity: false,
+                element: None,
             }),
             None => Access::Local(input),
         }
@@ -70,6 +82,7 @@ impl<'s> Plan<'s> {
                     index,
                     constant: false,
                     identity: false,
+                    element: None,
                 }));
             }
         }
@@ -85,6 +98,7 @@ impl<'s> Plan<'s> {
             index,
             constant: b.kind == Kind::Const,
             identity: false,
+            element: None,
         }))
     }
 
@@ -97,10 +111,16 @@ impl<'s> Plan<'s> {
         }
     }
 
-    pub(crate) fn finish_parameter(&self, words: &mut Vec<u32>, index: usize) {
-        if let Some(c) = self.parameter_cell(index) {
-            words.push(Op::InitCell.abc((index + 2) as u8, 0, c));
+    pub(crate) fn bind_parameter(&mut self, words: &mut Vec<u32>, src: u8) {
+        let index = self.initializing.expect("parameter initialization");
+        let dst = 2 + index as u8;
+        if src != dst {
+            words.push(Op::Copy.abc(dst, src, 0));
         }
+        if let Some(c) = self.parameter_cell(index) {
+            words.push(Op::InitCell.abc(dst, 0, c));
+        }
+        self.initializing = Some(index + 1);
     }
 
     pub(crate) fn copy_body_arguments(&self, words: &mut Vec<u32>) {

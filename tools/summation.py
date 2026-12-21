@@ -11,7 +11,8 @@ import subprocess
 from time import perf_counter
 
 from bindings import reference_identity
-from differential import Driver, ROOT, encode
+from differential import Driver, encode
+from workspace import check_output
 
 
 def expected(values):
@@ -88,8 +89,7 @@ print('NaN' if math.isnan(x) else struct.pack('>d', x).hex())
 
 
 def verify(binary, output, python=None):
-    if output.resolve().is_relative_to(ROOT):
-        raise ValueError("keep local records outside the repository")
+    check_output(output)
     inputs = cases()
     engine = Driver("Ruvex", binary.resolve(), "expression")
     end = perf_counter() + 240

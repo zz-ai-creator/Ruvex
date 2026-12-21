@@ -12,6 +12,8 @@ pub enum Iteration {
     Text,
     Wrapped,
     Helper,
+    Map,
+    Set,
 }
 
 // Three high bits are spare above the largest safe integer. Keep the
@@ -35,11 +37,42 @@ fn unpack(b: [u8; 7]) -> (Iteration, u64) {
         Iteration::Text,
         Iteration::Wrapped,
         Iteration::Helper,
+        Iteration::Map,
+        Iteration::Set,
     ][(v >> 53) as usize];
     (kind, v & POSITION)
 }
 
 impl Heap {
+    /// This iterator stores a matcher record, not a numeric collection cursor.
+    pub fn regexp_iterator(
+        &mut self,
+        record: Handle,
+        proto: Handle,
+    ) -> Result<Handle, StorageError> {
+        self.header(record)?;
+        self.header(proto)?;
+        let h = self.object()?;
+        let header = self.header_mut(h)?;
+        header.parent = Prototype::Link(proto);
+        header.identity = Identity::RegExpIterator(record);
+        Ok(h)
+    }
+    pub fn regexp_iteration(&self, h: Handle) -> Result<Option<Option<Handle>>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::RegExpIterator(record) => Some(Some(record)),
+            Identity::RegExpIteratorDone => Some(None),
+            _ => None,
+        })
+    }
+    pub fn finish_regexp_iteration(&mut self, h: Handle) -> Result<(), StorageError> {
+        if self.regexp_iteration(h)?.is_none() {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::RegExpIteratorDone;
+        Ok(())
+    }
+
     pub fn iterator(
         &mut self,
         owner: Handle,
@@ -94,6 +127,26 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn regexp_cursor_keeps_its_brand_after_releasing_the_matcher() {
+        let mut heap = Heap::new(8192);
+        let record = heap.object().unwrap();
+        let proto = heap.object().unwrap();
+        let it = heap.regexp_iterator(record, proto).unwrap();
+        assert_eq!(heap.collect(&[it]).unwrap().live_entries, 3);
+        assert_eq!(heap.regexp_iteration(it).unwrap(), Some(Some(record)));
+        assert_eq!(heap.iterator_state(it).unwrap(), None);
+        assert_eq!(heap.regexp_iteration(proto).unwrap(), None);
+        assert_eq!(heap.finish_regexp_iteration(proto), Err(StorageError::Kind));
+        heap.finish_regexp_iteration(it).unwrap();
+        assert_eq!(heap.collect(&[it]).unwrap().live_entries, 2);
+        assert_eq!(heap.regexp_iteration(it).unwrap(), Some(None));
+        assert_eq!(
+            heap.regexp_iterator(record, proto),
+            Err(StorageError::InvalidHandle)
+        );
+    }
+
     #[test]
     fn cursor_preserves_safe_integers_and_drops_owner_at_exhaustion() {
         for kind in [

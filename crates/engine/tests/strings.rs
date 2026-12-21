@@ -120,3 +120,107 @@ fn template_and_code_conversions_resume_once() {
         check(s);
     }
 }
+
+#[test]
+fn nested_json_survives_allocation_retries() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let p=compile_script(r#"let data={a:[1,{b:[2,3]}],c:{d:4}};let expected='{"a":[1,{"b":[2,3]}],"c":{"d":4}}';let pretty=JSON.stringify(data,null,2);
+    for(let i=0;i<200;i++){if(JSON.stringify(data)!==expected||JSON.stringify(data,null,2)!==pretty)throw i}42"#).unwrap();
+    for bytes in [1 << 18, (1 << 18) + 517, 1 << 19] {
+        let mut task = Task::start(&p, bytes).unwrap();
+        assert_eq!(
+            task.resume(&mut 1_000_000),
+            Progress::Done(Value::Number(42.)),
+            "heap {bytes}"
+        );
+    }
+}
+
+#[test]
+fn unicode_casing() {
+    for src in [
+        "'stra\\u00DFe'.toUpperCase()==='STRASSE'&&42",
+        "'\\u0130'.toLowerCase()==='i\\u0307'&&42",
+        "'A\\u0301\\u03A3'.toLowerCase()==='a\\u0301\\u03C2'&&42",
+        "'A\\u03A3\\u0301Z'.toLowerCase()==='a\\u03C3\\u0301z'&&42",
+        "'\\uD800a\\uDC00'.toUpperCase()==='\\uD800A\\uDC00'&&42",
+        "'\\uD801\\uDC00'.toLowerCase()==='\\uD801\\uDC28'&&42",
+        "let k=0;String.prototype.toUpperCase.call({toString(){k++;return 'a'}})==='A'&&k===1&&42",
+        "let n=0;try{String.prototype.toLowerCase.call(null)}catch(e){if(e instanceof TypeError)n=42}n",
+    ] {
+        check(src)
+    }
+}
+
+#[test]
+fn search_protocol() {
+    for src in [
+        "'abc'.search('b')===1&&'abc'.search()===0&&'abc'.search(/x/)===-1&&42",
+        "let r=/b/g;r.lastIndex=19;'abc'.search(r)===1&&r.lastIndex===19&&42",
+        "let r=/a/y;r.lastIndex=-0;'abc'.search(r)===0&&Object.is(r.lastIndex,-0)&&42",
+        "let x={};String.prototype.search.call(x,{[Symbol.search](v){return v===x?42:0}})",
+        "let o={lastIndex:{},exec(){this.lastIndex=3;return {index:42}}};let x=o.lastIndex;RegExp.prototype[Symbol.search].call(o,'')===42&&o.lastIndex===x&&42",
+        "let r=/a/;r.lastIndex=4;r.exec=function(){this.lastIndex=42;throw 1};try{'a'.search(r)}catch(e){r.lastIndex}",
+        "let r=/a/;r.exec=null;r.lastIndex=5;'a'.search(r)===0&&r.lastIndex===5&&42",
+        "let log='';let n=1;let r={get lastIndex(){log+='g';return n},set lastIndex(v){log+='s';n=v},exec(){log+='e';return {get index(){log+='i';return 42}}}};RegExp.prototype[Symbol.search].call(r,'x')===42&&log==='gsegsi'&&n===1&&42",
+        "let r={lastIndex:1,exec(){return 2}};try{RegExp.prototype[Symbol.search].call(r,'')}catch(e){e instanceof TypeError&&r.lastIndex===0&&42}",
+    ] {
+        check(src)
+    }
+}
+
+#[test]
+fn replacement_protocol() {
+    for src in [
+        "'aba'.replace('a','x')==='xba'&&42",
+        "'aba'.replaceAll('a','x')==='xbx'&&42",
+        "'ab'.replaceAll('','|')==='|a|b|'&&42",
+        "'abc'.replace('b',\"$$-$&-$`-$'-$1\")==='a$-b-a-c-$1c'&&42",
+        "let log='';let a='aba'.replaceAll('a',(m,i,s)=>{log+=i;return {toString(){return s.length}}});log==='02'&&a==='3b3'&&42",
+        "let x={};String.prototype.replace.call(x,{[Symbol.replace](v,r){return v===x?r:0}},42)",
+        "let n=0;try{'x'.replaceAll(/x/,'')}catch(e){if(e instanceof TypeError)n=42}n",
+        "let n=0;'x'.replace('z',{toString(){n=42;return ''}});n",
+        "let n=0;let a='aaa'.replaceAll('aa',()=>{n++;return '$&'});n===1&&a==='$&a'&&42",
+        "'ab'.replaceAll('',(m,i)=>i)==='0a1b2'&&42",
+        "let x={[Symbol.match]:true,get flags(){return {toString(){return 'g'}}},[Symbol.replace](){return 42}};'x'.replaceAll(x,'')",
+    ] {
+        check(src)
+    }
+}
+
+#[test]
+fn regex_replacement() {
+    for src in [
+        "'abc'.replace(/(b)/,\"$$-$&-$`-$'-$01-$10-$2\")==='a$-b-a-c-b-b0-$2c'&&42",
+        "'aba'.replaceAll(/a/g,'x')==='xbx'&&42",
+        "'ab'.replace(/(?:)/g,'-')==='-a-b-'&&42",
+        "'\\uD83D\\uDE00'.replace(/(?:)/gu,'-')==='-\\uD83D\\uDE00-'&&42",
+        "'ab'.replace(/(?<letter>a)(x)?/,'$<letter>-$2-$<none>')==='a--b'&&42",
+        "let n=0;let x='aba'.replace(/(?<a>a)(b)?/g,(v,a,b,i,s,g)=>{n+=g.a===a&&s==='aba'?1:0;return i});n===2&&x==='02'&&42",
+        "let r=/a/g;let i=0;let log='';r.exec=()=>{log+='e';return i++?null:{0:'a',length:1,index:0}};let s='a'.replace(r,()=>{log+='r';return 'b'});s==='b'&&log==='eer'&&42",
+        "let r=/a/;r.exec=()=>({0:'a',index:0,length:1,groups:{get x(){return {toString(){return 'b'}}}}});'a'.replace(r,'$<x>')==='b'&&42",
+        "let n=0;try{'abc'.replace(/b/,()=>{throw 42})}catch(e){n=e}n",
+    ] {
+        check(src)
+    }
+}
+
+#[test]
+fn regexp_iterators_and_splitting() {
+    for src in [
+        "'a,b,c'.split(/,/).join('-')==='a-b-c'&&42",
+        "'a,b;c'.split(/([,;])/g,4).join('')==='a,b;'&&42",
+        "'a'.split(/(b)?a/)[1]===undefined&&''.split(/a/).length===1&&''.split(/(?:)/).length===0&&42",
+        "'\\uD83D\\uDE00x'.split(/(?:)/u).length===2&&42",
+        "let a='aba'.matchAll(/a/g);a.next().value.index===0&&a.next().value.index===2&&a.next().done&&a.next().done&&42",
+        "let r=/a/g;r.lastIndex=1;let a='aba'.matchAll(r);a.next().value.index===2&&r.lastIndex===1&&42",
+        "let a='abc'.matchAll('b');a.next().value.index===1&&a.next().done&&42",
+        "let a=/a/[Symbol.matchAll]('aa');!a.next().done&&a.next().done&&42",
+        "let n=0;try{'a'.matchAll(/a/)}catch(e){if(e instanceof TypeError)n=42}n",
+        "let r=/a/;let f='';r.constructor={[Symbol.species]:function(x,flags){f=flags;return /a/y}};'a'.split(r).length===2&&f==='y'&&42",
+        "let r=/a/g;let i=0;r.constructor={[Symbol.species]:function(){return {exec(){return i++?null:{0:'a',index:42}}}}};let a='a'.matchAll(r);a.next().value.index===42&&a.next().done&&42",
+        "let a='\\uD83D\\uDE00'.matchAll(/(?:)/gu);a.next().value.index===0&&a.next().value.index===2&&a.next().done&&42",
+    ] {
+        check(src)
+    }
+}

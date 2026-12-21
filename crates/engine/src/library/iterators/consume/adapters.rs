@@ -2,8 +2,10 @@
 //! cursor and reject recursive entry only while their algorithm is executing.
 use super::*;
 use ruvex_heap::Prototype;
+mod joint;
 mod lazy;
 
+const PARTIAL: u8 = 8;
 const TAG: u8 = 4;
 const INDEX: u8 = 5;
 const INNER: u8 = 6;
@@ -15,6 +17,7 @@ pub(in crate::library) fn adapter(c: &mut Invocation<'_>, op: Method, arg: Slot)
         WrappedNext | WrappedReturn => wrapped(c, op),
         HelperNext | HelperReturn => lazy::resume(c, op == HelperReturn),
         IteratorConcat => concat(c),
+        IteratorZip | IteratorZipKeyed => joint::create(c, op, arg),
         _ => create(c, op, arg),
     }
 }
@@ -51,6 +54,14 @@ fn build(c: &mut Invocation<'_>, op: Method, arg: Slot) -> Step {
         save(c, TAG, Value::Number(op as u16 as f64))?;
         save(c, INDEX, Value::Number(0.))?;
         save(c, INNER, Value::Undefined)?;
+        if matches!(op, IteratorChunks | IteratorWindows) {
+            save(c, INNER_NEXT, Value::Undefined)?;
+            save(
+                c,
+                PARTIAL,
+                Value::Boolean(op == IteratorChunks || c.length == 1),
+            )?;
+        }
     }
     let proto = standard::adapter_prototype(c.heap, helper)?;
     let kind = if helper {
@@ -79,7 +90,31 @@ fn create(c: &mut Invocation<'_>, op: Method, arg: Slot) -> Step {
             if let Some(e) = c.callback_throw() {
                 return close_throw(c, owner, e);
             }
-            if matches!(op, IteratorTake | IteratorDrop) {
+            if matches!(op, IteratorChunks | IteratorWindows) {
+                let Value::Number(n) = arg else {
+                    return error(c, owner, Exception::TypeError);
+                };
+                if !n.is_finite()
+                    || standard::math::round(n, standard::math::Rounding::TowardZero) != n
+                {
+                    return error(c, owner, Exception::TypeError);
+                }
+                if !(1.0..=f64::from(u32::MAX)).contains(&n) {
+                    return error(c, owner, Exception::RangeError);
+                }
+                if op == IteratorWindows {
+                    let mode = c.argument(1)?;
+                    let named = |key: &str| {
+                        c.string_units(mode)
+                            .is_some_and(|u| u.iter().copied().eq(key.encode_utf16()))
+                    };
+                    let partial = named("allow-partial");
+                    if !partial && mode != Value::Undefined && !named("only-full") {
+                        return error(c, owner, Exception::TypeError);
+                    }
+                    c.length = u64::from(partial);
+                }
+            } else if matches!(op, IteratorTake | IteratorDrop) {
                 match c.number_step(arg) {
                     Err(Failure::Thrown(kind)) => return error(c, owner, kind),
                     Err(e) => return Err(e),

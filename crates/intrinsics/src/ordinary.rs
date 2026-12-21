@@ -83,6 +83,13 @@ pub fn copy_key(
     include_hidden: bool,
 ) -> Result<bool, StorageError> {
     let text = if let Value::Object(h) = target {
+        if include_hidden && let Some(name) = heap.namespace_key(h, cursor)? {
+            let mut key = heap.buffer(name.len())?;
+            key.extend_from_slice(name);
+            let id = heap.insert(key)?;
+            append(heap, out, Value::String(PayloadKey::Dynamic(id)))?;
+            return Ok(true);
+        }
         let Some((name, d)) = heap.field(h, cursor)? else {
             return Ok(false);
         };

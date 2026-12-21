@@ -10,8 +10,11 @@ pub use json::{quote_json, valid_raw_json};
 mod realm;
 pub use ordinary::{append, copy_key, decimal, has_own, is_array, string_index};
 pub use realm::{
-    Method, adapter_prototype, binary_constructor, error, expose_symbols, install, install_global,
-    iterator_family, iterator_prototype, scalar_prototype,
+    Method, adapter_prototype, async_prototype, binary_constructor, collection_family,
+    collection_iterator, disposable_family, error, expose_symbols, generator_family, install,
+    install_global, instant_prototype, internal_method, iterator_family, iterator_prototype,
+    promise_callback, promise_family, proxy_revoker, regexp_iterator_prototype, scalar_prototype,
+    species_key, weak_family,
 };
 use ruvex_value::Value;
 

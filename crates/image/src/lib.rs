@@ -3,7 +3,8 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use ruvex_bytecode::{
-    Function, Invalid, MAX_CONSTANTS, MAX_LIMBS, MAX_SLOTS, MAX_UNITS, MAX_WORDS, Program,
+    Function, FunctionText, Invalid, MAX_CONSTANTS, MAX_LIMBS, MAX_SLOTS, MAX_SOURCE_BYTES,
+    MAX_UNITS, MAX_WORDS, Program,
 };
 
 mod disasm;
@@ -34,33 +35,85 @@ const SCRIPT_NAMES: u32 = 65536;
 const CLOSURE_NAMES: u32 = 131072;
 const ENUMERATION: u32 = 262144;
 const REFERENCE_KEY: u32 = 1 << 19;
+const ITERATION: u32 = 1 << 20;
+const EXCLUSIONS: u32 = 1 << 21;
+const PARAMETER_PATTERNS: u32 = 1 << 22;
+const ARRAY_PREFIX: u32 = 1 << 23;
+const INDEX_READ: u32 = 1 << 24;
+const LITERAL_READ: u32 = 1 << 25;
+const CLASSES: u32 = 1 << 26;
+const HERITAGE: u32 = 1 << 27;
+const SUPER_PROPERTIES: u32 = 1 << 28;
+const PRIVATE_ELEMENTS: u32 = 1 << 29;
+const GENERATORS: u32 = 1 << 30;
+const TEMPLATES: u32 = 1 << 31;
 
 fn features(p: &Program) -> u32 {
     use ruvex_bytecode::Op::*;
     let mut bits = if p.integers().is_empty() { 0 } else { INTEGERS };
     if !p.functions().is_empty() {
         bits |= FUNCTIONS;
+        if p.functions().iter().any(|f| f.class_constructor) {
+            bits |= CLASSES;
+        }
+        if p.functions().iter().any(|f| f.derived) {
+            bits |= HERITAGE;
+        }
+        if p.functions().iter().any(|f| f.parameter_patterns) {
+            bits |= PARAMETER_PATTERNS;
+        }
     }
     for pc in 0..p.words().len() {
         match p.at(pc).expect("verified").op {
-            Call | Construct | Closure | InitCell | LoadCell | StoreCell | Receiver | Arguments
-            | MapArgument => bits |= FUNCTIONS,
+            RegisterModule | BeginModule | PublishModule | NewNamespace | BindImport
+            | BindExport | SealNamespace => bits |= OBJECTS | FUNCTIONS,
+            ImportMeta | RegisterResource | ModuleJoin | ImportFunction | Call | EvalCall
+            | StrictEvalCall | Construct | Closure | InitCell | LoadCell | StoreCell | Receiver
+            | Arguments | MapArgument => bits |= FUNCTIONS,
             NamedClosure | GetterClosure | SetterClosure => bits |= FUNCTIONS | CLOSURE_NAMES,
-            LoadGlobal | StoreGlobal => bits |= GLOBALS,
-            BeginScript | DeclareName | InitName | LoadName | ProbeName | StoreName
+            LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal => {
+                bits |= GLOBALS
+            }
+            OpenVars | EvalScope | BeginScript | DeclareName | InitName | LoadName | DeleteName
+            | ScopedLoad | ScopedStore | ScopedDelete | MissingName | ProbeName | StoreName
             | StoreLoose => bits |= SCRIPT_NAMES,
             Enumerate | NextKey => bits |= ENUMERATION,
             ReferenceKey => bits |= REFERENCE_KEY | OBJECTS,
+            IteratorKey | AsyncIteratorKey | SyncContinuation | RequireObject => bits |= ITERATION,
+            ArrayPrefix => bits |= ARRAY_PREFIX | ITERATION | ARRAYS,
             TypeOf => bits |= TYPEOF,
             Guard | Throw => bits |= HANDLERS,
             InstanceOf => bits |= INSTANCEOF,
             FreshCells | NextCells => bits |= ITERATION_CELLS | FUNCTIONS,
             NewArray | Elide | Append | Extend => bits |= ARRAYS,
-            CallList | ConstructList | Rest => bits |= ARRAYS | FUNCTIONS,
+            CallList | EvalList | StrictEvalList | ConstructList | Rest => {
+                bits |= ARRAYS | FUNCTIONS
+            }
             Getter | Setter => bits |= ACCESSORS,
+            ClassGetter | ClassSetter => bits |= CLASSES | ACCESSORS | OBJECTS,
+            PrivateName | PrivateField | PrivateMethod | PrivateGetter | PrivateSetter
+            | PrivateGet | PrivateSet | PrivateHas => bits |= PRIVATE_ELEMENTS | OBJECTS,
+            HomePrototype | GetSuper | SetSuper | StrictSetSuper => {
+                bits |= SUPER_PROPERTIES | OBJECTS
+            }
+            ToText => bits |= TEMPLATES,
+            RegExpLiteral => bits |= OBJECTS,
+            TemplateObject => bits |= TEMPLATES | OBJECTS | ARRAYS,
+            ModuleAwait | GeneratorStart | Yield | YieldResult | ResumeKind => {
+                bits |= GENERATORS | FUNCTIONS | ITERATION | OBJECTS
+            }
+            NewTarget => bits |= HERITAGE | FUNCTIONS,
+            CheckHeritage | Inherit | SuperBase | SuperCall | BindThis => {
+                bits |= HERITAGE | CLASSES | FUNCTIONS | OBJECTS
+            }
+            SuperList => bits |= HERITAGE | CLASSES | FUNCTIONS | OBJECTS | ARRAYS,
+            ClassMethod => bits |= CLASSES | OBJECTS,
             Raise => bits |= EXCEPTIONS,
             Get => bits |= PROPERTIES,
+            GetIndex => bits |= PROPERTIES | INDEX_READ,
+            GetLiteral => bits |= PROPERTIES | LITERAL_READ,
             Spread => bits |= SPREAD,
+            SpreadExcept => bits |= SPREAD | EXCLUSIONS,
             Power => bits |= POWER,
             ToNumeric | Increment | Decrement => bits |= UPDATES,
             NewObject | Define | Set | StrictSet | SetPrototype | Has | Delete | StrictDelete
@@ -79,7 +132,10 @@ pub const MAX_BYTES: usize = HEADER
     + MAX_UNITS * 2
     + MAX_LIMBS * 4
     + 4
-    + MAX_CONSTANTS * 14;
+    + MAX_CONSTANTS * 14
+    + MAX_METADATA;
+const MAX_METADATA: usize = 4 + MAX_CONSTANTS * 8 + MAX_SOURCE_BYTES;
+const SOURCE_TAG: [u8; 4] = *b"FTXT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -104,6 +160,7 @@ struct Layout {
     units: usize,
     integers: usize,
     limbs: usize,
+    metadata: usize,
 }
 impl Layout {
     fn length(&self) -> Result<usize, Error> {
@@ -119,12 +176,23 @@ impl Layout {
             || self.strings > MAX_CONSTANTS
             || self.units > MAX_UNITS
             || self.integers > MAX_CONSTANTS
+            || self.metadata > MAX_METADATA
             || self.limbs > MAX_LIMBS
         {
             return Err(Error::Limit);
         }
+        if self.metadata != 0 {
+            let count = self.functions.ok_or(Error::Features)?;
+            if count < 2 || self.metadata <= 4 + 8 * count {
+                return Err(Error::Layout);
+            }
+            if self.metadata - (4 + 8 * count) > MAX_SOURCE_BYTES {
+                return Err(Error::Limit);
+            }
+        }
         // All operands are bounded above. Their sum fits a 32-bit address space.
         Ok(HEADER
+            + self.metadata
             + self.functions.map_or(0, |n| 4 + 14 * n)
             + self.words * 4
             + self.numbers * 8
@@ -163,6 +231,9 @@ pub fn encode(program: &Program) -> Result<Vec<u8>, Error> {
         units: program.strings().iter().map(Vec::len).sum(),
         integers: program.integers().len(),
         limbs: program.integers().iter().map(Vec::len).sum(),
+        metadata: program
+            .function_text()
+            .map_or(0, |data| 4 + 8 * data.ranges.len() + data.text.len()),
     };
     let len = layout.length()?;
     let mut out = reserved(len)?;
@@ -178,7 +249,7 @@ pub fn encode(program: &Program) -> Result<Vec<u8>, Error> {
         layout.numbers,
         layout.strings,
         layout.units,
-        0,
+        layout.metadata,
         len,
         layout.integers,
         0,
@@ -196,7 +267,12 @@ pub fn encode(program: &Program) -> Result<Vec<u8>, Error> {
                 f.parameters,
                 u8::from(f.strict),
                 f.length,
-                u8::from(f.constructible),
+                u8::from(f.constructible)
+                    | (u8::from(f.parameter_patterns) << 1)
+                    | (u8::from(f.class_constructor) << 2)
+                    | (u8::from(f.derived) << 3)
+                    | (u8::from(f.generator) << 4)
+                    | (u8::from(f.asynchronous) << 5),
             ]);
         }
     }
@@ -217,6 +293,14 @@ pub fn encode(program: &Program) -> Result<Vec<u8>, Error> {
         for &word in integer {
             out.extend_from_slice(&word.to_le_bytes());
         }
+    }
+    if let Some(data) = program.function_text() {
+        out.extend_from_slice(&SOURCE_TAG);
+        for &(start, end) in &data.ranges {
+            out.extend_from_slice(&start.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+        }
+        out.extend_from_slice(data.text.as_bytes());
     }
     debug_assert_eq!(out.len(), len);
     let crc = checksum(&out);
@@ -259,31 +343,8 @@ pub fn decode(bytes: &[u8]) -> Result<Program, Error> {
         return Err(Error::Layout);
     }
     let flags = input.word()?;
-    if flags
-        & !(INTEGERS
-            | OPERATORS
-            | EXCEPTIONS
-            | PROPERTIES
-            | OBJECTS
-            | UPDATES
-            | SPREAD
-            | POWER
-            | FUNCTIONS
-            | ACCESSORS
-            | ARRAYS
-            | GLOBALS
-            | TYPEOF
-            | HANDLERS
-            | INSTANCEOF
-            | ITERATION_CELLS
-            | SCRIPT_NAMES
-            | CLOSURE_NAMES
-            | ENUMERATION
-            | REFERENCE_KEY)
-        != 0
-    {
-        return Err(Error::Features);
-    }
+    // All 32 bits are assigned. The decoded program must reproduce
+    // the exact capability word before the loader can return it.
     let registers = u16::from_le_bytes(input.next()?);
     if input.next::<2>()? != [0, 0] {
         return Err(Error::Layout);
@@ -295,12 +356,10 @@ pub fn decode(bytes: &[u8]) -> Result<Program, Error> {
         numbers: input.count()?,
         strings: input.count()?,
         units: input.count()?,
+        metadata: input.count()?,
         integers: 0,
         limbs: 0,
     };
-    if input.word()? != 0 {
-        return Err(Error::Features);
-    } // future debug section
     let size = input.count()?;
     layout.integers = input.count()?;
     if (flags & INTEGERS != 0) != (layout.integers != 0) {
@@ -342,12 +401,19 @@ pub fn decode(bytes: &[u8]) -> Result<Program, Error> {
                 _ => return Err(Error::Features),
             },
             length: input.next::<1>()?[0],
-            constructible: match input.next::<1>()?[0] {
-                0 => false,
-                1 => true,
-                _ => return Err(Error::Features),
-            },
+            ..Function::default()
         });
+        let attributes = input.next::<1>()?[0];
+        if attributes & !63 != 0 {
+            return Err(Error::Features);
+        }
+        let function = functions.last_mut().expect("record");
+        function.constructible = attributes & 1 != 0;
+        function.parameter_patterns = attributes & 2 != 0;
+        function.class_constructor = attributes & 4 != 0;
+        function.derived = attributes & 8 != 0;
+        function.generator = attributes & 16 != 0;
+        function.asynchronous = attributes & 32 != 0;
     }
     let mut words = reserved(layout.words)?;
     for _ in 0..layout.words {
@@ -382,7 +448,7 @@ pub fn decode(bytes: &[u8]) -> Result<Program, Error> {
         }
         integers.push(words);
     }
-    if remaining != 0 || !input.0.is_empty() {
+    if remaining != 0 || input.0.len() != layout.metadata {
         return Err(Error::Layout);
     }
     let program = Program::verify_unit(registers, words, numbers, texts, integers, functions)
@@ -390,5 +456,21 @@ pub fn decode(bytes: &[u8]) -> Result<Program, Error> {
     if features(&program) != flags {
         return Err(Error::Features);
     }
-    Ok(program)
+    if layout.metadata == 0 {
+        return Ok(program);
+    }
+    if input.next::<4>()? != SOURCE_TAG {
+        return Err(Error::Features);
+    }
+    let count = program.functions().len();
+    let mut ranges = reserved(count)?;
+    for _ in 0..count {
+        ranges.push((input.word()?, input.word()?));
+    }
+    let mut bytes = reserved(input.0.len())?;
+    bytes.extend_from_slice(input.0);
+    let text = alloc::string::String::from_utf8(bytes).map_err(|_| Error::Layout)?;
+    program
+        .with_function_text(FunctionText { text, ranges })
+        .map_err(Error::Invalid)
 }

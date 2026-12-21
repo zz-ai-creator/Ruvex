@@ -20,7 +20,7 @@ pub(super) struct Candidate<'s> {
 impl<'s> Plan<'s> {
     pub(super) fn projections(
         &mut self,
-        source: &'s str,
+        source: &'s Source<'s>,
         nodes: &[Node],
         statements: &[Statement],
         functions: &[Function],
@@ -36,7 +36,11 @@ impl<'s> Plan<'s> {
             return Ok(());
         }
         for (index, f) in functions.iter().enumerate() {
-            if f.kind != FunctionKind::Declaration
+            if self.sites[index] != 0
+                || f.generator
+                || f.asynchronous
+                || f.kind != FunctionKind::Declaration
+                || !f.patterns.is_empty()
                 || f.rest
                 || f.defaults.iter().any(Option::is_some)
             {
@@ -45,7 +49,7 @@ impl<'s> Plan<'s> {
             let [Statement::Return(Some(i))] = f.body.statements.as_slice() else {
                 continue;
             };
-            let name = f.name.expect("declaration").in_text(source).expect("name");
+            let name = f.name.expect("declaration").spelling(source).expect("name");
             if name == "arguments"
                 || name == "eval"
                 || captured.binary_search(&name).is_ok()
@@ -55,7 +59,7 @@ impl<'s> Plan<'s> {
             }
             let value = f.body.nodes[*i];
             let result = if matches!(value.form, Form::Name) {
-                if value.span.in_text(source) == Some("arguments") {
+                if value.span.spelling(source) == Some("arguments") {
                     continue;
                 }
                 if let Some(j) = crate::leaf::formal(f, source, value.span) {
@@ -97,7 +101,7 @@ impl<'s> Plan<'s> {
             | Statement::Function { name, .. }
             | Statement::BindCatch(Some(name)) = stmt
             {
-                declarations.push(name.in_text(source).expect("declaration"));
+                declarations.push(name.spelling(source).expect("declaration"));
             }
         }
         declarations.sort_unstable();
@@ -118,7 +122,7 @@ impl<'s> Plan<'s> {
                 .expect("root declaration")];
             c.eligible = high - low == 1 && b.input.is_none();
             if let Projection::Read(span) = c.result {
-                let name = span.in_text(source).expect("read");
+                let name = span.spelling(source).expect("read");
                 c.eligible &= shadowed.binary_search(&name).is_err();
             }
         }
@@ -129,8 +133,9 @@ impl<'s> Plan<'s> {
                     return Ok(());
                 }
                 Form::Name => (node.span, false),
-                Form::Assign { target, .. } => {
-                    let key = target.in_text(source).expect("target");
+                Form::Assign { target, .. }
+                | Form::PatternStep(ruvex_syntax::Pattern::WriteName { target, .. }) => {
+                    let key = target.spelling(source).expect("target");
                     if let Ok(i) = candidates.binary_search_by_key(&key, |c| c.name) {
                         candidates[i].eligible = false;
                     }
@@ -158,7 +163,7 @@ impl<'s> Plan<'s> {
                 }
                 _ => continue,
             };
-            let key = span.in_text(source).expect("name");
+            let key = span.spelling(source).expect("name");
             if key == "eval" || (!self.is_function && key == "globalThis") {
                 candidates.clear();
                 return Ok(());

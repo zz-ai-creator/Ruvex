@@ -97,14 +97,11 @@ fn string_conversion_and_json_primitive_results() {
         check(s)
     }
     for s in [
-        "JSON.stringify({})",
-        "JSON.stringify(42,()=>0)",
-        "JSON.stringify(1,null,{})",
+        "JSON.stringify({})==='{}'&&42",
+        "JSON.stringify(42,()=>0)==='0'&&42",
+        "JSON.stringify(1,null,{})==='1'&&42",
     ] {
-        assert!(
-            matches!(evaluate_script(s, 5000, 65536), Err(Error::Unsupported(_))),
-            "{s}"
-        );
+        check(s)
     }
 }
 
@@ -205,8 +202,8 @@ fn errors_precede_wrong_results() {
         Err(Error::Thrown(Exception::RangeError))
     );
     assert_eq!(
-        evaluate_script("Object.entries({})", 5000, 65536),
-        Err(Error::Unsupported(Feature::ObjectPrototype))
+        evaluate_script("Object.entries({}).length", 5000, 65536),
+        Ok(Value::Number(0.))
     );
     let p = compile_script("Array.isArray([])").unwrap();
     let mut vm = ruvex_vm::Task::start(&p, 65536).unwrap();

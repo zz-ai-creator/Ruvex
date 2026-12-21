@@ -138,15 +138,24 @@ pub fn candidate(words: &[u32]) -> bool {
             continue;
         }
         last = None;
-        if id == Op::IfFalse as u8 && known.has(a) {
+        if (id == Op::IfFalse as u8 || id == Op::IfTrue as u8) && known.has(a) {
             return true;
         }
-        if (id == Op::StrictEq as u8 || id == Op::StrictNe as u8) && known.has(b) && known.has(c) {
+        if (id == Op::StrictEq as u8
+            || id == Op::StrictNe as u8
+            || id == Op::Equal as u8
+            || id == Op::NotEqual as u8)
+            && known.has(b)
+            && known.has(c)
+        {
             return true;
         }
         if id == Op::Copy as u8 && known.has(b) {
             known.set(a)
-        } else if id == Op::IfFalse as u8 || id == Op::Jump as u8 || id == Op::Return as u8 {
+        } else if (id == Op::IfFalse as u8 || id == Op::IfTrue as u8)
+            || id == Op::Jump as u8
+            || id == Op::Return as u8
+        {
             known = Mask::default();
         } else {
             known.kill(a);
@@ -182,8 +191,10 @@ impl Pass {
         let mut conditional = false;
         for (pc, &word) in words.iter().enumerate() {
             let i = Decoded::decode(word).ok_or(Error::Malformed)?;
-            conditional |= i.op == Op::IfFalse;
-            if matches!(i.op, Op::Jump | Op::IfFalse | Op::Guard) && word != Op::Jump.abc(0, 0, 0) {
+            conditional |= matches!(i.op, Op::IfFalse | Op::IfTrue);
+            if matches!(i.op, Op::Jump | Op::IfFalse | Op::IfTrue | Op::Guard)
+                && word != Op::Jump.abc(0, 0, 0)
+            {
                 let next = target(pc, i, words.len())?;
                 if graph.labels[next] == 0 {
                     destinations += 1;
@@ -220,16 +231,29 @@ impl Graph<'_> {
             if i.op == Op::Jump && i.displacement() == 0 {
                 continue;
             }
-            if i.op == Op::IfFalse {
+            if matches!(i.op, Op::IfFalse | Op::IfTrue) {
                 if let Some(b) = read(i.a).truth(pool) {
                     *word = Op::Jump
-                        .branch(0, if b { 0 } else { i.displacement() })
+                        .branch(
+                            0,
+                            if b == (i.op == Op::IfTrue) {
+                                i.displacement()
+                            } else {
+                                0
+                            },
+                        )
                         .ok_or(Error::Malformed)?;
                 }
             }
             if matches!(
                 i.op,
-                Op::Jump | Op::IfFalse | Op::Return | Op::Throw | Op::Raise | Op::BeginScript
+                Op::Jump
+                    | Op::IfFalse
+                    | Op::IfTrue
+                    | Op::Return
+                    | Op::Throw
+                    | Op::Raise
+                    | Op::BeginScript
             ) {
                 block = pc + 2;
                 continue;
@@ -258,12 +282,24 @@ impl Graph<'_> {
                         Unknown
                     }
                 }
-                Op::StrictEq | Op::StrictNe => {
+                Op::StrictEq | Op::StrictNe | Op::Equal | Op::NotEqual => {
                     let (x, y) = (read(i.b), read(i.c));
-                    if matches!(x, Unknown) || matches!(y, Unknown) {
+                    if x == Unknown || y == Unknown {
                         Unknown
                     } else {
-                        Bool(x.same(y, pool) == (i.op == Op::StrictEq))
+                        let equal = if matches!(i.op, Op::Equal | Op::NotEqual) {
+                            // These facts are primitive and have no conversion hooks.
+                            match (x, y) {
+                                (Null | Undefined, Null | Undefined) => true,
+                                (Number(n), Bool(b)) | (Bool(b), Number(n)) => {
+                                    pool[n as usize] == f64::from(u8::from(b))
+                                }
+                                _ => x.same(y, pool),
+                            }
+                        } else {
+                            x.same(y, pool)
+                        };
+                        Bool(equal == matches!(i.op, Op::StrictEq | Op::Equal))
                     }
                 }
                 _ => Unknown,
@@ -290,7 +326,7 @@ impl Graph<'_> {
                 {
                     discard = true
                 }
-                Op::IfFalse | Op::Jump => {
+                Op::IfFalse | Op::IfTrue | Op::Jump => {
                     let dest = target(pc, ins, words.len())?;
                     if ins.op == Op::Jump {
                         live = Mask::default()
@@ -370,7 +406,8 @@ impl Graph<'_> {
             }
             let word = words[pc];
             let i = Decoded::decode(word).ok_or(Error::Malformed)?;
-            words[dst as usize] = if matches!(i.op, Op::IfFalse | Op::Jump | Op::Guard) {
+            words[dst as usize] = if matches!(i.op, Op::IfFalse | Op::IfTrue | Op::Jump | Op::Guard)
+            {
                 let dest = target(pc, i, words.len())?;
                 let delta = (self.labels[dest] & !DROP) as i32 - dst as i32 - 1;
                 i.op.branch(if i.op == Op::Jump { 0 } else { i.a }, delta)

@@ -25,15 +25,25 @@ pub(super) fn root(value: Option<Slot>) -> Option<Handle> {
 pub(super) enum Binding {
     Local(Option<Slot>),
     Shared(Handle),
+    Import(Handle),
 }
 impl Binding {
     pub(super) fn edge(self) -> Option<Handle> {
         match self {
             Self::Local(value) => root(value),
-            Self::Shared(h) => Some(h),
+            Self::Shared(h) | Self::Import(h) => Some(h),
         }
     }
 }
+// A weak hint never crosses arenas. Its validated parent supplies the
+// owner, and generation zero is reserved for the empty option.
+#[derive(Clone, Copy)]
+pub(super) struct WeakChild {
+    index: u32,
+    generation: core::num::NonZeroU32,
+}
+const _: () = assert!(size_of::<Option<WeakChild>>() == 8);
+
 impl Heap {
     /// A frame with no local cells is just an immutable edge. Reuse it
     /// only for the exact same parent. Retaining this edge preserves
@@ -44,12 +54,44 @@ impl Heap {
         parent: Option<Handle>,
         count: u16,
     ) -> Result<Handle, StorageError> {
-        if let (0, Some(h), Some(outer)) = (count, active, parent) {
+        let (0, Some(outer)) = (count, parent) else {
+            return self.environment(parent, count);
+        };
+        if let Some(h) = active {
             if matches!(self.scope(h)?, [Binding::Local(Some(Value::Object(p)))] if *p==outer) {
                 return Ok(h);
             }
         }
-        self.environment(parent, count)
+        self.empty_child(outer)
+    }
+
+    fn empty_child(&mut self, outer: Handle) -> Result<Handle, StorageError> {
+        // Repeated sibling calls can share the same empty edge even when
+        // the caller has locals. A dead child's generation never matches
+        // a new occupant of the slot. The hint keeps neither endpoint alive.
+        let index = self.check(outer)?;
+        let Some(Payload::Environment(_, cached, _)) = &self.entries[index].payload else {
+            return Err(StorageError::Kind);
+        };
+        if let Some(hint) = *cached {
+            let h = Handle {
+                owner: outer.owner,
+                index: hint.index,
+                generation: hint.generation.get(),
+            };
+            if self.check(h).is_ok() {
+                return Ok(h);
+            }
+        }
+        let child = self.environment(Some(outer), 0)?;
+        let Some(Payload::Environment(_, cached, _)) = &mut self.entries[index].payload else {
+            unreachable!("publishing a scope preserves its parent")
+        };
+        *cached = Some(WeakChild {
+            index: child.index,
+            generation: core::num::NonZeroU32::new(child.generation).expect("live slot"),
+        });
+        Ok(child)
     }
 
     pub fn environment(
@@ -71,14 +113,88 @@ impl Heap {
             .map_err(|_| StorageError::Allocation)?;
         values.resize(len, Binding::Local(None));
         values[0] = Binding::Local(parent.map(Value::Object));
-        self.publish(Payload::Environment(values), false)
+        self.publish(Payload::Environment(values, None, None), false)
     }
     pub(super) fn scope(&self, h: Handle) -> Result<&[Binding], StorageError> {
         match self.lookup(h) {
-            Some(Payload::Environment(v)) => Ok(v),
+            Some(Payload::Environment(v, ..)) => Ok(v),
             Some(_) => Err(StorageError::Kind),
             None => Err(StorageError::InvalidHandle),
         }
+    }
+    /// Each non-strict activation that can extend its variable environment
+    /// owns one private directory. Block renewals share the same directory.
+    pub fn open_variables(&mut self, h: Handle) -> Result<(), StorageError> {
+        if self.scope(h)?.len() < 2 || self.variable_table(h)?.is_some() {
+            return Err(StorageError::Kind);
+        }
+        let table = self.object()?;
+        let i = self.check(h)?;
+        let Some(Payload::Environment(_, _, vars)) = &mut self.entries[i].payload else {
+            return Err(StorageError::Kind);
+        };
+        *vars = Some(table);
+        Ok(())
+    }
+    fn variable_table(&self, h: Handle) -> Result<Option<Handle>, StorageError> {
+        match self.lookup(h) {
+            Some(Payload::Environment(_, _, table)) => Ok(*table),
+            _ => Err(StorageError::Kind),
+        }
+    }
+    pub fn variable_owner(
+        &self,
+        current: Option<Handle>,
+        name: &[u16],
+        declare: bool,
+    ) -> Result<Option<Handle>, StorageError> {
+        self.variable_before(current, name, declare, usize::MAX)
+    }
+    pub fn activation_variables(
+        &self,
+        h: Handle,
+        depth: u8,
+    ) -> Result<Option<Handle>, StorageError> {
+        self.variable_table(self.owner(h, depth)?)
+    }
+    pub fn variable_depth(
+        &self,
+        mut env: Handle,
+        name: &[u16],
+        limit: u8,
+    ) -> Result<u8, StorageError> {
+        for level in 0..limit {
+            if let Some(table) = self.variable_table(env)?
+                && self.own(table, name)?.is_some()
+            {
+                return Ok(level);
+            }
+            env = self.scope(env)?[0]
+                .edge()
+                .ok_or(StorageError::InvalidHandle)?;
+        }
+        Ok(limit)
+    }
+    pub fn variable_before(
+        &self,
+        mut current: Option<Handle>,
+        name: &[u16],
+        declare: bool,
+        mut levels: usize,
+    ) -> Result<Option<Handle>, StorageError> {
+        while let Some(h) = current {
+            if levels == 0 {
+                break;
+            }
+            levels -= 1;
+            if let Some(table) = self.variable_table(h)?
+                && (declare || self.own(table, name)?.is_some())
+            {
+                return Ok(Some(table));
+            }
+            current = self.scope(h)?[0].edge();
+        }
+        Ok(None)
     }
     fn owner(&self, mut h: Handle, depth: u8) -> Result<Handle, StorageError> {
         for _ in 0..depth {
@@ -92,7 +208,7 @@ impl Heap {
     fn binding_value(&self, b: Binding) -> Result<Option<Slot>, StorageError> {
         match b {
             Binding::Local(v) => Ok(v),
-            Binding::Shared(h) => match self.lookup(h) {
+            Binding::Shared(h) | Binding::Import(h) => match self.lookup(h) {
                 Some(Payload::Shared(value)) => Ok(*value),
                 _ => Err(StorageError::Kind),
             },
@@ -106,7 +222,7 @@ impl Heap {
     }
     fn binding_mut(&mut self, h: Handle, at: usize) -> Result<&mut Binding, StorageError> {
         let i = self.check(h)?;
-        let Some(Payload::Environment(values)) = &mut self.entries[i].payload else {
+        let Some(Payload::Environment(values, ..)) = &mut self.entries[i].payload else {
             return Err(StorageError::Kind);
         };
         values.get_mut(at).ok_or(StorageError::InvalidHandle)
@@ -161,7 +277,68 @@ impl Heap {
                 binding
             });
         }
-        self.publish(Payload::Environment(next), false)
+        let vars = self.variable_table(h)?;
+        self.publish(Payload::Environment(next, None, vars), false)
+    }
+
+    pub(crate) fn alias_import(
+        &mut self,
+        dest: Handle,
+        slot: u8,
+        source: Handle,
+        key: u8,
+    ) -> Result<(), StorageError> {
+        self.link_binding(dest, slot, source, key, true)
+    }
+
+    /// Share a visible caller binding with a newly allocated evaluation scope.
+    /// An imported binding cannot acquire write access through another alias.
+    pub fn link_eval_slot(
+        &mut self,
+        dest: Handle,
+        slot: u8,
+        caller: Handle,
+        depth: u8,
+        key: u8,
+        readonly: bool,
+    ) -> Result<(), StorageError> {
+        let source = self.owner(caller, depth)?;
+        self.link_binding(dest, slot, source, key, readonly)
+    }
+
+    fn link_binding(
+        &mut self,
+        dest: Handle,
+        slot: u8,
+        source: Handle,
+        key: u8,
+        readonly: bool,
+    ) -> Result<(), StorageError> {
+        let at = usize::from(slot) + 1;
+        let from = usize::from(key) + 1;
+        if !matches!(self.binding(dest, at)?, Binding::Local(None))
+            || (dest == source && at == from)
+        {
+            return Err(StorageError::Kind);
+        }
+        let binding = self.binding(source, from)?;
+        let readonly = readonly || matches!(binding, Binding::Import(_));
+        let shared = match binding {
+            Binding::Shared(h) | Binding::Import(h) => h,
+            Binding::Local(value) => {
+                self.preflight(size_of::<Option<Slot>>())?;
+                self.reservation()?;
+                let h = self.publish(Payload::Shared(value), false)?;
+                *self.binding_mut(source, from)? = Binding::Shared(h);
+                h
+            }
+        };
+        *self.binding_mut(dest, at)? = if readonly {
+            Binding::Import(shared)
+        } else {
+            Binding::Shared(shared)
+        };
+        Ok(())
     }
 
     pub fn cell(&self, h: Handle, depth: u8, key: u8) -> Result<Option<Slot>, StorageError> {
@@ -182,6 +359,7 @@ impl Heap {
         let at = usize::from(key) + 1;
         let slot = match self.binding_mut(owner, at)? {
             Binding::Local(slot) => slot,
+            Binding::Import(_) => return Ok(false),
             Binding::Shared(shared) => {
                 let h = *shared;
                 let id = self.check(h)?;
@@ -202,6 +380,31 @@ impl Heap {
 mod tests {
     use super::*;
     use crate::Callable;
+    #[test]
+    fn evaluation_aliases_preserve_identity_initialization_and_imports() {
+        let mut h = Heap::new(1 << 16);
+        let root = h.environment(None, 2).unwrap();
+        let caller = h.environment(Some(root), 1).unwrap();
+        let scope = h.environment(None, 3).unwrap();
+        h.link_eval_slot(scope, 0, caller, 1, 0, false).unwrap();
+        assert_eq!(h.cell(scope, 0, 0).unwrap(), None);
+        assert!(!h.set_cell(scope, 0, 0, Value::Number(0.), false).unwrap());
+        assert!(h.set_cell(root, 0, 0, Value::Number(40.), true).unwrap());
+        assert_eq!(h.cell(scope, 0, 0).unwrap(), Some(Value::Number(40.)));
+        assert!(h.set_cell(scope, 0, 0, Value::Number(42.), false).unwrap());
+        assert_eq!(h.cell(root, 0, 0).unwrap(), Some(Value::Number(42.)));
+        h.alias_import(caller, 0, root, 0).unwrap();
+        h.link_eval_slot(scope, 1, caller, 0, 0, false).unwrap();
+        h.link_eval_slot(scope, 2, caller, 1, 0, true).unwrap();
+        for i in [1, 2] {
+            assert!(!h.set_cell(scope, 0, i, Value::Null, false).unwrap());
+            assert_eq!(h.cell(scope, 0, i).unwrap(), Some(Value::Number(42.)));
+        }
+        assert!(h.link_eval_slot(scope, 0, caller, 1, 1, false).is_err());
+        let next = h.renew_cells(root, 0, 0, true).unwrap();
+        assert!(h.set_cell(next, 0, 0, Value::Number(7.), false).unwrap());
+        assert_eq!(h.cell(scope, 0, 0).unwrap(), Some(Value::Number(42.)));
+    }
     #[test]
     fn empty_scope_reuse_requires_the_identical_live_parent() {
         let mut heap = Heap::new(8192);
@@ -233,6 +436,84 @@ mod tests {
             heap.call_environment(Some(distinct), Some(parent), 0),
             Err(StorageError::InvalidHandle)
         );
+    }
+
+    #[test]
+    fn weak_children_stay_with_their_heap() {
+        let mut left = Heap::new(8192);
+        let mut right = Heap::new(8192);
+        let a = left.environment(None, 1).unwrap();
+        let b = right.environment(None, 1).unwrap();
+        let child = left.call_environment(None, Some(a), 0).unwrap();
+        let other = right.call_environment(None, Some(b), 0).unwrap();
+        assert_eq!(
+            (child.index, child.generation),
+            (other.index, other.generation)
+        );
+        assert_ne!(child, other);
+        assert_eq!(
+            left.call_environment(None, Some(b), 0),
+            Err(StorageError::InvalidHandle)
+        );
+        assert_eq!(
+            right.call_environment(None, Some(a), 0),
+            Err(StorageError::InvalidHandle)
+        );
+        assert_eq!(left.call_environment(None, Some(a), 0).unwrap(), child);
+    }
+
+    #[test]
+    fn empty_children_are_weak_and_generation_checked() {
+        let mut heap = Heap::new(8192);
+        let parent = heap.environment(None, 1).unwrap();
+        let sibling = heap.environment(None, 2).unwrap();
+        let before = heap.used();
+        let first = heap
+            .call_environment(Some(sibling), Some(parent), 0)
+            .unwrap();
+        let after = heap.used();
+        for _ in 0..128 {
+            assert_eq!(heap.call_environment(None, Some(parent), 0).unwrap(), first);
+        }
+        assert_eq!(heap.used(), after);
+        heap.collect(&[parent, sibling]).unwrap();
+        assert_eq!(heap.used(), before);
+        assert_eq!(heap.cell(first, 1, 0), Err(StorageError::InvalidHandle));
+        let occupant = heap.environment(Some(sibling), 1).unwrap();
+        assert_eq!(occupant.index, first.index);
+        let second = heap
+            .call_environment(Some(sibling), Some(parent), 0)
+            .unwrap();
+        assert_ne!(second, first);
+        assert_ne!(second, occupant);
+        assert!(
+            heap.set_cell(second, 1, 0, Value::Number(42.), true)
+                .unwrap()
+        );
+        assert_eq!(heap.cell(parent, 0, 0).unwrap(), Some(Value::Number(42.)));
+        assert_eq!(heap.cell(sibling, 0, 0).unwrap(), None);
+        heap.collect(&[]).unwrap();
+        assert_eq!(heap.used(), 0);
+    }
+
+    #[test]
+    fn empty_children_follow_renewal_and_preserve_independent_locals() {
+        let mut heap = Heap::new(8192);
+        let outer = heap.environment(None, 1).unwrap();
+        let old = heap.call_environment(None, Some(outer), 0).unwrap();
+        let renewed = heap.renew_cells(outer, 0, 0, false).unwrap();
+        let new = heap.call_environment(Some(old), Some(renewed), 0).unwrap();
+        assert_ne!(old, new);
+        assert!(heap.set_cell(new, 1, 0, Value::Number(42.), true).unwrap());
+        assert_eq!(heap.cell(old, 1, 0).unwrap(), None);
+        let a = heap.call_environment(Some(old), Some(outer), 1).unwrap();
+        let b = heap.call_environment(Some(new), Some(outer), 1).unwrap();
+        assert_ne!(a, b);
+        assert!(heap.set_cell(a, 0, 0, Value::Number(41.), true).unwrap());
+        assert_eq!(heap.cell(b, 0, 0).unwrap(), None);
+        heap.collect(&[new]).unwrap();
+        assert_eq!(heap.call_environment(None, Some(renewed), 0).unwrap(), new);
+        assert_eq!(heap.cell(new, 1, 0).unwrap(), Some(Value::Number(42.)));
     }
 
     #[test]
@@ -268,6 +549,27 @@ mod tests {
         assert!(heap.set_cell(third, 0, 1, Value::Undefined, false).unwrap());
         assert_eq!(heap.cell(second, 0, 1).unwrap(), Some(Value::Undefined));
         assert_eq!(heap.collect(&[]).unwrap().live_entries, 0);
+    }
+    #[test]
+    fn import_edges_are_read_only_and_trace_the_current_value() {
+        let mut heap = Heap::new(16384);
+        let src = heap.environment(None, 1).unwrap();
+        let dst = heap.environment(None, 1).unwrap();
+        let next = heap.environment(None, 1).unwrap();
+        heap.alias_import(dst, 0, src, 0).unwrap();
+        assert_eq!(heap.cell(dst, 0, 0).unwrap(), None);
+        assert!(!heap.set_cell(dst, 0, 0, Value::Null, true).unwrap());
+        assert!(heap.set_cell(src, 0, 0, Value::Null, true).unwrap());
+        heap.alias_import(next, 0, dst, 0).unwrap();
+        assert!(!heap.set_cell(next, 0, 0, Value::Undefined, false).unwrap());
+        assert_eq!(heap.cell(src, 0, 0).unwrap(), Some(Value::Null));
+        let obj = heap.object().unwrap();
+        assert!(heap.set_cell(src, 0, 0, Value::Object(obj), false).unwrap());
+        heap.collect(&[next]).unwrap();
+        assert_eq!(heap.cell(next, 0, 0).unwrap(), Some(Value::Object(obj)));
+        heap.check(obj).unwrap();
+        heap.collect(&[]).unwrap();
+        assert!(heap.check(obj).is_err());
     }
     #[test]
     fn failed_renewal_preserves_every_binding() {

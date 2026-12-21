@@ -2,6 +2,8 @@
 #![no_std]
 extern crate alloc;
 mod calls;
+mod code;
+use code::Code;
 mod enumeration;
 mod initialization;
 mod integer;
@@ -14,6 +16,7 @@ mod property;
 mod scalar;
 pub mod services;
 pub use integer::format_integer;
+mod template;
 mod text;
 mod window;
 use ruvex_bytecode::{Op, Program};
@@ -30,6 +33,8 @@ pub enum Feature {
     ObjectCoercion,
     ObjectTransfer,
     HostBinding,
+    PendingModule,
+    Temporal,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -40,6 +45,9 @@ pub enum Failure {
 }
 impl From<StorageError> for Failure {
     fn from(e: StorageError) -> Self {
+        if e == StorageError::UninitializedBinding {
+            return Self::Thrown(Exception::ReferenceError);
+        }
         Self::Storage(e)
     }
 }
@@ -57,25 +65,38 @@ pub enum Progress<'a> {
 }
 
 pub struct Task<'p> {
-    program: &'p Program,
+    program: Code<'p>,
     frame: Window,
     calls: calls::Calls,
     library: Option<&'static services::Library>,
     strings: Heap,
+    // Only offsets, never guest objects. Entries survive GC and suspension
+    // because every hit checks the spelling and current descriptor.
+    hints: objects::FieldHints,
     recycle: bool,
     previous: Option<ruvex_heap::Handle>,
     reused: u64,
     pc: usize,
     script: u16,
+    wall_clock: Option<fn() -> i64>,
+    imports: Option<&'p [DataModule<'p>]>,
     unavailable_globals: &'p [&'p str],
     #[cfg(feature = "host-memory")]
     memory: Option<&'p memory::MemoryNamespace<'p>>,
+    #[cfg(feature = "host-memory")]
+    sink: Option<&'p memory::TextSink<'p>>,
 
     result: Option<Result<Slot, Failure>>,
     unwinding: Option<Failure>,
+    literal_state: services::LiteralState,
     integer_work: u64,
 }
 impl<'p> Task<'p> {
+    /// Supply UTC milliseconds since the Unix epoch. No ambient clock is read.
+    pub fn set_wall_clock(&mut self, source: Option<fn() -> i64>) {
+        self.wall_clock = source
+    }
+
     pub const DEFAULT_HEAP_LIMIT: usize = 8 << 20;
 
     pub fn start(program: &'p Program, frame_limit: usize) -> Result<Self, StorageError> {
@@ -103,9 +124,10 @@ impl<'p> Task<'p> {
         let mut strings = Heap::new(text_limit);
         let calls = calls::Calls::new(entry.cells, &mut strings, frame_limit)?;
         Ok(Self {
-            program,
+            program: Code::new(program),
             frame,
             strings,
+            hints: objects::FieldHints::EMPTY,
             calls,
             library,
             recycle: true,
@@ -113,20 +135,64 @@ impl<'p> Task<'p> {
             reused: 0,
             pc: 0,
             script: 0,
+            wall_clock: None,
+            imports: Some(&[]),
             unavailable_globals: &[],
             #[cfg(feature = "host-memory")]
             memory: None,
+            #[cfg(feature = "host-memory")]
+            sink: None,
 
             result: None,
             unwinding: None,
+            literal_state: Default::default(),
             integer_work: ruvex_integer::DEFAULT_WORK,
         })
     }
     pub fn set_integer_work(&mut self, work: u64) {
         self.integer_work = work;
     }
+    pub fn restrict_dynamic_code(&mut self, bytes: usize) {
+        self.program.remaining = self.program.remaining.min(bytes);
+    }
+    pub fn remaining_dynamic_code(&self) -> usize {
+        self.program.remaining
+    }
     pub fn remaining_integer_work(&self) -> u64 {
         self.integer_work
+    }
+    /// Configure an immutable task-local import map before starting execution.
+    /// None disables host resolution. Linked source modules remain available.
+    pub fn configure_imports(
+        &mut self,
+        imports: Option<&'p [DataModule<'p>]>,
+    ) -> Result<(), StorageError> {
+        if self.pc != 0 || self.strings.realm().is_some() {
+            return Err(StorageError::Kind);
+        }
+        if let Some(entries) = imports {
+            if entries.len() > 256 {
+                return Err(StorageError::Limit);
+            }
+            for (i, m) in entries.iter().enumerate() {
+                if m.specifier.len() > 256 || m.exports.len() > 64 {
+                    return Err(StorageError::Limit);
+                }
+                if entries[..i].iter().any(|n| n.specifier == m.specifier) {
+                    return Err(StorageError::Kind);
+                }
+                for (j, (name, value)) in m.exports.iter().enumerate() {
+                    if name.len() > 256 || matches!(value,ExportValue::Text(s) if s.len()>4096) {
+                        return Err(StorageError::Limit);
+                    }
+                    if m.exports[..j].iter().any(|(n, _)| n == name) {
+                        return Err(StorageError::Kind);
+                    }
+                }
+            }
+        }
+        self.imports = imports;
+        Ok(())
     }
     /// Reserve unavailable host globals for linked Scripts. Referencing one
     /// reports a missing capability instead of a catchable ReferenceError.
@@ -177,13 +243,16 @@ impl<'p> Task<'p> {
                 .strings
                 .collect(self.calls.thrown.as_ref().and_then(managed_root).as_slice()),
             Some(Err(_)) => self.strings.collect(&[]),
-            None => {
-                self.calls
-                    .collect(self.program, self.pc, self.frame.slots(), &mut self.strings)
-            }
+            None => self.calls.collect(
+                &self.program,
+                self.pc,
+                self.frame.slots(),
+                &mut self.strings,
+            ),
         }
     }
 
+    #[inline]
     pub fn resume(&mut self, budget: &mut u64) -> Progress<'_> {
         while self.result.is_none() {
             if let Some(failure) = self.unwinding {
@@ -206,20 +275,24 @@ impl<'p> Task<'p> {
                 Err(e) => Some(Err(e)),
             };
         }
-        match self.result.expect("terminal result") {
+        match self.result.as_ref().expect("terminal result") {
             Ok(Value::Object(_)) => Progress::Object,
-            Ok(slot) => Progress::Done(view(slot, self.program, &self.strings)),
-            Err(Failure::Storage(e)) => Progress::Failed(e),
-            Err(Failure::Thrown(e)) => Progress::Thrown(e),
-            Err(Failure::Uncaught) => match self.calls.thrown {
+            Ok(Value::Number(n)) => Progress::Done(Value::Number(*n)),
+            Ok(Value::Boolean(b)) => Progress::Done(Value::Boolean(*b)),
+            Ok(Value::Null) => Progress::Done(Value::Null),
+            Ok(Value::Undefined) => Progress::Done(Value::Undefined),
+            Ok(slot) => Progress::Done(view(slot, &self.program, &self.strings)),
+            Err(Failure::Storage(e)) => Progress::Failed(*e),
+            Err(Failure::Thrown(e)) => Progress::Thrown(*e),
+            Err(Failure::Uncaught) => match self.calls.thrown.as_ref() {
                 Some(Value::Object(h)) => self
                     .library
-                    .and_then(|library| (library.classify)(&self.strings, h))
+                    .and_then(|library| (library.classify)(&self.strings, *h))
                     .map_or(Progress::RaisedObject, Progress::Thrown),
-                Some(v) => Progress::Raised(view(v, self.program, &self.strings)),
+                Some(v) => Progress::Raised(view(v, &self.program, &self.strings)),
                 None => Progress::Failed(StorageError::Kind),
             },
-            Err(Failure::Unsupported(f)) => Progress::Unsupported(f),
+            Err(Failure::Unsupported(f)) => Progress::Unsupported(*f),
         }
     }
 
@@ -274,13 +347,44 @@ impl<'p> Task<'p> {
             .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
         let first = (library.error)(&mut self.strings, kind);
         let object = if matches!(first, Err(StorageError::Limit)) && self.strings.used() != 0 {
-            self.calls
-                .collect(self.program, self.pc, self.frame.slots(), &mut self.strings)?;
+            self.calls.collect(
+                &self.program,
+                self.pc,
+                self.frame.slots(),
+                &mut self.strings,
+            )?;
             (library.error)(&mut self.strings, kind)?
         } else {
             first?
         };
         Ok(Value::Object(object))
+    }
+
+    // A prefix guard is a bounded, read-only instruction. The immediate
+    // was validated at load time and never indexes the register file.
+    #[inline(never)]
+    fn array_prefix(
+        library: Option<&services::Library>,
+        heap: &Heap,
+        input: Slot,
+        count: u8,
+    ) -> Result<bool, StorageError> {
+        let (Some(lib), Value::Object(h)) = (library, input) else {
+            return Ok(false);
+        };
+        if heap
+            .length(h)?
+            .is_none_or(|len| len.value < u32::from(count))
+            || !(lib.array_iteration)(heap, h)?
+        {
+            return Ok(false);
+        }
+        for i in 0..u32::from(count) {
+            if heap.direct_index(h, i)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn dispatch(&mut self, budget: &mut u64) -> Result<Option<Slot>, Failure> {
@@ -292,69 +396,64 @@ impl<'p> Task<'p> {
             *budget -= 1;
             self.pc += 1;
             use Op::*;
-            if matches!(
-                ins.op,
-                Call | Construct
-                    | CallList
-                    | ConstructList
-                    | LoadGlobal
-                    | StoreGlobal
-                    | DeclareName
-                    | InitName
-                    | LoadName
-                    | ProbeName
-                    | StoreName
-                    | StoreLoose
-                    | Rest
-                    | Closure
-                    | NamedClosure
-                    | GetterClosure
-                    | SetterClosure
-                    | Receiver
-                    | Arguments
-                    | MapArgument
-                    | LoadCell
-                    | StoreCell
-                    | InitCell
-                    | FreshCells
-                    | NextCells
-                    | Enumerate
-                    | NextKey
-            ) {
-                self.control(ins)?;
-                continue;
-            }
-            if ins.op == BeginScript {
-                self.script = ins.bc();
-                continue;
-            }
-            if ins.op == Guard {
-                continue;
-            }
-            if ins.op == Throw {
-                self.calls.thrown = Some(self.frame.slots()[dst]);
-                return Err(Failure::Uncaught);
-            }
-            if ins.op == Return {
-                let result = self.frame.slots()[dst];
-                if self.calls.depth() == 0 {
-                    return Ok(Some(result));
-                }
-                self.leave(result);
-                continue;
-            }
-            let slots = self.frame.slots();
             match ins.op {
-                Jump | IfFalse => {
+                ModuleAwait | GeneratorStart | Yield | YieldResult | ResumeKind | CheckHeritage
+                | Inherit | NewTarget | SuperBase | SuperCall | SuperList | BindThis | EvalCall
+                | StrictEvalCall | EvalList | StrictEvalList | Call | Construct | CallList
+                | ConstructList | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal
+                | MissingGlobal | DeclareName | InitName | LoadName | DeleteName | ScopedLoad
+                | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut | MissingName
+                | ProbeName | StoreName | StoreLoose | Rest | Closure | NamedClosure
+                | GetterClosure | SetterClosure | Receiver | Arguments | RegisterModule
+                | BeginModule | PublishModule | NewNamespace | BindImport | BindExport
+                | SealNamespace | MapArgument | LoadCell | StoreCell | InitCell | FreshCells
+                | NextCells | Enumerate | NextKey => {
+                    self.control(ins)?;
+                    continue;
+                }
+                OpenVars => {
+                    self.strings
+                        .open_variables(self.calls.eval_environment().ok_or(StorageError::Kind)?)?;
+                    continue;
+                }
+                BeginScript => {
+                    self.script = ins.bc();
+                    continue;
+                }
+                EvalScope | Guard => continue,
+                Throw => {
+                    self.calls.thrown = Some(self.frame.slots()[dst]);
+                    return Err(Failure::Uncaught);
+                }
+                Return => {
+                    let result = self.frame.slots()[dst];
+                    if self.calls.depth() == 0 {
+                        if self.strings.front_job().is_some() {
+                            self.control(ins)?;
+                            continue;
+                        }
+                        return Ok(Some(result));
+                    }
+                    if self.calls.running_generator().is_some() {
+                        self.control(ins)?;
+                    } else {
+                        self.leave(result)?;
+                    }
+                    continue;
+                }
+                Jump | IfFalse | IfTrue => {
                     if ins.op == Jump
-                        || (!matches!(slots[dst], Value::Object(_))
-                            && !view(slots[dst], self.program, &self.strings).truthy())
+                        || (ins.op == IfTrue)
+                            == match self.frame.slots()[dst] {
+                                Value::Boolean(b) => b,
+                                Value::Object(_) => true,
+                                v => view(&v, &self.program, &self.strings).truthy(),
+                            }
                     {
                         self.pc = (self.pc as i64 + i64::from(ins.displacement())) as usize;
                     }
                     continue;
                 }
-                Return => unreachable!(),
                 Raise => {
                     return Err(Failure::Thrown(
                         ins.exception().expect("verified exception"),
@@ -362,7 +461,8 @@ impl<'p> Task<'p> {
                 }
                 _ => {}
             }
-            if let Some(output) = scalar::evaluate(ins, slots, self.program, &self.strings) {
+            let slots = self.frame.slots();
+            if let Some(output) = scalar::evaluate(ins, slots, &self.program, &self.strings) {
                 if self.recycle && self.calls.depth() == 0 {
                     if let Value::String(Key::Dynamic(old)) = slots[dst] {
                         self.previous = Some(old);
@@ -378,13 +478,46 @@ impl<'p> Task<'p> {
                 continue;
             }
             let direct = match ins.op {
-                NewObject | NewArray | Define => self.initialize(ins)?,
-                Get if !self.strings.collection_due() => objects::own_literal(
+                ArrayPrefix => Some(Value::Boolean(Self::array_prefix(
+                    self.library,
                     &self.strings,
-                    self.program,
+                    slots[x],
+                    ins.c,
+                )?)),
+                RegExpLiteral | NewObject | NewArray | Define => self.initialize(ins)?,
+                Set | StrictSet
+                    if !self.strings.collection_due()
+                        && objects::store_direct(
+                            &mut self.strings,
+                            &mut self.hints,
+                            &self.program,
+                            self.calls.global,
+                            slots[dst],
+                            slots[x],
+                            slots[y],
+                        )? =>
+                {
+                    // Set keeps its receiver register and has no result
+                    // overwrite. No pending conversion can have this key.
+                    continue;
+                }
+                GetIndex if !self.strings.collection_due() => match slots[x] {
+                    Value::Object(h) if self.calls.global != Some(h) => {
+                        self.strings.load_index(h, u32::from(ins.c))?
+                    }
+                    _ => None,
+                },
+                Get | GetLiteral if !self.strings.collection_due() => objects::own_literal(
+                    &self.strings,
+                    &mut self.hints,
+                    &self.program,
                     self.calls.global,
                     slots[x],
-                    slots[y],
+                    if ins.op == GetLiteral {
+                        Value::String(Key::Literal(self.program.literal(self.pc - 1, ins.c)))
+                    } else {
+                        slots[y]
+                    },
                 )?,
                 _ => None,
             };
@@ -419,7 +552,7 @@ fn managed_root(slot: &Slot) -> Option<Handle> {
 }
 
 fn collect_frame(
-    program: &Program,
+    program: &crate::Code<'_>,
     pc: usize,
     slots: &mut [Slot],
     heap: &mut Heap,
@@ -592,4 +725,17 @@ mod tests {
         assert_eq!(task.position(), 0);
         assert_eq!(fuel, 0);
     }
+}
+
+/// Primitive exports never contain guest handles or native addresses.
+#[derive(Clone, Copy)]
+pub enum ExportValue<'a> {
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(&'a str),
+}
+pub struct DataModule<'a> {
+    pub specifier: &'a str,
+    pub exports: &'a [(&'a str, ExportValue<'a>)],
 }

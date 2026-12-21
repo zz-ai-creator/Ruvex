@@ -4,9 +4,13 @@
 
 | Goal | Command | Scope |
 | --- | --- | --- |
-| Fast type check | `cargo check --offline --locked` | bytecode, VM, heap, buffer, integer, object and value |
+| Fast type check | `cargo check --offline --locked` | bytecode, VM, heap, calendar, buffer, integer, object and value |
 | Bytecode, VM or storage tests | `cargo code`, `cargo vm`, `cargo mem` | one library test target per command |
 | Byte blocks and view layouts | `cargo buffer` | one independent library with no package dependencies |
+| [Function source](calls.md#function-source) | `cargo function-text` | source ranges, receiver checks, initial names and collection |
+| [Literal field access](architecture.md#literal-field-positions) | `cargo property-access` | field reordering, descriptor changes, bitwise conversions and resumption |
+| [Indexed access](arrays.md#indexed-access-and-copying) | `cargo view-access` | numeric indices, reentrant writes, aliasing and method identity |
+| [Typed arrays](arrays.md#typed-arrays) | `cargo elements` | numeric domains, callbacks, copying and sorting |
 | ArrayBuffer, DataView and Uint8Array | `cargo binary` | only the binary storage integration target |
 | Task-scoped memory operations | `cargo host-memory` | only the opt-in integration target. A direct edit to `crates/vm/src/memory.rs` selects the VM feature in the workspace tool |
 | Multiword arithmetic | `cargo integer` | integer library alone |
@@ -15,10 +19,18 @@
 | Built-in library alone | `cargo builtins` | library and storage, no VM or compiler |
 | Service boundary | `cargo intrinsics` | engine integration target for built-ins and callbacks |
 | Numeric conversions and reductions | `cargo math` | only the engine Math integration target |
+| [Template literals](templates.md) | `cargo templates` | conversion order, tagged calls, site identity and suspension |
+| Joint iteration and object methods | `cargo joint-iteration` | capture, row generation, grouping, cleanup and low-memory resumption |
+| Nested proxies and JSON | `cargo nested-proxy` | only the nested proxy and JSON integration target |
+| Proxy traps and revocation | `cargo proxy` | only the proxy integration target |
+| Reflective invocation and construction | `cargo reflect-calls` | only the reflective call integration target |
+| Array movement and in-place updates | `cargo array-movement` | only the movement integration target |
+| Array copying and splicing | `cargo array-copy` | only the copy and mutation integration target |
 | Array text and implicit conversion | `cargo array-text` | one engine integration test binary |
 | Array callbacks and searches | `cargo visits` | only the array traversal integration target |
 | Arrays, elisions and rest bindings | `cargo arrays` | only the engine array integration target |
-| Key enumeration, resumption and tracing | `cargo enumeration` | only the enumeration integration target |
+| Key enumeration, synchronous value iteration, resumption and tracing | `cargo enumeration` | only the enumeration integration target |
+| Binding and assignment patterns | `cargo patterns` | only the pattern integration target |
 | Statement control, loops, cleanup and prototype tests | `cargo control` | engine control integration target only |
 | Linked Script declarations and lifetime | `cargo scripts` | only the Script group integration target |
 | Function and receiver semantics | `cargo calls` | only the engine call integration target |
@@ -100,6 +112,7 @@ Cargo.toml, Cargo.lock            shipping workspace, explicit members
 .cargo/                          short everyday commands
 crates/
   source/                        text, diagnostic spans, identities
+  identifier/                    Unicode identifier and group name decoding
   syntax/                        lexer and parser
   ir/                            expression regions and register destinations
   flow/                          control-flow simplification and relocation
@@ -107,6 +120,7 @@ crates/
   bytecode/                      register format, verification and cost contracts
   compiler/                      lowering, scheduling, emission
   buffer/                        unshared byte storage and view layouts
+  regexp/                        ordered UTF-16 pattern search and reusable scratch storage
   integer/                       fallible magnitude operations, conversions and work budget
   value/                         opaque values and typed handles
   object/                        own keys and complete data descriptors
@@ -129,19 +143,22 @@ These are ownership boundaries. Create a package when its first executable contr
 | Consumer | Permitted first-party dependencies |
 | --- | --- |
 | source | none |
-| syntax | source |
+| identifier | none |
+| syntax | source, identifier |
 | ir | source |
 | bytecode | none |
 | flow | bytecode |
 | compiler | source, syntax, ir, bytecode, integer, flow |
 | value | none |
 | integer | none |
+| regexp | identifier |
 | buffer | none |
 | object | none |
-| heap | buffer, object, value |
+| calendar | none |
+| heap | calendar, buffer, object, value |
 | vm | value, heap, bytecode, integer |
 | intrinsics | value, heap |
-| engine | source, value, heap, compiler, bytecode, vm, intrinsics |
+| engine | calendar, integer, source, value, heap, compiler, bytecode, vm, intrinsics, regexp |
 | image | bytecode |
 | cli | engine, image |
 | c, wasm | engine |
@@ -208,3 +225,27 @@ cargo iterators
 ```
 
 The command with `--unit` omits integration targets unless a selected path names one. Use `cargo verify` for full workspace tests. The [evaluation tools](../tools/README.md) build separately.
+
+## Validation levels
+
+Run from the checkout root with the pinned toolchain. Use a repository-local ignored target directory, Cargo home, build directory and temporary directory. Set CARGO_NET_OFFLINE=true. Use a fresh output directory per run. The level selector prints commands before execution and elapsed seconds and exit status per completed command. Pass --plan for inspection. Without paths it reads staged, unstaged and untracked changes. Missing files, unknown ownership, non-Rust changes and empty selections escalate to L3.
+
+| Level | Entry | Work |
+| --- | --- | --- |
+| L0 | `python -B tools/validate.py 0 crates/calendar/src/lib.rs` | Local type check |
+| L1 | `python -B tools/validate.py 1 crates/calendar/src/lib.rs` | Owner tests or a selected integration target |
+| L2 | `python -B tools/validate.py 2 crates/calendar/src/lib.rs` | Reverse dependency tests and applicable host-memory profiles |
+| L3 | `python -B tools/validate.py 3` | Local workspace matrix, isolated checks, auxiliary tests, CLI and documentation. Run the CI checks for differential suites, lint and target checks as well. |
+| L4 | Check workflow on mainline, weekly schedule, manual dispatch and release | Full matrix including native and WASI execution, frozen suites and build audits |
+
+Use `python -B tools/workspace.py impact --affected crates/calendar/src/lib.rs` to inspect the graph. For a single familiar target use its Cargo alias directly. Avoid repeating the same target through both entry points. Pull requests confined to the independent research tree or shipping Rust files select their workspace. Mixed and unknown changes run both. Superseded pull requests are cancelled.
+
+## Reuse and evidence
+
+Cargo owns incremental reuse in a single checkout. CI distributes one Linux release executable within the same workflow run. The build identity includes the checked-out tree and lockfiles, toolchain, runner OS and architecture, profile, features, build flags and environment. Do not reuse native artifacts across worktrees or runners with unverified identity. Re-run tests even when the build is fresh. Source paths, native linkers and ambient environment make cross-worktree target sharing unreliable. Avoid persistent pass-result caches.
+
+For daily image iteration append `--cache target/work/images-cache` to the portable producer. The compiler executable digest captures compiled inputs, dependencies and features. Platform, execution settings, image implementation, compile arguments and source text also enter the key. Corrupt entries are rebuilt. Use trusted caches only. Omit the option for full end-to-end production. Always verify every image. CI distributes that single uncached set to Windows, Linux, macOS and WASI. A cross-build alone does not establish execution.
+
+For the pinned conformance runner append `--partition 0 2` and `--partition 1 2` to separate invocations with distinct output directories. Use identical binaries and inputs. Each partition checks all source hashes and includes all modes of its selected scripts. Combine with `python -B tools/conformance/merge.py INDEX OUTPUT PART_A PART_B`. The normal incomplete-conformance exit codes apply. Check summary counts for timeouts and unrun scripts. For incomplete partitions run `python -B tools/conformance/retry.py ARCHIVE INDEX HOST PART_A RETRIED_A` and supply the new directory to the merger. Only timed out and unrun records are eligible within the same validation run. Keep original evidence. Changes to the inventory, runner, host or input ledger invalidate reuse. CI uses eight parallel partitions, retries incomplete partitions once and retains the validated aggregate. Semantic differences are reported separately from infrastructure errors. Compare the merged ledger with the unpartitioned baseline.
+
+Keep build probes isolated. The workflow retains raw observations and audit JSON for 30 days. Compare matching platforms, toolchains and scenarios, separating fresh, unchanged and edited builds. Use repeated paired measurements for performance claims. A single CI sweep checks invalidation only.

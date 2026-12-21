@@ -37,8 +37,20 @@ pub fn disassemble(p: &Program, out: &mut impl Write) -> fmt::Result {
     for (id, f) in p.functions().iter().enumerate() {
         writeln!(
             out,
-            "f{id} @{:06} slots={} parent=f{} cells={} params={} length={} strict={} constructible={}",
-            f.start, f.slots, f.parent, f.cells, f.parameters, f.length, f.strict, f.constructible
+            "f{id} @{:06} slots={} parent=f{} cells={} params={} length={} strict={} constructible={} parameter_patterns={} class_constructor={} derived={} generator={} async={}",
+            f.start,
+            f.slots,
+            f.parent,
+            f.cells,
+            f.parameters,
+            f.length,
+            f.strict,
+            f.constructible,
+            f.parameter_patterns,
+            f.class_constructor,
+            f.derived,
+            f.generator,
+            f.asynchronous
         )?;
     }
     for (pc, raw) in p.words().iter().enumerate() {
@@ -51,31 +63,65 @@ pub fn disassemble(p: &Program, out: &mut impl Write) -> fmt::Result {
             NamedClosure | GetterClosure | SetterClosure => {
                 writeln!(out, "r{a}, f{}, name=r{a}", ins.bc())?
             }
-            CallList | ConstructList => writeln!(out, "r{a}, r{b}, args=r{c}")?,
+            CallList | EvalList | StrictEvalList | ConstructList | SuperList => {
+                writeln!(out, "r{a}, r{b}, args=r{c}")?
+            }
+            ModuleAwait | GeneratorStart | Yield | YieldResult | ResumeKind | PrivateName => {
+                writeln!(out, "r{a}")?
+            }
+            PrivateGet => writeln!(out, "r{a}, receiver=r{b}, key=r{c}")?,
+            PrivateHas => writeln!(out, "r{a}, key=r{b}, receiver=r{c}")?,
+            PrivateField | PrivateMethod | PrivateGetter | PrivateSetter | PrivateSet => {
+                writeln!(out, "receiver=r{a}, key=r{b}, value=r{c}")?
+            }
+            HomePrototype => writeln!(out, "r{a}")?,
+            GetSuper => writeln!(out, "r{a}, base=r{b}, this=r{}, key=r{c}", b + 1)?,
+            SetSuper | StrictSetSuper => {
+                writeln!(out, "base=r{a}, this=r{}, key=r{b}, value=r{c}", a + 1)?
+            }
+            SuperBase | BindThis => writeln!(out, "r{a}, depth={b}")?,
             Rest => writeln!(out, "r{a}, from={b}")?,
-            Call | Construct => writeln!(out, "r{a}, r{b}, argc={c}")?,
+            Call | EvalCall | StrictEvalCall | Construct | SuperCall => {
+                writeln!(out, "r{a}, r{b}, argc={c}")?
+            }
+            BeginModule | PublishModule => writeln!(out, "cell={a}, s{}", ins.bc())?,
+            BindImport | BindExport => writeln!(out, "r{a}, r{b}, cell={c}")?,
             MapArgument => writeln!(out, "r{a}, argument={b}, cell={c}")?,
             FreshCells | NextCells => writeln!(out, "cells={b}..={c}")?,
             InitCell | StoreCell | LoadCell => writeln!(out, "r{a}, depth={b}, cell={c}")?,
             Constant => writeln!(out, "r{a}, n{}", ins.bc())?,
             BigInt => writeln!(out, "r{a}, i{}", ins.bc())?,
+            ImportMeta => writeln!(out, "r{a} module={}", ins.bc())?,
+            OpenVars => writeln!(out)?,
+            EvalScope => writeln!(out, "s{}", ins.bc())?,
             BeginScript => writeln!(out, "script={}", ins.bc())?,
             DeclareName => writeln!(out, "kind={a}, s{}", ins.bc())?,
-            InitName | LoadName | ProbeName | StoreName | StoreLoose | Text | LoadGlobal
-            | StoreGlobal => writeln!(out, "r{a}, s{}", ins.bc())?,
+            InitName | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
+            | ScopedResolve | ScopedPut | ProbeScope | MissingName | ProbeName | StoreName
+            | StoreLoose | Text | RegExpLiteral | TemplateObject | RegisterModule | LoadGlobal
+            | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal => {
+                writeln!(out, "r{a}, s{}", ins.bc())?
+            }
+            GetLiteral => writeln!(out, "r{a}, r{b}, s{c}")?,
+            GetIndex => writeln!(out, "r{a}, r{b}, index={c}")?,
+            ArrayPrefix => writeln!(out, "r{a}, r{b}, count={c}")?,
             Raise => writeln!(out, "{:?}", ins.exception().expect("verified"))?,
             Jump => writeln!(out, "-> {:06}", destination())?,
-            Guard | IfFalse => writeln!(out, "r{a} -> {:06}", destination())?,
-            Empty | True | False | Null | Return | Throw | NewObject | NewArray | Elide
-            | Receiver | Arguments => writeln!(out, "r{a}")?,
-            Copy | Negate | Positive | Not | TypeOf | BitNot | ToKey | SetPrototype | Append
-            | Extend | Spread | ToNumeric | Increment | Decrement | Enumerate | NextKey => {
-                writeln!(out, "r{a}, r{b}")?
+            Guard | IfTrue | IfFalse => writeln!(out, "r{a} -> {:06}", destination())?,
+            Empty | True | False | Null | Return | Throw | NewNamespace | SealNamespace
+            | NewObject | NewArray | Elide | NewTarget | Receiver | Arguments | IteratorKey
+            | UnscopablesKey | AsyncIteratorKey | RegisterResource | ModuleJoin
+            | ImportFunction | SyncContinuation | RequireObject | CheckHeritage => {
+                writeln!(out, "r{a}")?
             }
+            BoxScope | ObjectFlag | Copy | Negate | Positive | Not | TypeOf | BitNot | ToKey
+            | ToText | SetPrototype | Append | Extend | Spread | ToNumeric | Increment
+            | Decrement | Enumerate | NextKey => writeln!(out, "r{a}, r{b}")?,
             Plus | Minus | Times | Power | Quotient | Rem | Less | Greater | AtMost | AtLeast
             | StrictEq | StrictNe | Equal | NotEqual | BitAnd | BitOr | BitXor | ShiftLeft
             | ShiftRight | LogicalRight | Get | Has | ReferenceKey | InstanceOf | Delete
-            | StrictDelete | Getter | Setter | Define | Set | StrictSet => {
+            | StrictDelete | Inherit | ClassMethod | ClassGetter | ClassSetter | Getter
+            | Setter | Define | Set | StrictSet | SpreadExcept => {
                 writeln!(out, "r{a}, r{b}, r{c}")?
             }
         }

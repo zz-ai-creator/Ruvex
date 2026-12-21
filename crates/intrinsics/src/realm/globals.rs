@@ -7,7 +7,171 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
     if heap.own(bindings, key)?.is_some() {
         return Ok(());
     }
-    if key == b"Math".map(u16::from) {
+    if key == b"parseInt".map(u16::from) {
+        return parser(heap, bindings, Method::ParseInt);
+    }
+    if key == b"parseFloat".map(u16::from) {
+        return parser(heap, bindings, Method::ParseFloat);
+    }
+    if key == b"Temporal".map(u16::from) {
+        let ns = temporal::namespace(heap)?;
+        return put(heap, bindings, "Temporal", Value::Object(ns), METHOD);
+    }
+    if key == b"Date".map(u16::from) {
+        let ctor = callable(heap, "Date", 7, Method::Date)?;
+        let proto = heap.object()?;
+        put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
+        put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
+        symbols::date_primitive(heap, proto)?;
+        declare(heap, proto, "toTemporalInstant", 0, Method::DateInstant)?;
+        declare(heap, proto, "toJSON", 1, Method::DateToJSON)?;
+        declare(heap, proto, "toLocaleString", 0, Method::DateLocale)?;
+        declare(heap, proto, "toLocaleDateString", 0, Method::DateLocaleDate)?;
+        declare(heap, proto, "toLocaleTimeString", 0, Method::DateLocaleTime)?;
+        declare(heap, ctor, "now", 0, Method::DateNow)?;
+        declare(heap, ctor, "UTC", 7, Method::DateUTC)?;
+        declare(heap, ctor, "parse", 1, Method::DateParse)?;
+        declare(heap, proto, "valueOf", 0, Method::DateValueOf)?;
+        declare(heap, proto, "getTime", 0, Method::DateGetTime)?;
+        declare(
+            heap,
+            proto,
+            "getTimezoneOffset",
+            0,
+            Method::DateGetTimezoneOffset,
+        )?;
+        declare(heap, proto, "toISOString", 0, Method::DateToISOString)?;
+        declare(heap, proto, "toString", 0, Method::DateToString)?;
+        declare(heap, proto, "toDateString", 0, Method::DateToDateString)?;
+        declare(heap, proto, "toTimeString", 0, Method::DateToTimeString)?;
+        declare(heap, proto, "toUTCString", 0, Method::DateToUTCString)?;
+        declare(heap, proto, "setTime", 1, Method::DateSetTime)?;
+        declare(heap, proto, "getFullYear", 0, Method::DateGetFullYear)?;
+        declare(heap, proto, "setFullYear", 3, Method::DateSetFullYear)?;
+        declare(heap, proto, "getUTCFullYear", 0, Method::DateGetUTCFullYear)?;
+        declare(heap, proto, "setUTCFullYear", 3, Method::DateSetUTCFullYear)?;
+        declare(heap, proto, "getMonth", 0, Method::DateGetMonth)?;
+        declare(heap, proto, "setMonth", 2, Method::DateSetMonth)?;
+        declare(heap, proto, "getUTCMonth", 0, Method::DateGetUTCMonth)?;
+        declare(heap, proto, "setUTCMonth", 2, Method::DateSetUTCMonth)?;
+        declare(heap, proto, "getDate", 0, Method::DateGetDate)?;
+        declare(heap, proto, "setDate", 1, Method::DateSetDate)?;
+        declare(heap, proto, "getUTCDate", 0, Method::DateGetUTCDate)?;
+        declare(heap, proto, "setUTCDate", 1, Method::DateSetUTCDate)?;
+        declare(heap, proto, "getHours", 0, Method::DateGetHours)?;
+        declare(heap, proto, "setHours", 4, Method::DateSetHours)?;
+        declare(heap, proto, "getUTCHours", 0, Method::DateGetUTCHours)?;
+        declare(heap, proto, "setUTCHours", 4, Method::DateSetUTCHours)?;
+        declare(heap, proto, "getMinutes", 0, Method::DateGetMinutes)?;
+        declare(heap, proto, "setMinutes", 3, Method::DateSetMinutes)?;
+        declare(heap, proto, "getUTCMinutes", 0, Method::DateGetUTCMinutes)?;
+        declare(heap, proto, "setUTCMinutes", 3, Method::DateSetUTCMinutes)?;
+        declare(heap, proto, "getSeconds", 0, Method::DateGetSeconds)?;
+        declare(heap, proto, "setSeconds", 2, Method::DateSetSeconds)?;
+        declare(heap, proto, "getUTCSeconds", 0, Method::DateGetUTCSeconds)?;
+        declare(heap, proto, "setUTCSeconds", 2, Method::DateSetUTCSeconds)?;
+        declare(
+            heap,
+            proto,
+            "getMilliseconds",
+            0,
+            Method::DateGetMilliseconds,
+        )?;
+        declare(
+            heap,
+            proto,
+            "setMilliseconds",
+            1,
+            Method::DateSetMilliseconds,
+        )?;
+        declare(
+            heap,
+            proto,
+            "getUTCMilliseconds",
+            0,
+            Method::DateGetUTCMilliseconds,
+        )?;
+        declare(
+            heap,
+            proto,
+            "setUTCMilliseconds",
+            1,
+            Method::DateSetUTCMilliseconds,
+        )?;
+        declare(heap, proto, "getDay", 0, Method::DateGetDay)?;
+        declare(heap, proto, "getUTCDay", 0, Method::DateGetUTCDay)?;
+        return put(heap, bindings, "Date", Value::Object(ctor), METHOD);
+    }
+    if key == b"RegExp".map(u16::from) {
+        let registry = heap.realm().ok_or(StorageError::Kind)?.registry;
+        let Some(Data {
+            value: Value::Object(regexp),
+            ..
+        }) = heap.own(registry, key)?
+        else {
+            return Err(StorageError::Kind);
+        };
+        let ctor = callable(heap, "RegExp", 2, Method::RegExp)?;
+        put(heap, ctor, "prototype", Value::Object(regexp), FIXED)?;
+        declare(heap, ctor, "escape", 1, Method::RegExpEscape)?;
+        symbols::species(heap, registry, ctor)?;
+        put(
+            heap,
+            registry,
+            "RegExpConstructor",
+            Value::Object(ctor),
+            FIXED,
+        )?;
+        for (name, op) in [
+            ("input", Method::RegExpInput),
+            ("$_", Method::RegExpInput),
+            ("lastMatch", Method::RegExpLastMatch),
+            ("$&", Method::RegExpLastMatch),
+            ("lastParen", Method::RegExpLastParen),
+            ("$+", Method::RegExpLastParen),
+            ("leftContext", Method::RegExpLeft),
+            ("$`", Method::RegExpLeft),
+            ("rightContext", Method::RegExpRight),
+            ("$'", Method::RegExpRight),
+        ]
+        .into_iter()
+        .chain(
+            ["$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"]
+                .map(|n| (n, Method::RegExpCapture)),
+        ) {
+            let get = callable(heap, &alloc::format!("get {name}"), 0, op)?;
+            let set = if op == Method::RegExpInput {
+                Some(callable(
+                    heap,
+                    &alloc::format!("set {name}"),
+                    1,
+                    Method::RegExpSetInput,
+                )?)
+            } else {
+                None
+            };
+            if !heap.define_accessor(ctor, text(name)?, Some(get), set, INFO)? {
+                return Err(StorageError::Kind);
+            }
+        }
+        put(heap, regexp, "constructor", Value::Object(ctor), METHOD)?;
+
+        put(heap, bindings, "RegExp", Value::Object(ctor), METHOD)?;
+    } else if key == b"Proxy".map(u16::from) {
+        let ctor = callable(heap, "Proxy", 2, Method::Proxy)?;
+        declare(heap, ctor, "revocable", 2, Method::ProxyRevocable)?;
+        put(heap, bindings, "Proxy", Value::Object(ctor), METHOD)?;
+    } else if key == b"Reflect".map(u16::from) {
+        let reflect = heap.namespace(Namespace::Reflect)?;
+        heap.defer_methods(reflect, &tables::REFLECT)?;
+        symbols::tag(
+            heap,
+            heap.realm().ok_or(StorageError::Kind)?.registry,
+            reflect,
+            "Reflect",
+        )?;
+        put(heap, bindings, "Reflect", Value::Object(reflect), METHOD)?;
+    } else if key == b"Math".map(u16::from) {
         let math = heap.namespace(Namespace::Math)?;
         for (name, value) in [
             ("E", core::f64::consts::E),
@@ -71,9 +235,12 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
         )?;
         // Publish only after the entire namespace is ready.
         put(heap, bindings, "Math", Value::Object(math), METHOD)?;
-    } else if key == b"Uint8Array".map(u16::from) {
-        let (ctor, _) = binary_constructor(heap, Method::Uint8Array)?;
-        put(heap, bindings, "Uint8Array", Value::Object(ctor), METHOD)?;
+    } else if let Some(kind) = ruvex_heap::Element::ALL
+        .iter()
+        .find(|e| key.iter().copied().eq(e.name().encode_utf16()))
+    {
+        let (ctor, _) = binary_constructor(heap, Method::for_element(*kind))?;
+        put(heap, bindings, kind.name(), Value::Object(ctor), METHOD)?;
     } else if key == b"ArrayBuffer".map(u16::from) || key == b"DataView".map(u16::from) {
         let (name, method) = if key == b"ArrayBuffer".map(u16::from) {
             ("ArrayBuffer", Method::ArrayBuffer)
@@ -82,6 +249,49 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
         };
         let (ctor, _) = binary_constructor(heap, method)?;
         put(heap, bindings, name, Value::Object(ctor), METHOD)?;
+    } else if key == b"Promise".map(u16::from) {
+        let (ctor, _) = promise_family(heap)?;
+        put(heap, bindings, "Promise", Value::Object(ctor), METHOD)?;
+    } else if key == b"WeakMap".map(u16::from) || key == b"WeakSet".map(u16::from) {
+        let map = key == b"WeakMap".map(u16::from);
+        let (ctor, _) = weak_family(heap, map)?;
+        put(
+            heap,
+            bindings,
+            if map { "WeakMap" } else { "WeakSet" },
+            Value::Object(ctor),
+            METHOD,
+        )?;
+    } else if key == b"Map".map(u16::from) || key == b"Set".map(u16::from) {
+        let map = key == b"Map".map(u16::from);
+        let (ctor, _) = collection_family(heap, map)?;
+        put(
+            heap,
+            bindings,
+            if map { "Map" } else { "Set" },
+            Value::Object(ctor),
+            METHOD,
+        )?;
+    } else if key == b"AsyncDisposableStack".map(u16::from) {
+        symbols::install_family(heap)?;
+        let (ctor, _) = symbols::disposable_family(heap, true)?;
+        put(
+            heap,
+            bindings,
+            "AsyncDisposableStack",
+            Value::Object(ctor),
+            METHOD,
+        )?;
+    } else if key == b"DisposableStack".map(u16::from) {
+        symbols::install_family(heap)?;
+        let (ctor, _) = symbols::disposable_family(heap, false)?;
+        put(
+            heap,
+            bindings,
+            "DisposableStack",
+            Value::Object(ctor),
+            METHOD,
+        )?;
     } else if key == b"Iterator".map(u16::from) {
         symbols::install_family(heap)?;
         let (ctor, _) = symbols::iterator_family(heap)?;
@@ -94,8 +304,22 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
         scalar_prototype(heap, Scalar::BIGINT_ZERO)?;
     } else if key == b"Boolean".map(u16::from) {
         scalar_prototype(heap, Scalar::Boolean(false))?;
+    } else if key == b"eval".map(u16::from) {
+        function(heap, bindings, "eval", 1, Method::Eval)?;
     } else if key == b"isNaN".map(u16::from) {
         function(heap, bindings, "isNaN", 1, Method::GlobalNaN)?;
+    } else if let Some((name, method)) = [
+        ("encodeURI", Method::EncodeUri),
+        ("encodeURIComponent", Method::EncodeComponent),
+        ("decodeURI", Method::DecodeUri),
+        ("decodeURIComponent", Method::DecodeComponent),
+        ("escape", Method::Escape),
+        ("unescape", Method::Unescape),
+    ]
+    .into_iter()
+    .find(|(name, _)| key.iter().copied().eq(name.encode_utf16()))
+    {
+        function(heap, bindings, name, 1, method)?;
     } else if key == b"isFinite".map(u16::from) {
         function(heap, bindings, "isFinite", 1, Method::GlobalFinite)?;
     }

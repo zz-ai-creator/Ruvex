@@ -16,9 +16,8 @@ def digest(path):
 
 
 def run(binary, output, rounds):
-    root = Path(__file__).resolve().parents[1]
-    if output.resolve().is_relative_to(root):
-        raise ValueError("write raw observations outside the repository")
+    from workspace import check_output
+    check_output(output)
     if output.exists():
         raise FileExistsError(output)
     deadline = monotonic() + 240

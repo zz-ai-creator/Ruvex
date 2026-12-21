@@ -25,6 +25,32 @@ import leaf_cases
 import integrity_cases
 import array_text_cases
 import enumeration_cases
+import iteration_cases
+import pattern_cases
+import assignment_cases
+import parameter_cases
+import class_cases
+import heritage_cases
+import field_cases
+import private_cases
+import identifier_cases
+import short_circuit_cases
+import generator_cases
+import array_creation_cases
+import array_search_cases
+import array_copy_cases
+import array_movement_cases
+import reflect_call_cases
+import proxy_cases
+import joint_iteration_cases
+import template_cases
+import element_cases
+import view_access_cases
+import function_text_cases
+import property_access_cases
+import nested_proxy_cases
+import home_cases
+import prefix_cases
 import visit_cases
 import fold_cases
 import symbol_cases
@@ -105,6 +131,29 @@ class ReferenceTests(unittest.TestCase):
                 self.assertEqual((row["node_result"], row["reference"], row["status"]),
                                  ("13", reference, status))
 
+    def test_numeric_reference_preserves_exact_number_results(self):
+        from types import SimpleNamespace
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import sys
+
+        def invoke(command, **options):
+            wrapper = command[command.index("-c") + 1]
+            output = StringIO()
+            with patch.dict(sys.modules, {"_quickjs": SimpleNamespace(Context=lambda: engine)}), \
+                    patch.object(sys, "argv", ["-c", "input"]), redirect_stdout(output):
+                exec(wrapper, {})
+            return SimpleNamespace(stdout=output.getvalue().encode("ascii"), stderr=b"")
+
+        with patch("bindings.subprocess.run", side_effect=invoke):
+            for value in [0, 0.0, 42.0, -5.0, 2147483647.0]:
+                engine = SimpleNamespace(eval=lambda src: value)
+                self.assertEqual(bindings.numeric_result("python", "input", perf_counter()+1), str(int(value)))
+            for value in [False, True, None, "42", 1.5, -0.0, math.nan, math.inf, 2.**31, -(2.**31)]:
+                engine = SimpleNamespace(eval=lambda src: value)
+                with self.assertRaises(ValueError):
+                    bindings.numeric_result("python", "input", perf_counter()+1)
+
     def test_expired_reference_budget_does_not_start_a_process(self):
         with patch("bindings.subprocess.run") as run:
             with self.assertRaises(TimeoutError):
@@ -167,6 +216,32 @@ class ObjectGateTests(unittest.TestCase):
                               ("forward", forward_cases), ("naming", naming_cases),
                               ("leaf", leaf_cases), ("integrity", integrity_cases),
                               ("array-text", array_text_cases), ("enumeration", enumeration_cases),
+                              ("iteration", iteration_cases),
+                              ("patterns", pattern_cases),
+                              ("assignments", assignment_cases),
+                              ("parameters", parameter_cases),
+                              ("classes", class_cases),
+                              ("heritage", heritage_cases),
+                              ("fields", field_cases),
+                              ("private", private_cases),
+                              ("identifiers", identifier_cases),
+                              ("short-circuit", short_circuit_cases),
+                              ("generators", generator_cases),
+                              ("array-creation", array_creation_cases),
+                              ("array-search", array_search_cases),
+                              ("array-copy", array_copy_cases),
+                              ("proxy", proxy_cases),
+                              ("templates", template_cases),
+                              ("elements", element_cases),
+                              ("view-access", view_access_cases),
+                              ("function-text", function_text_cases),
+                              ("property-access", property_access_cases),
+                              ("joint-iteration", joint_iteration_cases),
+                              ("nested-proxy", nested_proxy_cases),
+                              ("reflect-calls", reflect_call_cases),
+                              ("array-movement", array_movement_cases),
+                              ("home", home_cases),
+                              ("prefix", prefix_cases),
                               ("symbols", symbol_cases), ("fold", fold_cases),
                               ("movement", movement_cases), ("indexed", indexed_cases), ("binary", binary_cases), ("visits", visit_cases), ("math", math_cases),
                               ("bigints", bigint_cases), ("strings", string_cases),
@@ -179,6 +254,15 @@ class ObjectGateTests(unittest.TestCase):
                 changed[i] = dict(rows[i], status="unsupported", candidate="unsupported-runtime")
                 with self.assertRaises(ValueError):
                     object_gate.check(changed, suite)
+
+
+class PortableTests(unittest.TestCase):
+    def test_utf8_source_roundtrip(self):
+        import portable
+
+        for name, (source, _) in portable.CASES.items():
+            with self.subTest(case=name):
+                self.assertEqual(source.encode("utf8").decode("utf8"), source)
 
 
 class MatrixTests(unittest.TestCase):

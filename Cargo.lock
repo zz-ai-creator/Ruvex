@@ -11,6 +11,10 @@ name = "ruvex-bytecode"
 version = "0.1.0"
 
 [[package]]
+name = "ruvex-calendar"
+version = "0.1.0"
+
+[[package]]
 name = "ruvex-cli"
 version = "0.1.0"
 dependencies = [
@@ -35,9 +39,12 @@ name = "ruvex-engine"
 version = "0.1.0"
 dependencies = [
  "ruvex-bytecode",
+ "ruvex-calendar",
  "ruvex-compiler",
  "ruvex-heap",
+ "ruvex-integer",
  "ruvex-intrinsics",
+ "ruvex-regexp",
  "ruvex-value",
  "ruvex-vm",
 ]
@@ -54,9 +61,14 @@ name = "ruvex-heap"
 version = "0.1.0"
 dependencies = [
  "ruvex-buffer",
+ "ruvex-calendar",
  "ruvex-object",
  "ruvex-value",
 ]
+
+[[package]]
+name = "ruvex-identifier"
+version = "0.1.0"
 
 [[package]]
 name = "ruvex-image"
@@ -89,6 +101,13 @@ name = "ruvex-object"
 version = "0.1.0"
 
 [[package]]
+name = "ruvex-regexp"
+version = "0.1.0"
+dependencies = [
+ "ruvex-identifier",
+]
+
+[[package]]
 name = "ruvex-source"
 version = "0.1.0"
 
@@ -96,6 +115,7 @@ version = "0.1.0"
 name = "ruvex-syntax"
 version = "0.1.0"
 dependencies = [
+ "ruvex-identifier",
  "ruvex-source",
 ]
 

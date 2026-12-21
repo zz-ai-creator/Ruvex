@@ -10,7 +10,7 @@ from time import perf_counter
 import argparse
 import shutil
 
-from workspace import ROOT
+from workspace import check_output
 
 SEED = 112839
 CASES = (
@@ -128,8 +128,13 @@ def invoke(binary, src, reference, deadline):
 def numeric_result(python, src, deadline):
     """Run a closed, integer-valued Script in a separate QuickJS-NG process."""
     wrapper = """
-import _quickjs, sys
+import _quickjs, math, sys
 value = _quickjs.Context().eval(sys.argv[1])
+# A JS Number can cross the binding as an int or a double. Normalize
+# only exact integers and keep negative zero distinguishable.
+if type(value) is float and value.is_integer() and abs(value) < 2**31:
+    if value != 0 or math.copysign(1.0, value) > 0:
+        value = int(value)
 if type(value) is not int or abs(value) >= 2**31:
     raise ValueError('expected a signed integer completion')
 print(value)
@@ -154,8 +159,7 @@ print(json.dumps(dict(version=importlib.metadata.version('quickjs-ng'),
 
 
 def run(binary, node, folder, suite='binding', numeric_reference=None):
-    if folder.resolve().is_relative_to(ROOT):
-        raise ValueError("keep local records outside the repository")
+    check_output(folder)
     folder.mkdir(parents=True, exist_ok=False)
     deadline = perf_counter()+240
     from object_gate import SUITES

@@ -17,7 +17,7 @@ SCOPES.update({name: ["-p", "ruvex-" + name] for name in ws.DIRS})
 EDITS = {
     "vm": ("self.pc\n    }", "core::hint::black_box(self.pc)\n    }"),
     "intrinsics": (None, "pub const GLOBAL_COUNT: usize = GLOBAL_CONSTANTS.len();"),
-    "syntax": ("&self.s[self.pos..]", "&self.s[core::hint::black_box(self.pos)..]"),
+    "syntax": ("        &self.s[self.pos..]\n", "        &self.s[core::hint::black_box(self.pos)..]\n"),
     "bytecode": (None, "pub const WORD_BYTES: usize = size_of::<u32>();"),
     "cli": ("1_000_000", "999_999"),
 }
@@ -51,6 +51,7 @@ def build(root, scope, expected, deadline, action):
     cmd = ["cargo", action, *ws.FLAGS, "-v", "--message-format=json",
            "--target-dir", str(root / "cache" / scope), *SCOPES[scope]]
     env = dict(os.environ, CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="1")
+    env["CARGO_BUILD_BUILD_DIR"] = str(root / "cache" / scope)
     start = monotonic()
     if start >= deadline:
         raise TimeoutError("batch expired")
@@ -99,8 +100,7 @@ def batch(out, rounds, offset, all_edits=False, action="build", package=None):
     if package:
         scopes[package] = ws.closure(edges, {package})
     out = out.resolve()
-    if out.is_relative_to(ws.ROOT):
-        raise ValueError("store evidence outside the source workspace")
+    ws.check_output(out)
     out.mkdir(parents=True, exist_ok=False)
     manifest = {c: subprocess.check_output([c, "-Vv"], cwd=ws.ROOT, text=True)
                 for c in ["rustc", "cargo"]}

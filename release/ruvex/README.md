@@ -20,4 +20,4 @@ are outside this subset. Input is limited to 65,536 bytes and nesting is
 bounded. Errors report UTF-8 byte offsets. Use `Span::utf16_range` for
 UTF-16 positions. The API may change during the alpha series.
 
-Licensed under MIT.
+Licensed under MITNC-1.0.

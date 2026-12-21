@@ -1,4 +1,5 @@
 [package]
+license-file.workspace = true
 name = "ruvex-value"
 edition.workspace = true
 version.workspace = true

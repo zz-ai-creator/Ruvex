@@ -2,6 +2,7 @@
 resolver = "3"
 
 [package]
+license-file = "../../../LICENSE"
 name = "ruvex-conformance"
 edition = "2024"
 version = "0.1.0"

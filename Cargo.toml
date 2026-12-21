@@ -22,6 +22,7 @@ default-members = ["crates/bytecode", "crates/vm"]
 exclude = ["research"]
 
 [workspace.package]
+license-file = "LICENSE"
 edition = "2024"
 version = "0.1.0"
 publish = false

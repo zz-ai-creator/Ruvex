@@ -4,7 +4,7 @@
 name = "ruvex"
 version = "0.1.0-alpha.1"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 description = "A bounded parser for a subset of JavaScript expressions from the Ruvex engine project"
 repository = "https://github.com/zz-ai-creator/Ruvex"
 keywords = ["javascript", "parser", "ast", "no-std"]

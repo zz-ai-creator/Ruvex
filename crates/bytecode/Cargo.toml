@@ -1,4 +1,5 @@
 [package]
+license-file.workspace = true
 name = "ruvex-bytecode"
 edition.workspace = true
 version.workspace = true

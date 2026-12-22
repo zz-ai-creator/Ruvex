@@ -228,7 +228,9 @@ The command with `--unit` omits integration targets unless a selected path names
 
 ## Validation levels
 
-Run from the checkout root with the pinned toolchain. Use a repository-local ignored target directory, Cargo home, build directory and temporary directory. Set CARGO_NET_OFFLINE=true. Use a fresh output directory per run. The level selector prints commands before execution and elapsed seconds and exit status per completed command. Pass --plan for inspection. Without paths it reads staged, unstaged and untracked changes. Missing files, unknown ownership, non-Rust changes and empty selections escalate to L3.
+Run from the checkout root with the pinned toolchain. Use a repository-local ignored target directory, Cargo home, build directory and temporary directory. Set CARGO_NET_OFFLINE=true. Use a fresh output directory per run. The level selector prints commands before execution and elapsed seconds and exit status per completed command. Pass --plan for inspection. Without paths it reads staged, unstaged and untracked changes. The default `python -B tools/validate.py` selects affected Rust consumers and relevant Test262 groups, or tool tests for validation scripts and documentation. Empty trees require no work. Unknown impact and deleted Rust files escalate to L3. The explicit numbered modes retain conservative fallback. Use `python -B tools/validate.py auto crates/calendar/src/lib.rs --plan` to preview a selection.
+
+Place the pinned tests.tar.gz and matching cases.jsonl under target/work/test262 for focused checks. Optionally extract a successful conformance-summary artifact into its baseline subdirectory. Missing inputs are reported as deferred to CI. With no baseline, local semantic outcomes are diagnostic. Calendar changes exercise Date and Instant, syntax edits exercise identifiers, ASI and whitespace, and VM changes exercise object access and calls. The selection in tools/validate.py is a feedback aid. Every mainline revision still needs the full matrix.
 
 | Level | Entry | Work |
 | --- | --- | --- |
@@ -239,6 +241,14 @@ Run from the checkout root with the pinned toolchain. Use a repository-local ign
 | L4 | Check workflow on mainline, weekly schedule, manual dispatch and release | Full matrix including native and WASI execution, frozen suites and build audits |
 
 Use `python -B tools/workspace.py impact --affected crates/calendar/src/lib.rs` to inspect the graph. For a single familiar target use its Cargo alias directly. Avoid repeating the same target through both entry points. Pull requests confined to the independent research tree or shipping Rust files select their workspace. Mixed and unknown changes run both. Superseded pull requests are cancelled.
+
+## Acceptance and cost
+
+Batch related changes before pushing. The Check workflow runs on mainline pushes, pull requests, releases, weekly and manual triggers. Feature branch pushes use the pull request run to avoid duplicates. The acceptance job checks all required results, including the merged ledger. Fix failures first and verify the replacement revision. Only a green acceptance job closes a stage.
+
+The previous successful mainline push supplies the comparison artifact. Missing or expired artifacts, pin changes and incomplete ledgers fail closed. Preserve an approved baseline before changing the pin. The trend report contains the last 30 measurements and exact regressions and gains. A new fault cannot be offset by another gain. Known mismatches remain visible. The workflow retains this artifact for 90 days subject to repository limits.
+
+CLI trend samples include process launch, compilation and execution of a verified integer loop, with one warmup and seven timed runs. Job wall time includes runner setup. Rounded minutes by OS count only jobs completed at inventory time. Check the final Actions usage view for actual consumption and account allowances. macOS and Windows capacity is reserved for platform-specific execution and shipping checks. The eight Linux partitions share a single host build. Parallel execution reduces latency while adding setup and artifact transfer overhead. Keep fixed-hardware performance gates separate.
 
 ## Reuse and evidence
 

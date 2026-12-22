@@ -29,6 +29,13 @@ class Validation(unittest.TestCase):
         self.assertNotIn("ruvex-compiler", commands[0])
         self.assertIn(["cargo", "host-memory"], commands)
 
+    def test_auto(self):
+        self.assertEqual(validate.incremental([]), (0, []))
+        self.assertEqual(validate.incremental(["docs/build.md"])[0], 1)
+        self.assertEqual(validate.incremental(["crates/calendar/src/deleted.rs"])[0], 3)
+        self.assertIn("built-ins/Date/",validate.groups(["crates/calendar/src/lib.rs"]))
+        self.assertIn("language/expressions/call/",validate.groups(["crates/vm/src/lib.rs"]))
+
     def test_keys(self):
         key = portable.image_key
         values = ["compiler", "input", "format", ("compile",)]

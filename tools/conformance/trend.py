@@ -1,0 +1,84 @@
+"""Compare complete ledgers and report measured CI time separately from runtime speed."""
+import argparse
+from collections import Counter
+from datetime import datetime
+import json
+import os
+import subprocess
+import time
+from statistics import median
+from pathlib import Path
+
+import compare
+
+
+def metrics(jobs):
+    spans = []
+    minutes = Counter()
+    for job in jobs:
+        if not job.get("completed_at") or not job.get("started_at") or job["conclusion"] == "skipped":
+            continue
+        start, end = (datetime.fromisoformat(job[k].replace("Z", "+00:00"))
+                      for k in ("started_at", "completed_at"))
+        label = next((s for s in job["labels"] if s.endswith("-latest")), "other")
+        minutes[label] += max(1, int(((end-start).total_seconds()+59)//60))
+        if job["name"].startswith("conformance ("):
+            spans.append((start, end))
+    if len(spans) != 8:
+        raise ValueError("expected eight finished partitions")
+    wall = (max(b for a,b in spans)-min(a for a,b in spans)).total_seconds()
+    return dict(wall_seconds=wall, worker_seconds=sum((b-a).total_seconds() for a,b in spans),
+                observed_runner_minutes=dict(minutes))
+
+
+def coverage(folder):
+    scope = json.loads((folder/"summary.json").read_bytes())["scopes"]["edition-review"]
+    return sum(scope.get(k, 0) for k in compare.MATCHES), sum(scope.values())
+
+
+def sample(cli):
+    script = "let s=0;for(let i=0;i<10000;i++){s+=i} s"
+    times = []
+    for _ in range(8):
+        start = time.perf_counter()
+        result = subprocess.check_output([cli, script], timeout=10)
+        times.append((time.perf_counter()-start)*1000)
+        if result.strip() != b"49995000":
+            raise ValueError("incorrect benchmark result")
+    return round(median(times[1:]),3)
+
+
+def report(previous, current, jobs, baseline, cli):
+    old, new = (compare.load(folder)[0] for folder in (previous,current))
+    delta = compare.diff(old,new)
+    stats = metrics(json.loads(jobs.read_bytes())["jobs"])
+    stats["cli_ms"] = sample(cli)
+    a, b = coverage(previous), coverage(current)
+    if a[1] != b[1]:
+        raise ValueError("edition inventory changed")
+    prior = previous/"trend.json"
+    history = json.loads(prior.read_bytes())["history"] if prior.exists() else []
+    history = history[-29:] + [dict(stats, revision=os.environ.get("GITHUB_SHA"), passed=b[0], total=b[1])]
+    (current/"trend.json").write_text(json.dumps(dict(history=history, baseline=baseline, delta=delta),indent=2))
+    print("## Test262 change report")
+    print(f"Baseline run {baseline}. Compared {len(new)} test modes.")
+    print(f"\nEdition matches {a[0]} → {b[0]} of {b[1]} ({b[0]/b[1]:.2%}).")
+    print(f"\nGains {len(delta['gains'])}, lost matches {delta['lost_matches']}, new faults {sum(delta['new_faults'].values())}.")
+    print("\n| Revision | Matches | Eight-job wall seconds | Worker seconds | CLI + loop median ms |")
+    print("|---|---:|---:|---:|---:|")
+    for item in history[-10:]:
+        print(f"| {item['revision'][:10]} | {item['passed']} | {item['wall_seconds']} | {item['worker_seconds']} | {item['cli_ms']} |")
+    print("\nRounded runner minutes for completed jobs only (not billing):",stats["observed_runner_minutes"])
+    for r in delta["regressions"][:20]:
+        print(f"\n- `{r['path']}` {r['mode']} {r['before']} → {r['after']}")
+    return int(bool(delta["regressions"]))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    for key in ("previous","current","jobs"):
+        parser.add_argument(key,type=Path)
+    parser.add_argument("baseline")
+    parser.add_argument("--cli", type=Path, required=True)
+    args = parser.parse_args()
+    raise SystemExit(report(args.previous,args.current,args.jobs,args.baseline,args.cli))

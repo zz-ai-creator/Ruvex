@@ -1,6 +1,7 @@
 name: Check
 on:
   push:
+    branches: [master_dev]
   pull_request:
   workflow_dispatch:
   release:
@@ -13,6 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+  actions: read
 
 jobs:
   scope:
@@ -383,7 +385,7 @@ jobs:
           retention-days: 1
 
   inventory:
-    needs: conformance
+    needs: [conformance, linux-cli]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -405,10 +407,50 @@ jobs:
           python -B tools/conformance/merge.py target/work/input/index/cases.jsonl target/work/merged target/work/parts/ledger-* || test -s target/work/merged/summary.json
           jq .results target/work/merged/summary.json >> "$GITHUB_STEP_SUMMARY"
           jq -e '[.results | .unrun, .timeout, ."driver-error", ."harness-error", ."storage-error", ."invalid-bytecode"] | all(. == null or . == 0)' target/work/merged/summary.json
+      - name: Locate previous successful mainline acceptance
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs"
+          base=$(gh api "$runs?branch=master_dev&event=push&status=success&per_page=100" |
+            jq -er --argjson n "$GITHUB_RUN_NUMBER" '[.workflow_runs[] | select(.run_number < $n)] | max_by(.run_number).id')
+          echo "id=$base" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > target/work/jobs.json
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.baseline.outputs.id }}
+          name: conformance-summary
+          path: target/work/previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-cli
+          path: target/release
+      - name: Gate regressions and publish trends
+        run: |
+          chmod +x target/release/ruvex
+          python -B tools/conformance/trend.py target/work/previous target/work/merged target/work/jobs.json "${{ steps.baseline.outputs.id }}" --cli target/release/ruvex | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: conformance-summary
           path: target/work/merged/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
+
+  acceptance:
+    if: always()
+    needs: [scope, shipping, checks, research, inventory, execute-images]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report required checks
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "- " + .key + " — " + .value.result' <<< "$JOBS" >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.scope.result=="success" and
+            (.scope.outputs.shipping=="false" or
+              ([.shipping.result,.checks.result,.inventory.result,."execute-images".result] | all(.=="success"))) and
+            (.scope.outputs.research=="false" or .research.result=="success")' <<< "$JOBS"

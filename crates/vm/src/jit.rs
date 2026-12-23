@@ -13,6 +13,10 @@ pub trait Compiler {
     fn unary_builtin(&self, _code: core::num::NonZeroU16) -> Option<u8> {
         None
     }
+    /// Repack already frozen, backend-owned kernels. Report released bytes.
+    fn repack(&mut self, _kernels: &mut [&mut dyn Kernel]) -> usize {
+        0
+    }
     fn compile(&mut self, region: &Region) -> Option<Box<dyn Kernel>>;
 }
 
@@ -49,6 +53,9 @@ impl ViewKind {
 }
 /// Execute at most limit whole iterations. Return (iterations, backedge taken).
 pub trait Kernel {
+    fn packable(&mut self) -> Option<&mut dyn core::any::Any> {
+        None
+    }
     fn run(&self, values: &mut [f64; 256], cells: &[f64; 96], limit: u64) -> (u64, bool);
     /// Optional direct loads. The slice cannot escape this synchronous call.
     fn run_window(&self, _values: &mut [f64; 256], _bytes: &[u8; 512]) -> Option<(u64, bool)> {
@@ -74,6 +81,9 @@ pub trait Kernel {
     }
     /// Report completed iterations, or drain all pending compilation
     /// when the host freezes this task. Returns successful promotion time.
+    fn trace_selected(&self) -> bool {
+        false
+    }
     fn observe(&mut self, _n: u64, _freeze: bool) -> Option<u64> {
         None
     }
@@ -851,6 +861,9 @@ pub struct Stats {
 impl Stats {
     fn observe(&mut self, kernel: &mut dyn Kernel, n: u64, freeze: bool) {
         if let Some(ns) = kernel.observe(n, freeze) {
+            if kernel.trace_selected() {
+                self.trace_promotions += 1;
+            }
             self.promotions += 1;
             self.compile_ns = self.compile_ns.saturating_add(ns);
         }
@@ -864,6 +877,7 @@ struct Site {
     exits: u8,
     integer_hits: u8,
     version_cooldown: u8,
+    version_penalty: u8,
     region: Region,
     hints: [u16; 4],
     heat: u32,
@@ -899,10 +913,12 @@ type Profile = (
     Option<(u64, u64)>,
 );
 pub(super) struct State {
+    chain_cache: Option<Box<fusion::ChainCache>>,
     profile: Option<Box<Profile>>,
     disabled: Disabled,
     compiler: Box<dyn Compiler>,
     shapes: shape::Shapes,
+    successors: BTreeMap<usize, usize>,
     sites: BTreeMap<usize, Option<Site>>,
     leaves: BTreeMap<usize, Option<Site>>,
     scratch: [f64; 256],
@@ -921,9 +937,11 @@ impl Task<'_> {
     /// Install a fresh compiler/cache. Dropping the task releases the cache.
     pub fn install_jit(&mut self, compiler: Box<dyn Compiler>, threshold: u32, cap: usize) {
         self.jit = Some(Box::new(State {
+            chain_cache: None,
             profile: None,
             disabled: Disabled::default(),
             compiler,
+            successors: BTreeMap::new(),
             sites: BTreeMap::new(),
             shapes: shape::Shapes::default(),
             leaves: BTreeMap::new(),
@@ -1001,12 +1019,34 @@ impl Task<'_> {
     pub fn freeze_jit(&mut self) {
         if let Some(s) = &mut self.jit {
             for site in s.sites.values_mut().chain(s.leaves.values_mut()).flatten() {
+                if s.disabled.enabled(77) {
+                    let r = &mut site.region;
+                    r.ops.shrink_to_fit();
+                    r.constants.shrink_to_fit();
+                    r.inputs.shrink_to_fit();
+                    r.outputs.shrink_to_fit();
+                    r.cells.shrink_to_fit();
+                    r.captured.shrink_to_fit();
+                    r.booleans.shrink_to_fit();
+                }
                 if let Some(kernel) = &mut site.kernel {
                     s.stats.observe(kernel.as_mut(), 0, true)
                 }
                 if let Some(kernel) = &mut site.int_version {
                     s.stats.observe(kernel.as_mut(), 0, true);
                 }
+            }
+            if !s.frozen && s.disabled.enabled(77) {
+                let mut kernels: Vec<&mut dyn Kernel> = Vec::new();
+                for site in s.sites.values_mut().chain(s.leaves.values_mut()).flatten() {
+                    if let Some(k) = site.kernel.as_mut() {
+                        kernels.push(k.as_mut());
+                    }
+                    if let Some(k) = site.int_version.as_mut() {
+                        kernels.push(k.as_mut());
+                    }
+                }
+                s.stats.packed_saved = s.compiler.repack(&mut kernels);
             }
             s.frozen = true
         }
@@ -1031,6 +1071,41 @@ impl Task<'_> {
     // loop header. Partial iterations always stay in ordinary dispatch.
     #[inline(never)]
     pub(super) fn native_loop(&mut self, end: usize, budget: &mut u64) -> bool {
+        let ok = self.profiled_loop(end, budget);
+        if ok
+            && self.pc == end
+            && *budget > 1
+            && self.jit.as_ref().is_some_and(|s| s.disabled.enabled(78))
+            && (!self.recycle || self.calls.depth() > 0)
+        {
+            // Follow one cached PC link. The next site is re-resolved after
+            // eviction. Every register is materialized before either guard.
+            let bridge = self.program.at(end).filter(|d| d.op == Op::Empty);
+            let start = end + usize::from(bridge.is_some());
+            let next = self.jit.as_ref().and_then(|s| {
+                s.successors.get(&start).copied().filter(|key| {
+                    s.sites
+                        .get(key)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|x| x.kernel.is_some())
+                })
+            });
+            if let Some(next) = next
+                && *budget >= (next - end) as u64
+            {
+                if let Some(d) = bridge {
+                    self.frame.slots()[d.a as usize] = Value::Undefined;
+                    self.pc = start;
+                    *budget -= 1;
+                }
+                if self.profiled_loop(next, budget) {
+                    self.jit.as_mut().unwrap().stats.region_links += 1;
+                }
+            }
+        }
+        ok
+    }
+    fn profiled_loop(&mut self, end: usize, budget: &mut u64) -> bool {
         if let Some(s) = self.jit.as_ref()
             && s.profile.is_some()
         {
@@ -1064,11 +1139,11 @@ impl Task<'_> {
                 .and_then(Option::as_ref)
                 .is_some_and(|site| site.region.chain && site.kernel.is_some())
         {
-            let Some((pair, values)) = self.guard_chain(start, frame_size) else {
+            let Some((pair, values, bound)) = self.guard_chain(start, frame_size) else {
                 return false;
             };
             self.jit.as_mut().unwrap().scratch[232..237].copy_from_slice(&values);
-            Some(pair)
+            Some((pair, bound))
         } else {
             None
         };
@@ -1223,6 +1298,7 @@ impl Task<'_> {
                     exits: 0,
                     integer_hits: 0,
                     version_cooldown: 0,
+                    version_penalty: 0,
                     region,
                     heat: 0,
                     hints: [0; 4],
@@ -1297,6 +1373,28 @@ impl Task<'_> {
             s.stats.compiled += 1;
             s.stats.compile_ns = s.stats.compile_ns.saturating_add(k.compile_ns());
             s.stats.code_bytes += k.bytes();
+            if s.disabled.enabled(78)
+                && !r.control_flow
+                && !r.chain
+                && r.inline.is_none()
+                && r.inner_counter.is_none()
+                && !r.field_update
+                && r.virtual_body.is_none()
+                && r.ops.iter().all(|d| {
+                    matches!(
+                        d.op,
+                        Op::Constant
+                            | Op::Plus
+                            | Op::Minus
+                            | Op::Times
+                            | Op::Increment
+                            | Op::Less
+                            | Op::IfTrue
+                    )
+                })
+            {
+                s.successors.insert(start, end);
+            }
         }
         if r.chain {
             width += 14;
@@ -1401,7 +1499,11 @@ impl Task<'_> {
                 field = Some((h, key, get.a));
             }
         }
-        for &i in &r.inputs {
+        // The chain ABI reserves the final five live-ins and first two
+        // outputs. Only the sum and index cross the VM register boundary.
+        let slim = r.chain && r.disabled.enabled(61);
+        let live = if slim { &r.inputs[..2] } else { &r.inputs };
+        for &i in live {
             if r.field_update && (i == r.ops[0].a || r.two_fields && i == r.ops[1].a) {
                 continue;
             }
@@ -1455,7 +1557,23 @@ impl Task<'_> {
             };
             cells[i] = v;
         }
-        for &i in &r.cells {
+        for (pos, &i) in r.cells.iter().enumerate() {
+            if r.disabled.enabled(66)
+                && pos > 0
+                && r.cells.len() <= 8
+                && let Some(&prev) = r.cells[..pos]
+                    .iter()
+                    .find(|&&prev| r.ops[prev].bc() == r.ops[i].bc())
+            {
+                cells[i] = cells[prev];
+                continue;
+            }
+            if let Some((_, bound)) = chain
+                && r.disabled.enabled(59)
+            {
+                cells[i] = bound;
+                continue;
+            }
             let d = r.ops[i];
             let Some(env) = self.calls.jit_env().1 else {
                 return false;
@@ -1508,7 +1626,13 @@ impl Task<'_> {
             }
             width = (10 + 4 * trips) as usize;
         }
-        let mut limit = (*budget / width as u64).min(poll);
+        // Most entries can afford the entire safety interval. Do not
+        // widen it or charge speculative work before the kernel returns.
+        let mut limit = if r.disabled.enabled(63) && *budget >= poll.saturating_mul(width as u64) {
+            poll
+        } else {
+            (*budget / width as u64).min(poll)
+        };
         let mut periodic = None;
         if r.period != 0 {
             let Some((target, _)) = r.inline else {
@@ -1840,14 +1964,18 @@ impl Task<'_> {
                 return false;
             }
         }
-        if let Some(pair) = chain {
+        if let Some((pair, _)) = chain {
             if !fusion::Capture::commit(pair, &mut self.strings, values) {
                 return false;
             }
             s.stats.method_calls += 3 * n;
         }
-        for &a in &r.outputs {
-            if (a == 239 && r.update.is_some()) || (r.chain && a >= 232) {
+        let writes = if slim { &r.outputs[2..] } else { &r.outputs };
+        for &a in writes {
+            if (r.two_fields && a == 238)
+                || (a == 239 && r.update.is_some())
+                || (r.chain && a >= 232)
+            {
                 continue;
             }
             slots[a as usize] = Value::Number(values[a as usize]);
@@ -1874,6 +2002,41 @@ impl Task<'_> {
         slots[branch.a as usize] = Value::Boolean(taken == (branch.op == Op::IfTrue));
 
         self.pc = if taken { start } else { end };
+        // A guard-only prefix ending in a break has overwritten only its
+        // comparison temporary. The kernel saved the preceding full header.
+        // Materialize the Boolean and charge the four words exactly once.
+        if r.disabled.enabled(79)
+            && r.side_exit
+            && side_exit
+            && n < limit
+            && taken
+            && let [k, test, cond, jump, rest @ ..] = r.ops.as_slice()
+            && k.op == Op::Constant
+            && matches!(
+                test.op,
+                Op::Less
+                    | Op::Greater
+                    | Op::AtLeast
+                    | Op::AtMost
+                    | Op::StrictEq
+                    | Op::StrictNe
+                    | Op::Equal
+                    | Op::NotEqual
+            )
+            && test.a == k.a
+            && cond.a == test.a
+            && matches!(cond.op, Op::IfTrue | Op::IfFalse)
+            && cond.displacement() == 1
+            && jump.op == Op::Jump
+            && jump.displacement() as usize == rest.len()
+            && !rest.iter().any(|d| d.op == Op::Jump)
+            && *budget >= 4
+        {
+            slots[test.a as usize] = Value::Boolean(cond.op == Op::IfFalse);
+            *budget -= 4;
+            self.pc = end;
+            s.stats.precise_exits += 1;
+        }
         s.stats.native_fuel = s.stats.native_fuel.saturating_add(before - *budget);
         if !s.frozen {
             s.stats
@@ -1937,6 +2100,20 @@ impl State {
             None => return,
             _ => (),
         }
+        // Prefer retiring a cold secondary version to dropping the primary.
+        if self.disabled.enabled(77)
+            && let Some(site) = self
+                .leaves
+                .values_mut()
+                .flatten()
+                .filter(|x| x.int_version.is_some() && now.saturating_sub(x.last_used) >= 16)
+                .min_by_key(|x| x.last_used)
+            && let Some(k) = site.int_version.take()
+        {
+            self.stats.code_bytes -= k.bytes();
+            self.stats.evictions += 1;
+            return;
+        }
         let cold = self
             .leaves
             .values_mut()
@@ -1956,6 +2133,7 @@ impl State {
             s.exits = 0;
             s.integer_hits = 0;
             s.version_cooldown = 0;
+            s.version_penalty = 0;
         }
     }
     fn tick(&self) -> u64 {
@@ -2099,6 +2277,7 @@ impl State {
                     exits: 0,
                     integer_hits: 0,
                     version_cooldown: 0,
+                    version_penalty: 0,
                     region,
                     heat: 0,
                     hints: [0; 4],
@@ -2271,7 +2450,20 @@ impl State {
             .filter(|_| self.disabled.enabled(57))
             .map(|p| (p.0)());
         let int_hit = narrow.is_some_and(|k| k.run(&mut self.scratch, cells, 1) == (1, false));
-        if adaptive {
+        if adaptive && self.disabled.enabled(75) {
+            // Back off geometrically for long fractional runs. Resume probing
+            // immediately after the first successful integer invocation.
+            if int_hit {
+                site.version_penalty = 0;
+                site.version_cooldown = 0;
+            } else if probe {
+                site.version_penalty = (site.version_penalty + 1).min(6);
+                site.version_cooldown = (1u8 << site.version_penalty) - 1;
+            } else {
+                site.version_cooldown -= 1;
+                self.stats.version_skips += 1;
+            }
+        } else if adaptive {
             site.version_cooldown = if int_hit {
                 0
             } else if probe {

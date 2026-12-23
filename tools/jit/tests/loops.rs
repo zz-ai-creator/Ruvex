@@ -953,3 +953,83 @@ fn experimental_tiers_preserve_warm_results() {
         }
     }
 }
+
+#[test]
+fn property_snapshots_and_double_stores_preserve_partial_execution() {
+    for src in [
+        "const a={v:1.5},n=53;function f(){let s=0;for(let i=0;i<n;i++)s+=a.v;return s}let x=f();a.v=-2; x+f()",
+        "let c=0;const a={get v(){return ++c}},n=45;function f(){let s=0;for(let i=0;i<n;i++)s+=a.v;return s}f()+c",
+        "const a='😀x',n=39;function f(){let s=0;for(let i=0;i<n;i++)s+=a.length;return s}f()",
+        "function f(o){for(let i=0;i<65;i++){o.x+=i;o.y-=i}return o.y-o.x}f({x:1.1,y:-7})",
+        "function f(o){for(let i=0;i<65;i++){o.x+=i;o.x-=i}return o.x}f({x:1.1})",
+        "function f(o){for(let i=0;i<65;i++){o.x+=i;o.y-=i}return o.y-o.x}f(Object.defineProperty({x:2},'y',{value:20}))",
+        "let a={v:10};let n=50;function f(){let s=0;for(let i=0;i<n;i++)s+=a.v;return s}let x=f();a=Object.create({v:10});x+f()",
+    ] {
+        compare_cuts(src, "", 17);
+    }
+}
+#[test]
+fn guarded_region_edges_preserve_positions() {
+    let links = compare_cuts(
+        "function f(){let i=0,j=0,x=0;do{x+=i;i++}while(i<25);do{x-=j;j++}while(j<31);return x}f()",
+        "+p78",
+        7,
+    );
+    assert!(links.region_links > 0);
+    let exits = compare_cuts(
+        "function f(){let x=0;for(let i=0;i<100;i++){if(i>23)break;x+=i}return x}f()",
+        "+p79,+p68,+p39",
+        7,
+    );
+    assert!(exits.precise_exits > 0);
+    for src in [
+        "const n=52;function f(){let x=0;for(let i=-8;i<n;i++)x^=i;return x}f()",
+        "const n=52.3;function f(){let x=0;for(let i=-8;i<n;i++)x|=i;return x}f()",
+        "const n=40;function f(){let s=0;for(let i=0;i<n;i++){const x=i;const g=z=>x*z;s+=g(i+1)}return s}f()",
+        "let f=function(x,y){return x*y+5};function g(){let s=0;for(let i=0;i<55;i++)s+=f(i,4);return s}g()",
+    ] {
+        compare_cuts(src, "+p65,+p67,+p80", 11);
+    }
+}
+#[test]
+fn frozen_pages_and_typed_reads_are_independent() {
+    for src in [
+        include_str!("../bench/probes/views.js"),
+        include_str!("../bench/probes/narrow.js"),
+        include_str!("../bench/probes/rare.js"),
+        include_str!("../bench/probes/versions.js"),
+        include_str!("../bench/probes/one-capture.js"),
+        include_str!("../bench/probes/two-fields.js"),
+        include_str!("../bench/probes/adjacent.js"),
+    ] {
+        let p = compile_script(&format!("(function(){{{src}\nreturn main()}})()")).unwrap();
+        let mut a = Task::start(&p, 1 << 20).unwrap();
+        let mut b = Task::start(&p, 1 << 20).unwrap();
+        enable(&mut b);
+        assert!(
+            b.set_jit_disabled(
+                "+p31,+p53,+p60,+p65,+p67,+p68,+p75,+p76,+p77,+p78,+p79,+p80"
+                    .parse()
+                    .unwrap()
+            )
+        );
+        for pass in 0..3 {
+            if pass != 0 {
+                a.restart().unwrap();
+                b.restart().unwrap();
+            }
+            let (mut x, mut y) = (10_000_000, 10_000_000);
+            let expected = a.resume(&mut x);
+            assert!(matches!(expected, Progress::Done(_)));
+            assert_eq!(expected, b.resume(&mut y));
+            assert_eq!(x, y);
+            b.freeze_jit();
+            let s = b.jit_stats();
+            assert!(s.packed_saved <= s.code_bytes);
+            if src.contains("Array(") {
+                assert!(s.direct_windows > 0);
+                assert_eq!(s.converted_windows, 0);
+            }
+        }
+    }
+}

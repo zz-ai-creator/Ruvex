@@ -152,7 +152,13 @@ pub(super) fn emit(
 // A guarded induction variable and accumulator stay in integer registers
 // until the poll or comparison exit. Reject i32::MAX as a starting point
 // because even a false initial condition executes one increment here.
-pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: Value) {
+pub(super) fn bits(
+    b: &mut FunctionBuilder<'_>,
+    r: &Region,
+    regs: Value,
+    cells: Value,
+    limit: Value,
+) {
     let [op, inc, bound, cmp, jump] = r.instructions() else {
         return;
     };
@@ -165,7 +171,7 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
         || inc.op != Increment
         || inc.a != inc.b
         || inc.a == op.a
-        || bound.op != Constant
+        || !(bound.op == Constant || r.disabled().enabled(65) && bound.op == LoadCell)
         || [inc.a, op.a].contains(&bound.a)
         || cmp.op != Less
         || cmp.b != inc.a
@@ -176,10 +182,19 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
     {
         return;
     }
-    let bound = r.constants()[2];
-    if f64::from(bound as i32) != bound {
-        return;
-    }
+    // Convert the dynamic captured bound once per entry. Failed
+    // round trips go through the ordinary floating-point kernel.
+    let (bound, valid) = if bound.op == LoadCell {
+        let x = b.ins().load(F64, MemFlags::trusted(), cells, 16);
+        let (v, test) = exact(b, x);
+        (v, Some(test))
+    } else {
+        let k = r.constants()[2];
+        if f64::from(k as i32) != k {
+            return;
+        }
+        (b.ins().iconst(I64, k as i64), None)
+    };
     let a = b
         .ins()
         .load(F64, MemFlags::trusted(), regs, 8 * i32::from(op.a));
@@ -193,6 +208,11 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
         .ins()
         .icmp_imm(IntCC::SignedLessThan, i, i64::from(i32::MAX));
     let ok = b.ins().band(ok, safe);
+    let ok = if let Some(v) = valid {
+        b.ins().band(ok, v)
+    } else {
+        ok
+    };
     let hot = b.create_block();
     let slow = b.create_block();
     let exit = b.create_block();
@@ -203,7 +223,7 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
     // the mandatory first iteration, instead of testing two limits per step.
     let counted = r.disabled().enabled(40);
     let count = if counted {
-        let end = b.ins().iconst(I64, bound as i64);
+        let end = bound;
         let diff = b.ins().isub(end, i);
         let one = b.ins().iconst(I64, 1);
         let trips = b.ins().smax(diff, one);
@@ -228,7 +248,7 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
     let again = if counted {
         room
     } else {
-        let more = b.ins().icmp_imm(IntCC::SignedLessThan, next, bound as i64);
+        let more = b.ins().icmp(IntCC::SignedLessThan, next, bound);
         b.ins().band(more, room)
     };
     b.ins().brif(
@@ -246,7 +266,7 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
         b.ins()
             .store(MemFlags::trusted(), f, regs, 8 * i32::from(slot));
     }
-    let more = b.ins().icmp_imm(IntCC::SignedLessThan, next, bound as i64);
+    let more = b.ins().icmp(IntCC::SignedLessThan, next, bound);
     let n = b.ins().isub(count, left);
     let n = b.ins().ishl_imm(n, 1);
     let bit = b.ins().uextend(I64, more);

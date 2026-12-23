@@ -727,17 +727,30 @@ impl Capture {
         true
     }
 }
+// Only immutable function indices, decoded cell positions, operation
+// signs and revalidated field position hints. No guest reference is held.
+#[derive(Default)]
+pub(super) struct ChainCache {
+    methods: [Option<(u16, Decoded, bool)>; 3],
+    hints: [[u16; 4]; 3],
+}
 impl Task<'_> {
     pub(super) fn guard_chain(
         &mut self,
         start: usize,
         frame: usize,
-    ) -> Option<([Capture; 2], [f64; 5])> {
+    ) -> Option<([Capture; 2], [f64; 5], f64)> {
         if self.calls.depth() == 0 || self.calls.forwarded().is_some() || self.strings.has_realms()
         {
             return None;
         }
         let p = &self.program;
+        let state = self.jit.as_mut()?;
+        let mut cache = if state.disabled.enabled(58) {
+            Some(state.chain_cache.get_or_insert_with(Default::default))
+        } else {
+            None
+        };
         let mut input = [0.; 5];
         let mut pair = [None; 2];
         let env = self.calls.jit_env().1?;
@@ -754,31 +767,45 @@ impl Task<'_> {
                 return None;
             }
             let name = p.text(p.at(start + base + 1)?.bc())?;
-            let Value::Object(h) = self
-                .strings
-                .load_literal(obj, name, &mut 0, self.calls.global)
-                .ok()??
-            else {
+            let property = if let Some(plan) = cache.as_mut() {
+                self.strings
+                    .load_cached_literal(obj, name, &mut plan.hints[j], self.calls.global)
+            } else {
+                self.strings
+                    .load_literal(obj, name, &mut 0, self.calls.global)
+            };
+            let Value::Object(h) = property.ok()?? else {
                 return None;
             };
             let ruvex_heap::CallTarget::Guest(f) = self.strings.call_target(h).ok()? else {
                 return None;
             };
             let body = p.functions().get(usize::from(f.index))?;
-            if body.cells != 0
-                || body.generator
-                || body.asynchronous
-                || body.derived
-                || body.class_constructor
-                || body.parameters != u8::from(j != 2)
-                || body.slots > 16
-                || p.observes_arguments(f.index)
-                || !self.calls.jit_frame_ok(body.slots, frame)
+            let cached = cache
+                .as_ref()
+                .and_then(|c| c.methods[j])
+                .filter(|v| v.0 == f.index);
+            if !self.calls.jit_frame_ok(body.slots, frame) {
+                return None;
+            }
+            if cached.is_none()
+                && (body.cells != 0
+                    || body.generator
+                    || body.asynchronous
+                    || body.derived
+                    || body.class_constructor
+                    || body.parameters != u8::from(j != 2)
+                    || body.slots > 16
+                    || p.observes_arguments(f.index))
             {
                 return None;
             }
             let instr = |i| p.at(body.start as usize + i);
-            let read = instr(0)?;
+            let read = if let Some((_, read, _)) = cached {
+                read
+            } else {
+                instr(0)?
+            };
             if read.op != LoadCell || read.b == 0 || read.a < 2 {
                 return None;
             }
@@ -794,9 +821,25 @@ impl Task<'_> {
                 return None;
             }
             input[j] = x;
+            if let Some((_, _, negative)) = cached {
+                if j != 2 {
+                    let k = p.constant(p.at(start + base + 3)?.bc())?;
+                    input[3 + j] = if negative { -k } else { k };
+                    pair[j] = Some(Capture {
+                        env: owner,
+                        depth: read.b - 1,
+                        key: read.c,
+                        initial: x,
+                    });
+                }
+                continue;
+            }
             if j == 2 {
                 if instr(1)?.op != Return || instr(1)?.a != read.a {
                     return None;
+                }
+                if let Some(c) = cache.as_mut() {
+                    c.methods[j] = Some((f.index, read, false));
                 }
             } else {
                 let copy = instr(1)?;
@@ -822,6 +865,9 @@ impl Task<'_> {
                     return None;
                 }
                 let k = p.constant(p.at(start + base + 3)?.bc())?;
+                if let Some(c) = cache.as_mut() {
+                    c.methods[j] = Some((f.index, read, op.op == Minus));
+                }
                 input[3 + j] = if op.op == Minus { -k } else { k };
                 pair[j] = Some(Capture {
                     env: owner,
@@ -831,6 +877,6 @@ impl Task<'_> {
                 });
             }
         }
-        Some(([pair[0]?, pair[1]?], input))
+        Some(([pair[0]?, pair[1]?], input, limit))
     }
 }

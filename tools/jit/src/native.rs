@@ -130,7 +130,7 @@ impl Backend {
         b.switch_to_block(entry);
         b.seal_block(entry);
         let [regs, cells, limit] = *b.block_params(entry).first_chunk::<3>()?;
-        reduction::bits(&mut b, r, regs, limit);
+        reduction::bits(&mut b, r, regs, cells, limit);
         // A full validated 64-element window fits in either view. Pack
         // adjacent loads but keep addition order, including -0 and NaNs.
         if let [get, add, inc, cmp, _] = r.instructions()
@@ -165,7 +165,15 @@ impl Backend {
             let mut last = None;
             // Each host window contains a multiple of 64 elements. Smaller
             // groups reduce code size without reordering floating-point additions.
-            let pairs = if r.disabled().enabled(47) {
+            let pairs = if r.disabled().enabled(67) {
+                if r.disabled().simd {
+                    4
+                } else if cfg!(target_arch = "x86_64") && cfg!(target_feature = "sse2") {
+                    8
+                } else {
+                    4
+                }
+            } else if r.disabled().enabled(47) {
                 if r.disabled().simd { 2 } else { 4 }
             } else {
                 32
@@ -403,7 +411,12 @@ impl Backend {
             // Only definitions local to this iteration and immutable live-ins
             // qualify. A backedge register is never an invariant input.
             let mut stable = [None; 256];
-            let hoist = r.disabled().enabled(44)
+            let guarded_hoist = r.disabled().enabled(66)
+                && r.instructions().len() <= 16
+                && r.instructions()
+                    .iter()
+                    .any(|op| matches!(op.op, Times | Quotient | Negate));
+            let hoist = (r.disabled().enabled(44) || guarded_hoist)
                 && !r.control_flow()
                 && r.instructions().last()?.op != Return;
             if hoist {
@@ -449,6 +462,7 @@ impl Backend {
                     let y = stable[d.c as usize];
                     if fixed.is_none() {
                         fixed = match (d.op, x, y) {
+                            (Negate, Some(x), _) if guarded_hoist => Some(b.ins().fneg(x)),
                             (Copy | Positive | ToNumeric, x, _) => x,
                             (Plus, Some(x), Some(y)) => Some(b.ins().fadd(x, y)),
                             (Minus, Some(x), Some(y)) => Some(b.ins().fsub(x, y)),
@@ -526,6 +540,17 @@ impl Backend {
                 Vec::new()
             };
             if r.control_flow() {
+                if r.disabled().enabled(68) && r.side_exit() {
+                    for (i, op) in ops.iter().enumerate() {
+                        if op.op == Jump
+                            && (i + 1)
+                                .checked_add_signed(op.displacement() as isize)
+                                .is_some_and(|dst| dst >= r.instructions().len())
+                        {
+                            b.set_cold_block(blocks[i]);
+                        }
+                    }
+                }
                 if let Some(index) = cold {
                     b.set_cold_block(*blocks.get(index)?)
                 }
@@ -533,7 +558,11 @@ impl Backend {
             }
             // Expression keys use current SSA definitions. They are local
             // to one straight-line body and never include memory or calls.
+            let mut periodic_address = None;
             let mut expressions = std::collections::HashMap::new();
+            // A promoted one-branch trace can consume the immediately preceding
+            // comparison directly. Retain its value for cold exits and frame stores.
+            let mut trace_test = None;
             let mut paired = false;
             for (i, d) in ops.iter().enumerate() {
                 if paired {
@@ -587,7 +616,8 @@ impl Backend {
                         b.seal_block(blocks[i]);
                     }
                 }
-                let key = if r.disabled().enabled(36)
+                let division = r.disabled().enabled(60) && d.op == Quotient;
+                let key = if (division || r.disabled().enabled(36))
                     && !r.control_flow()
                     && invariant[i].is_none()
                     && matches!(d.op, Plus | Minus | Times | Quotient)
@@ -598,6 +628,7 @@ impl Backend {
                         b.use_var(vars[d.c as usize]),
                     );
                     if let Some(&(value, at)) = expressions.get(&k)
+                        && (!division || i - at <= 4)
                         && (!r.disabled().enabled(42)
                             || (i - at <= 6 && matches!(d.op, Times | Quotient)))
                     {
@@ -614,6 +645,18 @@ impl Backend {
                         let x = b.use_var(vars[d.b as usize]);
                         let y = b.use_var(vars[d.c as usize]);
                         let flag = b.ins().fcmp(compare(d.op)?, x, y);
+                        if r.disabled().enabled(80)
+                            && cold == Some(i + 2)
+                            && !r.cyclic()
+                            && branch.op != Return
+                            && ops
+                                .iter()
+                                .filter(|op| matches!(op.op, Jump | IfTrue | IfFalse))
+                                .count()
+                                == 1
+                        {
+                            trace_test = Some((i + 1, d.a, flag));
+                        }
                         let bit = b.ins().uextend(I64, flag);
                         b.ins().fcvt_from_sint(F64, bit)
                     }
@@ -756,7 +799,18 @@ impl Backend {
                             } else {
                                 FloatCC::UnorderedOrEqual
                             };
-                            let flag = b.ins().fcmp(cc, x, z);
+                            let flag = if let Some((pos, slot, test)) = trace_test
+                                && pos == i
+                                && slot == d.a
+                            {
+                                if d.op == IfTrue {
+                                    test
+                                } else {
+                                    b.ins().bxor_imm(test, 1)
+                                }
+                            } else {
+                                b.ins().fcmp(cc, x, z)
+                            };
                             let next = b.ins().select(flag, new, prior);
                             b.def_var(skipped, next);
                             b.ins().brif(flag, target, &[], blocks[i + 1], &[]);
@@ -764,27 +818,35 @@ impl Backend {
                         continue;
                     }
                     Rem if r.period() != 0 && d.c < 2 => {
-                        let offset = b.ins().isub(limit, left);
-                        let p = i64::from(r.period());
-                        let offset = if p > 0 && p <= 32 {
-                            // 0 <= offset < 2^24. Rounding 2^32/p up adds
-                            // less than 1/256 to the quotient, below 1/p.
-                            // Avoid a trapping hardware divide in the native region.
-                            if (p as u64).is_power_of_two() {
-                                b.ins().band_imm(offset, p - 1)
-                            } else {
-                                let magic = (1u64 << 32).div_ceil(p as u64);
-                                let wide = b.ins().imul_imm(offset, magic as i64);
-                                let q = b.ins().ushr_imm(wide, 32);
-                                let used = b.ins().imul_imm(q, p);
-                                b.ins().isub(offset, used)
-                            }
+                        let ptr = if let Some(address) = periodic_address {
+                            address
                         } else {
-                            return None;
+                            let offset = b.ins().isub(limit, left);
+                            let p = i64::from(r.period());
+                            let offset = if p > 0 && p <= 32 {
+                                // 0 <= offset < 2^24. Rounding 2^32/p up adds
+                                // less than 1/256 to the quotient, below 1/p.
+                                // Avoid a trapping hardware divide in the native region.
+                                if (p as u64).is_power_of_two() {
+                                    b.ins().band_imm(offset, p - 1)
+                                } else {
+                                    let magic = (1u64 << 32).div_ceil(p as u64);
+                                    let wide = b.ins().imul_imm(offset, magic as i64);
+                                    let q = b.ins().ushr_imm(wide, 32);
+                                    let used = b.ins().imul_imm(q, p);
+                                    b.ins().isub(offset, used)
+                                }
+                            } else {
+                                return None;
+                            };
+                            let offset = b.ins().band_imm(offset, 31);
+                            let offset = b.ins().ishl_imm(offset, 3);
+                            let ptr = b.ins().iadd(cells, offset);
+                            if r.disabled().enabled(64) && !r.control_flow() {
+                                periodic_address = Some(ptr);
+                            }
+                            ptr
                         };
-                        let offset = b.ins().band_imm(offset, 31);
-                        let offset = b.ins().ishl_imm(offset, 3);
-                        let ptr = b.ins().iadd(cells, offset);
                         b.ins()
                             .load(F64, MemFlags::trusted(), ptr, 128 + 256 * i32::from(d.c))
                     }
@@ -943,7 +1005,27 @@ impl Backend {
         } else {
             None
         };
-        let isa = speed.as_ref().map_or(&self.isa, |host| &host.isa);
+        // Only share immutable ISA settings, never executable guest code.
+        static FAST: std::sync::OnceLock<Option<OwnedTargetIsa>> = std::sync::OnceLock::new();
+        static SMALL: std::sync::OnceLock<Option<OwnedTargetIsa>> = std::sync::OnceLock::new();
+        let base = speed.as_ref().map_or(&self.isa, |host| &host.isa);
+        let isa = if r.disabled().enabled(62) && speed.is_none() && r.period() > 0 {
+            FAST.get_or_init(|| Self::with_level(false, "speed").map(|v| v.isa))
+                .as_ref()
+                .unwrap_or(base)
+        } else if r.disabled().enabled(62)
+            && speed.is_none()
+            && r.control_flow()
+            && r.instructions().len() > 32
+            && cold.is_none()
+        {
+            SMALL
+                .get_or_init(|| Self::with_level(false, "speed_and_size").map(|v| v.isa))
+                .as_ref()
+                .unwrap_or(base)
+        } else {
+            base
+        };
         let code = ctx
             .compile(&**isa, &mut Default::default())
             .map_err(|e| {
@@ -973,6 +1055,9 @@ impl Backend {
     }
 }
 impl Compiler for Backend {
+    fn repack(&mut self, kernels: &mut [&mut dyn Kernel]) -> usize {
+        tier::repack(kernels)
+    }
     fn unary_builtin(&self, code: core::num::NonZeroU16) -> Option<u8> {
         use ruvex_intrinsics::Method;
         Some(match Method::resolve(code)? {
@@ -1039,6 +1124,7 @@ impl Compiler for Backend {
                         platform::pair(&code, |entry| self.lower_linked(r, Some(entry), None))
                 {
                     return Some(Mapping {
+                        owner: None,
                         typed: false,
                         image_len: 2048 + code.len(),
                         ptr,
@@ -1079,6 +1165,7 @@ impl Compiler for Backend {
 }
 
 struct Mapping {
+    owner: Option<std::rc::Rc<Mapping>>,
     typed: bool,
     image_len: usize,
     child: Option<Box<Mapping>>,
@@ -1094,6 +1181,7 @@ impl Mapping {
         }
         let (ptr, len) = platform::map(bytes)?;
         Some(Self {
+            owner: None,
             typed: false,
             image_len: bytes.len(),
             ptr,
@@ -1181,6 +1269,9 @@ impl Kernel for Mapping {
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
+        if self.owner.is_some() {
+            return;
+        }
         // SAFETY: sole owner, exact original base and length, no active calls.
         unsafe {
             platform::release(self.ptr, self.len);

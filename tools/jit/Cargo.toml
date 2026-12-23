@@ -27,3 +27,8 @@ libc = {version="0.2",optional=true}
 inherits = "release"
 lto = "thin"
 codegen-units = 1
+
+# Optimize the compiler for size without changing the guest code's
+# optimization level or slowing the interpreter hot path.
+[profile.release.package.cranelift-codegen]
+opt-level = "s"

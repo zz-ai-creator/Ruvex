@@ -103,6 +103,12 @@ pub(super) fn stringify(c: &mut Invocation<'_>, first: Slot) -> Step {
                 }
                 _ => None,
             };
+            // The read already committed ITEM. Allocation retries cannot
+            // replay a getter. Keep the callback path for any object replacer.
+            if base.is_none() && !matches!(c.argument(1)?, Value::Object(_)) {
+                let units = output::primitive(c, v)?;
+                return output::emit(c, units);
+            }
             let name = slot(c, NAME)?;
             if let Some(h) = base {
                 let Some(value) = c.transform_step(h, v, &b"toJSON".map(u16::from), name)? else {

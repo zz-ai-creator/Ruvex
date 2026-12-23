@@ -81,6 +81,54 @@ impl Backend {
         b.switch_to_block(entry);
         b.seal_block(entry);
         let [regs, cells, limit] = *b.block_params(entry).first_chunk::<3>()?;
+        // Collapse a pure unit-stride loop. The signed 32-bit round trip
+        // guarantees that every intermediate increment is exact in f64.
+        if let [inc, bound, cmp, jump] = r.instructions()
+            && inc.op == Increment
+            && inc.a == inc.b
+            && bound.op == LoadCell
+            && cmp.op == Less
+            && cmp.b == inc.a
+            && cmp.c == bound.a
+            && jump.op == IfTrue
+            && jump.a == cmp.a
+            && cmp.a == bound.a
+            && inc.a != bound.a
+            && !r.control_flow()
+            && r.outputs() == [inc.a]
+        {
+            let fast = b.create_block();
+            let generic = b.create_block();
+            let offset = 8 * i32::from(inc.a);
+            let x = b.ins().load(F64, MemFlags::trusted(), regs, offset);
+            let y = b.ins().load(F64, MemFlags::trusted(), cells, 8);
+            let mut exact = |v| {
+                let i = b.ins().fcvt_to_sint_sat(I32, v);
+                let f = b.ins().fcvt_from_sint(F64, i);
+                let ok = b.ins().fcmp(FloatCC::Equal, v, f);
+                (b.ins().sextend(I64, i), ok)
+            };
+            let (i, a) = exact(x);
+            let (end, z) = exact(y);
+            let ok = b.ins().band(a, z);
+            b.ins().brif(ok, fast, &[], generic, &[]);
+            b.switch_to_block(fast);
+            b.seal_block(fast);
+            let distance = b.ins().isub(end, i);
+            let one = b.ins().iconst(I64, 1);
+            let steps = b.ins().smax(distance, one);
+            let n = b.ins().umin(steps, limit);
+            let next = b.ins().iadd(i, n);
+            let value = b.ins().fcvt_from_sint(F64, next);
+            b.ins().store(MemFlags::trusted(), value, regs, offset);
+            let more = b.ins().icmp(IntCC::SignedLessThan, next, end);
+            let bit = b.ins().uextend(I64, more);
+            let bits = b.ins().ishl_imm(n, 1);
+            let result = b.ins().bor(bits, bit);
+            b.ins().return_(&[result]);
+            b.switch_to_block(generic);
+            b.seal_block(generic);
+        }
         if r.integer() {
             // Integer speculation is restricted to effect-free leaf functions.
             // On overflow or a possible negative zero, return without a store.
@@ -100,6 +148,20 @@ impl Backend {
                 let v = match d.op {
                     Constant => b.ins().iconst(I32, i64::from(r.constants()[i] as i32)),
                     Copy => slots[d.b as usize]?,
+                    // Both operands are guarded signed integers. Cranelift
+                    // masks shift counts to the low five bits for I32.
+                    BitNot => b.ins().bnot(slots[d.b as usize]?),
+                    BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight => {
+                        let x = slots[d.b as usize]?;
+                        let y = slots[d.c as usize]?;
+                        match d.op {
+                            BitAnd => b.ins().band(x, y),
+                            BitOr => b.ins().bor(x, y),
+                            BitXor => b.ins().bxor(x, y),
+                            ShiftLeft => b.ins().ishl(x, y),
+                            _ => b.ins().sshr(x, y),
+                        }
+                    }
                     Plus | Minus | Times => {
                         let x = slots[d.b as usize]?;
                         let y = slots[d.c as usize]?;
@@ -160,6 +222,34 @@ impl Backend {
                     _ => None,
                 })
                 .collect();
+            // Carry a pair of independent accumulators across backedges.
+            // The induction variable is the only RHS, and neither lane can
+            // be read by the comparison or changed by the increment.
+            let lanes = if let [a, d, inc, cmp, jump] = r.instructions()
+                && matches!(a.op, Plus | Minus | Times | Quotient)
+                && a.op == d.op
+                && a.a == a.b
+                && d.a == d.b
+                && a.a != d.a
+                && inc.op == Increment
+                && inc.a == inc.b
+                && a.c == inc.a
+                && d.c == inc.a
+                && matches!(jump.op, IfTrue | IfFalse)
+                && ![inc.a, cmp.a, cmp.b, cmp.c]
+                    .iter()
+                    .any(|x| *x == a.a || *x == d.a)
+            {
+                let v = b.declare_var(F64X2);
+                let x = b.use_var(vars[a.a as usize]);
+                let y = b.use_var(vars[d.a as usize]);
+                let pair = b.ins().splat(F64X2, x);
+                let pair = b.ins().insertlane(pair, y, 1);
+                b.def_var(v, pair);
+                Some((v, a.a, d.a))
+            } else {
+                None
+            };
             let skipped = b.declare_var(I64);
             let zero = b.ins().iconst(I64, 0);
             b.def_var(skipped, zero);
@@ -204,14 +294,24 @@ impl Backend {
                         let v = b.ins().splat(F64X2, l);
                         b.ins().insertlane(v, h, 1)
                     };
-                    let x = pack(d.b, e.b);
-                    let y = pack(d.c, e.c);
+                    let (x, y) = if let Some((v, _, _)) = lanes {
+                        let x = b.use_var(v);
+                        let y = b.use_var(vars[d.c as usize]);
+                        (x, b.ins().splat(F64X2, y))
+                    } else {
+                        (pack(d.b, e.b), pack(d.c, e.c))
+                    };
                     let z = match d.op {
                         Plus => b.ins().fadd(x, y),
                         Minus => b.ins().fsub(x, y),
                         Times => b.ins().fmul(x, y),
                         _ => b.ins().fdiv(x, y),
                     };
+                    if let Some((v, _, _)) = lanes {
+                        b.def_var(v, z);
+                        paired = true;
+                        continue;
+                    }
                     let lo = b.ins().extractlane(z, 0);
                     let hi = b.ins().extractlane(z, 1);
                     b.def_var(vars[d.a as usize], lo);
@@ -392,6 +492,13 @@ impl Backend {
                 b.seal_block(body);
                 b.switch_to_block(exit);
                 b.seal_block(exit);
+                if let Some((v, a, d)) = lanes {
+                    let pair = b.use_var(v);
+                    let lo = b.ins().extractlane(pair, 0);
+                    let hi = b.ins().extractlane(pair, 1);
+                    b.def_var(vars[a as usize], lo);
+                    b.def_var(vars[d as usize], hi);
+                }
                 for &slot in r.outputs() {
                     let x = b.use_var(vars[slot as usize]);
                     b.ins()

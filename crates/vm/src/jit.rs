@@ -182,7 +182,8 @@ impl Region {
                 region.undefined = Some(a);
             } else {
                 let inner = Self::decode(program, target, ret + 1, true, None)?;
-                if inner.control_flow
+                if inner.ops.iter().any(|d| d.op == GetLiteral)
+                    || inner.control_flow
                     || inner.store.is_some()
                     || (!inner.inputs.is_empty() && (!unary || inner.inputs != [2]))
                     || inner.ops.len() + end - start > 96
@@ -237,6 +238,12 @@ impl Region {
             }
             let mut constant = 0.;
             let reads = match d.op {
+                GetLiteral if leaf && d.b >= 2 && !region.outputs.contains(&d.b) => {
+                    // A property may only read an unmodified argument. It is
+                    // checked afresh before the side-effect-free kernel runs.
+                    region.cells.push(region.ops.len());
+                    0
+                }
                 GetLiteral if !leaf && pc == start && callee.is_none() => {
                     // The region is effect-free and must not reassign the receiver.
                     if (start..end - 1).any(|i| program.at(i).is_none_or(|op| op.a == d.b)) {
@@ -753,7 +760,7 @@ impl State {
         program: &Code<'_>,
         start: usize,
         args: &[Slot],
-        closure: (&mut Heap, Option<Handle>),
+        closure: (&mut Heap, Option<Handle>, Option<Handle>),
         budget: u64,
     ) -> Option<(f64, u64)> {
         if (self.frozen || self.leaves.len() >= 512) && !self.leaves.contains_key(&start) {
@@ -800,9 +807,23 @@ impl State {
             if site.heat == 0 {
                 r.integer = r.cells.is_empty()
                     && r.store.is_none()
-                    && r.ops
-                        .iter()
-                        .all(|d| matches!(d.op, Constant | Copy | Plus | Minus | Times | Return))
+                    && r.ops.iter().all(|d| {
+                        matches!(
+                            d.op,
+                            Constant
+                                | Copy
+                                | Plus
+                                | Minus
+                                | Times
+                                | BitAnd
+                                | BitOr
+                                | BitXor
+                                | BitNot
+                                | ShiftLeft
+                                | ShiftRight
+                                | Return
+                        )
+                    })
                     && r.constants.iter().copied().all(exact_int);
             }
             r.integer &= r
@@ -838,11 +859,25 @@ impl State {
             }
             self.scratch[a as usize] = *x;
         }
-        let (heap, env) = closure;
+        let (heap, env, global) = closure;
         let mut cells = [0.; 96];
         for &i in &r.cells {
             let d = r.ops[i];
-            let Some(Value::Number(x)) = heap.cell(env?, d.b, d.c).ok()? else {
+            let value = if d.op == Op::GetLiteral {
+                let Value::Object(h) = *args.get(d.b as usize)? else {
+                    self.stats.guard_misses += 1;
+                    return None;
+                };
+                if Some(h) == global {
+                    return None;
+                }
+                let key = program.text(program.literal(start + i, d.c))?;
+                heap.load_literal(h, key, &mut site.hints[i % 4], global)
+                    .ok()?
+            } else {
+                heap.cell(env?, d.b, d.c).ok()?
+            };
+            let Some(Value::Number(x)) = value else {
                 self.stats.guard_misses += 1;
                 return None;
             };

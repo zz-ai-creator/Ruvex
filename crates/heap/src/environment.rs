@@ -113,8 +113,10 @@ impl Heap {
     }
 
     fn binding_buffer(&mut self, len: usize) -> Result<Vec<Binding>, StorageError> {
-        if self.spare_bindings.capacity() >= len {
-            return Ok(core::mem::take(&mut self.spare_bindings));
+        if let Some(buf) = self.spare_bindings.get_mut(len.saturating_sub(1))
+            && buf.capacity() == len
+        {
+            return Ok(core::mem::take(buf));
         }
         let mut values = Vec::new();
         values
@@ -389,12 +391,16 @@ impl Heap {
         if end >= len || len > 257 {
             return Err(StorageError::InvalidHandle);
         }
-        let extra = old
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(i, b)| !(start..=end).contains(i) && matches!(b, Binding::Local(_)))
-            .count();
+        let fresh = !copy && start == 1 && end + 1 == len;
+        let extra = if fresh {
+            0
+        } else {
+            old.iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(i, b)| !(start..=end).contains(i) && matches!(b, Binding::Local(_)))
+                .count()
+        };
         if self.available() < (1 + extra) * size_of::<Entry>() + size_of_val(old) {
             return Err(StorageError::Limit);
         }
@@ -403,7 +409,7 @@ impl Heap {
         next.push(Binding::Parent(self.scope(h)?[0].edge(), None));
         // When the whole lexical block is fresh, no older cell needs
         // promotion. Escaped closures keep the untouched old directory.
-        if !copy && start == 1 && end + 1 == len {
+        if fresh {
             next.resize(len, Binding::Local(None));
             let vars = self.variable_table(h)?;
             return self.publish(Payload::Environment(next, vars), false);
@@ -554,11 +560,11 @@ mod tests {
         let old = h.environment(None, 2).unwrap();
         assert!(h.set_cell(old, 0, 0, Value::Number(123.), true).unwrap());
         h.collect(&[]).unwrap();
-        assert!(h.spare_bindings.is_empty() && h.spare_bindings.capacity() >= 3);
+        assert!(h.spare_bindings[2].is_empty() && h.spare_bindings[2].capacity() >= 3);
         let new = h.environment(None, 2).unwrap();
         assert_ne!(old, new);
         assert_eq!(h.cell(new, 0, 0).unwrap(), None);
-        assert_eq!(h.spare_bindings.capacity(), 0);
+        assert_eq!(h.spare_bindings[2].capacity(), 0);
     }
 
     #[test]

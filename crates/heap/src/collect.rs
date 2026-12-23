@@ -73,11 +73,12 @@ impl Heap {
                     Some(Payload::Object(object)) => self.recycle_object(object),
                     Some(Payload::Environment(mut v, _))
                         if self.limit >= 32768
-                            && v.capacity() <= 4
-                            && v.capacity() > self.spare_bindings.capacity() =>
+                            && (1..=4).contains(&v.capacity())
+                            && self.spare_bindings[v.capacity() - 1].capacity() == 0 =>
                     {
                         v.clear();
-                        self.spare_bindings = v;
+                        let index = v.capacity() - 1;
+                        self.spare_bindings[index] = v;
                     }
                     _ => (),
                 }

@@ -499,7 +499,7 @@ impl Task<'_> {
                 &self.program,
                 start,
                 inputs,
-                (&mut self.strings, environment),
+                (&mut self.strings, environment, self.calls.global),
                 *budget,
             )
         {

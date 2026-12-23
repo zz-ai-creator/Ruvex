@@ -188,6 +188,16 @@ pub(in crate::library) fn call(c: &mut Invocation<'_>, all: bool) -> Step {
     }
     let pattern = c.argument(0)?;
     let replacement = c.argument(1)?;
+    // Primitive strings require no coercion callbacks. The invocation
+    // already roots all three values, so no temporary pair is needed.
+    if c.phase == 0
+        && matches!(
+            (c.receiver, pattern, replacement),
+            (Value::String(_), Value::String(_), Value::String(_))
+        )
+    {
+        return finish(c, c.receiver, pattern, all, Some(replacement));
+    }
     loop {
         match c.phase {
             0 => {

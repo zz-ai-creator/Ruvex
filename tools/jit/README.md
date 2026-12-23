@@ -49,6 +49,12 @@ Use a single task per execution thread.
   terminal store of its result after all guards pass. Integer feedback can
   select checked add/subtract/multiply with an overflow or negative-zero
   exit. Independent adjacent arithmetic operations can use two SIMD lanes.
+  Signed bitwise and shift expressions can stay in I32. Independent
+  accumulator pairs with a common induction variable can stay packed
+  across backedges. Count-only loops over an invariant captured bound
+  can skip exact unit steps within the current fuel and poll budget.
+  Numeric leaves may read several data properties from unmodified
+  arguments after checking each descriptor at entry.
 * A header property load from an invariant receiver can use four field
   position hints per site. Each entry checks the descriptor and any
   intervening prototype links. Shape transitions describe up to eight

@@ -376,6 +376,7 @@ fn bounded_reductions_handle_dense_and_float_tails() {
 #[test]
 fn packed_lanes_preserve_dependencies() {
     for source in [
+        "function f(n){let a=0,b=1;for(let i=0;i<n;i++){a-=i;b-=i}return a*3-b}f(200)",
         "function f(n){let a=0,b=1;for(let i=0;i<n;i++){a+=i;b+=i}return a+b}f(200)",
         "function f(n){let a=0,b=1;for(let i=0;i<n;i++){a+=i;b+=a}return a+b}f(200)",
     ] {
@@ -475,4 +476,52 @@ fn method_target_is_guarded_after_shadowing() {
     assert_eq!(a.resume(&mut x), b.resume(&mut y));
     assert_eq!(x, y);
     assert!(b.jit_stats().method_calls > 0);
+}
+
+#[test]
+fn captured_counted_loop_preserves_sliced_budget() {
+    for bound in ["75", "74.5", "2147483648"] {
+        let p = compile_script(&format!(
+            "let n={bound};function f(){{let i=n-74;while(i<n)i++;return i}}f()"
+        ))
+        .unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        for _ in 0..32 {
+            let (mut x, mut y) = (37, 37);
+            let v = a.resume(&mut x);
+            let paused = matches!(v, Progress::Paused);
+            assert_eq!(v, b.resume(&mut y));
+            assert_eq!((x, a.position()), (y, b.position()));
+            if !paused {
+                break;
+            }
+        }
+        assert!(b.jit_stats().iterations > 0);
+    }
+}
+
+#[test]
+fn numeric_property_leaf_rechecks_arguments_and_accessors() {
+    let p=compile_script("function add(o){return o.x+o.y}let k=0;let a={x:2,y:3};let b=Object.create(a);let s=add(a)+add(b);b.x=8;s+=add(b);s+=add({get x(){k++;return 5},y:6});s+k").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (10000, 10000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().leaf_calls >= 2);
+}
+
+#[test]
+fn signed_bitwise_leaf_preserves_js_shift_counts() {
+    let p=compile_script("function f(x,y){return ((~x ^ (x<<y)) | (x>>y)) & 65535}f(-2147483648,33)+f(23,-3)+f(1.5,1)+f(4294967295,0)").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (10000, 10000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert_eq!(b.jit_stats().integer_calls, 2);
 }

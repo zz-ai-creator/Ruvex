@@ -17,8 +17,8 @@ ruvex-engine = { path="../../crates/engine" }
 ruvex-vm = { path="../../crates/vm" }
 ruvex-bytecode = { path="../../crates/bytecode" }
 
-[target.'cfg(all(target_os="linux",target_arch="x86_64"))'.dependencies]
-cranelift-codegen = {version="0.130",default-features=false, features=["std","unwind","x86"],optional=true}
+[target.'cfg(any(all(any(target_os="linux",target_os="macos"),any(target_arch="x86_64",target_arch="aarch64"),target_endian="little"),all(target_os="windows",target_arch="x86_64")))'.dependencies]
+cranelift-codegen = {version="0.130",default-features=false, features=["std","unwind","host-arch"],optional=true}
 cranelift-frontend = {version="0.130", optional=true}
 cranelift-native = {version="0.130", optional=true}
 libc = {version="0.2",optional=true}

@@ -36,6 +36,13 @@ pub fn quote_json(units: &[u16], available: usize) -> Result<Vec<u16>, StorageEr
         .try_reserve_exact(size)
         .map_err(|_| StorageError::Allocation)?;
     output.push(34);
+    // Every escape expands at least one unit. Equal size therefore proves
+    // the original spelling can be copied without a second escape scan.
+    if size - 2 == units.len() {
+        output.extend_from_slice(units);
+        output.push(34);
+        return Ok(output);
+    }
     for (i, &ch) in units.iter().enumerate() {
         if let Some(code) = escape(units, i) {
             output.push(92);

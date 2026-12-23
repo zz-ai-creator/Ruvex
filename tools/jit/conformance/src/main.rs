@@ -13,8 +13,15 @@ fn record(stats: Stats) {
             .open(path)
             .unwrap();
         let row = format!(
-            "{},{},{},{}\n",
-            stats.compiled, stats.entries, stats.iterations, stats.compile_ns
+            "{},{},{},{},{},{},{},{}\n",
+            stats.compiled,
+            stats.entries,
+            stats.iterations,
+            stats.compile_ns,
+            stats.leaf_calls,
+            stats.native_fuel,
+            stats.guard_misses,
+            stats.deopts
         );
         out.write_all(row.as_bytes()).unwrap();
     }

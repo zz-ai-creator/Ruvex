@@ -495,7 +495,13 @@ impl Task<'_> {
         }
         #[cfg(feature = "jit")]
         if let Some(state) = self.jit.as_mut()
-            && let Some((v, cost)) = state.leaf(&self.program, start, inputs, *budget)
+            && let Some((v, cost)) = state.leaf(
+                &self.program,
+                start,
+                inputs,
+                (&mut self.strings, environment),
+                *budget,
+            )
         {
             self.frame.slots()[usize::from(ins.a)] = Value::Number(v);
             self.previous = None;

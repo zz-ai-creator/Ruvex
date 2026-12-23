@@ -54,3 +54,12 @@ fn literal_replacement_uses_utf16_code_units() {
         'ab'.replaceAll('a',"$&$&")==='aab'"#,
     );
 }
+
+#[test]
+fn literal_replacement_and_json_keep_special_units() {
+    check(
+        r#"'abcabc'.replace('abc','x')==='xabc' &&
+ 'foo'.replace('','abc')==='abcfoo' && 'ab'.replace('ab','$&$&')==='abab' &&
+ JSON.stringify('abc😀')==='"abc😀"' && JSON.stringify('\ud800')==='"\\ud800"'"#,
+    );
+}

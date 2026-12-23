@@ -44,12 +44,12 @@ int main(int argc,char **argv) {
     v=JS_Eval(c,src,len,argv[1],JS_EVAL_TYPE_GLOBAL);
     check(c,v); JS_FreeValue(c,v);
     JSValue g=JS_GetGlobalObject(c), fn=JS_GetPropertyStr(c,g,"main");
-    for(int i=-2;i<7+(strstr(argv[1],"kernels")!=NULL);i++) {
+    for(int i=-5;i<15+(strstr(argv[1],"kernels")!=NULL);i++) {
         long long cpu=ns(CLOCK_PROCESS_CPUTIME_ID),t=ns(CLOCK_MONOTONIC);
         v=JS_Call(c,fn,JS_UNDEFINED,0,NULL);
         t=ns(CLOCK_MONOTONIC)-t; cpu=ns(CLOCK_PROCESS_CPUTIME_ID)-cpu;
         check(c,v);
-        if(i>=0 && i<7) {
+        if(i>=0 && i<15) {
             printf("%lld %lld %ld %ld ",t,cpu,mem("Rss:"),mem("Private_Dirty:"));
             if(JS_IsUndefined(v))puts("u");
             else if(JS_IsString(v)){

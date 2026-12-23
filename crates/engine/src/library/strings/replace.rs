@@ -120,12 +120,14 @@ fn finish(
         );
         return result(c, out);
     }
+    let mut first = None;
     let found = c.with_string_work(source, needle, |s, p, work| {
         *work = work.checked_sub(s.len() as u64).ok_or(StorageError::Work)?;
         let mut start = 0;
         let mut found = false;
         while let Some(pos) = next(s, p, start, available)? {
             found = true;
+            first.get_or_insert(pos);
             *work = work
                 .checked_sub(2 * cost as u64)
                 .ok_or(StorageError::Work)?;
@@ -138,6 +140,26 @@ fn finish(
     })?;
     if !found {
         return Ok(Some(source));
+    }
+    // For literal replacement reuse the search already paid for.
+    // Templates with substitution tokens follow the general renderer.
+    if !all
+        && let (Some(pos), Some(v)) = (first, template)
+        && !units(c, v)?.contains(&36)
+    {
+        let width = units(c, needle)?.len();
+        let len = (units(c, source)?.len() - width)
+            .checked_add(cost)
+            .ok_or(StorageError::Limit)?;
+        if len > available / 2 {
+            return Err(StorageError::Limit.into());
+        }
+        let mut out = c.heap.buffer(len)?;
+        let s = units(c, source)?;
+        out.extend_from_slice(&s[..pos]);
+        out.extend_from_slice(units(c, v)?);
+        out.extend_from_slice(&s[pos + width..]);
+        return result(c, out);
     }
     let mut size = 0usize;
     render(c, source, needle, all, template, |part| {

@@ -112,6 +112,17 @@ impl Heap {
         Ok(None)
     }
 
+    fn binding_buffer(&mut self, len: usize) -> Result<Vec<Binding>, StorageError> {
+        if self.spare_bindings.capacity() >= len {
+            return Ok(core::mem::take(&mut self.spare_bindings));
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(len)
+            .map_err(|_| StorageError::Allocation)?;
+        Ok(values)
+    }
+
     pub fn environment(
         &mut self,
         parent: Option<Handle>,
@@ -125,10 +136,7 @@ impl Heap {
             return Err(StorageError::Limit);
         }
         self.reservation()?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(len)
-            .map_err(|_| StorageError::Allocation)?;
+        let mut values = self.binding_buffer(len)?;
         values.resize(len, Binding::Local(None));
         values[0] = Binding::Parent(parent, None);
         self.publish(Payload::Environment(values, None), false)
@@ -391,10 +399,15 @@ impl Heap {
             return Err(StorageError::Limit);
         }
         self.reservation()?;
-        let mut next = Vec::new();
-        next.try_reserve_exact(len)
-            .map_err(|_| StorageError::Allocation)?;
+        let mut next = self.binding_buffer(len)?;
         next.push(Binding::Parent(self.scope(h)?[0].edge(), None));
+        // When the whole lexical block is fresh, no older cell needs
+        // promotion. Escaped closures keep the untouched old directory.
+        if !copy && start == 1 && end + 1 == len {
+            next.resize(len, Binding::Local(None));
+            let vars = self.variable_table(h)?;
+            return self.publish(Payload::Environment(next, vars), false);
+        }
         for i in 1..len {
             let binding = self.binding(h, i)?;
             next.push(if (start..=end).contains(&i) {
@@ -535,6 +548,19 @@ impl Heap {
 mod tests {
     use super::*;
     use crate::Callable;
+    #[test]
+    fn reused_bindings_have_no_owner_or_value() {
+        let mut h = Heap::new(65536);
+        let old = h.environment(None, 2).unwrap();
+        assert!(h.set_cell(old, 0, 0, Value::Number(123.), true).unwrap());
+        h.collect(&[]).unwrap();
+        assert!(h.spare_bindings.is_empty() && h.spare_bindings.capacity() >= 3);
+        let new = h.environment(None, 2).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(h.cell(new, 0, 0).unwrap(), None);
+        assert_eq!(h.spare_bindings.capacity(), 0);
+    }
+
     #[test]
     fn evaluation_aliases_preserve_identity_initialization_and_imports() {
         let mut h = Heap::new(1 << 16);

@@ -1,6 +1,16 @@
-//! Opt-in Linux x86-64 numeric loop compiler. Without the feature the host
+//! Opt-in native numeric region compiler. Without the feature the host
 //! links only the interpreter and retains the same scripting API.
-#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "jit",
+    any(
+        all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_endian = "little"
+        ),
+        all(target_os = "windows", target_arch = "x86_64")
+    )
+))]
 mod native;
 #[cfg(feature = "jit")]
 pub use ruvex_vm::jit::Stats;
@@ -21,7 +31,17 @@ impl Default for Config {
     }
 }
 pub fn install(task: &mut ruvex_vm::Task<'_>, config: Config) -> bool {
-    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "jit",
+        any(
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64"),
+                target_endian = "little"
+            ),
+            all(target_os = "windows", target_arch = "x86_64")
+        )
+    ))]
     if config.cache_bytes > 0
         && let Some(compiler) = native::Backend::new(config.dump_ir)
     {

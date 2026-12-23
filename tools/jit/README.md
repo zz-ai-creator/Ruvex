@@ -1,6 +1,9 @@
 # Experimental Cranelift numeric regions
 
-This standalone embedding host targets Linux x86-64. It keeps the main
+This standalone embedding host has been run on Linux x86-64. The
+Linux ARM64, macOS x86-64/ARM64 and Windows x64 paths require separate
+platform validation. Systems that prohibit executable mappings fall back
+to ordinary dispatch. It keeps the main
 workspace's dependency audit, no_std libraries and unsafe-code prohibition.
 The optional `ruvex-vm/jit` feature exposes a compiler interface. The
 standalone host supplies a Cranelift 0.130.2 implementation. Existing CLI
@@ -32,17 +35,27 @@ Use a single task per execution thread.
   The body supports copies, constants, unary numeric operations,
   addition, subtraction, multiplication, division and read-only lexical loads.
   Bitwise operations and shifts use ECMAScript 32-bit conversion.
-  A single diamond with a less-than test, matching arithmetic arms and
-  common increment can branch internally. The kernel counts skipped jumps
+  Forward branches are split into SSA blocks. A join with an ambiguous
+  output type rejects the region. The kernel counts skipped instructions
   in reserved slot 255 to refund the exact unused fuel.
 * Numeric leaf functions up to 32 words use the scalar call guards. One
-  lexical call at the loop header can inline a closed unary leaf after
+  lexical call at the loop header can inline a zero- or one-argument leaf after
   rechecking its target and stack budget. Inlined locals use slots 240–255.
-  Native code cannot allocate, call guest functions or access the heap.
+  A unary method on an invariant object can use the same path when a
+  fresh descriptor lookup confirms a data property and the body ignores
+  this. Larger pure unary bodies can run as separately mapped callees
+  with a private register window. Forward branches may return early.
+  The VM checks captured numbers on every entry. A leaf can commit a
+  terminal store of its result after all guards pass. Integer feedback can
+  select checked add/subtract/multiply with an overflow or negative-zero
+  exit. Independent adjacent arithmetic operations can use two SIMD lanes.
 * A header property load from an invariant receiver can use four field
   position hints per site. Each entry checks the descriptor and any
-  intervening prototype links. A consecutive TypedArray reduction can
-  read a private copy of at most 64 numeric elements per entry.
+  intervening prototype links. Shape transitions describe up to eight
+  ordinary data fields with names up to sixteen UTF-16 code units long.
+  A consecutive numeric reduction reads up to 64 elements at a time.
+  Full Float64 windows use a synchronous read-only byte borrow. Other
+  numeric formats and dense arrays copy into a private buffer.
   Dynamic input types and captured cells are checked again on each entry.
   Slots read before definition must be numbers. The comparison destination
   cannot be a numeric loop-carried input.
@@ -50,7 +63,8 @@ Use a single task per execution thread.
   numeric batch runner. The default threshold is 1,000. A final fallthrough
   in a warmup batch can also count toward heat. Rejected sites are memoized.
   Unsupported sites keep the existing interpreter optimizations.
-* A native call executes up to min(floor(fuel / width), 2^24) iterations.
+* A native call executes up to min(floor(fuel / width), poll_iterations) iterations.
+  The default poll interval is 65,536 iterations, capped at 2^24.
   The loop tests the branch and the remaining count on every iteration.
   Return bits encode the count and the final branch outcome. The VM commits
   outputs, the Boolean, PC and fuel together. The interpreter handles any
@@ -62,14 +76,20 @@ Use a single task per execution thread.
   Mapping size is page-rounded and checked on admission. Temporary compiler
   allocations, candidate mappings and metadata are outside this bound.
   Dropping or replacing the task's JIT releases all mappings. No persistent
-  executable cache, background compilation or eviction of active code.
+  executable cache or eviction of active code.
+* The baseline uses Cranelift without the speed optimization pass. After
+  5,000 iterations or 50,000 estimated bytecode words, one worker per task
+  can compile a speed-optimized copy. Only code bytes cross the boundary.
+  The owner accepts replacements of the same mapped size. Freezing drains
+  pending work before measurement and prevents further promotions.
 
 ## Native boundary
 
-The only generated ABI is SysV x86-64 with two nonaliasing pointers to
-naturally aligned local f64 arrays and a positive bounded u64 iteration limit.
+Generated functions use the host C ABI with two nonaliasing pointers and
+a positive bounded u64 iteration limit. Only the dedicated indexed-load
+kernel accepts a borrowed, possibly unaligned 512-byte Float64 window.
 All register offsets derive from u8 indices, and cell offsets from a bounded
-region or a masked index in the first 64 cells. No indirect calls, guest-derived memory addresses, external relocations
+region or a masked index in the first 64 cells. Calls can only target a fixed RX child owned by the parent mapping. No guest-selected targets, unbounded addressing, external relocations
 or traps are admitted. The CLIF verifier is enabled. Cranelift generates a
 self-contained leaf, so the host uses codegen and frontend directly, without
 a symbol resolver. The private mapping is written RW, sealed RX, borrowed
@@ -95,13 +115,14 @@ Rust 1.100.0 and BOA_HOME can select a separate dependency cache.
   `bash tools/jit/bench/t.sh MODE`, then `bash tools/jit/bench/finish.sh MODE`.
   The latter retries pending cases and compares complete ledgers. Inspect
   summaries and regressions even if comparison returns nonzero. The hits
-  file records compiled regions, native entries, iterations and compile ns
+  file records compiled regions, native entries, iterations, compile ns, leaf calls,
+  native fuel, guard misses and deoptimizations
   per task with code, potentially including retried tasks.
 * On an idle host with CPUs 1 and 2 available run
   `bash tools/jit/bench/full.sh`, then run
   `python3 -B ../../tools/jit/bench/probe.py` from target/j.
   The same JIT-capable binary measures both runtime modes. Each process
-  preloads the program, runs twice, then measures seven calls. Ruvex freezes
+  preloads the program, runs five times, then measures fifteen calls. Ruvex freezes
   compilation and restarts outside timing. Its small script wrapper and VM
   entry remain in scope. Each engine retains the realm. Runtime allocation
   and collection are included. Boa directly invokes main with optional AST
@@ -121,3 +142,11 @@ without and with `--features jit`, copying each output before the next build.
 Run `strip --strip-all` on copies. Keep performance numbers from release
 separate from tuned sizes. This host is a small embedding example; it is
 not a replacement for the image and module commands in apps/cli.
+
+For a five-way comparison, build the previous revision with the same bench
+example and copy its enabled driver to target/j/previous before full.sh.
+The runner rotates process order per script. coverage.csv reports timed
+native entries, leaf calls, and the fraction of charged VM fuel executed
+by native kernels. This fraction measures guest work, not CPU time.
+Old drivers without fuel counters leave those columns empty. Guard misses
+precede native entry. Deoptimizations require an exit from generated code.

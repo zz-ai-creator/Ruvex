@@ -1,4 +1,14 @@
-#![cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    feature = "jit",
+    any(
+        all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_endian = "little"
+        ),
+        all(target_os = "windows", target_arch = "x86_64")
+    )
+))]
 use ruvex_engine::{Progress, Task, Value, compile_script};
 use ruvex_jit::{Config, install};
 
@@ -200,4 +210,269 @@ fn extended_regions_preserve_fuel_and_dispatch() {
         }
         assert!(b.jit_stats().iterations > 0, "{source}");
     }
+}
+
+#[test]
+fn native_fuel_counts_only_executed_words() {
+    let p = compile_script(
+        "function g(n){let s=0;for(let i=0;i<n;i++){if(i<4)s+=i;else s-=i}return s}g(10)",
+    )
+    .unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    enable(&mut t);
+    assert_eq!(t.resume(&mut 10000), Progress::Done(Value::Number(-33.)));
+    let stats = t.jit_stats();
+    assert_eq!(stats.iterations, 9);
+    // The interpreter takes the first iteration. The true arm executes
+    // the unconditional jump, the false arm skips it.
+    assert_eq!(stats.native_fuel, 3 * 8 + 6 * 7);
+    assert_eq!(stats.deopts, 0);
+}
+
+#[test]
+fn forward_joins_keep_numeric_values_and_exact_fuel() {
+    for source in [
+        "function g(n){let s=0;for(let i=0;i<n;i++){if(i<8)s+=i;else s-=i;if(i>=6)s+=i;else s*=i}return s}g(19)",
+        "function g(n){let s=0;for(let i=0;i<n;i++){if(i<8)s+=i;else if(i>11)s-=i;else s*=i}return s}g(19)",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        for cut in 0..350 {
+            let (mut x, mut y) = (cut, cut);
+            let expected = a.resume(&mut x);
+            let paused = matches!(expected, Progress::Paused);
+            assert_eq!(expected, b.resume(&mut y), "{cut} {source}");
+            assert_eq!((x, a.position()), (y, b.position()), "{cut} {source}");
+            if paused {
+                let (mut x, mut y) = (5000, 5000);
+                assert_eq!(a.resume(&mut x), b.resume(&mut y));
+                assert_eq!(x, y);
+            }
+            a.restart().unwrap();
+            b.restart().unwrap();
+        }
+        assert!(b.jit_stats().iterations > 0, "{source}");
+    }
+}
+
+#[test]
+fn compiled_closures_recheck_the_owner_and_commit_once() {
+    for source in [
+        "function make(x){return function(y){return x+=y}}let a=make(3),b=make(21),s=0;for(let i=0;i<50;i++)s+=a(2)+b(3);s",
+        "function make(x){return function(y){return function(){return x+y}}}let a=make(2)(3),b=make(10)(8),s=0;for(let i=0;i<50;i++)s+=a()+b();s",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        for fuel in [37, 51, 73, 10000] {
+            loop {
+                let (mut x, mut y) = (fuel, fuel);
+                let expected = a.resume(&mut x);
+                let paused = matches!(expected, Progress::Paused);
+                assert_eq!(expected, b.resume(&mut y), "{source}");
+                assert_eq!((a.position(), x), (b.position(), y));
+                if !paused {
+                    break;
+                }
+                a.collect().unwrap();
+                b.collect().unwrap();
+            }
+            a.restart().unwrap();
+            b.restart().unwrap();
+        }
+        assert!(b.jit_stats().leaf_calls > 0, "{source}");
+    }
+}
+
+#[test]
+fn zero_argument_inlining_keeps_closures_distinct() {
+    for source in [
+        "function make(x){return function(y){return function(){return x+y}}}let f=make(3)(7);function main(){let s=0;for(let i=0;i<100;i++)s+=f();return s}let a=main();f=make(8)(9);a+main()",
+        "function f(){}function main(){for(let i=0;i<100;i++)f()}main()",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        for cut in (0..1500).step_by(7) {
+            let (mut x, mut y) = (cut, cut);
+            let expected = a.resume(&mut x);
+            let paused = matches!(expected, Progress::Paused);
+            assert_eq!(expected, b.resume(&mut y), "{source} {cut}");
+            assert_eq!((x, a.position()), (y, b.position()), "{source} {cut}");
+            if paused {
+                let (mut x, mut y) = (10000, 10000);
+                assert_eq!(a.resume(&mut x), b.resume(&mut y));
+                assert_eq!(x, y);
+            }
+            a.restart().unwrap();
+            b.restart().unwrap();
+        }
+        assert!(b.jit_stats().iterations > 0, "{source}");
+    }
+}
+
+#[test]
+fn osr_restores_the_header_before_an_out_of_range_read() {
+    let p=compile_script("function g(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s}Number.isNaN(g(new Uint8Array(13),23))").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    b.set_jit_poll_iterations(4.try_into().unwrap());
+    for cut in 0..220 {
+        let (mut x, mut y) = (cut, cut);
+        let expected = a.resume(&mut x);
+        let paused = matches!(expected, Progress::Paused);
+        assert_eq!(expected, b.resume(&mut y));
+        assert_eq!((a.position(), x), (b.position(), y));
+        if paused {
+            a.collect().unwrap();
+            b.collect().unwrap();
+            let (mut x, mut y) = (10000, 10000);
+            assert_eq!(a.resume(&mut x), Progress::Done(Value::Boolean(true)));
+            assert_eq!(b.resume(&mut y), Progress::Done(Value::Boolean(true)));
+            assert_eq!(x, y);
+        }
+        a.restart().unwrap();
+        b.restart().unwrap();
+    }
+    assert!(b.jit_stats().deopts > 0);
+    assert!(b.jit_stats().safepoints > b.jit_stats().deopts);
+}
+
+#[test]
+fn polymorphic_stores_and_methods_recheck_descriptors() {
+    let p=compile_script("function f(o){o.x=9;return o.m()+o.x}let p={m(){return 1}},a=Object.create(p),b={y:0,x:2,m(){return 2}},c={q:2,r:3,x:1,m(){return 3}};a.x=1;let ok=f(a)+f(b)+f(c)===33;p.m=function(){return 10};delete a.x;Object.defineProperty(p,'x',{get(){return 4},set(v){this.z=v}});ok && f(a)===14 && a.z===9").unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    enable(&mut t);
+    assert_eq!(t.resume(&mut 10000), Progress::Done(Value::Boolean(true)));
+}
+
+#[test]
+fn integer_feedback_exits_on_overflow_and_negative_zero() {
+    let p=compile_script("let f=function(x,y){return (x+1)*y};f(1,2)===4 && f(2147483647,2)===4294967296 && Object.is(f(-1,-3),-0) && f(1.5,4)===10").unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    enable(&mut t);
+    assert_eq!(t.resume(&mut 10000), Progress::Done(Value::Boolean(true)));
+    let s = t.jit_stats();
+    assert_eq!(s.integer_calls, 1);
+    assert_eq!(s.deopts, 2);
+    assert!(s.guard_misses > 0);
+}
+
+#[test]
+fn bounded_reductions_handle_dense_and_float_tails() {
+    let p=compile_script("function g(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s}let a=new Float64Array(133),b=[];for(let i=0;i<133;i++){a[i]=i;b.push(i)}g(a,133)===8778 && g(b,133)===8778").unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    enable(&mut t);
+    assert_eq!(t.resume(&mut 100000), Progress::Done(Value::Boolean(true)));
+    assert!(t.jit_stats().direct_windows > 0);
+    assert!(t.jit_stats().dense_windows > 0);
+}
+
+#[test]
+fn packed_lanes_preserve_dependencies() {
+    for source in [
+        "function f(n){let a=0,b=1;for(let i=0;i<n;i++){a+=i;b+=i}return a+b}f(200)",
+        "function f(n){let a=0,b=1;for(let i=0;i<n;i++){a+=i;b+=a}return a+b}f(200)",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        let (mut x, mut y) = (10000, 10000);
+        assert_eq!(a.resume(&mut x), b.resume(&mut y));
+        assert_eq!(x, y);
+        assert!(b.jit_stats().iterations > 0);
+    }
+}
+
+#[test]
+fn freeze_drains_the_optimizer_before_timing() {
+    let p =
+        compile_script("function g(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}g(12000)").unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    enable(&mut t);
+    assert_eq!(
+        t.resume(&mut 100000),
+        Progress::Done(Value::Number(71994000.))
+    );
+    t.freeze_jit();
+    let s = t.jit_stats();
+    assert_eq!(s.promotions, 1);
+    for _ in 0..3 {
+        t.restart().unwrap();
+        assert_eq!(
+            t.resume(&mut 100000),
+            Progress::Done(Value::Number(71994000.))
+        );
+        let after = t.jit_stats();
+        assert_eq!(after.compile_ns, s.compile_ns);
+        assert_eq!(after.promotions, s.promotions);
+        assert_eq!(after.code_bytes, s.code_bytes);
+    }
+}
+
+#[test]
+fn multiple_return_paths_refund_skipped_words() {
+    let p = compile_script(
+        "let f=function(x){if(x>5)return x+3;if(x<0)return x*x;return x-1};f(8)+f(-4)+f(2)",
+    )
+    .unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    for cut in 0..100 {
+        let (mut x, mut y) = (cut, cut);
+        let expected = a.resume(&mut x);
+        let paused = matches!(expected, Progress::Paused);
+        assert_eq!(expected, b.resume(&mut y), "{cut}");
+        assert_eq!((x, a.position()), (y, b.position()));
+        if paused {
+            let (mut x, mut y) = (1000, 1000);
+            assert_eq!(a.resume(&mut x), b.resume(&mut y));
+            assert_eq!(x, y);
+        }
+        a.restart().unwrap();
+        b.restart().unwrap();
+    }
+    assert!(b.jit_stats().leaf_calls > 100);
+}
+
+#[test]
+fn native_child_uses_private_window_and_exact_budget() {
+    let p=compile_script("let f=function(x){return ((x+1)*x-3)*2+x+4};function g(n){let s=0;for(let i=0;i<n;i++)s+=f(i);return s}g(70)").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    for cut in (0..1450).step_by(11) {
+        let (mut x, mut y) = (cut, cut);
+        let expected = a.resume(&mut x);
+        let paused = matches!(expected, Progress::Paused);
+        assert_eq!(expected, b.resume(&mut y));
+        assert_eq!((x, a.position()), (y, b.position()));
+        if paused {
+            let (mut x, mut y) = (10000, 10000);
+            assert_eq!(a.resume(&mut x), b.resume(&mut y));
+            assert_eq!(x, y);
+        }
+        a.restart().unwrap();
+        b.restart().unwrap();
+    }
+    assert!(b.jit_stats().linked_calls > 0);
+}
+
+#[test]
+fn method_target_is_guarded_after_shadowing() {
+    let p=compile_script("let proto={m:function(x){return x+2}};let o=Object.create(proto);function g(o,n){let s=0;for(let i=0;i<n;i++)s+=o.m(i);return s}let a=g(o,70);o.m=function(x){return x*3};let b=g(o,70);let k=0;let c=g({get m(){k++;return proto.m}},70);a+b+c+k").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (100000, 100000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().method_calls > 0);
 }

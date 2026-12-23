@@ -155,6 +155,11 @@ impl FieldHints {
     }
 
     #[inline]
+    fn positions(&mut self, literal: u16) -> &mut [u16; 4] {
+        let start = usize::from(literal) % 16 * 4;
+        self.0[start..].first_chunk_mut().unwrap()
+    }
+    #[inline]
     pub(super) fn at(&mut self, literal: u16) -> &mut u16 {
         let index = usize::from(literal) % self.0.len();
         &mut self.0[index]
@@ -188,11 +193,11 @@ pub(super) fn store_direct(
         return Ok(false);
     }
     Ok(match key {
-        Value::String(Key::Literal(k)) => heap.replace_hint(
+        Value::String(Key::Literal(k)) => heap.replace_cached_literal(
             h,
             program.text(k).expect("verified property name"),
             value,
-            hints.at(k),
+            hints.positions(k),
         )?,
         Value::String(k) => {
             if heap.is_realm_global(h)? {
@@ -240,10 +245,10 @@ pub(super) fn read_direct(
         return Ok(None);
     }
     match index {
-        Value::String(Key::Literal(k)) => Ok(heap.load_literal(
+        Value::String(Key::Literal(k)) => Ok(heap.load_cached_literal(
             h,
             program.text(k).expect("verified property name"),
-            hints.at(k),
+            hints.positions(k),
             global,
         )?),
         Value::String(k) => {

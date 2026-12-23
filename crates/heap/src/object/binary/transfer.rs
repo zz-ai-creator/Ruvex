@@ -40,6 +40,22 @@ impl Heap {
         }))
     }
 
+    /// A synchronous read-only window of 64 little-endian Float64
+    /// elements. No mutable access, resizing or collection can interleave.
+    pub fn float_window(&self, h: Handle, start: usize) -> Option<&[u8; 512]> {
+        let region = self.region(h, start, 64).ok()??;
+        if region.kind != Element::Float64 {
+            return None;
+        }
+        self.block(region.buffer)
+            .ok()??
+            .bytes()
+            .ok()?
+            .get(region.bytes)?
+            .try_into()
+            .ok()
+    }
+
     /// Borrow a numeric view for one effect-free scan. Revalidate the
     /// original length at every entry. Externally shared bytes cannot be
     /// borrowed, and BigInt values must keep their full precision.

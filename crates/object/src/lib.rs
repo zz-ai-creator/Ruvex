@@ -411,6 +411,25 @@ impl<V> Properties<V> {
         Some(index)
     }
 
+    /// A bounded polymorphic cache. Candidate positions never substitute
+    /// for checking the actual spelling, descriptor, or access rights.
+    #[inline]
+    pub fn probe_positions(&self, key: &[u16], positions: &mut [u16; 4]) -> Option<usize> {
+        for i in 0..4 {
+            let index = usize::from(positions[i]);
+            if self.entries.matches(index, key) {
+                positions.swap(0, i);
+                return Some(index);
+            }
+        }
+        let index = self.position(key)?;
+        if let Ok(pos) = u16::try_from(index) {
+            positions.rotate_right(1);
+            positions[0] = pos;
+        }
+        Some(index)
+    }
+
     /// Read only the current descriptor, even when the hint matches.
     #[inline]
     pub fn hinted(&self, key: &[u16], hint: &mut u16) -> Option<&Data<V>> {

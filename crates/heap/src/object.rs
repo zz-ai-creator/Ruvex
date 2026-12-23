@@ -1509,6 +1509,43 @@ impl Heap {
         Ok(Self::own_value(fields.get(key)))
     }
 
+    /// Visit small ordinary records in physical order without invoking
+    /// accessors. A false return invalidates the entire partial layout.
+    pub fn visit_data_layout(
+        &self,
+        h: Handle,
+        mut append: impl FnMut(&[u16], ruvex_object::Attributes) -> bool,
+    ) -> bool {
+        let Ok(head) = self.header(h) else {
+            return false;
+        };
+        let fields = &head.fields;
+        if !matches!(head.identity, Identity::Ordinary)
+            || head.has(Header::REALM_GLOBAL | Header::ARGUMENTS | Header::MODULE_NAMESPACE)
+            || fields.length().is_some()
+            || fields.physical_count() > 8
+            || fields.string_count() != fields.physical_count()
+        {
+            return false;
+        }
+        for (i, key) in fields.keys().enumerate() {
+            if key.len() > 16 || matches!(key.first(), Some(48..=57)) {
+                return false;
+            }
+            let Some(Data {
+                value: Member::Value(_),
+                attributes,
+            }) = fields.data_at(i)
+            else {
+                return false;
+            };
+            if !append(&key, *attributes) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The hint carries no object, prototype, or descriptor identity.
     #[inline]
     pub fn load_hint(
@@ -1522,6 +1559,42 @@ impl Heap {
 
     /// Read own data or probe explicit ordinary links on a field miss.
     #[inline]
+    pub fn load_cached_literal(
+        &self,
+        h: Handle,
+        key: &[u16],
+        positions: &mut [u16; 4],
+        global: Option<Handle>,
+    ) -> Result<Option<PropertyValue>, StorageError> {
+        let head = self.header(h)?;
+        if key == LENGTH
+            && let Some(length) = head.fields.length()
+        {
+            return Ok(Some(Value::Number(length.value.into())));
+        }
+        if let Some(i) = head.fields.probe_positions(key, positions) {
+            return Ok(Self::own_value(head.fields.data_at(i)));
+        }
+        // Always rewalk links and shadowing descriptors. Method values
+        // are read afresh even when their slot is stable.
+        self.load_literal(h, key, &mut positions[0], global)
+    }
+
+    pub fn replace_cached_literal(
+        &mut self,
+        h: Handle,
+        key: &[u16],
+        value: PropertyValue,
+        positions: &mut [u16; 4],
+    ) -> Result<bool, StorageError> {
+        self.validate_member(value)?;
+        let fields = &mut self.header_mut(h)?.fields;
+        let Some(i) = fields.probe_positions(key, positions) else {
+            return Ok(false);
+        };
+        Ok(Self::replace_value(fields.writable_at(i), value))
+    }
+
     pub fn load_literal(
         &self,
         h: Handle,

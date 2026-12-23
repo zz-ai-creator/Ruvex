@@ -146,7 +146,7 @@ octal interpretation is confined to non-Unicode patterns.
 
 [JSON.stringify](json.md) escapes control characters and unpaired surrogates. [JSON.rawJSON](https://tc39.es/ecma262/2026/#sec-json.rawjson) validates a single primitive without rounding its digits or normalizing escapes. A branded null-prototype object retains the original text as a frozen, enumerable field. Copying a field does not copy the brand. The parser and serializer retain explicit traversal state across revivers, hooks and replacers.
 
-Function.prototype is callable and linked to Object.prototype. Ordinary callables inherit restricted access to caller and arguments. This implementation does not expose active frames through legacy non-strict introspection. Dynamic Function construction remains unsupported. [Error.isError](https://tc39.es/ecma262/2026/#sec-error.iserror) checks internal error identity independently of prototype changes. Object.is, getPrototypeOf and own-name enumeration operate within the represented value set. Reflection over incomplete intrinsic surfaces still needs coverage.
+Function.prototype is callable and linked to Object.prototype. Ordinary callables inherit restricted access to caller and arguments. This implementation does not expose active frames through legacy non-strict introspection. Dynamic Function construction uses the runtime compiler and is subject to dynamic code limits. [Error.isError](https://tc39.es/ecma262/2026/#sec-error.iserror) checks internal error identity independently of prototype changes. Object.is, getPrototypeOf and own-name enumeration operate within the represented value set. Reflection over incomplete intrinsic surfaces still needs coverage.
 
 ## Ordinary reflection and built-in identities
 

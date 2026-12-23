@@ -17,7 +17,10 @@ tool. Default interpreter builds omit the entry marker and session API.
    remain interpreted. A session never stores raw guest handles.
 
 Tests lower input sets for arbitrary functions and exercise real frame
-handoff. No native emitter, code cache or performance claim is included.
+handoff. The separate [native host](native) uses the verified graph and a
+task-local cache. Its Linux x86-64 machine code executes bounded runs of
+statically proven numeric instructions. The VM still owns control transfers,
+fuel and all effectful operations. See [G1 reproduction](g1/README.md).
 
 Run from the repository root with the local tool directories from AGENTS.md.
 

@@ -102,7 +102,7 @@ pub struct Invalid {
     pub fault: Fault,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decoded {
     pub op: Op,
     pub a: u8,

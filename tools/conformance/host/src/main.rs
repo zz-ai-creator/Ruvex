@@ -406,6 +406,8 @@ fn execute_configured<T: AsRef<[u8]>>(
         Ok(task) => task,
         Err(e) => return (storage(e), 0),
     };
+    #[cfg(g1_native)]
+    ruvex_native::install::<128>(&mut task);
     if let Some(host) = &agents {
         task.set_agent_host(host);
         task.set_wait_for_timers(true);
@@ -456,6 +458,8 @@ fn execute_configured<T: AsRef<[u8]>>(
     if let Err(e) = configure(&mut task) {
         return (storage(e), 0);
     }
+    #[cfg(g1_native)]
+    let mut paid = 0u64;
     let result = loop {
         let mut fuel = SLICE;
         let mut outcome = task.resume(&mut fuel);
@@ -466,6 +470,10 @@ fn execute_configured<T: AsRef<[u8]>>(
                 }
                 outcome = task.resume(&mut fuel);
             }
+        }
+        #[cfg(g1_native)]
+        {
+            paid += SLICE - fuel;
         }
         if let Some(stats) = replay.as_deref_mut() {
             stats.used += SLICE - fuel;
@@ -519,6 +527,30 @@ fn execute_configured<T: AsRef<[u8]>>(
             Progress::Object | Progress::Done(_) => ("normal", task.position()),
         };
     };
+    #[cfg(g1_native)]
+    if let Some(log) = std::env::var_os("G1_NATIVE_LOG") {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut key = DefaultHasher::new();
+        source.hash(&mut key);
+        let stats = task.accelerator_stats();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(log)
+            .expect("native telemetry");
+        file.write_all(
+            format!(
+                "{:016x} {paid} {} {} {} {}\n",
+                key.finish(),
+                stats.retired,
+                stats.entries,
+                stats.osr,
+                stats.deopts
+            )
+            .as_bytes(),
+        )
+        .expect("native telemetry");
+    }
     if let Some(stats) = replay {
         let heap = task.heap_stats();
         stats.peak = heap.peak_bytes;

@@ -19,3 +19,4 @@ ruvex-image = { path = "../../../crates/image", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(g1_native)'] }

@@ -110,6 +110,14 @@ jobs:
       - run: cargo test --manifest-path tools/jit/Cargo.toml --locked --offline
       - run: cargo test --manifest-path tools/jit/Cargo.toml --locked --offline --release
       - run: cargo clippy --manifest-path tools/jit/Cargo.toml --locked --offline --all-targets -- -D warnings
+      - name: Verify isolated Cranelift host on Linux x86-64
+        run: |
+          manifest=tools/jit/native/Cargo.toml
+          cargo fetch --locked --manifest-path "$manifest"
+          cargo fmt --manifest-path "$manifest" --check
+          cargo clippy --manifest-path "$manifest" --offline --locked --all-targets -- -D warnings
+          cargo test --manifest-path "$manifest" --offline --locked --test native
+          cargo test --manifest-path "$manifest" --offline --locked --test native --release
       - run: cargo fmt --manifest-path tools/dispatch/Cargo.toml --check
       - run: cargo clippy --manifest-path tools/dispatch/Cargo.toml --all-targets --locked --offline -- -D warnings
       - run: cargo test --manifest-path tools/dispatch/Cargo.toml --all-targets --locked --offline

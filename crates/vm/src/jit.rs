@@ -256,6 +256,166 @@ impl<'t, 'p> Session<'t, 'p> {
     }
 }
 
+/// Trusted host compiler. Only verified arithmetic may be committed.
+/// This bound limits both guest work and the native output window.
+pub const BURST: usize = 32;
+pub trait Accelerator: Send + Sync {
+    fn execute(
+        &mut self,
+        program: &Program,
+        step: NumericStep<'_>,
+        out: &mut [f64; BURST],
+    ) -> usize;
+    /// Only the VM knows how many returned writes it accepted.
+    fn committed(&mut self, paid: usize, requested: usize, entry: Option<Entry>);
+    fn freeze(&mut self);
+    fn stats(&self) -> Stats;
+}
+pub struct NumericStep<'a> {
+    pub function: u16,
+    pub pc: usize,
+    pub entry: Option<Entry>,
+    pub limit: usize,
+    slots: &'a [Slot],
+}
+impl NumericStep<'_> {
+    pub fn number(&self, r: u8) -> Option<f64> {
+        match self.slots.get(usize::from(r))? {
+            Value::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub retired: u64,
+    pub entries: u64,
+    pub deopts: u64,
+    pub osr: u64,
+    pub bytes: usize,
+    pub compile_ns: u128,
+    pub functions: usize,
+}
+
+impl Task<'_> {
+    /// Each installation creates a fresh task-local cache. There is no
+    /// extraction or reuse API for a previously bound accelerator.
+    pub fn install_accelerator<A: Accelerator + Default + 'static>(&mut self) {
+        self.accelerator = Some(alloc::boxed::Box::<A>::default());
+    }
+    pub fn freeze_accelerator(&mut self) {
+        if let Some(a) = &mut self.accelerator {
+            a.freeze();
+        }
+    }
+    pub fn accelerator_stats(&self) -> Stats {
+        self.accelerator
+            .as_ref()
+            .map_or_else(Stats::default, |a| a.stats())
+    }
+    pub(super) fn try_native(&mut self, ins: Decoded, entry: Option<Entry>, fuel: u64) -> usize {
+        if !eligible(ins.op) || self.strings.collection_due() {
+            return 0;
+        }
+        let Some((function, _)) = Session::new(self).active() else {
+            return 0;
+        };
+        let slots = self.frame.slots();
+        let limit = fuel.min(BURST as u64) as usize;
+        let step = NumericStep {
+            function,
+            pc: self.pc,
+            entry,
+            limit,
+            slots,
+        };
+        let mut out = [0.; BURST];
+        let p = self.program.root_program();
+        let count = self
+            .accelerator
+            .as_mut()
+            .map_or(0, |a| a.execute(p, step, &mut out));
+        if count == 0 {
+            return 0;
+        }
+        let paid = if count > limit {
+            0
+        } else {
+            self.apply_native(&out[..count])
+        };
+        self.accelerator
+            .as_mut()
+            .expect("installed backend")
+            .committed(paid, count, entry);
+        paid
+    }
+    fn apply_native(&mut self, out: &[f64]) -> usize {
+        use Op::*;
+        let slots = self.frame.slots();
+        let p = self.program.root_program();
+        for (offset, &n) in out.iter().enumerate() {
+            let Some(d) = p.at(self.pc + offset) else {
+                return offset;
+            };
+            if !eligible(d.op) {
+                return offset;
+            }
+            let Some((mut inputs, _)) = d.register_effects() else {
+                return offset;
+            };
+            if !inputs.all(|r| matches!(slots[usize::from(r)], Value::Number(_))) {
+                return offset;
+            }
+            let output = match d.op {
+                Less | Greater | AtMost | AtLeast | StrictEq | StrictNe => Value::Boolean(n != 0.),
+                _ => Value::Number(n),
+            };
+            #[cfg(debug_assertions)]
+            {
+                let expected =
+                    scalar::evaluate(d, slots, &self.program, &self.strings).expect("pure numeric");
+                debug_assert!(match (expected, output) {
+                    (Value::Number(a), Value::Number(b)) =>
+                        a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                    (Value::Boolean(a), Value::Boolean(b)) => a == b,
+                    _ => false,
+                });
+            }
+            write_scalar(
+                &mut slots[usize::from(d.a)],
+                output,
+                self.recycle,
+                &self.calls,
+                &mut self.previous,
+            );
+        }
+        out.len()
+    }
+}
+fn eligible(op: Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        Constant
+            | Copy
+            | Negate
+            | Positive
+            | Increment
+            | Decrement
+            | Plus
+            | Minus
+            | Times
+            | Quotient
+            | Less
+            | Greater
+            | AtMost
+            | AtLeast
+            | StrictEq
+            | StrictNe
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

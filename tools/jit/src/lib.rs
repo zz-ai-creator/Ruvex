@@ -7,8 +7,10 @@
 //! ```
 #![no_std]
 
+extern crate alloc;
 mod entry;
 mod execution;
+pub mod ir;
 
 pub use entry::Unit;
 pub use execution::{Compiled, Compiler, Executable};

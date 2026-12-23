@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ruvex-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../../../LICENSE"
+
+[dependencies]
+ruvex-jit = { path = ".." }
+ruvex-vm = { path = "../../../crates/vm", features = ["jit"] }
+ruvex-bytecode = { path = "../../../crates/bytecode" }
+ruvex-compiler = { path = "../../../crates/compiler" }
+ruvex-engine = { path = "../../../crates/engine", features = ["host-memory"] }
+ruvex-heap = { path = "../../../crates/heap" }
+ruvex-syntax = { path = "../../../crates/syntax" }
+cranelift-codegen = {version="=0.130.2",default-features=false,features=["std","unwind","host-arch"]}
+cranelift-frontend = "=0.130.2"
+cranelift-native = "=0.130.2"
+libc = "0.2"
+
+[dev-dependencies]
+ruvex-image = { path = "../../../crates/image" }
+
+[[bin]]
+name = "g1-conformance"
+path = "../../conformance/host/src/main.rs"
+
+[profile.release.package.cranelift-codegen]
+opt-level = "s"
+
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(g1_native)'] }
+
+[[bin]]
+name = "g1-bench"
+path = "../g1/driver.rs"

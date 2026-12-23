@@ -1,0 +1,22 @@
+{
+  "boa/basic/call-loop": "e0337d51665cde050485c522fab9db888538b784fe16237c4757b429178032bf",
+  "boa/basic/nested-loop": "651f2b478c614df85aa5667a344c8ba0fcb6a00d53563e3663cb1eef74f36116",
+  "boa/strings/replace": "f6316252e1b9498fd31ef15db2c4e174ca6e6303310e7527f6a4b3e10feb0368",
+  "boa/strings/slice": "ae049716a0a89e1957a8a0f5839a5561483a4b5fab30b012380a402afe3bd116",
+  "boa/json/stringify_deep": "55a97860b45aa0fe9a5389eed1b10a4da2ec3531497c3c943acd3993a9d56f4c",
+  "boa/properties/access": "92c8877a4695efb52c15306f978aef5822d093303606ed2404d6096d7a1a70e3",
+  "compute/sum": "02a498d3881efddbb2b1d028c4971822b7ad5b181db3b0b2625a6fffc05e7615",
+  "compute/branch": "4d47d7b2798770084451ff7cd1462fbeecd06518bc4b7d1d0c87c812ccf325a8",
+  "compute/calls": "1cc026b5a95068b33c0d7b36151011e34ffe6f06c8cc14cf9a33ec289669e4b3",
+  "compute/recursion": "c2b0812d3c52701c08892ea221cf661dbd1f68625d6ad16a00131852eeb0bf24",
+  "app/cart": "fdb041e25e59e71f20f63bcc6f1d9c6c55ccdfd09193d7bd6cf0bd0323dff476",
+  "app/text": "dc209e5f0a7d4beefbb991261f59f37f3e50bf08cfa93beffd46e64c2011a506",
+  "app/json": "0e9aeb790ff6f52ed7c1e2b7d5c0de3d908c17b1a88c58c1a9cb381670e67d63",
+  "holdout/series": "353bd61f9a1e47c94ca435c4f877b98d6fef285db99241eef3def1684887a573",
+  "holdout/format": "86039c8115bf612a1501def4ec3c6165d7a8299feaec90f9355dbf2860a9b654",
+  "holdout/reduce": "f49d27ed615aa9b16029811f31e6bb87bf56704cae4e38e3df18af70a396a4ca",
+  "variant/sum": "b8a95f57a5e725dcf6c88f4653aa748e228da4374fd88f0779cc6a969195d5b3",
+  "variant/branch": "93e53d350258c092835842cee028868f748e3a0a3377cfdd9c07b662ced48bc4",
+  "variant/calls": "14454b31dda3c2afdb06edc56578c110511e8c896a5e243e39bdf9912fb79462",
+  "variant/recursion": "06dd628b881ca26bd7e26ef79a0196fa31781fd7712e545c7d2251bef06862aa"
+}

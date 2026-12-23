@@ -164,7 +164,7 @@ def commands(data, graph, paths, action, affected=False, *, unit=False):
 
 # Explicit file selection can also target the development workspaces. They
 # never become implicit consumers of a shipping edit or a default Git scan.
-AUXILIARY = ("release/ruvex", "tools/conformance/host", "tools/dispatch", "tools/measurement", "tools/jit")
+AUXILIARY = ("release/ruvex", "tools/conformance/host", "tools/dispatch", "tools/measurement", "tools/jit/native", "tools/jit")
 
 
 def auxiliary_commands(paths, action, affected):
@@ -212,7 +212,10 @@ def impact(data, graph, paths, *, explicit=True, affected=False, unit=False):
                 tests.add(key)
             else:
                 sources.add(key)
-        auxiliary.update(folder for folder in AUXILIARY if path.is_relative_to(folder))
+        for folder in AUXILIARY:
+            if path.is_relative_to(folder):
+                auxiliary.add(folder)
+                break
     downstream = closure(graph, sources, reverse=True)
     cold = closure(graph, sources | tests)
     # Keep Git discovery free of secondary workspace metadata. For explicit

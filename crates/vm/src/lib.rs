@@ -142,6 +142,8 @@ pub struct Task<'p> {
     pc: usize,
     #[cfg(feature = "jit")]
     jit_entry: Option<jit::Entry>,
+    #[cfg(feature = "jit")]
+    accelerator: Option<alloc::boxed::Box<dyn jit::Accelerator>>,
     script: u16,
     script_strict: Option<bool>,
     wall_clock: Option<fn() -> i64>,
@@ -256,6 +258,8 @@ impl<'p> Task<'p> {
             pc: 0,
             #[cfg(feature = "jit")]
             jit_entry: Some(jit::Entry::Function),
+            #[cfg(feature = "jit")]
+            accelerator: None,
             script: 0,
             script_strict: None,
             wall_clock: None,
@@ -894,11 +898,19 @@ impl<'p> Task<'p> {
     fn dispatch(&mut self, budget: &mut u64) -> Result<Option<Slot>, Failure> {
         let mut rejected = usize::MAX;
         while *budget > 0 {
+            let ins = self.program.at(self.pc).expect("verified instruction");
             #[cfg(feature = "jit")]
             {
-                self.jit_entry = None;
+                let entry = self.jit_entry.take();
+                if self.accelerator.is_some() {
+                    let paid = self.try_native(ins, entry, *budget);
+                    if paid > 0 {
+                        self.pc += paid;
+                        *budget -= paid as u64;
+                        continue;
+                    }
+                }
             }
-            let ins = self.program.at(self.pc).expect("verified instruction");
             let dst = usize::from(ins.a);
             let x = usize::from(ins.b);
             let y = usize::from(ins.c);
@@ -996,10 +1008,6 @@ impl<'p> Task<'p> {
                     ) {
                         let end = self.pc;
                         self.pc = target;
-                        #[cfg(feature = "jit")]
-                        if self.pc < end && *budget == 0 {
-                            self.jit_entry = Some(jit::Entry::Backedge { branch: end - 1 });
-                        }
                         // Top-tested loops use an unconditional back edge.
                         // Try a bounded region once, retaining the exact
                         // resume PC on a failed guard or an early return.
@@ -1011,6 +1019,13 @@ impl<'p> Task<'p> {
                             && !self.run_numeric_region(end, ins, budget)
                         {
                             rejected = end;
+                        }
+                        #[cfg(feature = "jit")]
+                        if self.pc == target
+                            && self.pc < end
+                            && (*budget == 0 || self.accelerator.is_some())
+                        {
+                            self.jit_entry = Some(jit::Entry::Backedge { branch: end - 1 });
                         }
                     }
                     continue;
@@ -1082,10 +1097,6 @@ impl<'p> Task<'p> {
                         let end = self.pc;
                         self.pc = (self.pc as i64 + i64::from(branch.displacement())) as usize;
                         let start = self.pc;
-                        #[cfg(feature = "jit")]
-                        if self.pc < end && *budget == 0 {
-                            self.jit_entry = Some(jit::Entry::Backedge { branch: end - 1 });
-                        }
                         if end != rejected
                             && self.pc < end
                             && *budget >= 128
@@ -1095,6 +1106,13 @@ impl<'p> Task<'p> {
                             && (self.pc != start || !self.run_numeric_region(end, branch, budget))
                         {
                             rejected = end;
+                        }
+                        #[cfg(feature = "jit")]
+                        if self.pc == start
+                            && self.pc < end
+                            && (*budget == 0 || self.accelerator.is_some())
+                        {
+                            self.jit_entry = Some(jit::Entry::Backedge { branch: end - 1 });
                         }
                     }
                 }

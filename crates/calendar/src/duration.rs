@@ -207,6 +207,26 @@ impl core::fmt::Display for Duration {
     }
 }
 
+impl super::Rounding {
+    pub(crate) fn away(self, positive: bool, q: i128, rest: i128, step: i128) -> bool {
+        use super::Rounding::*;
+        let mode = self;
+        rest != 0
+            && match mode {
+                Ceil => positive,
+                Floor => !positive,
+                Trunc => false,
+                Expand => true,
+                _ if rest != step - rest => rest > step - rest,
+                HalfCeil => positive,
+                HalfFloor => !positive,
+                HalfTrunc => false,
+                HalfExpand => true,
+                HalfEven => q % 2 != 0,
+            }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -265,25 +285,5 @@ mod tests {
             assert!(parse(s).is_none(), "{s}");
         }
         assert!(Duration::new([i128::MIN; 10]).is_none());
-    }
-}
-
-impl super::Rounding {
-    pub(crate) fn away(self, positive: bool, q: i128, rest: i128, step: i128) -> bool {
-        use super::Rounding::*;
-        let mode = self;
-        rest != 0
-            && match mode {
-                Ceil => positive,
-                Floor => !positive,
-                Trunc => false,
-                Expand => true,
-                _ if rest != step - rest => rest > step - rest,
-                HalfCeil => positive,
-                HalfFloor => !positive,
-                HalfTrunc => false,
-                HalfExpand => true,
-                HalfEven => q % 2 != 0,
-            }
     }
 }

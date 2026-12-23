@@ -9,6 +9,8 @@ pub mod utf16;
 pub use json::{quote_json, valid_raw_json};
 mod realm;
 pub use ordinary::{append, copy_key, decimal, has_own, is_array, string_index};
+#[cfg(feature = "intl")]
+pub use realm::install_intl;
 pub use realm::{
     Method, adapter_prototype, async_prototype, binary_constructor, collection_family,
     collection_iterator, disposable_family, duration_prototype, error, error_name, expose_symbols,

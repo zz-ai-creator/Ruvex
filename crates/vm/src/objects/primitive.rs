@@ -220,15 +220,15 @@ impl Access<'_> {
                 }
                 _ => return Err(StorageError::Kind.into()),
             };
-            if let Value::Object(method) = candidate {
-                if self.heap.is_callable(method)? {
-                    conversion.phase = Phase::Result;
-                    *self.invoke = Some(Invoke {
-                        method,
-                        argument: Argument::Get(object),
-                    });
-                    return Ok(None);
-                }
+            if let Value::Object(method) = candidate
+                && self.heap.is_callable(method)?
+            {
+                conversion.phase = Phase::Result;
+                *self.invoke = Some(Invoke {
+                    method,
+                    argument: Argument::Get(object),
+                });
+                return Ok(None);
             }
             if conversion.second {
                 return Err(TYPE);

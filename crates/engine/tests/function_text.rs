@@ -282,7 +282,7 @@ fn source_utf16() {
 }
 
 #[test]
-fn extended_class_source_survives_reflection_without_changing_default_limits() {
+fn extended_class_source_survives_reflection_with_explicit_embedded_limits() {
     use ruvex_engine::{compile_script_with_large_functions, compile_scripts_with_large_functions};
     let class = format!(
         "class C {{/*{}*/ #x=42; read(){{return this.#x}} }}",
@@ -291,7 +291,12 @@ fn extended_class_source_survives_reflection_without_changing_default_limits() {
     let expected = class.encode_utf16().count();
     let check = format!("String(C).length==={expected} && new C().read()");
     let script = format!("{class};{check}");
-    assert!(compile_script(&script).is_err());
+    assert!(
+        ruvex_engine::CompileLimits::embedded()
+            .script(&script)
+            .is_err()
+    );
+    assert!(compile_script(&script).is_ok());
     assert!(compile_script_with_large_functions(&script, script.len() - 1).is_err());
     for p in [
         compile_script_with_large_functions(&script, script.len()).unwrap(),
@@ -314,7 +319,12 @@ fn extended_source_decodes_large_literals_within_the_admitted_span() {
         ),
         format!(r#"let x={{'{prefix}':42}};x['{prefix}']"#),
     ] {
-        assert!(compile_script(&script).is_err());
+        assert!(
+            ruvex_engine::CompileLimits::embedded()
+                .script(&script)
+                .is_err()
+        );
+        assert!(compile_script(&script).is_ok());
         assert!(compile_script_with_limit(&script, script.len() - 1).is_err());
         let p = compile_script_with_limit(&script, script.len()).unwrap();
         assert_eq!(execute(&p, 20000, 1 << 20), Ok(Value::Number(42.)));
@@ -329,4 +339,39 @@ fn extended_raw_template_preserves_unpaired_surrogates_and_line_endings() {
     src.extend([13, 10, 0xd800, 96]);
     let p = compile_script_utf16_with_large_functions(&src, 256 << 10).unwrap();
     assert_eq!(execute(&p, 20000, 1 << 20), Ok(Value::Number(42.)));
+}
+
+#[test]
+fn standard_and_custom_compilation_boundaries() {
+    use ruvex_engine::CompileLimits;
+    let limits = CompileLimits::default();
+    assert_eq!(
+        (
+            limits.source_bytes(),
+            limits.function_bytes(),
+            limits.total_bytes()
+        ),
+        (16 << 20, 4 << 20, 64 << 20)
+    );
+    let mut source = " ".repeat((16 << 20) - 2);
+    source.push_str("42");
+    let program = compile_script(&source).unwrap();
+    assert_eq!(execute(&program, 1000, 1 << 18), Ok(Value::Number(42.)));
+    source.push(' ');
+    assert!(compile_script(&source).is_err());
+    let head = "function f(){/*";
+    let tail = "*/return 42}";
+    let mut body = format!(
+        "{head}{}{tail}",
+        "a".repeat((4 << 20) - head.len() - tail.len())
+    );
+    let p = compile_script(&body).unwrap();
+    assert_eq!(p.function_source(1), Some(body.as_str()));
+    body.insert(head.len(), 'a');
+    assert!(compile_script(&body).is_err());
+    let custom = CompileLimits::custom(6, 6, 8);
+    assert!(custom.scripts(&["123456", "42"]).is_ok());
+    assert!(custom.scripts(&["123456", " 42"]).is_err());
+    assert!(custom.script_utf16(&[97; 7]).is_err());
+    assert!(custom.script("1234567").is_err());
 }

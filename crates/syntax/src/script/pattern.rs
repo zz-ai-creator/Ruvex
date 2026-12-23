@@ -41,10 +41,10 @@ impl Parser<'_> {
         Ok(name)
     }
 
-    pub(crate) fn parameter_pattern(&mut self) -> Result<Vec<Statement>, Error> {
+    pub(crate) fn parameter_pattern(&mut self) -> Result<(Vec<Statement>, bool), Error> {
         let mut steps = Vec::new();
-        self.binding_pattern(Mode::Parameter, &mut steps, 0)?;
-        Ok(steps)
+        let expressions = self.binding_pattern(Mode::Parameter, &mut steps, 0)?;
+        Ok((steps, expressions))
     }
 
     pub(super) fn binding_pattern(
@@ -52,7 +52,8 @@ impl Parser<'_> {
         mode: Mode,
         out: &mut Vec<Statement>,
         depth: u16,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let mut expressions = false;
         if self.nesting + depth >= MAX_DEPTH {
             return Err(self.error(ErrorKind::Limit));
         }
@@ -87,6 +88,7 @@ impl Parser<'_> {
                 }
                 add(out, Statement::Pattern(Pattern::Rest), self)?;
             } else if !array {
+                expressions |= self.tail().starts_with('[');
                 let key = self.binding_key(depth)?;
                 add(out, Statement::Pattern(Pattern::Property(key)), self)?;
             }
@@ -99,7 +101,7 @@ impl Parser<'_> {
                 if rest && !array {
                     return Err(self.error(ErrorKind::InvalidBinding));
                 }
-                self.binding_pattern(mode, out, depth + 1)?;
+                expressions |= self.binding_pattern(mode, out, depth + 1)?;
             } else if matches!(mode, Mode::Assign) {
                 let step = self.assignment_target(depth)?;
                 add(out, Statement::Pattern(step), self)?;
@@ -130,6 +132,7 @@ impl Parser<'_> {
             }
             if self.assignment() {
                 let value = self.expr(0, depth + 1)?;
+                expressions = true;
                 out[target] = Statement::Pattern(Pattern::Target(Some(value)));
                 self.skip()?;
             }
@@ -138,7 +141,8 @@ impl Parser<'_> {
                 break;
             }
         }
-        add(out, Statement::Pattern(Pattern::End), self)
+        add(out, Statement::Pattern(Pattern::End), self)?;
+        Ok(expressions)
     }
 
     fn binding_key(&mut self, depth: u16) -> Result<usize, Error> {

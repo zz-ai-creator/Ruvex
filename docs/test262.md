@@ -13,6 +13,8 @@ The [eight-part CI comparison](https://github.com/zz-ai-creator/Ruvex/actions/ru
 
 **Acceptance failed.** In the review set, 1,078 modes did not match under default limits. Across the entire inventory, 15,098 modes gained a match, 2 lost a match and 2,459 moved into a fault category. These totals have different denominators. Gains cannot cancel regressions.
 
+The edition report also groups outcomes by `feature_partitions`. Within each of `edition-review` and `intl`, the `-temporal` partition contains cases tagged `Temporal` and `-other` contains the remainder. These disjoint counts preserve the original totals and regression checks. The remaining review cases can still include later proposals.
+
 ## Reading the ledger
 
 - Each row pairs a file with a mode. One file can contribute separate strict and non-strict executions.

@@ -13,9 +13,9 @@ pub const MAX_CONSTANTS: usize = 65_536;
 pub const MAX_LIMBS: usize = 1 << 18;
 pub const MAX_UNITS: usize = 1 << 20;
 /// Aggregate UTF-8 budget shared by all functions, including nested ones.
-pub const MAX_SOURCE_BYTES: usize = 1 << 20;
+pub const MAX_SOURCE_BYTES: usize = 64 << 20;
 pub const MAX_FUNCTION_BYTES: usize = 1 << 16;
-pub const MAX_LARGE_FUNCTION_BYTES: usize = 1 << 18;
+pub const MAX_LARGE_FUNCTION_BYTES: usize = 4 << 20;
 
 // Append-only within this image version. One list defines both the
 // discriminants and the checked decoder, so a new variant cannot be omitted.
@@ -46,7 +46,7 @@ instructions! {
     HomePrototype, GetSuper, SetSuper, StrictSetSuper,
     PrivateName, PrivateField, PrivateMethod, PrivateGetter, PrivateSetter, PrivateGet, PrivateSet, PrivateHas,
     GeneratorStart, Yield, YieldResult, ResumeKind,
-    ToText, TemplateObject, RegExpLiteral, AsyncIteratorKey, SyncContinuation, ImportFunction, ModuleAwait, ImportMeta, NewNamespace, BindExport, SealNamespace, PublishModule, BeginModule, RegisterModule, BindImport, ModuleJoin, RegisterResource, MissingName, MissingGlobal, ProbeGlobal, StrictStoreGlobal, EvalCall, EvalList, StrictEvalCall, StrictEvalList, EvalScope, OpenVars, DeleteName, ScopedLoad, ScopedStore, ScopedDelete, ScopedResolve, ScopedPut, BoxScope, ObjectFlag, UnscopablesKey, ProbeScope, IfTrue, PutLoose, ResolveLoose, CaptureLoose, IsNullish,
+    ToText, TemplateObject, RegExpLiteral, AsyncIteratorKey, SyncContinuation, ImportFunction, ModuleAwait, ImportMeta, NewNamespace, BindExport, SealNamespace, PublishModule, BeginModule, RegisterModule, BindImport, ModuleJoin, RegisterResource, MissingName, MissingGlobal, ProbeGlobal, StrictStoreGlobal, EvalCall, EvalList, StrictEvalCall, StrictEvalList, EvalScope, OpenVars, DeleteName, ScopedLoad, ScopedStore, ScopedDelete, ScopedResolve, ScopedPut, BoxScope, ObjectFlag, UnscopablesKey, ProbeScope, IfTrue, PutLoose, ResolveLoose, CaptureLoose, IsNullish, ShadowsScope, TextModule, BytesModule,
 }
 
 /// Guest error tags are independent of register indexes and host faults.
@@ -613,7 +613,7 @@ impl Program {
             if count > 256
                 || *depth > 255
                 || *cell > 255
-                || !matches!(kind, 67 | 77 | 73 | 76 | 75 | 86 | 87 | 72)
+                || !matches!(kind, 67 | 77 | 73 | 80 | 76 | 75 | 86 | 87 | 72)
             {
                 return Err(Fault::Layout);
             }
@@ -843,18 +843,24 @@ impl Program {
                     return Err(Fault::Reserved);
                 }
             }
-            EvalScope | RegisterModule | DeclareName | InitName | Text | RegExpLiteral
-            | TemplateObject | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal
-            | MissingGlobal | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
-            | ScopedResolve | ScopedPut | ProbeScope | CaptureLoose | ResolveLoose
-            | MissingName | ProbeName | StoreName | StoreLoose | PutLoose => {
+            EvalScope | TextModule | BytesModule | RegisterModule | DeclareName | InitName
+            | Text | RegExpLiteral | TemplateObject | LoadGlobal | StoreGlobal
+            | StrictStoreGlobal | ProbeGlobal | MissingGlobal | LoadName | DeleteName
+            | ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut | ProbeScope
+            | ShadowsScope | CaptureLoose | ResolveLoose | MissingName | ProbeName | StoreName
+            | StoreLoose | PutLoose => {
                 if matches!(op, ScopedPut | ProbeScope | PutLoose) && u16::from(a) + 2 > owner.slots
                 {
                     return Err(Fault::Register);
                 }
                 if matches!(
                     op,
-                    ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut
+                    ScopedLoad
+                        | ScopedStore
+                        | ScopedDelete
+                        | ScopedResolve
+                        | ScopedPut
+                        | ShadowsScope
                 ) {
                     let [depth, slot, mode, name @ ..] = self.text(inst.bc()).ok_or(Fault::Pool)?
                     else {
@@ -862,9 +868,10 @@ impl Program {
                     };
                     if name.is_empty()
                         || *depth > 255
-                        || (*depth == 0 && index != 0 && *mode != 2)
+                        || (*depth == 0 && index != 0 && *mode < 2)
                         || *slot > 255
-                        || *mode > 2
+                        || *mode > 3
+                        || (op == ShadowsScope && *mode != 0)
                     {
                         return Err(Fault::Layout);
                     }
@@ -891,7 +898,10 @@ impl Program {
                 }
                 if (op == EvalScope && a != 0)
                     || (op == DeclareName && a & 0x7f > 5)
-                    || (matches!(op, RegisterModule | DeclareName | InitName) && index != 0)
+                    || (matches!(
+                        op,
+                        TextModule | BytesModule | RegisterModule | DeclareName | InitName
+                    ) && index != 0)
                 {
                     return Err(Fault::Reserved);
                 }
@@ -1166,6 +1176,10 @@ mod tests {
         );
         for op in [BeginModule, PublishModule] {
             assert_eq!(rejected(vec![op.indexed(0, 0), done]), Fault::Register);
+        }
+        for op in [TextModule, BytesModule] {
+            assert_eq!(rejected(vec![op.indexed(0, 0), done]), Fault::Pool);
+            assert_eq!(rejected(vec![op.indexed(2, 0), done]), Fault::Register);
         }
         for op in [NewNamespace, SealNamespace] {
             assert_eq!(rejected(vec![op.abc(0, 1, 0), done]), Fault::Reserved);

@@ -90,11 +90,50 @@ fn probe(c: &mut Invocation<'_>, op: Method, owner: Handle, first: Slot) -> Step
     }
     // With no observable getter in a gap, every missing position has the
     // same outcome. Includes(undefined) already returned at the first hole.
-    let next = match field {
+    let mut next = match field {
         Some(_) => distance + 1,
         None if reverse => before_hole(c, owner, position)?,
         None => after_hole(c, owner, distance)?,
     };
+    // The first lookup consumes any pending getter reply. Batch only cheap
+    // comparisons of own data, never crossing an observable property read.
+    if field.is_some()
+        && next < c.length
+        && matches!(
+            first,
+            Value::Object(_)
+                | Value::Number(_)
+                | Value::Boolean(_)
+                | Value::Null
+                | Value::Undefined
+        )
+    {
+        let stop = (distance + 32).min(c.length);
+        let range = if reverse {
+            c.length - stop..c.length - next
+        } else {
+            next..stop
+        };
+        if let (Ok(lo), Ok(hi)) = (usize::try_from(range.start), usize::try_from(range.end))
+            && let Some(mut values) = c.heap.dense_elements(owner, lo..hi)
+        {
+            while let Some(Some(value)) = if reverse {
+                values.next_back()
+            } else {
+                values.next()
+            } {
+                if same(c, op, first, value) {
+                    let i = if reverse { c.length - 1 - next } else { next };
+                    return Ok(Some(if op == ArrayIncludes {
+                        Value::Boolean(true)
+                    } else {
+                        Value::Number(i as f64)
+                    }));
+                }
+                next += 1;
+            }
+        }
+    }
     if next >= c.length {
         return missing(op);
     }

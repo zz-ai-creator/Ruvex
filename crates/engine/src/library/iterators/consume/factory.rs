@@ -134,15 +134,15 @@ pub(in crate::library) fn array_factory(c: &mut Invocation<'_>, op: Method, sour
 }
 
 fn construct(c: &mut Invocation<'_>, length: Option<u64>) -> Step {
-    if let Value::Object(h) = c.receiver {
-        if c.is_constructor(h)? {
-            match length {
-                Some(len) => c.construct_one(h, Value::Number(len as f64)),
-                None => c.construct_zero(h),
-            }
-            c.phase = CONSTRUCTED;
-            return Ok(None);
+    if let Value::Object(h) = c.receiver
+        && c.is_constructor(h)?
+    {
+        match length {
+            Some(len) => c.construct_one(h, Value::Number(len as f64)),
+            None => c.construct_zero(h),
         }
+        c.phase = CONSTRUCTED;
+        return Ok(None);
     }
     c.output = Some(array_result::allocate(c, length.unwrap_or(0))?);
     ready(c)

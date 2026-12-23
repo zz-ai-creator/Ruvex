@@ -55,10 +55,10 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
             } else {
                 None
             };
-            if let Some(h) = table {
-                if let Some(data) = c.heap.own(h, &key)? {
-                    return Ok(Some(data.value));
-                }
+            if let Some(h) = table
+                && let Some(data) = c.heap.own(h, &key)?
+            {
+                return Ok(Some(data.value));
             }
             let mut original = Some(key);
             let text = if table.is_some() {
@@ -80,12 +80,11 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
                 return Err(TYPE);
             };
             let d = description(c, id)?;
-            if let Some(h) = registry(c, false)? {
-                if let Some(s) = c.string_units(d) {
-                    if c.heap.own(h, s)?.is_some_and(|entry| entry.value == first) {
-                        return Ok(Some(d));
-                    }
-                }
+            if let Some(h) = registry(c, false)?
+                && let Some(s) = c.string_units(d)
+                && c.heap.own(h, s)?.is_some_and(|entry| entry.value == first)
+            {
+                return Ok(Some(d));
             }
             Ok(Some(Value::Undefined))
         }

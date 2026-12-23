@@ -13,6 +13,8 @@ const EXPORT: u8 = 5;
 const READY: u8 = 6;
 const JSON_LOOKUP: u8 = 8;
 const UNKNOWN_ATTRIBUTES: u8 = 9;
+const TEXT_LOOKUP: u8 = 10;
+const BYTES_LOOKUP: u8 = 11;
 
 pub(super) fn step(c: &mut Invocation<'_>, op: Method, first: Slot) -> Step {
     if op == ImportResolve {
@@ -118,14 +120,31 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
                 return Err(TYPE);
             };
             if c.length == 1
-                && c.string_units(value) == Some(&b"json".map(u16::from))
                 && let Some(key) = c.heap.direct_index(pair, 0)?
                 && c.string_units(key) == Some(&b"type".map(u16::from))
             {
-                c.phase = JSON_LOOKUP;
+                c.phase = match c.string_units(value).ok_or(TYPE)? {
+                    ty if ty == b"json".map(u16::from) => JSON_LOOKUP,
+                    ty if ty == b"text".map(u16::from) => TEXT_LOOKUP,
+                    ty if ty == b"bytes".map(u16::from) => BYTES_LOOKUP,
+                    _ => UNKNOWN_ATTRIBUTES,
+                };
                 return Ok(None);
             }
             c.cursor += 1;
+        }
+        TEXT_LOOKUP | BYTES_LOOKUP => {
+            let name = c.string_units(c.saved.ok_or(UNKNOWN)?).ok_or(UNKNOWN)?;
+            if name.len() > 1024 {
+                return Err(TYPE);
+            }
+            let (index, resource) = c
+                .resources
+                .iter()
+                .enumerate()
+                .find(|(_, m)| name.iter().copied().eq(m.specifier.encode_utf16()))
+                .ok_or(TYPE)?;
+            return resource_namespace(c.heap, index, resource, c.phase == BYTES_LOOKUP).map(Some);
         }
         LOOKUP | JSON_LOOKUP | UNKNOWN_ATTRIBUTES => {
             let name = c.string_units(c.saved.ok_or(UNKNOWN)?).ok_or(UNKNOWN)?;
@@ -225,44 +244,86 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
         }
         READY => {
             let h = c.output.ok_or(UNKNOWN)?;
-            let r = c.heap.realm().ok_or(UNKNOWN)?;
-            standard::expose_symbols(c.heap, r.array)?;
-            let tag = c
-                .heap
-                .well_known(&b"toStringTag".map(u16::from))?
-                .ok_or(UNKNOWN)?;
-            let name = text(c, "Module")?;
-            let mut key = c.heap.buffer(3)?;
-            key.extend([0, 0, c.length as u16]);
-            if !c.heap.define_symbol(
-                h,
-                tag,
-                Data {
-                    value: Member::Value(name),
-                    attributes: Attributes {
-                        enumerable: false,
-                        configurable: false,
-                        writable: false,
-                    },
-                },
-                true,
-            )? {
-                return Err(UNKNOWN);
-            }
-            c.heap.prevent_extensions(h)?;
-            c.heap
-                .define_initial(r.registry, key, Data::ordinary(Value::Object(h)))?;
-            return Ok(Some(Value::Object(h)));
+            return finish_namespace(c.heap, h, c.length as u16).map(Some);
         }
         _ => return Err(UNKNOWN),
     }
     Ok(None)
 }
 
+pub(in crate::library) fn resource_namespace(
+    heap: &mut ruvex_heap::Heap,
+    index: usize,
+    resource: &ruvex_vm::ResourceModule<'_>,
+    binary: bool,
+) -> Result<Slot, Failure> {
+    standard::install(heap)?;
+    // Plain data modules occupy slots 0..256. Distinct import types
+    // have distinct namespaces, even for the same backing bytes.
+    let slot = index + if !binary { 256 } else { 512 };
+    let registry = heap.realm().ok_or(UNKNOWN)?.registry;
+    if let Some(entry) = heap.own(registry, &[0, 0, slot as u16])? {
+        return Ok(entry.value);
+    }
+    let value = if !binary {
+        let source = core::str::from_utf8(resource.bytes).map_err(|_| TYPE)?;
+        module_text(heap, source.strip_prefix('\u{feff}').unwrap_or(source))?
+    } else {
+        let (_, parent) = standard::binary_constructor(heap, ArrayBuffer)?;
+        let (_, proto) = standard::binary_constructor(heap, Uint8Array)?;
+        let buffer = heap.byte_buffer(parent, resource.bytes.len(), None)?;
+        heap.write_buffer(buffer, 0, resource.bytes)?;
+        heap.seal_buffer(buffer)?;
+        Value::Object(heap.indexed_bytes(proto, buffer, 0, None)?)
+    };
+    let namespace = heap.module_namespace()?;
+    let env = heap.environment(None, 1)?;
+    if !heap.set_cell(env, 0, 0, value, true)? {
+        return Err(UNKNOWN);
+    }
+    let mut key = heap.buffer(7)?;
+    key.extend("default".encode_utf16());
+    heap.bind_export(namespace, key, env, 0)?;
+    finish_namespace(heap, namespace, slot as u16)
+}
+
+fn finish_namespace(heap: &mut ruvex_heap::Heap, h: Handle, slot: u16) -> Result<Slot, Failure> {
+    let r = heap.realm().ok_or(UNKNOWN)?;
+    standard::expose_symbols(heap, r.array)?;
+    let tag = heap
+        .well_known(&b"toStringTag".map(u16::from))?
+        .ok_or(UNKNOWN)?;
+    let name = module_text(heap, "Module")?;
+    let mut key = heap.buffer(3)?;
+    key.extend([0, 0, slot]);
+    if !heap.define_symbol(
+        h,
+        tag,
+        Data {
+            value: Member::Value(name),
+            attributes: Attributes {
+                enumerable: false,
+                configurable: false,
+                writable: false,
+            },
+        },
+        true,
+    )? {
+        return Err(UNKNOWN);
+    }
+    heap.prevent_extensions(h)?;
+    heap.define_initial(r.registry, key, Data::ordinary(Value::Object(h)))?;
+    Ok(Value::Object(h))
+}
+
 fn text(c: &mut Invocation<'_>, s: &str) -> Result<Slot, Failure> {
-    let mut t = c.heap.buffer(s.len())?;
+    module_text(c.heap, s)
+}
+
+fn module_text(heap: &mut ruvex_heap::Heap, s: &str) -> Result<Slot, Failure> {
+    let mut t = heap.buffer(s.len())?;
     t.extend(s.encode_utf16());
-    Ok(Value::String(PayloadKey::Dynamic(c.heap.insert(t)?)))
+    Ok(Value::String(PayloadKey::Dynamic(heap.insert(t)?)))
 }
 
 // Side-effect rings have no bindings to exchange before evaluation. Walk

@@ -99,6 +99,13 @@ impl Access<'_> {
         };
         match found {
             Found::InvalidIndex(owner) => {
+                if self.heap.immutable_view(owner)? {
+                    return if op == Op::StrictSetSuper {
+                        Err(TYPE)
+                    } else {
+                        Ok(())
+                    };
+                }
                 // Integer-indexed assignment ignores an invalid index on a
                 // distinct receiver. A direct store still converts the value.
                 if matches!(receiver, Value::Object(h) if h == owner) {

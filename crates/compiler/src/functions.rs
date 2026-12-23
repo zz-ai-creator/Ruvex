@@ -117,17 +117,22 @@ pub(super) fn lower<'s>(
 /// source coordinates, directives, declarations and function ancestry.
 /// One immutable verified unit owns all literals for the task's lifetime.
 pub fn compile_scripts(sources: &[&str]) -> Result<Program, Error> {
-    compile_scripts_with_limit(sources, ruvex_syntax::MAX_BYTES)
+    modules::ModuleLimits::standard().scripts(sources)
 }
 
-/// Override the per-script byte budget, capped at 256 KiB per input.
-/// The aggregate 1 MiB and verified program limits still apply.
+/// Override the per-script byte budget, capped at 16 MiB per input.
+/// The aggregate 64 MiB and verified program limits still apply.
 pub fn compile_scripts_with_limit(sources: &[&str], limit: usize) -> Result<Program, Error> {
-    script_units(sources, &[], limit, ruvex_bytecode::MAX_FUNCTION_BYTES, &[])
+    modules::ModuleLimits::custom(
+        limit,
+        ruvex_bytecode::MAX_FUNCTION_BYTES,
+        ruvex_bytecode::MAX_SOURCE_BYTES,
+    )
+    .scripts(sources)
 }
 
 /// Compile shared scripts with explicit permission to retain a whole function
-/// up to the per-script byte limit. The aggregate text budget remains 1 MiB.
+/// up to the per-script byte limit. The aggregate text budget is 64 MiB.
 pub fn compile_scripts_with_large_functions(
     sources: &[&str],
     limit: usize,
@@ -137,6 +142,7 @@ pub fn compile_scripts_with_large_functions(
         &[],
         limit,
         limit.min(ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES),
+        ruvex_bytecode::MAX_SOURCE_BYTES,
         &[],
     )
 }
@@ -150,6 +156,7 @@ pub(super) fn constructor_script(
         &[],
         ruvex_syntax::MAX_BYTES,
         ruvex_bytecode::MAX_FUNCTION_BYTES,
+        1 << 20,
         originals,
     )
 }
@@ -159,13 +166,14 @@ fn script_units(
     deferred: &[modules::Deferred<'_>],
     limit: usize,
     function_limit: usize,
+    total: usize,
     originals: &[(usize, usize, u16)],
 ) -> Result<Program, Error> {
     let fail = Error::Limit(Span { start: 0, end: 0 });
     if sources.is_empty() || sources.len() > 256 {
         return Err(fail);
     }
-    let mut left = 1usize << 20;
+    let mut left = total;
     let mut scripts = Vec::new();
     scripts
         .try_reserve_exact(sources.len())
@@ -352,6 +360,7 @@ pub(super) fn global_eval(
                             | EvalAccess::LexicalConstant
                     ),
                     identity: *access == EvalAccess::FunctionName,
+                    parameter: *access == EvalAccess::Parameter,
                     element: None,
                 },
             ));
@@ -458,6 +467,33 @@ fn link_units<'s>(
         first_child: 1,
     };
     for ns in namespaces {
+        if let Some((name, binary, value)) = ns.resource {
+            let span = Span { start: 0, end: 0 };
+            let load = emitter.text_word(
+                span,
+                if binary {
+                    Op::BytesModule
+                } else {
+                    Op::TextModule
+                },
+                0,
+                name,
+            )?;
+            let key = emitter.text_word(span, Op::Text, 1, "default")?;
+            emitter
+                .module_init
+                .try_reserve(4)
+                .map_err(|_| Error::Allocation)?;
+            emitter.module_init.extend([
+                load,
+                Op::InitCell.abc(0, 0, ns.cell),
+                key,
+                Op::BindImport.abc(0, 1, value),
+            ]);
+            entry.slots = 2;
+            width = 2;
+            continue;
+        }
         let size = 3 + 2 * ns.exports.len();
         if emitter.module_init.len() + size > ruvex_bytecode::MAX_WORDS {
             return Err(Error::Limit(Span { start: 0, end: 0 }));
@@ -1139,16 +1175,18 @@ impl Emitter<'_> {
         }
         if let Some(f) = function {
             self.plan.initial_arguments(&mut self.words);
+            let mut arguments_register = out;
             if self.plan.arguments {
-                self.words.push(Op::Arguments.abc(out, 0, 0));
                 if let Some(c) = self.plan.binding("arguments") {
+                    self.words.push(Op::Arguments.abc(out, 0, 0));
                     self.words.push(Op::StoreCell.abc(out, 0, c));
                 } else {
                     let dst = self
                         .plan
                         .slot("arguments")
                         .expect("implicit argument register");
-                    self.words.push(Op::Copy.abc(dst, out, 0));
+                    arguments_register = dst;
+                    self.words.push(Op::Arguments.abc(dst, 0, 0));
                 }
             }
             // Ordinary names arrive in their final registers. Only a
@@ -1160,15 +1198,15 @@ impl Emitter<'_> {
                 self.words.push(Op::OpenVars.abc(1, 0, 0));
             }
             self.plan.copy_body_arguments(&mut self.words);
-            self.plan.bind_inputs(&mut self.words, out);
+            self.plan.bind_inputs(&mut self.words, arguments_register);
             // Keep syntax nodes in source order for binding analysis. Install the
             // private methods and accessors before evaluating any field.
             if f.kind == FunctionKind::Method {
                 for &stmt in statements {
-                    if let Statement::Expression(expr) = stmt {
-                        if matches!(self.nodes[expr].form, Form::InstallPrivate { .. }) {
-                            self.emit(expr, width)?;
-                        }
+                    if let Statement::Expression(expr) = stmt
+                        && matches!(self.nodes[expr].form, Form::InstallPrivate { .. })
+                    {
+                        self.emit(expr, width)?;
                     }
                 }
             }
@@ -1233,10 +1271,10 @@ impl Emitter<'_> {
             self.plan.advance(index, stmt);
             match stmt {
                 Statement::Enter => {
-                    if self.control.repeating() {
-                        if let Some((first, last)) = self.plan.cell_range() {
-                            self.words.push(Op::FreshCells.abc(0, first, last));
-                        }
+                    if self.control.repeating()
+                        && let Some((first, last)) = self.plan.cell_range()
+                    {
+                        self.words.push(Op::FreshCells.abc(0, first, last));
                     }
                     // Keep the preceding completion value live across block entry.
                     for i in 0..self.plan.block_functions().len() {
@@ -1289,7 +1327,9 @@ impl Emitter<'_> {
                             .name(width + 1, area)
                             .ok_or(Error::Limit(area))?
                             .register;
-                        self.words.push(Op::Copy.abc(out, result, 0));
+                        if result != out {
+                            self.words.push(Op::Copy.abc(out, result, 0));
+                        }
                         control::await_value(&mut self.words, out, mode);
                         self.control.returning(&mut self.words, out)?;
                     } else {

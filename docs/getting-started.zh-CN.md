@@ -2,7 +2,7 @@
 
 [文档](README.zh-CN.md) · [JavaScript 示例](examples.md) · [English](getting-started.md)
 
-安装 Rust 1.88.0 和 Cargo，在仓库根目录运行下列命令。命令行程序会输出脚本的完成值，无需调用控制台接口。
+安装 Rust 1.95.0 和 Cargo，在仓库根目录运行下列命令。命令行程序会输出脚本的完成值，无需调用控制台接口。
 
 ```sh
 cargo rv "let price = 14; price * 3"  # 42
@@ -42,6 +42,12 @@ fn main() {
 
 宿主应限制多次恢复的累计预算。执行预算不能保证实际耗时。任务可以保留对象结果，一次性接口只返回基本类型。参阅[内存限制](memory.md)和[宿主服务](native-modules.md)。
 
+## 协作式中断
+
+调用 `task.resume_interruptible(&mut fuel, interval, || stop_requested())`，传入非零的执行预算间隔和同步回调。宿主可以在每个非空执行片段开始前检查截止时间或读取原子标志。回调返回真时，任务返回 `ControlFlow::Break(())`，保留未消费的预算。宿主可以恢复同一任务，或释放任务来放弃执行。释放任务不会运行脚本中的清理代码，也不会撤销已经发生的宿主调用。
+
+`ControlFlow::Continue(progress)` 携带正常的 `Progress` 结果。等待计时器、预算为零或任务已经结束时不会调用回调。原生操作和垃圾回收可能延迟下一次检查。
+
 ## 保存程序
 
 把 `let price = 14; price * 3` 保存为 `main.js`，选择尚不存在的输出文件。
@@ -54,6 +60,6 @@ cargo rv run main.rvbc
 
 最后一条命令输出 `42`。编译后，反汇编和运行都无需原始文件。镜像可能为函数自省保留源码，使用 `--strip-source` 前请阅读[源码元数据说明](bytecode-files.md#function-text-metadata)。
 
-CLI 默认执行预算为 1,000,000 单位。`cargo rv --fuel 10000000 run main.rvbc` 可为单次运行增加预算，耗尽后退出码为 1。默认源码上限为 64 KiB。文件编译时使用 `--large-source` 可将输入、映射脚本和单个函数源码上限分别提升至 256 KiB。UTF-16 输入须包含字节序标记。
+CLI 默认执行预算为 1,000,000 单位。`cargo rv --fuel 10000000 run main.rvbc` 可为单次运行增加预算，耗尽后退出码为 1。CLI 默认允许输入和映射脚本各 16 MiB，单个函数或类的源码上限为 4 MiB。使用 `compile --embedded` 可将两类上限设为 64 KiB，`--large-source` 显式选择标准配置。UTF-16 输入须包含字节序标记。
 
 RVBC 仍在实验阶段，读取端需要支持相应的版本、功能及宿主服务。参阅[格式与校验](bytecode-files.md)及[跨平台测试](bytecode-files.md#cross-platform-gate)。

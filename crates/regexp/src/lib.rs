@@ -8,6 +8,7 @@ mod compile;
 mod cycles;
 mod emoji;
 mod fold;
+mod literal;
 mod reference;
 mod runs;
 mod sets;
@@ -80,24 +81,67 @@ enum Op {
     Accept,
 }
 
-type Thread = (usize, usize, usize, usize);
+// Programs and capture logs are limited to 131072 entries. Keep
+// input positions at native width, even for large host slices.
+const PROGRAM_LIMIT: usize = 131072;
+const NO_GUARD: usize = u32::MAX as usize;
+const _: () = assert!(PROGRAM_LIMIT < NO_GUARD && MARK_LIMIT < NO_GUARD);
+struct Thread {
+    origin: usize,
+    pc: u32,
+    guard: u32,
+    log: u32,
+}
+impl Thread {
+    #[inline]
+    fn new(pc: usize, origin: usize, guard: usize, log: usize) -> Self {
+        debug_assert!(pc < PROGRAM_LIMIT && log <= MARK_LIMIT);
+        debug_assert!(guard == NO_GUARD || guard < PROGRAM_LIMIT);
+        Self {
+            origin,
+            pc: pc as u32,
+            guard: guard as u32,
+            log: log as u32,
+        }
+    }
+    #[inline]
+    fn unpack(self) -> (usize, usize, usize, usize) {
+        (
+            self.pc as usize,
+            self.origin,
+            self.guard as usize,
+            self.log as usize,
+        )
+    }
+}
 
 // A thread owns only the tail of a persistent log. Forking does not copy
 // captures, and abandoned alternatives never write the winning path's slots.
 struct Mark {
-    parent: usize,
-    pc: usize,
+    parent: u32,
+    pc: u32,
     pos: usize,
 }
 #[derive(Default)]
-struct History(Vec<Mark>);
+struct History {
+    marks: Vec<Mark>,
+    skipped: usize,
+}
+const MARK_LIMIT: usize = 131072;
 impl History {
     fn record(&mut self, parent: usize, pc: usize, pos: usize) -> Result<usize> {
-        if self.0.len() >= 131072 {
+        if self.marks.len() + self.skipped >= MARK_LIMIT {
             return Err(Error::Limit);
         }
-        push(&mut self.0, Mark { parent, pc, pos })?;
-        Ok(self.0.len())
+        push(
+            &mut self.marks,
+            Mark {
+                parent: parent as u32,
+                pc: pc as u32,
+                pos,
+            },
+        )?;
+        Ok(self.marks.len())
     }
     fn resolve(
         &mut self,
@@ -110,11 +154,11 @@ impl History {
         let mut head = 0;
         while tail != 0 {
             spend(fuel)?;
-            let link = &mut self.0[tail - 1].parent;
+            let link = &mut self.marks[tail - 1].parent;
             let prev = *link;
-            *link = head;
+            *link = head as u32;
             head = tail;
-            tail = prev;
+            tail = prev as usize;
         }
         *fuel = fuel
             .checked_sub(pattern.captures as u64)
@@ -125,8 +169,8 @@ impl History {
         groups.resize(pattern.captures, None);
         while head != 0 {
             spend(fuel)?;
-            let Mark { parent, pc, pos } = self.0[head - 1];
-            match pattern.code[pc] {
+            let Mark { parent, pc, pos } = self.marks[head - 1];
+            match pattern.code[pc as usize] {
                 Op::Open(first, end, capturing) => {
                     *fuel = fuel
                         .checked_sub((end - first) as u64)
@@ -139,22 +183,37 @@ impl History {
                 Op::Close(index) => groups[index].as_mut().ok_or(Error::Invalid)?.end = pos,
                 _ => return Err(Error::Invalid),
             }
-            head = parent;
+            head = parent as usize;
         }
         Ok(())
     }
 }
 
+// The low 32 bits hold the thread guard, including NO_GUARD.
+const GENERATION: u64 = 1 << 32;
+
+#[inline]
+fn advance_generation(generation: u64, seen: &mut [u64]) -> u64 {
+    let next = generation.wrapping_add(GENERATION);
+    if next == 0 {
+        seen.fill(0);
+        return GENERATION;
+    }
+    next
+}
+
 /// Reusable search storage. Contains no references to programs or input text.
 #[derive(Default)]
 pub struct Scratch {
-    seen: Vec<(usize, usize)>,
+    history: History,
+    seen: Vec<u64>,
     current: Vec<Thread>,
     next: Vec<Thread>,
 }
 impl Scratch {
     pub fn reserved_bytes(&self) -> usize {
-        self.seen.capacity() * size_of::<(usize, usize)>()
+        self.history.marks.capacity() * size_of::<Mark>()
+            + self.seen.capacity() * size_of::<u64>()
             + (self.current.capacity() + self.next.capacity()) * size_of::<Thread>()
     }
 }
@@ -225,6 +284,7 @@ impl Pattern {
     }
 }
 pub struct Pattern {
+    plan: runs::Plan,
     code: Vec<Op>,
     members: Vec<Predicate>,
     singles: Vec<u32>,
@@ -285,6 +345,37 @@ fn push<T>(v: &mut Vec<T>, value: T) -> Result<()> {
 }
 
 impl Pattern {
+    fn skip_starts(
+        &self,
+        input: &[u16],
+        pos: usize,
+        fuel: &mut u64,
+        history: &mut History,
+        capture: bool,
+    ) -> Result<usize> {
+        let Some((range, opens)) = self.leading_range(false) else {
+            return Ok(pos);
+        };
+        if !capture || opens == 0 {
+            return self.skip_range(input, pos, range, fuel);
+        }
+        // Failed starts leave no live links, but their opens still consume
+        // history space. Near the limit retain the exact failure point.
+        let available = MARK_LIMIT - history.marks.len() - history.skipped;
+        if (input.len() - pos).saturating_mul(opens) > available {
+            return Ok(pos);
+        }
+        let before = *fuel;
+        let end = self.skip_range(input, pos, range, fuel)?;
+        let starts = if self.unicode {
+            ((before - *fuel) / range.2) as usize
+        } else {
+            end - pos
+        };
+        history.skipped += starts * opens;
+        Ok(end)
+    }
+
     /// One-based capture numbers in declaration order, including disjoint alternatives.
     pub fn names(&self) -> impl ExactSizeIterator<Item = (usize, &str)> {
         self.names.iter().map(|(i, s)| (*i, s.as_str()))
@@ -318,6 +409,7 @@ impl Pattern {
     }
     pub fn reserved_bytes(&self) -> usize {
         self.targets.capacity() * size_of::<usize>()
+            + self.singles.capacity() * size_of::<u32>()
             + self.code.capacity() * size_of::<Op>()
             + self.modes.capacity()
             + self.steps.capacity() * size_of::<compile::set::Step>()
@@ -348,6 +440,10 @@ impl Pattern {
     ) -> Result<Option<Range<usize>>> {
         groups.clear();
         let result = self.search(input, start, fuel, scratch, Some(groups));
+        // Do not pin a pathological capture log in reusable scratch.
+        if scratch.history.marks.capacity() > 1024 {
+            scratch.history = History::default();
+        }
         if result.is_err() {
             groups.clear();
         }
@@ -361,13 +457,15 @@ impl Pattern {
         scratch: &mut Scratch,
         groups: Option<&mut Vec<Option<Range<usize>>>>,
     ) -> Result<Option<Range<usize>>> {
-        let mut history = History::default();
         let mut winner = 0;
         let Scratch {
+            history,
             seen,
             current,
             next,
         } = scratch;
+        history.marks.clear();
+        history.skipped = 0;
         seen.clear();
         current.clear();
         next.clear();
@@ -379,47 +477,76 @@ impl Pattern {
             pos -= 1;
         }
 
-        if self.counters != 0 || self.assertions || !self.targets.is_empty() {
-            return self.dependent(input, pos, fuel, groups);
-        }
-        if let [
-            Op::Jump(1),
-            Op::Jump(2),
-            atom @ (Op::Consume(_) | Op::Class(..) | Op::Set(..)),
-            Op::Accept,
-        ] = self.code.as_slice()
-            && self.modes.is_empty()
-        {
-            return self.scan_atom(*atom, input, pos, fuel);
-        }
-        if let Some(plan) = self.run_plan() {
-            return self.scan_run(plan, input, pos, fuel);
+        use runs::Plan;
+        match self.plan {
+            Plan::Captured
+                if self.modes.is_empty()
+                    && (groups.is_none() || input.len() - pos < MARK_LIMIT / 4) =>
+            {
+                return self.captured_run(input, pos, fuel, groups);
+            }
+            Plan::Literal(first) if self.modes.is_empty() => {
+                return self.literal_search(u16::from_le_bytes(first).into(), input, pos, fuel);
+            }
+            Plan::Dependent => return self.dependent(input, pos, fuel, groups),
+            Plan::Atom if self.modes.is_empty() => {
+                return self.scan_atom(self.code[2], input, pos, fuel);
+            }
+            Plan::Repeat(run) if self.modes.is_empty() => {
+                return self.dispatch_run(run, input, pos, fuel);
+            }
+            Plan::Prefixed if self.modes.is_empty() => {
+                return self.scan_prefixed_run(self.code[3], self.code[5], input, pos, fuel);
+            }
+            Plan::Leading if self.modes.is_empty() => {
+                pos = self.skip_starts(input, pos, fuel, history, groups.is_some())?;
+            }
+            Plan::Words(offsets) if self.modes.is_empty() => {
+                if input.len() - pos <= 64 {
+                    return self.literal_choices(offsets, input, pos, fuel);
+                }
+                pos = self.skip_branches(input, pos, fuel)?;
+            }
+            Plan::Branches(hints)
+                if self.modes.is_empty()
+                    && (input.len() - pos >= 16
+                        || input
+                            .get(pos)
+                            .is_some_and(|&u| u >= 128 || !hints.contains(&(u as u8)))) =>
+            {
+                pos = self.skip_branches(input, pos, fuel)?;
+            }
+            _ => {}
         }
         seen.try_reserve_exact(self.code.len())
             .map_err(|_| Error::Allocation)?;
-        seen.resize(self.code.len(), (usize::MAX, usize::MAX));
+        seen.resize(self.code.len(), 0);
+        // The frontier advances monotonically. A nonzero generation names
+        // a scalar position without narrowing the host input offset.
+        let mut generation = GENERATION;
 
         let mut best = None;
         loop {
             // Earlier arrivals dominate later ones at the same instruction
             // because this executor has no capture-dependent transitions.
             if best.is_none() && (!self.sticky || pos <= start) {
-                push(current, (0, pos, usize::MAX, 0))?;
+                push(current, Thread::new(0, pos, NO_GUARD, 0))?;
             }
             current.reverse();
             let before = pos.checked_sub(1).map(|i| u32::from(input[i]));
             let read = self.read(input, pos);
             let after = read.map(|(c, _)| c);
-            while let Some((mut pc, origin, mut guard, mut log)) = current.pop() {
+            while let Some((mut pc, origin, mut guard, mut log)) = current.pop().map(Thread::unpack)
+            {
                 // Follow the preferred epsilon path in registers. Only pending
                 // alternatives and consuming edges need a queue entry.
                 loop {
                     spend(fuel)?;
-                    if guard == pc || seen[pc] == (pos, guard) {
+                    let stamp = generation | guard as u64;
+                    if guard == pc || seen[pc] == stamp {
                         break;
                     }
-                    seen[pc] = (pos, guard);
-                    let scoped = self.scoped(pc);
+                    seen[pc] = stamp;
                     let pass = match self.code[pc] {
                         Op::Open(..) | Op::Close(_) => {
                             if groups.is_some() {
@@ -451,44 +578,47 @@ impl Pattern {
                             let enter = (body, origin, end, log);
                             let skip = (end + 1, origin, guard, log);
                             let (first, second) = if lazy { (skip, enter) } else { (enter, skip) };
-                            push(current, second)?;
+                            push(current, Thread::new(second.0, second.1, second.2, second.3))?;
                             pc = first.0;
                             guard = first.2;
                             continue;
                         }
                         Op::Fork(a, b) => {
-                            push(current, (b, origin, guard, log))?;
+                            push(current, Thread::new(b, origin, guard, log))?;
                             pc = a;
                             continue;
                         }
                         Op::Start => {
-                            before.is_none() || scoped.multiline && before.is_some_and(line)
+                            before.is_none()
+                                || self.scoped(pc).multiline && before.is_some_and(line)
                         }
-                        Op::End => after.is_none() || scoped.multiline && after.is_some_and(line),
+                        Op::End => {
+                            after.is_none() || self.scoped(pc).multiline && after.is_some_and(line)
+                        }
                         Op::Boundary(inv) => {
-                            (before.is_some_and(|c| scoped.is_word(c))
-                                != after.is_some_and(|c| scoped.is_word(c)))
+                            (before.is_some_and(|c| self.scoped(pc).is_word(c))
+                                != after.is_some_and(|c| self.scoped(pc).is_word(c)))
                                 != inv
                         }
                         Op::Consume(test) => {
-                            if after.is_some_and(|c| test.matches(c, &scoped)) {
-                                push(next, (pc + 1, origin, usize::MAX, log))?;
+                            if after.is_some_and(|c| test.matches(c, &self.scoped(pc))) {
+                                push(next, Thread::new(pc + 1, origin, NO_GUARD, log))?;
                             }
                             break;
                         }
                         Op::Set(lo, hi, inv) => {
                             if let Some(c) = after
-                                && scoped.set_member(lo, hi, c, fuel)? != inv
+                                && self.scoped(pc).set_member(lo, hi, c, fuel)? != inv
                             {
-                                push(next, (pc + 1, origin, usize::MAX, log))?;
+                                push(next, Thread::new(pc + 1, origin, NO_GUARD, log))?;
                             }
                             break;
                         }
                         Op::Class(lo, hi, inv, ordered) => {
                             if let Some(c) = after {
-                                let hit = scoped.class_member(lo, hi, ordered, c, fuel)?;
+                                let hit = self.scoped(pc).class_member(lo, hi, ordered, c, fuel)?;
                                 if hit != inv {
-                                    push(next, (pc + 1, origin, usize::MAX, log))?;
+                                    push(next, Thread::new(pc + 1, origin, NO_GUARD, log))?;
                                 }
                             }
                             break;
@@ -507,6 +637,16 @@ impl Pattern {
                 break;
             };
             pos += width;
+            // Only a drained frontier can resume scanning without losing
+            // a higher-priority continuation or skipping its fuel charges.
+            if next.is_empty()
+                && matches!(self.plan, Plan::Leading)
+                && self.modes.is_empty()
+                && input.len() - pos >= 16
+            {
+                pos = self.skip_starts(input, pos, fuel, history, groups.is_some())?;
+            }
+            generation = advance_generation(generation, seen);
             core::mem::swap(current, next);
         }
         if best.is_some()

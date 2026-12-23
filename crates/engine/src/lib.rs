@@ -1,6 +1,7 @@
 //! Small embedding entry. The register limit accounts for payload bytes only.
 #![no_std]
 pub use ruvex_bytecode::Program;
+pub use ruvex_compiler::ModuleLimits as CompileLimits;
 pub use ruvex_compiler::{
     DynamicError, ModuleError, ModuleLimits, ModuleSource, compile, compile_module_bundle,
     compile_module_scripts, compile_modules, compile_script, compile_script_bundle,
@@ -19,6 +20,8 @@ pub use library::Task;
     target_has_atomic = "ptr"
 ))]
 pub use ruvex_heap::SharedBlock;
+#[cfg(feature = "temporal-provider")]
+pub use ruvex_vm::TemporalProvider;
 #[cfg(all(
     feature = "host-memory",
     target_has_atomic = "64",
@@ -27,7 +30,11 @@ pub use ruvex_heap::SharedBlock;
 pub use ruvex_vm::memory::AgentHost;
 #[cfg(feature = "host-memory")]
 pub use ruvex_vm::memory::{MemoryNamespace, MemoryOperation};
-pub use ruvex_vm::{DataModule, Exception, ExportValue, Feature, Progress, format_integer};
+#[cfg(feature = "intl")]
+pub use ruvex_vm::{Collation, DecimalFormat, LocaleProvider, RegionPreferences};
+pub use ruvex_vm::{
+    DataModule, Exception, ExportValue, Feature, Progress, ResourceModule, format_integer,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

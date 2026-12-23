@@ -383,7 +383,7 @@ fn change(
             });
             return Ok(true);
         }
-        Found::InvalidIndex(_) => return Ok(true),
+        Found::InvalidIndex(owner) => return Ok(!heap.immutable_view(owner)?),
         Found::Data(_, data) if !data.attributes.writable => return Ok(false),
         Found::Data(owner, data) if owner == h => next.attributes = data.attributes,
         Found::Intrinsic if spelled(&key, "__proto__") => {
@@ -460,22 +460,18 @@ impl Access<'_> {
                     state.keys = Some(self.heap.object()?);
                     return Ok(true);
                 }
-                if let Some(keys) = state.keys {
-                    if !state.ready {
-                        if let Some((key, _)) = self.heap.own_key_at(from, cursor)? {
-                            self.heap.define_key(
-                                keys,
-                                key,
-                                Data::ordinary(Value::Undefined),
-                                false,
-                            )?;
-                            state.cursor += 1;
-                        } else {
-                            state.ready = true;
-                            state.cursor = 0;
-                        }
-                        return Ok(true);
+                if let Some(keys) = state.keys
+                    && !state.ready
+                {
+                    if let Some((key, _)) = self.heap.own_key_at(from, cursor)? {
+                        self.heap
+                            .define_key(keys, key, Data::ordinary(Value::Undefined), false)?;
+                        state.cursor += 1;
+                    } else {
+                        state.ready = true;
+                        state.cursor = 0;
                     }
+                    return Ok(true);
                 }
                 let Some((key, data)) = self.heap.own_key_at(state.keys.unwrap_or(from), cursor)?
                 else {
@@ -484,11 +480,11 @@ impl Access<'_> {
                 let value = if let Some(v) = state.value {
                     v
                 } else {
-                    if let Some(excluded) = excluded {
-                        if self.heap.observed_key(excluded, &key)?.is_some() {
-                            state.cursor += 1;
-                            return Ok(true);
-                        }
+                    if let Some(excluded) = excluded
+                        && self.heap.observed_key(excluded, &key)?.is_some()
+                    {
+                        state.cursor += 1;
+                        return Ok(true);
                     }
                     let current = if state.keys.is_some() {
                         self.heap.observed_key(from, &key)?
@@ -532,11 +528,11 @@ impl Access<'_> {
                     self.heap.available(),
                 )?;
                 let key = ruvex_heap::PropertyKey::Text(key);
-                if let Some(excluded) = excluded {
-                    if self.heap.observed_key(excluded, &key)?.is_some() {
-                        state.cursor += 1;
-                        return Ok(true);
-                    }
+                if let Some(excluded) = excluded
+                    && self.heap.observed_key(excluded, &key)?.is_some()
+                {
+                    state.cursor += 1;
+                    return Ok(true);
                 }
                 let v = property::Read::Unit(u).publish(self.heap)?;
                 (key, v)
@@ -1005,6 +1001,13 @@ impl Access<'_> {
                 && let key_kind = self.heap.numeric_key(h, &key)?
                 && key_kind != ruvex_heap::NumericKey::Ordinary
             {
+                if self.heap.immutable_view(h)? {
+                    return if op == Op::StrictSet {
+                        Err(TYPE)
+                    } else {
+                        Ok(base)
+                    };
+                }
                 let input = if let Value::Object(receiver) = value {
                     let Some(v) = self.primitive(receiver, state)? else {
                         return Ok(base);

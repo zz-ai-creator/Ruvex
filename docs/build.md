@@ -260,9 +260,13 @@ For exhaustive input sweeps still paused after 64 slices, the host accepts `--lo
 
 For a pinned run, `python -B tools/conformance/resume.py ARCHIVE INVENTORY CANDIDATE HOST OUTPUT --fuel-only` checks the first paused instruction against the primary ledger. It writes `fuel-only.jsonl` and `fuel-only.json` separately from the eight-slice continuation report.
 
+Use `--standard-source` to replay with the engine's standard compilation budgets, including helper preflight. This profile keeps the original heap and single execution slice. Report its results separately from the compact reference ledger.
+
 Use the host's `--source-only` option to diagnose scripts and module graphs with units exceeding 64 KiB. It allows 256 KiB per source unit while keeping the 64 KiB limit on each retained function or class source span. Aggregate module graph limits, heap size, collection settings and the single fuel slice stay unchanged. The output has the same eight fields as `--fuel-only`.
 
 Compare with `--source-functions` to additionally allow retained function and class spans up to 256 KiB each. The aggregate retained text limit remains 1 MiB. Both source profiles preserve the primary heap, work and scheduling budgets.
+
+In the **Check** workflow, enable **Replay resource-limited ECMAScript modes after the primary run** on a manual dispatch to diagnose the merged ledger. Eight parallel partitions reuse the same host, input archive and index. The replay runs even if the subsequent trend gate rejects the primary results. The separate `conformance-diagnostics` artifact contains the verified replay ledger and summary. Supplemental matches never replace primary results or clear an acceptance failure.
 
 Replay historical resource limits from a complete merged baseline with a fresh host.
 

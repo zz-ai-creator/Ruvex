@@ -327,6 +327,13 @@ fn zone(raw: &[u16]) -> Option<()> {
     }
     Some(())
 }
+/// Check bracketed annotations independently of the date or time parser.
+pub fn valid_annotations(text: &[u16]) -> bool {
+    text.iter()
+        .position(|&unit| unit == u16::from(b'['))
+        .is_none_or(|start| annotations(Input(&text[start..])).is_some())
+}
+
 fn annotations(mut input: Input<'_>) -> Option<()> {
     let mut first = true;
     let mut calendar = None;

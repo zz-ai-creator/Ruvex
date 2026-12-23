@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ruvex-temporal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../../LICENSE"
+
+[dependencies]
+ruvex-calendar = { path = "../../crates/calendar", default-features = false }
+temporal = { version = "=1.0.0", default-features = false }
+ruvex-engine = { path = "../../crates/engine", default-features = false, features = ["temporal-provider"] }

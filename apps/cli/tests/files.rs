@@ -260,13 +260,13 @@ fn utf16_sources_require_complete_units_and_explicit_byte_order() {
 }
 
 #[test]
-fn large_sources_are_explicit_and_portable() {
+fn standard_sources_are_portable_and_embedded_limits_are_explicit() {
     let temp = std::env::temp_dir().join(format!("ruvex-large-{}", std::process::id()));
     fs::create_dir(&temp).unwrap();
     let src = temp.join("input.js");
     let image = temp.join("main.rvbc");
     let args = ["compile", "--large-source", "input.js", "-o", "main.rvbc"];
-    let script = format!("function f(){{/*{}*/return 42}}f()", "a".repeat(70000));
+    let script = format!("function f(){{/*{}*/return 42}}f()", "a".repeat(300000));
     let mut previous = None;
     for bytes in [
         script.as_bytes().to_vec(),
@@ -281,11 +281,14 @@ fn large_sources_are_explicit_and_portable() {
     ] {
         fs::write(&src, bytes).unwrap();
         assert!(
-            !call(&temp, &["compile", "input.js", "-o", "main.rvbc"])
-                .status
-                .success()
+            !call(
+                &temp,
+                &["compile", "--embedded", "input.js", "-o", "main.rvbc"]
+            )
+            .status
+            .success()
         );
-        let made = call(&temp, &args);
+        let made = call(&temp, &["compile", "input.js", "-o", "main.rvbc"]);
         assert!(made.status.success(), "{made:?}");
         fs::remove_file(&src).unwrap();
         let current = fs::read(&image).unwrap();
@@ -297,7 +300,7 @@ fn large_sources_are_explicit_and_portable() {
         assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), "42");
         fs::remove_file(&image).unwrap();
     }
-    fs::write(&src, " ".repeat(262145)).unwrap();
+    fs::write(&src, " ".repeat((16 << 20) + 1)).unwrap();
     assert!(!call(&temp, &args).status.success());
     assert!(!image.exists());
     fs::write(&src, " ".repeat(262142) + "42").unwrap();

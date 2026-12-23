@@ -23,8 +23,8 @@ use std::{
 
 const FUEL: u64 = 1_000_000;
 const FRAME_BYTES: usize = 65536;
-const SOURCE_BYTES: usize = 65536;
-const USAGE: &str = "use [--fuel N] with a script, stdin or run input.rvbc, or use compile [--large-source] [--strip-source] input.js -o output.rvbc or disasm input.rvbc";
+const SOURCE_BYTES: usize = ruvex_engine::CompileLimits::standard().source_bytes();
+const USAGE: &str = "use [--fuel N] with a script, stdin or run input.rvbc, or use compile [--embedded | --large-source] [--strip-source] input.js -o output.rvbc or disasm input.rvbc";
 
 fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -88,6 +88,21 @@ impl std::fmt::Write for Listing {
 
 fn host() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).take(7).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        let version = env!("CARGO_PKG_VERSION");
+        match option_env!("GITHUB_RUN_NUMBER") {
+            Some(n)
+                if n.bytes().all(|b| b.is_ascii_digit())
+                    && !n.is_empty()
+                    && !n.starts_with('0') =>
+            {
+                println!("ruvex {version}.{n}");
+            }
+            Some(_) => return Err("expected a positive GitHub run number".into()),
+            None => println!("ruvex {version}"),
+        }
+        return Ok(());
+    }
     let (fuel, command) = match args.as_slice() {
         [flag, amount, rest @ ..] if flag == "--fuel" => {
             if !matches!(rest, [] | [_]) && !matches!(rest, [cmd, _] if cmd == "run") {
@@ -106,23 +121,20 @@ fn host() -> Result<(), String> {
     };
     let result = match command {
         [cmd, flags @ .., src, flag, dest] if cmd == "compile" && flag == "-o" => {
-            let mut large = false;
+            let mut profile = None;
             let mut strip = false;
             for option in flags {
-                if option == "--large-source" && !large {
-                    large = true;
+                if option == "--large-source" && profile.is_none() {
+                    profile = Some(SOURCE_BYTES);
+                } else if option == "--embedded" && profile.is_none() {
+                    profile = Some(ruvex_engine::CompileLimits::embedded().source_bytes());
                 } else if option == "--strip-source" && !strip {
                     strip = true;
                 } else {
                     return Err(USAGE.into());
                 }
             }
-            return compile(
-                src,
-                dest,
-                strip,
-                if large { 256 << 10 } else { SOURCE_BYTES },
-            );
+            return compile(src, dest, strip, profile.unwrap_or(SOURCE_BYTES));
         }
         [cmd, path] if cmd == "run" || cmd == "disasm" => {
             let bytes = file(path, ruvex_image::MAX_BYTES)?;

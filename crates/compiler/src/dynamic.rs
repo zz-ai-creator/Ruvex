@@ -13,7 +13,7 @@ pub enum DynamicError {
 
 /// Compile a standalone Script from UTF-16 code units, preserving lone surrogates.
 pub fn compile_script_utf16(units: &[u16]) -> Result<Program, DynamicError> {
-    compile_utf16_bounded(units, ruvex_syntax::MAX_BYTES)
+    crate::ModuleLimits::standard().script_utf16(units)
 }
 
 /// Compile UTF-16 with an explicit bound on mapped source and function text.
@@ -21,13 +21,17 @@ pub fn compile_script_utf16_with_large_functions(
     units: &[u16],
     limit: usize,
 ) -> Result<Program, DynamicError> {
-    compile_utf16_bounded(units, limit.min(ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES))
+    crate::ModuleLimits::custom(limit, limit, ruvex_bytecode::MAX_SOURCE_BYTES).script_utf16(units)
 }
 
-fn compile_utf16_bounded(units: &[u16], limit: usize) -> Result<Program, DynamicError> {
+pub(crate) fn compile_utf16_bounded(
+    units: &[u16],
+    limit: usize,
+    function: usize,
+) -> Result<Program, DynamicError> {
     let mut source = EvalSource::default();
     source.append(units, false, limit)?;
-    compile_mapped(&source.text, limit, limit, &source.originals).map_err(dynamic_error)
+    compile_mapped(&source.text, limit, function, &source.originals).map_err(dynamic_error)
 }
 
 pub fn compile_indirect_eval(source: &str) -> Result<Program, DynamicError> {
@@ -47,6 +51,7 @@ pub enum EvalAccess {
     Variable,
     Constant,
     FunctionName,
+    Parameter,
 }
 /// A parser-compatible source plus the spelling of unpaired UTF-16 units.
 /// Only synthetic escapes are reversed when emitting regular expressions and raw template fragments.

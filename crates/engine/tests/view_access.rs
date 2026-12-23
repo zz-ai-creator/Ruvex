@@ -174,3 +174,23 @@ fn array_setter() {
 fn invalid_conversion() {
     check(r#"let a=new Uint8Array(0),r=0;a[1]={valueOf(){r=42;return 7}};r"#);
 }
+
+#[test]
+fn immutable_transfer_and_slice_preserve_snapshot_boundaries() {
+    check(
+        "let b=new ArrayBuffer(4);new Uint8Array(b)[1]=42;let a=b.sliceToImmutable(1,2);let t=b.transferToImmutable(6);b.detached&&t.immutable&&a.immutable&&new Uint8Array(t)[1]===42&&new DataView(a).getUint8(0)",
+    );
+    check(
+        "let b=new ArrayBuffer(4,{maxByteLength:8});let n=0;try{b.sliceToImmutable(0,{valueOf(){b.resize(1);return 3}})}catch(e){if(e instanceof RangeError)n=42}n",
+    );
+}
+
+#[test]
+fn immutable_views_reject_writes_before_coercion() {
+    check(
+        "let b=new ArrayBuffer(4).transferToImmutable(),a=new Int32Array(b),v=new DataView(b),n=0,x={valueOf(){n=100;return 0}};try{v.setInt8(x,x)}catch(e){if(e instanceof TypeError)n++}try{Atomics.add(a,x,x)}catch(e){if(e instanceof TypeError)n++}n===2&&Atomics.load(a,0)===0&&42",
+    );
+    check(
+        "let a=new Uint8Array(new ArrayBuffer(1).transferToImmutable()),r=Object.create(a);r[0]=3;!Reflect.set(r,'-1',3)&&!Reflect.set(a,'0',4)&&!Object.hasOwn(r,'0')&&!Object.getOwnPropertyDescriptor(a,'0').writable&&42",
+    );
+}

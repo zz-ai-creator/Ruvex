@@ -621,6 +621,7 @@ impl Heap {
         self.header(h)?;
         self.write_array_validated::<false>(h, None, value)
     }
+    #[inline]
     fn write_array_validated<const OVERWRITE: bool>(
         &mut self,
         h: Handle,
@@ -1409,6 +1410,26 @@ impl Heap {
         Ok(own(&head.fields))
     }
 
+    /// Borrow contiguous own array entries. A missing value marks an accessor
+    /// or another member that requires ordinary property lookup.
+    #[inline]
+    pub fn dense_elements(
+        &self,
+        h: Handle,
+        range: core::ops::Range<usize>,
+    ) -> Option<impl DoubleEndedIterator<Item = Option<PropertyValue>> + '_> {
+        let head = self.header(h).ok()?;
+        if !matches!(head.identity, Identity::Ordinary)
+            || head.has(Header::REALM_GLOBAL | Header::ARGUMENTS | Header::MODULE_NAMESPACE)
+        {
+            return None;
+        }
+        Some(head.fields.dense_values(range)?.map(|m| match m {
+            Member::Value(v) => Some(*v),
+            _ => None,
+        }))
+    }
+
     /// A non-number (including an accessor) ends a speculative numeric run.
     #[inline]
     pub fn dense_numbers(
@@ -1480,10 +1501,10 @@ impl Heap {
         key: &[u16],
     ) -> Result<Option<PropertyValue>, StorageError> {
         let fields = &self.header(h)?.fields;
-        if key == LENGTH {
-            if let Some(length) = fields.length() {
-                return Ok(Some(Value::Number(length.value.into())));
-            }
+        if key == LENGTH
+            && let Some(length) = fields.length()
+        {
+            return Ok(Some(Value::Number(length.value.into())));
         }
         Ok(Self::own_value(fields.get(key)))
     }
@@ -1651,10 +1672,10 @@ impl Heap {
     /// String indices are implicit. Callers must check prototypes separately.
     pub fn next_own_index(&self, h: Handle, first: u32) -> Result<Option<u32>, StorageError> {
         let header = self.header(h)?;
-        if let Identity::Text(Some(id)) = header.identity {
-            if (first as usize) < self.get(id).ok_or(StorageError::InvalidHandle)?.len() {
-                return Ok(Some(first));
-            }
+        if let Identity::Text(Some(id)) = header.identity
+            && (first as usize) < self.get(id).ok_or(StorageError::InvalidHandle)?.len()
+        {
+            return Ok(Some(first));
         }
         if matches!(header.identity, Identity::Memory(_))
             && self.indexed_length(h)?.is_some_and(|len| first < len)
@@ -1689,9 +1710,15 @@ impl Heap {
                 NumericKey::Ordinary => {}
                 NumericKey::Invalid => return Ok(None),
                 NumericKey::Element(i) => {
-                    return Ok(self
-                        .indexed_value(h, i)?
-                        .map(|v| Data::ordinary(Member::Value(v))));
+                    let immutable = self.immutable_view(h)?;
+                    return Ok(self.indexed_value(h, i)?.map(|v| {
+                        let mut d = Data::ordinary(Member::Value(v));
+                        if immutable {
+                            d.attributes.writable = false;
+                            d.attributes.configurable = false;
+                        }
+                        d
+                    }));
                 }
             }
         }
@@ -1699,10 +1726,10 @@ impl Heap {
             return Ok(Some(ch));
         }
         let fields = &head.fields;
-        if key == LENGTH {
-            if let Some(d) = fields.length() {
-                return Ok(Some(length_descriptor(d)));
-            }
+        if key == LENGTH
+            && let Some(d) = fields.length()
+        {
+            return Ok(Some(length_descriptor(d)));
         }
         fields.get(key).map(|v| self.resolve(*v)).transpose()
     }
@@ -1871,15 +1898,15 @@ impl Heap {
         if attributes.writable {
             return Err(StorageError::Kind);
         }
-        if let Some(old) = self.member(h, &key)? {
-            if !old.attributes.configurable {
-                return Ok(old.attributes == attributes
-                    && (old.value == Member::accessor(get, set)?
-                        || old.value == Member::Restricted
-                            && self
-                                .realm
-                                .is_some_and(|r| get == Some(r.thrower) && set == get)));
-            }
+        if let Some(old) = self.member(h, &key)?
+            && !old.attributes.configurable
+        {
+            return Ok(old.attributes == attributes
+                && (old.value == Member::accessor(get, set)?
+                    || old.value == Member::Restricted
+                        && self
+                            .realm
+                            .is_some_and(|r| get == Some(r.thrower) && set == get)));
         }
         let ok = self.install(
             h,
@@ -1909,13 +1936,13 @@ impl Heap {
         let Some((name, d)) = self.field(h, cursor)? else {
             return self.restrict_symbol(h, cursor, frozen);
         };
-        if name == LENGTH {
-            if let Some(n) = self.length(h)? {
-                if frozen && self.resize_step(h, n.value, false)? != Resize::Complete(true) {
-                    return Err(StorageError::Kind);
-                }
-                return Ok(true);
+        if name == LENGTH
+            && let Some(n) = self.length(h)?
+        {
+            if frozen && self.resize_step(h, n.value, false)? != Resize::Complete(true) {
+                return Err(StorageError::Kind);
             }
+            return Ok(true);
         }
         if !d.attributes.configurable && (!frozen || !d.attributes.writable) {
             return Ok(true);
@@ -2018,19 +2045,19 @@ impl Heap {
         let head = self.header(h)?;
         let fields = &head.fields;
         let mut physical = index;
-        if matches!(head.identity, Identity::Memory(_)) {
-            if let Some(count) = self.indexed_length(h)? {
-                if index < count as usize {
-                    let value = self
-                        .indexed_value(h, index as u32)?
-                        .ok_or(StorageError::Kind)?;
-                    return Ok(Some((
-                        FieldName::index(index as u32),
-                        Data::ordinary(Member::Value(value)),
-                    )));
-                }
-                physical -= count as usize;
+        if matches!(head.identity, Identity::Memory(_))
+            && let Some(count) = self.indexed_length(h)?
+        {
+            if index < count as usize {
+                let value = self
+                    .indexed_value(h, index as u32)?
+                    .ok_or(StorageError::Kind)?;
+                return Ok(Some((
+                    FieldName::index(index as u32),
+                    Data::ordinary(Member::Value(value)),
+                )));
             }
+            physical -= count as usize;
         }
         if let Identity::Text(Some(id)) = head.identity {
             let len = self.get(id).ok_or(StorageError::InvalidHandle)?.len();

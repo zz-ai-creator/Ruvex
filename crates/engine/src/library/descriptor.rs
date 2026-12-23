@@ -261,6 +261,16 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
         ruvex_heap::NumericKey::Ordinary => {}
         ruvex_heap::NumericKey::Invalid => return finish(c, h, false),
         ruvex_heap::NumericKey::Element(i) => {
+            if c.heap.immutable_view(h)? {
+                let accepted = !accessor
+                    && configurable != Some(true)
+                    && writable != Some(true)
+                    && enumerable != Some(false)
+                    && c.heap
+                        .indexed_value(h, i)?
+                        .is_some_and(|old| value.is_none_or(|v| c.same(v, old)));
+                return finish(c, h, accepted);
+            }
             if c.phase < FIRST
                 && (c.heap.indexed_value(h, i)?.is_none()
                     || accessor

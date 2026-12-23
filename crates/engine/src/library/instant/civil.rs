@@ -61,7 +61,20 @@ fn input(
         }
         let s = c.string_units(v).ok_or(TYPE)?;
         plain::calendar_support(s)?;
-        Stamp::parse_iso(s).ok_or(RANGE)?
+
+        #[cfg(feature = "temporal-provider")]
+        let parsed = match c.temporal_provider {
+            Some(p) => p.date_time(s).and_then(|((year, month, day), clock)| {
+                Stamp::new(
+                    PlainDate::new(Civil { year, month, day })?,
+                    Clock::new(clock)?,
+                )
+            }),
+            None => Stamp::parse_iso(s),
+        };
+        #[cfg(not(feature = "temporal-provider"))]
+        let parsed = Stamp::parse_iso(s);
+        parsed.ok_or(RANGE)?
     };
     if options && plain::overflow(c)?.is_none() {
         return Ok(None);
@@ -301,7 +314,7 @@ pub(super) fn round_local(
         3 if inc == 1 => Clock::DAY,
         n @ 4..=9 => {
             let limit = Clock::LIMIT[n - 4] as u64;
-            if inc == 0 || inc >= limit || limit % inc != 0 {
+            if inc == 0 || inc >= limit || !limit.is_multiple_of(inc) {
                 return Err(RANGE);
             }
             Clock::SCALE[n - 4] * inc as i64

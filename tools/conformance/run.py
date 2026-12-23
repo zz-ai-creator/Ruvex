@@ -81,7 +81,7 @@ def module_siblings(payload, fixtures, siblings):
     return {**fixtures, **{name: siblings[name] for name in reached if name in siblings}}
 
 
-def linked_sources(archive, index):
+def linked_sources(archive, index, *, locales=()):
     if digest(archive) != PIN["archive_sha256"]:
         raise ValueError("incorrect archive")
     fixtures = defaultdict(dict)
@@ -98,11 +98,11 @@ def linked_sources(archive, index):
                 continue
             folder, _, name = member.name[len(prefix):].rpartition("/")
             folder = "test/" + folder
-            if name.endswith(("_FIXTURE.js", "_FIXTURE.json")):
+            if name.endswith(("_FIXTURE", "_FIXTURE.js", "_FIXTURE.json", "_FIXTURE.bin", "_FIXTURE.png", "_FIXTURE.txt")):
                 fixtures[folder][name] = stream.extractfile(member).read()
             elif folder + "/" + name in modules:
                 siblings[folder][name] = stream.extractfile(member).read()
-    for case, mode, payload in sources(archive, index):
+    for case, mode, payload in sources(archive, index, locales=locales):
         if mode == "module" or b"import" in payload:
             path = case["path"]
             folder = path.rsplit("/", 1)[0]
@@ -111,7 +111,7 @@ def linked_sources(archive, index):
         yield case, mode, payload
 
 
-def sources(archive, index):
+def sources(archive, index, *, locales=()):
     if digest(archive) != PIN["archive_sha256"] or digest(index) != INDEX_DIGEST:
         raise ValueError("incorrect archive or case inventory")
     cases = {r["path"]: r for r in map(json.loads, index.read_bytes().splitlines())}
@@ -132,12 +132,12 @@ def sources(archive, index):
                 raise ValueError("unexpected source bytes")
             prelude = [harness[file] for file in case["harness"]]
             for mode in case["modes"]:
-                yield case, mode, packet(case, mode, data, prelude)
+                yield case, mode, packet(case, mode, data, prelude, locales=locales)
     if cases:
         raise ValueError("missing source files")
 
 
-def packet(case, mode, data, prelude):
+def packet(case, mode, data, prelude, *, locales=()):
     if mode not in {"raw", "module", "sloppy", "strict"}:
         raise ValueError(mode)
     flags = set(case["flags"])
@@ -152,7 +152,7 @@ def packet(case, mode, data, prelude):
         bits |= AGENT
         if "CanBlockIsFalse" in flags:
             bits |= NO_BLOCK
-    if case["locale"] or case["scope"] == "host":
+    if case["scope"] == "host" or any(tag not in locales for tag in case["locale"]):
         bits |= HOST
     if mode == "strict":
         data = STRICT + data

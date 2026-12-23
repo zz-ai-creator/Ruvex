@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 ruvex-value.workspace = true
 ruvex-heap.workspace = true
+
+[features]
+intl = []

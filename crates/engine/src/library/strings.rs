@@ -343,11 +343,12 @@ fn indexed(c: &mut Invocation<'_>, value: Slot, method: Method) -> Step {
     }
     let s = units(c, value)?;
     let a = s[i];
-    if method == CodePointAt && (0xd800..=0xdbff).contains(&a) {
-        if let Some(&b @ 0xdc00..=0xdfff) = s.get(i + 1) {
-            let cp = 0x10000 + (u32::from(a - 0xd800) << 10) + u32::from(b - 0xdc00);
-            return Ok(Some(Value::Number(f64::from(cp))));
-        }
+    if method == CodePointAt
+        && (0xd800..=0xdbff).contains(&a)
+        && let Some(&b @ 0xdc00..=0xdfff) = s.get(i + 1)
+    {
+        let cp = 0x10000 + (u32::from(a - 0xd800) << 10) + u32::from(b - 0xdc00);
+        return Ok(Some(Value::Number(f64::from(cp))));
     }
     Ok(Some(Value::Number(f64::from(a))))
 }

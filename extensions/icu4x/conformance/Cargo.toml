@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+
+[package]
+license-file = "../../../LICENSE"
+name = "ruvex-icu4x-conformance"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[[bin]]
+name = "ruvex-icu4x-conformance"
+path = "main.rs"
+test = false
+
+[dependencies]
+ruvex-icu4x = { path = "..", features = ["intl-bundled"] }
+ruvex-heap = { path = "../../../crates/heap", default-features = false }
+ruvex-engine = { path = "../../../crates/engine", default-features = false, features = ["host-memory"] }
+ruvex-compiler = { path = "../../../crates/compiler", default-features = false }
+ruvex-syntax = { path = "../../../crates/syntax", default-features = false }
+
+[dev-dependencies]
+ruvex-image = { path = "../../../crates/image", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"

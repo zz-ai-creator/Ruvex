@@ -144,7 +144,7 @@ impl PlainDateTime {
         } else {
             let index = smallest - 4;
             let limit = PlainTime::LIMIT[index] as u32;
-            if increment >= limit || limit % increment != 0 {
+            if increment >= limit || !limit.is_multiple_of(increment) {
                 return None;
             }
             let step = i128::from(increment) * i128::from(PlainTime::SCALE[index]);

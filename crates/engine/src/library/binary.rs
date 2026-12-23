@@ -49,6 +49,7 @@ pub(super) fn is_getter(method: Method) -> bool {
             | BufferMaximum
             | BufferResizable
             | BufferDetached
+            | BufferImmutable
             | TypedBuffer
             | TypedByteLength
             | TypedLength
@@ -70,6 +71,7 @@ pub(super) fn property(heap: &Heap, receiver: Slot, method: Method) -> Result<Sl
             | BufferMaximum
             | BufferResizable
             | BufferDetached
+            | BufferImmutable
     ) {
         let b = heap.block(h)?.ok_or(TYPE)?;
         if b.shared() != matches!(method, SharedLength | SharedMaximum | SharedGrowable) {
@@ -79,6 +81,7 @@ pub(super) fn property(heap: &Heap, receiver: Slot, method: Method) -> Result<Sl
             BufferLength | SharedLength => Value::Number(b.byte_length() as f64),
             BufferMaximum | SharedMaximum => Value::Number(b.max_byte_length() as f64),
             BufferResizable | SharedGrowable => Value::Boolean(b.resizable()),
+            BufferImmutable => Value::Boolean(b.immutable()),
             BufferDetached => Value::Boolean(b.detached()),
             _ => unreachable!(),
         });
@@ -114,6 +117,13 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
         return indexed::construct(c, first, kind);
     }
     if matches!(method, ArrayBuffer | SharedArrayBuffer | DataView) && !c.construct {
+        return Err(TYPE);
+    }
+    if matches!(
+        method,
+        TypedSet | TypedFill | TypedCopyWithin | TypedReverse | TypedSort
+    ) && c.heap.immutable_view(object(c.receiver)?)?
+    {
         return Err(TYPE);
     }
     match method {
@@ -177,8 +187,14 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
         BufferIsView => Ok(Some(Value::Boolean(
             matches!(first,Value::Object(h) if c.heap.view_buffer(h)?.is_some()),
         ))),
-        BufferSlice | SharedSlice => slice(c, object(c.receiver)?, first, method == SharedSlice),
-        BufferResize | BufferTransfer | BufferTransferFixed | SharedGrow => {
+        BufferSlice | BufferSliceImmutable | SharedSlice => {
+            slice(c, object(c.receiver)?, first, method)
+        }
+        BufferResize
+        | BufferTransfer
+        | BufferTransferFixed
+        | BufferTransferImmutable
+        | SharedGrow => {
             let h = object(c.receiver)?;
             let b = c.heap.block(h)?.ok_or(TYPE)?;
             if b.shared() != (method == SharedGrow) {
@@ -199,7 +215,10 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
                 };
                 attached(c.heap, h)?;
                 let b = c.heap.block(h)?.ok_or(TYPE)?;
-                let fixed = method == BufferTransferFixed;
+                if b.immutable() {
+                    return Err(TYPE);
+                }
+                let fixed = matches!(method, BufferTransferFixed | BufferTransferImmutable);
                 let len = size(length)?;
                 if len > c.heap.byte_block_limit()
                     || (!fixed && b.resizable() && len > b.max_byte_length())
@@ -217,7 +236,11 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
                     Value::Undefined
                 } else {
                     let (_, proto) = standard::binary_constructor(c.heap, ArrayBuffer)?;
-                    Value::Object(c.heap.transfer_buffer(h, proto, len, fixed)?)
+                    let dst = c.heap.transfer_buffer(h, proto, len, fixed)?;
+                    if method == BufferTransferImmutable {
+                        c.heap.seal_buffer(dst)?;
+                    }
+                    Value::Object(dst)
                 }
             };
             Ok(Some(result))
@@ -371,7 +394,8 @@ fn relative(x: f64, len: usize) -> usize {
     }
 }
 
-fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot, shared: bool) -> Step {
+fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot, method: Method) -> Step {
+    let shared = method == SharedSlice;
     if c.heap.block(h)?.ok_or(TYPE)?.shared() != shared {
         return Err(TYPE);
     }
@@ -418,6 +442,18 @@ fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot, shared: bool) -> Step {
         },
     )?;
     let len = c.length as usize;
+    if method == BufferSliceImmutable {
+        // Coercion may detach or shrink the source. Never consult species here.
+        if start + len > attached(c.heap, h)? {
+            return Err(RANGE);
+        }
+        let dst = c.heap.byte_buffer(proto, len, None)?;
+        if len != 0 {
+            c.heap.copy_buffer(h, start, dst, len)?;
+        }
+        c.heap.seal_buffer(dst)?;
+        return Ok(Some(Value::Object(dst)));
+    }
     if c.cursor == 3 {
         let Some(ctor) = c.descriptor_field(h, "constructor")? else {
             return Ok(None);
@@ -456,6 +492,7 @@ fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot, shared: bool) -> Step {
         if dst == h
             || c.heap.same_buffer_storage(h, dst)?
             || c.heap.block(dst)?.ok_or(TYPE)?.shared() != shared
+            || c.heap.block(dst)?.ok_or(TYPE)?.immutable()
             || attached(c.heap, dst)? < len
         {
             return Err(TYPE);

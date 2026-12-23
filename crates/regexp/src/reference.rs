@@ -49,7 +49,82 @@ struct Assertion {
     backward: bool,
 }
 
+struct AssertionHead {
+    backward: bool,
+    first: (u32, u32, u64),
+    second: Option<(u32, u32, u64)>,
+}
+
 impl Pattern {
+    fn previous_unit(&self, text: &[u16], at: usize) -> Option<usize> {
+        if at >= 2 && self.read(text, at - 2).is_some_and(|(_, w)| w == 2) {
+            Some(at - 2)
+        } else {
+            at.checked_sub(1)
+        }
+    }
+
+    fn next_test(&self, mut pc: usize) -> Option<(u32, u32, u64)> {
+        for extra in 1..=8 {
+            match *self.code.get(pc)? {
+                Op::Jump(to) => pc = to,
+                Op::Consume(Predicate(Test::Range(a, b), false)) => return Some((a, b, extra)),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    // Follow only the compulsory prefix of a positive assertion. In a
+    // lookbehind the compiler links atoms in reverse execution order.
+    // No alternative or capture writes may precede the tested scalar.
+    #[inline(never)]
+    fn assertion_head(&self) -> Option<AssertionHead> {
+        if !self.assertions
+            || self.sticky
+            || !self.modes.is_empty()
+            || self.flags & IGNORE_CASE != 0
+        {
+            return None;
+        }
+        let mut pc = 0;
+        let mut direction = None;
+        for visits in 1..=32 {
+            match *self.code.get(pc)? {
+                Op::Jump(to) => pc = to,
+                Op::Look {
+                    negative: false,
+                    backward,
+                    ..
+                } if direction.is_none() => {
+                    direction = Some(backward);
+                    pc += 1;
+                }
+                Op::Consume(Predicate(Test::Range(lo, hi), false)) => {
+                    // An unsuccessful assertion pays one more visit to unwind.
+                    return Some(AssertionHead {
+                        backward: direction?,
+                        first: (lo, hi, visits + 1),
+                        second: self.next_test(pc + 1),
+                    });
+                }
+                Op::Class(a, b, false, _) if b == a + 1 => {
+                    if let Predicate(Test::Range(lo, hi), false) = self.members[a] {
+                        return Some(AssertionHead {
+                            backward: direction?,
+                            first: (lo, hi, visits + 2),
+                            second: self.next_test(pc + 1),
+                        });
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
     pub(super) fn dependent(
         &self,
         text: &[u16],
@@ -64,9 +139,55 @@ impl Pattern {
             .try_reserve_exact(slots)
             .map_err(|_| Error::Allocation)?;
         regs.values.resize(slots, (UNSET, UNSET));
+        if !self.sticky
+            && self.modes.is_empty()
+            && self.flags & IGNORE_CASE == 0
+            && let Some(((lo, hi, cost), _)) = self.leading_range(true)
+        {
+            start = self.skip_range(text, start, (lo, hi, cost), fuel)?;
+        }
+        let head = self.assertion_head();
         let mut choices = Vec::new();
         let mut assertions = Vec::<Assertion>::new();
         loop {
+            // Leave the missing-neighbor probe to the interpreter. A
+            // backward assertion at i tests the scalar ending at i.
+            if let Some(ref filter) = head
+                && (!filter.backward || start > 0)
+            {
+                let mut at = if filter.backward {
+                    self.previous_unit(text, start).ok_or(Error::Invalid)?
+                } else {
+                    start
+                };
+                loop {
+                    at = self.skip_range(text, at, filter.first, fuel)?;
+                    let Some((_, width)) = self.read(text, at) else {
+                        if filter.backward {
+                            return Ok(None);
+                        }
+                        start = at;
+                        break;
+                    };
+                    if let Some((lo, hi, extra)) = filter.second {
+                        let next = if filter.backward {
+                            self.previous_unit(text, at)
+                        } else {
+                            Some(at + width)
+                        };
+                        if !next
+                            .and_then(|n| self.read(text, n))
+                            .is_some_and(|(cp, _)| (lo..=hi).contains(&cp))
+                        {
+                            runs::charge(fuel, filter.first.2 + extra)?;
+                            at += width;
+                            continue;
+                        }
+                    }
+                    start = if filter.backward { at + width } else { at };
+                    break;
+                }
+            }
             let mut next = State {
                 pc: 0,
                 pos: start,
@@ -274,12 +395,8 @@ impl Pattern {
                         }
                         Op::Consume(_) | Op::Class(..) | Op::Set(..) => {
                             let unit = if backward {
-                                if pos >= 2 && self.read(text, pos - 2).is_some_and(|(_, n)| n == 2)
-                                {
-                                    self.read(text, pos - 2)
-                                } else {
-                                    pos.checked_sub(1).and_then(|i| self.read(text, i))
-                                }
+                                self.previous_unit(text, pos)
+                                    .and_then(|i| self.read(text, i))
                             } else {
                                 self.read(text, pos)
                             };
@@ -327,6 +444,61 @@ impl Pattern {
             }
             regs.restore(0, fuel)?;
             start += self.read(text, start).ok_or(Error::Invalid)?.1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assertion_filter_matches_ordered_search() {
+        for expr in [
+            "(?<=ab)c",
+            "(?=ab)(ab)",
+            "(?<=a[bc])d",
+            "(?<=ab)(c)?",
+            "(?<=😀b)c",
+            "(?=😀b)c",
+            "(?<=[a-z]b)c",
+            "(?=ab)c",
+            "(?<=[a-z])c",
+            "(?=[a-c])a",
+            "(?<=😀)(b)",
+            "(?<=ab|c)d",
+            "(?<!a)b",
+            "(?<=a*)b",
+            "(?<=(a))b",
+        ] {
+            for flags in ["", "u", "uy", "i"] {
+                let fast = Pattern::compile(expr, flags).unwrap();
+                if expr == "(?<=ab)c" && flags == "u" {
+                    assert_eq!(fast.assertion_head().unwrap().first.0, 98);
+                }
+                let mut slow = Pattern::compile(expr, flags).unwrap();
+                slow.modes.resize(slow.code.len(), slow.flags);
+                for text in ["", "a", "abc", "bbcabc", "😀b", "😀😀", "abc😀bc", "abxabc"] {
+                    let input: Vec<_> = text.encode_utf16().collect();
+                    for start in 0..=input.len() {
+                        for n in 0..=100 {
+                            let run = |p: &Pattern| {
+                                let mut f = n;
+                                let mut groups = Vec::new();
+                                let result = p.find_captures(
+                                    &input,
+                                    start,
+                                    &mut f,
+                                    &mut Scratch::default(),
+                                    &mut groups,
+                                );
+                                (result, groups, f)
+                            };
+                            assert_eq!(run(&fast), run(&slow), "{expr}/{flags} {text} {start} {n}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -22,7 +22,15 @@ pub(super) fn input(
         if base.is_some() {
             return Err(TYPE);
         }
-        Some(Clock::parse_iso(c.string_units(v).ok_or(TYPE)?).ok_or(RANGE)?)
+        let s = c.string_units(v).ok_or(TYPE)?;
+        #[cfg(feature = "temporal-provider")]
+        let parsed = match c.temporal_provider {
+            Some(p) => p.time(s).and_then(Clock::new),
+            None => Clock::parse_iso(s),
+        };
+        #[cfg(not(feature = "temporal-provider"))]
+        let parsed = Clock::parse_iso(s);
+        Some(parsed.ok_or(RANGE)?)
     };
     if let Some(time) = existing {
         if base.is_some() {
@@ -232,7 +240,7 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
                 .checked_sub(4)
                 .ok_or(RANGE)?;
             let max = Clock::LIMIT[index] as u64;
-            if inc == 0 || inc >= max || max % inc != 0 {
+            if inc == 0 || inc >= max || !max.is_multiple_of(inc) {
                 return Err(RANGE);
             }
             let step = Clock::SCALE[index] as u64 * inc;
@@ -278,7 +286,7 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
                 return Err(RANGE);
             }
             let limit = Clock::LIMIT[smallest - 4] as usize;
-            if inc >= limit || limit % inc != 0 {
+            if inc >= limit || !limit.is_multiple_of(inc) {
                 return Err(RANGE);
             }
             let step = i128::from(Clock::SCALE[smallest - 4]) * inc as i128;

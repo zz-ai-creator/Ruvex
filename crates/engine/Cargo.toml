@@ -10,6 +10,8 @@ repository.workspace = true
 workspace = true
 
 [features]
+temporal-provider = ["ruvex-vm/temporal-provider"]
+intl = ["ruvex-vm/intl", "ruvex-intrinsics/intl"]
 host-memory = ["ruvex-vm/host-memory"]
 
 [[test]]

@@ -112,10 +112,10 @@ impl Emitter<'_> {
         }
         match target {
             EnumerationTarget::Binding(kind, name) => {
-                if kind != Kind::Var {
-                    if let Some((first, last)) = self.plan.cell_range() {
-                        self.words.push(Op::FreshCells.abc(0, first, last));
-                    }
+                if kind != Kind::Var
+                    && let Some((first, last)) = self.plan.cell_range()
+                {
+                    self.words.push(Op::FreshCells.abc(0, first, last));
                 }
                 if let Some(Statement::Resource(a, _)) = statements.get(index + 1) {
                     self.register_resource(width, area, out, key, *a)?;
@@ -129,10 +129,10 @@ impl Emitter<'_> {
                 }
             }
             EnumerationTarget::Pattern(kind, start) => {
-                if kind != Kind::Var {
-                    if let Some((first, last)) = self.plan.cell_range() {
-                        self.words.push(Op::FreshCells.abc(0, first, last));
-                    }
+                if kind != Kind::Var
+                    && let Some((first, last)) = self.plan.cell_range()
+                {
+                    self.words.push(Op::FreshCells.abc(0, first, last));
                 }
                 self.unpack(statements, start..index, width + 1, area)?;
             }

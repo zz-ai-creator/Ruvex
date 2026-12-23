@@ -36,26 +36,65 @@ fn allocation(_: alloc::collections::TryReserveError) -> ModuleError {
     ModuleError::Compile(Error::Allocation)
 }
 
-/// Per-unit UTF-8 budgets. The graph-wide 1 MiB and 256-unit caps still apply.
+/// UTF-8 source, retained function and aggregate budgets for up to 256 units.
 #[derive(Clone, Copy, Debug)]
 pub struct ModuleLimits {
     source: usize,
     function: usize,
+    total: usize,
 }
 
 impl Default for ModuleLimits {
     fn default() -> Self {
-        Self::new(ruvex_syntax::MAX_BYTES, ruvex_bytecode::MAX_FUNCTION_BYTES)
+        Self::standard()
     }
 }
 impl ModuleLimits {
-    /// Both bounds are capped at 256 KiB. Function text cannot exceed its source.
+    pub const fn standard() -> Self {
+        Self {
+            source: ruvex_syntax::MAX_EXTENDED_BYTES,
+            function: ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES,
+            total: ruvex_bytecode::MAX_SOURCE_BYTES,
+        }
+    }
+    pub const fn embedded() -> Self {
+        Self {
+            source: ruvex_syntax::MAX_BYTES,
+            function: ruvex_bytecode::MAX_FUNCTION_BYTES,
+            total: 1 << 20,
+        }
+    }
+    /// Set per-unit and function limits with the standard aggregate budget.
     pub fn new(source: usize, function: usize) -> Self {
-        let source = source.min(ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES);
+        Self::custom(source, function, Self::standard().total)
+    }
+    /// Budgets are byte ceilings, never allocation sizes.
+    pub fn custom(source: usize, function: usize, total: usize) -> Self {
+        let total = total.min(Self::standard().total);
+        let source = source.min(Self::standard().source).min(total);
         Self {
             source,
-            function: function.min(source),
+            function: function.min(source).min(Self::standard().function),
+            total,
         }
+    }
+    pub const fn source_bytes(self) -> usize {
+        self.source
+    }
+    pub const fn function_bytes(self) -> usize {
+        self.function
+    }
+    pub const fn total_bytes(self) -> usize {
+        self.total
+    }
+    pub fn script(self, source: &str) -> Result<Program, Error> {
+        crate::compile_script_bounded(source, self.source, self.function)
+    }
+    pub fn scripts(self, sources: &[&str]) -> Result<Program, Error> {
+        script_units(sources, &[], self.source, self.function, self.total, &[])
+    }
+    pub fn script_utf16(self, source: &[u16]) -> Result<Program, crate::DynamicError> {
+        crate::dynamic::compile_utf16_bounded(source, self.source, self.function)
     }
 
     /// Resolve the static graph, parsing only reachable JavaScript modules.
@@ -65,7 +104,7 @@ impl ModuleLimits {
         input: &[ModuleSource<'_>],
         entry: &str,
     ) -> Result<Program> {
-        json::prepare(self.source, input, |input| {
+        json::prepare(self, prelude, input, |input| {
             compile_graph(prelude, input, entry, false, None, self)
         })
     }
@@ -77,14 +116,14 @@ impl ModuleLimits {
         input: &[ModuleSource<'_>],
         entry: &str,
     ) -> Result<Program> {
-        json::prepare(self.source, input, |input| {
+        json::prepare(self, prelude, input, |input| {
             compile_graph(prelude, input, entry, true, None, self)
         })
     }
 
     /// Compile script roots with an explicit dynamic import table.
     pub fn script_bundle(self, scripts: &[&str], input: &[ModuleSource<'_>]) -> Result<Program> {
-        json::prepare(self.source, input, |input| {
+        json::prepare(self, scripts, input, |input| {
             script_bundle(scripts, input, self)
         })
     }
@@ -95,6 +134,9 @@ struct Graph<'a> {
     input: &'a [ModuleSource<'a>],
     units: Vec<Option<(ruvex_syntax::Script, ModuleLinks)>>,
     edges: Vec<Vec<usize>>,
+    // Virtual leaves start after the source table. Resource names carry no
+    // authority: every task must supply the payload independently.
+    resources: Vec<(alloc::string::String, bool)>,
     order: Vec<usize>,
     work: usize,
 }
@@ -124,7 +166,42 @@ impl Graph<'_> {
         self.edges[id]
             .try_reserve(links.requests.len())
             .map_err(allocation)?;
-        for name in &links.requests {
+
+        for (request, name) in links.requests.iter().enumerate() {
+            if let Ok(Some(kind @ ("bytes" | "text"))) = json::request_type(&links, request) {
+                let binary = kind == "bytes";
+                if name.len() > 1024 {
+                    return Err(ModuleError::Limit);
+                }
+                self.work = self
+                    .work
+                    .checked_sub((1 + name.len()) * (1 + self.resources.len()))
+                    .ok_or(ModuleError::Limit)?;
+                let slot =
+                    if let Some(i) = self.resources.iter().position(|(s, b)| {
+                        *b == binary && name.iter().copied().eq(s.encode_utf16())
+                    }) {
+                        i
+                    } else {
+                        let i = self.resources.len();
+                        if self.input.len() + i >= 256 {
+                            return Err(ModuleError::Limit);
+                        }
+                        let mut key = alloc::string::String::new();
+                        key.try_reserve(name.len() * 3).map_err(allocation)?;
+                        for ch in core::char::decode_utf16(name.iter().copied()) {
+                            key.push(ch.map_err(|_| ModuleError::MissingModule)?);
+                        }
+                        if key.len() > 1024 {
+                            return Err(ModuleError::Limit);
+                        }
+                        self.resources.try_reserve(1).map_err(allocation)?;
+                        self.resources.push((key, binary));
+                        i
+                    };
+                self.edges[id].push(self.input.len() + slot);
+                continue;
+            }
             self.work = self
                 .work
                 .checked_sub(self.input.len())
@@ -138,7 +215,9 @@ impl Graph<'_> {
         }
         self.units[id] = Some((body, links));
         for i in 0..self.edges[id].len() {
-            self.visit(self.edges[id][i], depth + 1)?
+            if self.edges[id][i] < self.input.len() {
+                self.visit(self.edges[id][i], depth + 1)?
+            }
         }
         self.order.push(id);
         Ok(())
@@ -225,6 +304,7 @@ impl<'s> Deferred<'s> {
                     index,
                     constant: true,
                     identity: false,
+                    parameter: false,
                     element: None,
                 },
             ));
@@ -335,7 +415,7 @@ impl Emitter<'_> {
         } else {
             None
         };
-        for name in &links.requests {
+        for (request, name) in links.requests.iter().enumerate() {
             let index = u16::try_from(self.strings.len()).map_err(|_| Error::Limit(span))?;
             self.strings.try_reserve(1).map_err(|_| Error::Allocation)?;
             let mut text = Vec::new();
@@ -349,8 +429,8 @@ impl Emitter<'_> {
                 Op::Text.indexed(arg, index),
             ]);
             // Preserve the validated type when a deferred initializer imports data.
-            let json = name.ends_with(&b".json".map(u16::from));
-            if json {
+            let kind = json::request_type(links, request).map_err(|_| Error::Limit(span))?;
+            if let Some(kind) = kind {
                 self.region
                     .name(width + 6, span)
                     .ok_or(Error::Limit(span))?;
@@ -359,7 +439,7 @@ impl Emitter<'_> {
                 let key = arg + 3;
                 let value = arg + 4;
                 let ty = self.text_word(span, Op::Text, key, "type")?;
-                let format = self.text_word(span, Op::Text, value, "json")?;
+                let format = self.text_word(span, Op::Text, value, kind)?;
                 let with = self.text_word(span, Op::Text, key, "with")?;
                 self.words.extend([
                     Op::NewObject.abc(option, 0, 0),
@@ -372,7 +452,7 @@ impl Emitter<'_> {
                 ]);
             }
             self.words
-                .push(Op::Call.abc(dst, dst, if json { 2 } else { 1 }));
+                .push(Op::Call.abc(dst, dst, if kind.is_some() { 2 } else { 1 }));
             if let Some(reg) = group {
                 self.words.push(Op::Append.abc(reg, dst, 0));
             }
@@ -605,6 +685,7 @@ fn initializer<'a>(
 }
 
 pub(super) struct Namespace<'s> {
+    pub resource: Option<(&'s str, bool, u8)>,
     pub publish: Option<(usize, &'s str)>,
     pub cell: u8,
     pub exports: Vec<(&'s str, u8)>,
@@ -651,7 +732,7 @@ impl<'s> Resolver<'s, '_> {
             }
             for &request in &m.links.stars {
                 let dst = self.positions[m.edges[request]];
-                if !seen[dst] {
+                if dst < self.units.len() && !seen[dst] {
                     pending.push(dst);
                     seen[dst] = true;
                 }
@@ -671,6 +752,7 @@ impl<'s> Resolver<'s, '_> {
         Ok(Namespace {
             cell,
             exports,
+            resource: None,
             publish: None,
         })
     }
@@ -690,6 +772,14 @@ impl<'s> Resolver<'s, '_> {
         Ok(None)
     }
     fn resolve(&mut self, id: usize, name: &'s str) -> Result<Option<u8>> {
+        if id >= self.units.len() {
+            // The default value occupies the slot following its namespace.
+            return Ok(if name == "default" {
+                self.namespace_cells[id].and_then(|x| x.checked_add(1))
+            } else {
+                None
+            });
+        }
         if self.active.contains(&(id, name)) {
             return Ok(None);
         }
@@ -767,7 +857,7 @@ fn compile_graph(
     if n > 256 || prelude.len() > 256 - n {
         return Err(ModuleError::Limit);
     }
-    let mut left = 1usize << 20;
+    let mut left = limits.total;
     for s in prelude
         .iter()
         .copied()
@@ -789,6 +879,7 @@ fn compile_graph(
         input,
         units: Vec::new(),
         edges: Vec::new(),
+        resources: Vec::new(),
         order: Vec::new(),
         work: 1 << 22,
     };
@@ -877,6 +968,15 @@ fn compile_graph(
             base += 1;
         }
     }
+    for i in 0..graph.resources.len() {
+        let id = records.len() + i;
+        positions[n + i] = id;
+        namespace_cells[id] = Some(u8::try_from(base).map_err(|_| ModuleError::Limit)?);
+        base += 2;
+        if base > 256 {
+            return Err(ModuleError::Limit);
+        }
+    }
     for m in &records {
         let requests = m
             .links
@@ -936,6 +1036,7 @@ fn compile_graph(
                     index,
                     constant: true,
                     identity: false,
+                    parameter: false,
                     element: None,
                 },
             ));
@@ -983,7 +1084,19 @@ fn compile_graph(
         }
     }
     let mut namespaces = Vec::new();
-    for (id, &slot) in namespace_cells.iter().enumerate() {
+    namespaces
+        .try_reserve(graph.resources.len())
+        .map_err(allocation)?;
+    for (i, (name, binary)) in graph.resources.iter().enumerate() {
+        let cell = namespace_cells[records.len() + i].ok_or(ModuleError::Limit)?;
+        namespaces.push(Namespace {
+            cell,
+            resource: Some((name, *binary, cell + 1)),
+            publish: None,
+            exports: Vec::new(),
+        });
+    }
+    for (id, &slot) in namespace_cells[..records.len()].iter().enumerate() {
         if let Some(cell) = slot {
             namespaces.try_reserve(1).map_err(allocation)?;
             let mut ns = r.namespace(id, cell)?;
@@ -997,6 +1110,7 @@ fn compile_graph(
     // deduplicates repeated requests. Keep cyclic graphs on the cell linker.
     let leaves = &graph.order[..graph.order.len() - 1];
     if !dynamic
+        && graph.resources.is_empty()
         && leaves.len() > 1
         && !graph.edges[root].contains(&root)
         && leaves.iter().all(|&id| graph.edges[id].is_empty())
@@ -1172,7 +1286,7 @@ fn script_bundle(
     if scripts.is_empty() || scripts.len() > 256 || input.len() > 256 - scripts.len() {
         return Err(ModuleError::Limit);
     }
-    let mut left = 1usize << 20;
+    let mut left = limits.total;
     for src in scripts {
         left = left.checked_sub(src.len()).ok_or(ModuleError::Limit)?;
     }
@@ -1195,6 +1309,7 @@ fn script_bundle(
         &deferred,
         limits.source,
         limits.function,
+        limits.total,
         &[],
     )?)
 }

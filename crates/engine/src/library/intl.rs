@@ -1,0 +1,126 @@
+//! Resumable CanonicalizeLocaleList with host-provided locale data.
+use super::*;
+use ruvex_heap::PayloadKey;
+
+const NEXT: u8 = 7;
+const RANGE: Failure = Failure::Thrown(Exception::RangeError);
+
+mod locale;
+pub(super) mod services;
+pub(super) use locale::{construct, get};
+
+fn ascii(c: &Invocation<'_>, value: Slot) -> Result<alloc::string::String, Failure> {
+    let units = c.string_units(value).ok_or(TYPE)?;
+    if units.len() > 4096 {
+        return Err(StorageError::Limit.into());
+    }
+    let mut tag = alloc::string::String::new();
+    tag.try_reserve(units.len())
+        .map_err(|_| StorageError::Allocation)?;
+    for &u in units {
+        if u > 127 {
+            return Err(RANGE);
+        }
+        tag.push(u as u8 as char);
+    }
+    Ok(tag)
+}
+
+fn append(c: &mut Invocation<'_>, value: Slot) -> Result<(), Failure> {
+    let tag = ascii(c, value)?;
+    let canonical = c
+        .locale_provider
+        .ok_or(UNKNOWN)?
+        .canonicalize(&tag)
+        .ok_or(RANGE)?;
+    let Value::Object(array) = scratch::dense::slot(c, 1)? else {
+        return Err(UNKNOWN);
+    };
+    let n = c.heap.length(array)?.ok_or(UNKNOWN)?.value;
+    if canonical.len() > 4096 {
+        return Err(StorageError::Limit.into());
+    }
+    c.with_string_work(value, value, |units, _, budget| {
+        let cost = units.len() as u64 + u64::from(n) * (canonical.len() as u64 + 1);
+        *budget = budget.checked_sub(cost).ok_or(StorageError::Limit)?;
+        Ok(())
+    })?;
+    for i in 0..n {
+        if let Some(existing) = c.heap.direct_index(array, i)?
+            && c.string_units(existing)
+                .is_some_and(|s| s.iter().copied().eq(canonical.encode_utf16()))
+        {
+            return Ok(());
+        }
+    }
+    let mut text = c.heap.buffer(canonical.len())?;
+    text.extend(canonical.encode_utf16());
+    let key = c.heap.insert(text)?;
+    standard::append(c.heap, array, Value::String(PayloadKey::Dynamic(key)))?;
+    Ok(())
+}
+
+pub(super) fn canonical(c: &mut Invocation<'_>, first: Slot) -> Step {
+    canonical_into(c, first, 2)
+}
+fn canonical_into(c: &mut Invocation<'_>, first: Slot, count: u8) -> Step {
+    if c.output.is_none() {
+        let source = match locale::unwrap_locale(c, first)? {
+            Value::Null => return Err(TYPE),
+            v @ (Value::Object(_) | Value::String(_) | Value::Undefined) => v,
+            _ => wrappers::wrap(c, first)?.ok_or(TYPE)?,
+        };
+        scratch::dense::begin(c, count)?;
+        scratch::dense::save(c, 0, source)?;
+        let array = c.heap.array()?;
+        scratch::dense::save(c, 1, Value::Object(array))?;
+    }
+    let result = scratch::dense::slot(c, 1)?;
+    let source = scratch::dense::slot(c, 0)?;
+    if matches!(source, Value::String(_)) {
+        append(c, source)?;
+        return Ok(Some(result));
+    }
+    let Value::Object(input) = source else {
+        return Ok(Some(result));
+    };
+    if c.phase < NEXT && c.length == 0 {
+        if c.saved.is_none() {
+            let Some(len) = c.read_from(source, None)? else {
+                return Ok(None);
+            };
+            c.saved = Some(len);
+        }
+        let Some(n) = c.number_step(c.saved.ok_or(UNKNOWN)?)? else {
+            return Ok(None);
+        };
+        c.length = (n as u64).min((1u64 << 53) - 1);
+        c.phase = NEXT;
+        c.saved = None;
+    }
+    if c.cursor as u64 >= c.length {
+        return Ok(Some(result));
+    }
+    if c.phase == NEXT {
+        let Some(item) = c.present_field(input, c.cursor as u64)? else {
+            return Ok(None);
+        };
+        let Some(value) = item else {
+            c.cursor += 1;
+            return Ok(None);
+        };
+        if !matches!(value, Value::Object(_) | Value::String(_)) {
+            return Err(TYPE);
+        }
+        c.saved = Some(locale::unwrap_locale(c, value)?);
+        c.phase = 0;
+    }
+    let Some(v) = c.string_step(c.saved.ok_or(UNKNOWN)?)? else {
+        return Ok(None);
+    };
+    append(c, v)?;
+    c.saved = None;
+    c.phase = NEXT;
+    c.cursor += 1;
+    Ok(None)
+}

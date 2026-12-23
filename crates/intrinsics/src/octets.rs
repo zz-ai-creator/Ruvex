@@ -72,7 +72,7 @@ fn empty() -> Decoded {
 
 pub fn decode_hex(input: &[u16], max: usize, budget: usize) -> Result<Decoded, StorageError> {
     let mut out = empty();
-    if input.len() % 2 != 0 {
+    if !input.len().is_multiple_of(2) {
         return Ok(out.fail());
     }
     for pair in input.chunks_exact(2).take(max) {

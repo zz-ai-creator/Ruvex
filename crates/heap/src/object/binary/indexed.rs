@@ -104,7 +104,7 @@ impl Heap {
                     return Ok(Some(false));
                 };
                 let a = next.attributes;
-                if !a.writable || !a.configurable || !a.enumerable {
+                if !a.writable || !a.configurable || !a.enumerable || self.immutable_view(h)? {
                     return Ok(Some(false));
                 }
                 self.write_indexed(h, i, value).map(Some)
@@ -118,6 +118,13 @@ impl Heap {
         }
         let n = self.element_count(h)?.unwrap_or(0);
         Ok(Some(u32::try_from(n).map_err(|_| StorageError::Limit)?))
+    }
+
+    pub fn immutable_view(&self, h: Handle) -> Result<bool, StorageError> {
+        let Some(buffer) = self.view_buffer(h)? else {
+            return Ok(false);
+        };
+        Ok(self.block(buffer)?.ok_or(StorageError::Kind)?.immutable())
     }
 
     pub fn indexed_value(&self, h: Handle, i: u32) -> Result<Option<PropertyValue>, StorageError> {
@@ -245,6 +252,13 @@ impl Heap {
             Payload::View(v) if v.indexed.is_some() => *v,
             _ => return self.replace_index(h, i, value),
         };
+        if self
+            .block(layout.buffer)?
+            .ok_or(StorageError::Kind)?
+            .immutable()
+        {
+            return Ok(false);
+        }
         let element = layout.indexed.ok_or(StorageError::Kind)?;
         let bits = match value {
             Value::Number(n) if !element.bigint() => element.number_bits(n)?,

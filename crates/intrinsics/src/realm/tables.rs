@@ -276,8 +276,10 @@ methods!(
     BUFFER_METHODS,
     ("resize", 1, BufferResize),
     ("slice", 2, BufferSlice),
+    ("sliceToImmutable", 2, BufferSliceImmutable),
     ("transfer", 0, BufferTransfer),
     ("transferToFixedLength", 0, BufferTransferFixed),
+    ("transferToImmutable", 0, BufferTransferImmutable),
 );
 
 methods!(

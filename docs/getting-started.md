@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [JavaScript examples](examples.md) · [简体中文](getting-started.zh-CN.md)
 
-Use Rust 1.88.0 and Cargo from the repository root. The CLI accepts a Script and prints its completion value. A final expression works without a console API.
+Use Rust 1.95.0 and Cargo from the repository root. The CLI accepts a Script and prints its completion value. A final expression works without a console API.
 
 ```sh
 cargo rv "let price = 14; price * 3"  # 42
@@ -42,6 +42,12 @@ The program holds verified instructions. The task owns the live execution state.
 
 A host should cap the total fuel it grants across resumes. Fuel cannot enforce a wall-clock deadline. A task can retain an object result. The one-shot API returns primitives. See [memory limits](memory.md) and [host services](native-modules.md).
 
+## Cooperative interruption
+
+Pass a nonzero fuel interval and a synchronous predicate to `task.resume_interruptible(&mut fuel, interval, || stop_requested())`. The host can check a deadline or read an atomic flag before each nonempty slice. A true result returns `ControlFlow::Break(())` with unspent fuel intact. Resume the same task to continue or drop it to abandon execution. Dropping does not run guest cleanup or roll back earlier host calls.
+
+`ControlFlow::Continue(progress)` carries the ordinary `Progress` result. A pending timer, zero fuel or an already completed task does not poll the predicate. Native operations and collection may delay a poll.
+
 ## Save a program
 
 Save `let price = 14; price * 3` as `main.js`. Use a fresh destination. Each command starts a separate process.
@@ -54,6 +60,6 @@ cargo rv run main.rvbc
 
 The last command prints `42`. The last two commands need only the image. Source text may still be embedded for function introspection. Review [source metadata](bytecode-files.md#function-text-metadata) before using `--strip-source`.
 
-The default CLI execution budget is 1,000,000 fuel units. For example, `cargo rv --fuel 10000000 run main.rvbc` raises that budget for one invocation. Exhaustion exits with status 1. The default source limit is 64 KiB. File compilation with `--large-source` allows up to 256 KiB for the input, mapped script and individual function source spans. UTF-16 input requires a byte-order mark.
+The default CLI execution budget is 1,000,000 fuel units. For example, `cargo rv --fuel 10000000 run main.rvbc` raises that budget for one invocation. Exhaustion exits with status 1. The CLI accepts up to 16 MiB per input and mapped script, and 4 MiB per retained function or class. Use `compile --embedded` to cap both at 64 KiB. `--large-source` explicitly selects the standard limits. UTF-16 input requires a byte-order mark.
 
 RVBC is experimental. A reader must support the version, features and required host services. See [format and validation](bytecode-files.md) and the [cross-platform checks](bytecode-files.md#cross-platform-gate).

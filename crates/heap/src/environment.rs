@@ -88,10 +88,10 @@ impl Heap {
         active: Option<Handle>,
         outer: Handle,
     ) -> Result<Option<Handle>, StorageError> {
-        if let Some(h) = active {
-            if matches!(self.scope(h)?, [Binding::Parent(Some(p), _)] if *p==outer) {
-                return Ok(Some(h));
-            }
+        if let Some(h) = active
+            && matches!(self.scope(h)?, [Binding::Parent(Some(p), _)] if *p==outer)
+        {
+            return Ok(Some(h));
         }
         // Repeated sibling calls can share the same empty edge even when
         // the caller has locals. A dead child's generation never matches

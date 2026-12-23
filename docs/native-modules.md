@@ -12,13 +12,17 @@ The host supplies all sources and resolves paths before compilation. The engine
 performs no file or network access. `compile_module_scripts` also accepts a
 sequence of ordinary scripts to execute before the graph.
 
-Use `ModuleLimits::new(source_bytes, function_bytes)` to select separate
-per-unit and retained function or class text budgets. Both default to 64 KiB
-and are capped at 256 KiB. The function limit cannot exceed the source limit.
+`CompileLimits` and `ModuleLimits` name the same configuration. The standard
+profile allows 16 MiB per source unit, 4 MiB per retained function or class
+and 64 MiB in aggregate. `CompileLimits::embedded()` selects 64 KiB, 64 KiB
+and 1 MiB respectively. `CompileLimits::custom(source, function, total)`
+takes byte counts capped at the standard maxima. Each nested limit is
+clamped to its parent. Use `script`, `script_utf16` or `scripts` for script
+input. Runtime dynamic compilation and execution budgets remain separate.
 Call `compile` for a static graph, `bundle` for a module entry with dynamic
 imports, or `script_bundle` for script entries with dynamic imports. The same
 limits apply when dependencies are parsed again. JSON input and its generated
-module must each fit the source budget. The 256-unit and 1 MiB combined
+module must each fit the source budget. The 256-unit and aggregate
 source limits still apply, including setup scripts.
 
 The linker walks reachable dependencies, binds named imports to live cells,

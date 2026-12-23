@@ -110,8 +110,13 @@ pub(in crate::library) fn call_replace(c: &mut Invocation<'_>, first: Slot) -> S
                     return Ok(None);
                 };
                 let input = get(c, INPUT)?;
+                // The built-in executor can use the existing continuation. Resolve
+                // exec on every iteration so getters and overrides remain observable.
                 if let Some(Value::Object(f)) = exec
                     && c.heap.is_callable(f)?
+                    && (c.heap.native(f)?.and_then(Method::resolve) != Some(Method::RegExpExec)
+                        || c.heap.realm_of(f)?.map(|r| r.registry)
+                            != c.heap.realm().map(|r| r.registry))
                 {
                     c.phase = 6;
                     c.call_one(f, c.receiver, input);
@@ -257,6 +262,13 @@ pub(in crate::library) fn call_replace(c: &mut Invocation<'_>, first: Slot) -> S
                 put(c, KEEP, Value::Boolean(pos >= end))?;
                 slice(c, INPUT, end, pos)?;
                 if functional {
+                    if matches!(groups, Value::Undefined) && c.length == 1 {
+                        // No captures: the callback takes exactly match, offset and input.
+                        let args = [at(c, ARGS, 0)?, get(c, POS)?, get(c, INPUT)?];
+                        c.phase = 22;
+                        c.call_three(object(replacement)?, Value::Undefined, args);
+                        return Ok(None);
+                    }
                     push(c, ARGS, get(c, POS)?)?;
                     push(c, ARGS, get(c, INPUT)?)?;
                     if !matches!(groups, Value::Undefined) {
@@ -330,6 +342,9 @@ pub(in crate::library) fn call_replace(c: &mut Invocation<'_>, first: Slot) -> S
                     put(c, END, Value::Number(end as f64))?;
                 }
                 c.cursor += 1;
+                if c.cursor == len(c, MATCHES)? as usize {
+                    return finish(c);
+                }
                 c.phase = 13;
                 return Ok(None);
             }

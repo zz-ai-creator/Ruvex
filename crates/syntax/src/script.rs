@@ -319,7 +319,7 @@ pub fn parse_lexical_eval<'a>(
     parse_bounded(s, context, names, MAX_BYTES)
 }
 
-/// Set the byte budget for one script. The absolute ceiling is 256 KiB.
+/// Set the byte budget for one script. The absolute ceiling is 16 MiB.
 /// Nesting, syntax node and binding limits remain unchanged.
 pub fn parse_script_with_limit(s: &str, limit: usize) -> Result<Script, Error> {
     parse_bounded(s, EvalContext::default(), core::iter::empty(), limit)

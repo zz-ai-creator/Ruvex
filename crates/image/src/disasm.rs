@@ -98,10 +98,10 @@ pub fn disassemble(p: &Program, out: &mut impl Write) -> fmt::Result {
             BeginScript => writeln!(out, "script={} strict={}", ins.bc(), ins.a != 0)?,
             DeclareName => writeln!(out, "kind={a}, s{}", ins.bc())?,
             InitName | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
-            | ScopedResolve | ScopedPut | ProbeScope | CaptureLoose | ResolveLoose
-            | MissingName | ProbeName | StoreName | PutLoose | StoreLoose | Text
-            | RegExpLiteral | TemplateObject | RegisterModule | LoadGlobal | StoreGlobal
-            | StrictStoreGlobal | ProbeGlobal | MissingGlobal => {
+            | ScopedResolve | ScopedPut | ProbeScope | ShadowsScope | CaptureLoose
+            | ResolveLoose | MissingName | ProbeName | StoreName | PutLoose | StoreLoose | Text
+            | RegExpLiteral | TemplateObject | TextModule | BytesModule | RegisterModule
+            | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal => {
                 writeln!(out, "r{a}, s{}", ins.bc())?
             }
             NewObject => writeln!(out, "r{a}, capacity={b}")?,

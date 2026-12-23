@@ -9,6 +9,14 @@ import limits
 
 
 class Replay(unittest.TestCase):
+    def test_standard_source_replay_is_bounded_and_separate(self):
+        fields = "normal 12 10 1 3 1000001 4096 0".split()
+        with self.assertRaises(ValueError):
+            limits.unpack("standard-source", fields)
+        self.assertEqual(limits.unpack("standard-source-resume", fields)["used"], 1000001)
+        with self.assertRaises(ValueError):
+            limits.unpack("standard-source-resume", "normal 12 10 8 3 8000001 4096 0".split())
+
     def test_resource_pressure_keeps_profiles_separate(self):
         def hit(status):
             return dict(status="limit-" + status, outcome="limit", profile="primary")
@@ -38,7 +46,12 @@ class Replay(unittest.TestCase):
 
     def replay(self, *statuses, case=None, pc=4):
         results = [dict(status=s, offset=4, first_pc=pc, pauses=1) for s in statuses]
-        with patch.object(limits, "measure", side_effect=results) as measure:
+        stream = iter(results)
+
+        def measure_profile(host, packet, profile, deadline):
+            return dict(next(stream), profile=profile)
+
+        with patch.object(limits, "measure", side_effect=measure_profile) as measure:
             attempts = limits.inspect(case or {"phase": "positive"}, b"packet", "host", 0)
             return [c.args[2] for c in measure.call_args_list], limits.disposition(attempts)
 
@@ -50,10 +63,45 @@ class Replay(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.replay("limit-fuel", "normal", pc=5)
 
+    def test_work_replay_uses_matching_suspension(self):
+        rows = [dict(profile="primary", status="limit-work", offset=2),
+                dict(profile="lookup-only", status="limit-fuel", offset=7),
+                dict(profile="work-only", status="limit-fuel", offset=13),
+                dict(profile="fuel-lookup", status="normal", pauses=1, first_pc=7),
+                dict(profile="fuel-work", status="normal", pauses=2, first_pc=13)]
+
+        def check(values):
+            stream = iter(values)
+            return limits.inspect({"phase": "positive"}, b"", None, 0, reader=lambda *_: next(stream))
+
+        self.assertEqual(limits.disposition(check(rows)), "supplemental-match")
+        for index, other_pc in ((3, 13), (4, 7)):
+            for change in (dict(first_pc=other_pc), dict(pauses=0)):
+                invalid = rows.copy()
+                invalid[index] = dict(rows[index], **change)
+                with self.assertRaisesRegex(ValueError, "first suspension changed"):
+                    check(invalid)
+
     def test_source_limits(self):
-        self.assertEqual(self.replay("limit-syntax", "normal")[0], ["primary", "source-only"])
-        self.assertEqual(self.replay("limit-syntax", "limit-compile", "normal")[0],
-                         ["primary", "source-only", "source-functions"])
+        self.assertEqual(self.replay("limit-syntax", "normal", "normal")[0],
+                         ["primary", "source-only", "standard-source"])
+        self.assertEqual(self.replay("limit-syntax", "limit-compile", "normal", "normal")[0],
+                         ["primary", "source-only", "source-functions", "standard-source"])
+        self.assertEqual(self.replay("limit-helper", "limit-helper", "limit-helper", "normal"),
+                         (["primary", "source-only", "source-functions", "standard-source"],
+                          "supplemental-match"))
+        self.assertEqual(self.replay("limit-syntax", "normal", "runtime-TypeError")[1],
+                         "unexpected")
+
+    def test_source_then_fuel(self):
+        for status in ("limit-syntax", "limit-compile", "limit-helper"):
+            self.assertEqual(self.replay(status, "limit-syntax", "limit-fuel", "normal"),
+                             (["primary", "source-only", "standard-source", "standard-source-resume"],
+                              "supplemental-match"))
+            with self.assertRaisesRegex(ValueError, "first suspension changed"):
+                self.replay(status, "limit-syntax", "limit-fuel", "normal", pc=99)
+        self.assertEqual(self.replay("limit-syntax", "limit-compile", "limit-syntax",
+                                     "limit-fuel", "limit-fuel")[1], "unresolved")
 
     def test_conflicting_results(self):
         self.assertEqual(self.replay("limit-work", "normal", "limit-work", "normal",

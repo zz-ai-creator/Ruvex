@@ -21,6 +21,9 @@ pub(super) fn call(
         _ => return Err(UNKNOWN),
     };
     if c.cursor == 0 {
+        if write && c.heap.block(b)?.ok_or(TYPE)?.immutable() {
+            return Err(TYPE);
+        }
         let Some(n) = index(c, first)? else {
             return Ok(None);
         };

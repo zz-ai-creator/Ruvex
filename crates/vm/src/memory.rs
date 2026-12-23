@@ -304,6 +304,15 @@ impl Task<'_> {
                 let child = iterator(&mut self.strings, false)
                     .and_then(|_| spec.create(&mut self.strings, &mut global))
                     .and_then(|child| {
+                        #[cfg(feature = "intl")]
+                        if let Some(install) = self.install_intl {
+                            let object = match global {
+                                Some(object) => object,
+                                None => self.strings.global_object()?,
+                            };
+                            install(&mut self.strings, object)?;
+                            global = Some(object);
+                        }
                         let names = self.strings.object()?;
                         self.strings.set_prototype(names, Prototype::Null)?;
                         let mut key = self.strings.buffer(spec.name.len())?;

@@ -29,7 +29,9 @@ pub(in crate::library) fn call(c: &mut Invocation<'_>, first: Slot, method: Meth
         None
     } else {
         let h = object(c.receiver)?;
-        if c.heap.element(h)? != Some(ruvex_heap::Element::Uint8) {
+        if c.heap.element(h)? != Some(ruvex_heap::Element::Uint8)
+            || (!encode && c.heap.immutable_view(h)?)
+        {
             return Err(TYPE);
         }
         Some(h)

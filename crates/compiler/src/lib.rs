@@ -64,15 +64,15 @@ pub fn compile(source: &str) -> Result<Program, Error> {
 /// Compile all supported script statements before executing any of them.
 #[inline]
 pub fn compile_script(source: &str) -> Result<Program, Error> {
-    compile_script_with_limit(source, ruvex_syntax::MAX_BYTES)
+    ModuleLimits::standard().script(source)
 }
 
-/// Compile one script with a caller-selected source byte limit up to 256 KiB.
+/// Compile one script with a caller-selected source byte limit up to 16 MiB.
 pub fn compile_script_with_limit(source: &str, limit: usize) -> Result<Program, Error> {
     compile_script_bounded(source, limit, ruvex_bytecode::MAX_FUNCTION_BYTES)
 }
 
-/// Opt into function spellings up to the script limit, capped at 256 KiB.
+/// Opt into function spellings up to the script limit, capped at 4 MiB.
 pub fn compile_script_with_large_functions(source: &str, limit: usize) -> Result<Program, Error> {
     compile_script_bounded(
         source,
@@ -305,7 +305,9 @@ impl Emitter<'_> {
             .map_err(|_| Error::Allocation)?;
         text.push(char::from(cell.depth));
         text.push(char::from(cell.index));
-        text.push(char::from(if cell.identity {
+        text.push(char::from(if cell.parameter {
+            3u8
+        } else if cell.identity {
             2u8
         } else {
             u8::from(cell.constant)
@@ -530,10 +532,10 @@ impl Emitter<'_> {
         let Form::Property { base, key } = self.nodes[place].form else {
             unreachable!()
         };
-        if compound.is_none() {
-            if let Some(value) = self.simple_store(place, rhs, depth)? {
-                return Ok(value);
-            }
+        if compound.is_none()
+            && let Some(value) = self.simple_store(place, rhs, depth)?
+        {
+            return Ok(value);
         }
         // Preserve the evaluated receiver and key across RHS effects.
         let r = if !self.nodes[rhs].writes_binding
@@ -560,7 +562,7 @@ impl Emitter<'_> {
                 self.complete(branch, span)?;
                 return Ok(tmp);
             }
-            let rhs = self.emit(rhs, scratch + 1)?;
+            let rhs = self.operand(rhs, scratch + 1)?;
             self.words.push(binary_op(token, span)?.abc(tmp, tmp, rhs));
             tmp
         } else {
@@ -582,10 +584,9 @@ impl Emitter<'_> {
             compound: Some(op),
             rhs,
         } = self.nodes[index].form
+            && self.combine_local(target, op, rhs, depth, None)?
         {
-            if self.combine_local(target, op, rhs, depth, None)? {
-                return Ok(());
-            }
+            return Ok(());
         }
         if let Form::Update {
             place,
@@ -1322,6 +1323,30 @@ impl Emitter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_operands_avoid_intermediate_copies() {
+        for src in [
+            "function f(a,v){a.x+=v}",
+            "function f(){return arguments[0]}",
+            "function f(x){return arguments[0]}",
+            "async function* f(){return 42}",
+        ] {
+            let program = compile_script(src).unwrap();
+            for pc in 0..program.words().len() {
+                let ins = program.at(pc).unwrap();
+                if ins.op == Op::Copy {
+                    assert_ne!(ins.a, ins.b, "{src}");
+                    if pc > 0 {
+                        assert_ne!(program.at(pc - 1).unwrap().op, Op::Arguments, "{src}");
+                    }
+                    if let Some(next) = program.at(pc + 1) {
+                        assert!(next.op != Op::Plus || next.c != ins.a, "{src}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn independent_update_borrows_the_receiver_register() {
         let copies = |src| {

@@ -286,6 +286,47 @@ pub(super) fn describe(c: &mut Invocation<'_>, method: Method) -> Step {
         ("sticky", Method::RegExpSticky, b'y'),
     ];
     if method == Method::RegExpFlags {
+        // Only read the internal flags if all inherited accessors are intact.
+        // A suspended getter may have changed the prototype before returning.
+        if c.phase == 0 {
+            c.phase = 1;
+            if let Some(source) = c.heap.regexp_source(h)?
+                && let ruvex_heap::Prototype::Link(proto) = c.heap.prototype(h)?
+                && !c.heap.is_proxy(proto)?
+                && let Some(realm) = c.heap.realm()
+                && c.heap
+                    .own(realm.registry, &b"RegExp".map(u16::from))?
+                    .is_some_and(|d| d.value == Value::Object(proto))
+            {
+                let mut intact = true;
+                for &(name, expected, _) in &FLAGS {
+                    let mut key = [0u16; 12];
+                    for (unit, b) in key.iter_mut().zip(name.bytes()) {
+                        *unit = u16::from(b);
+                    }
+                    let key = &key[..name.len()];
+                    if c.heap.member(h, key)?.is_some()
+                        || !matches!(c.heap.member(proto,key)?.map(|d|d.value),
+                            Some(ruvex_heap::Member::Accessor(a)) if a.get().map(|f| c.heap.native(f)).transpose()?.flatten().and_then(Method::resolve)==Some(expected))
+                    {
+                        intact = false;
+                        break;
+                    }
+                }
+                if intact {
+                    let raw = c.string_units(Value::String(source)).ok_or(UNKNOWN)?;
+                    let cut = raw.iter().rposition(|&u| u == 47).ok_or(UNKNOWN)?;
+                    let mut mask = 0;
+                    for (i, (_, _, ch)) in FLAGS.iter().enumerate() {
+                        if raw[cut + 1..].contains(&u16::from(*ch)) {
+                            mask |= 1 << i;
+                        }
+                    }
+                    c.length = mask;
+                    c.cursor = FLAGS.len();
+                }
+            }
+        }
         while let Some(&(name, _, _)) = FLAGS.get(c.cursor) {
             let Some(value) = c.descriptor_field(h, name)? else {
                 return Ok(None);

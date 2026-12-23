@@ -197,7 +197,7 @@ pub(super) fn raw(c: &mut Invocation<'_>) -> Step {
     if (c.cursor as u64) < c.length {
         let i = c.cursor / 2;
         if c.saved.is_none() {
-            if c.cursor % 2 == 0 {
+            if c.cursor.is_multiple_of(2) {
                 let Some(field) = c.property_field(literals, &standard::decimal(i)?)? else {
                     return Ok(None);
                 };

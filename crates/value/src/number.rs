@@ -316,7 +316,7 @@ fn lower_even_midpoint(n: f64, places: i32) -> bool {
     }
     let mut odd = mantissa >> zeros;
     for _ in places..0 {
-        if odd % 5 != 0 {
+        if !odd.is_multiple_of(5) {
             return false;
         }
         odd /= 5;

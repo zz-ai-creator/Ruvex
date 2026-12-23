@@ -68,3 +68,21 @@ fn stdin_obeys_explicit_fuel() {
         }
     }
 }
+
+#[test]
+fn version_uses_the_build_counter_only_when_supplied_at_compile_time() {
+    let mut expected = format!("ruvex {}", env!("CARGO_PKG_VERSION"));
+    if let Some(number) = option_env!("GITHUB_RUN_NUMBER") {
+        expected.push('.');
+        expected.push_str(number);
+    }
+    for flag in ["--version", "-V"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ruvex"))
+            .env("GITHUB_RUN_NUMBER", "999999")
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
+    }
+}

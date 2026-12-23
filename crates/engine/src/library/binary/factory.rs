@@ -72,6 +72,7 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
         CREATED => {
             let dest = object(c.callback_result()?)?;
             if c.heap.element(dest)?.is_none()
+                || c.heap.immutable_view(dest)?
                 || (c.heap.element_count(dest)?.ok_or(TYPE)? as u64) < c.length
             {
                 return Err(TYPE);

@@ -405,15 +405,14 @@ impl Task<'_> {
                                 }
                                 effects.native_phase = 3;
                             }
-                            if let Value::Object(h) = target {
-                                if let ruvex_heap::CallTarget::Bound(record) =
+                            if let Value::Object(h) = target
+                                && let ruvex_heap::CallTarget::Bound(record) =
                                     access.heap.call_target(h)?
-                                {
-                                    effects.saved = Some(calls::item(access.heap, record, 0)?);
-                                    effects.native_phase = 0;
-                                    more = true;
-                                    return Ok(Value::Undefined);
-                                }
+                            {
+                                effects.saved = Some(calls::item(access.heap, record, 0)?);
+                                effects.native_phase = 0;
+                                more = true;
+                                return Ok(Value::Undefined);
                             }
                             if access.heap.has_proxies() {
                                 let lib = access
@@ -529,12 +528,11 @@ impl Task<'_> {
                 // Retry from the paid reply, without repeating a getter.
                 if matches!(result, Err(Failure::Unsupported(Feature::ObjectCoercion)))
                     && access.heap.realm().is_none()
+                    && let Some(library) = self.library
                 {
-                    if let Some(library) = self.library {
-                        (library.install)(access.heap)?;
-                        effects = initial;
-                        result = access.operands(slots[x], right, hint, &mut effects);
-                    }
+                    (library.install)(access.heap)?;
+                    effects = initial;
+                    result = access.operands(slots[x], right, hint, &mut effects);
                 }
                 let Some(values) = result? else {
                     return Ok(Value::Undefined);
@@ -740,19 +738,19 @@ impl Task<'_> {
                 CheckHeritage | Inherit | NewTarget | SuperBase | SuperCall | SuperList
                 | BindThis | EvalCall | StrictEvalCall | EvalList | StrictEvalList | Call
                 | Construct | CallList | ConstructList | Rest | Closure | NamedClosure
-                | GetterClosure | SetterClosure | Receiver | Arguments | RegisterModule
-                | BeginModule | PublishModule | NewNamespace | BindImport | BindExport
-                | SealNamespace | MapArgument | LoadCell | InitCell | StoreCell | LoadGlobal
-                | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal | EvalScope
-                | OpenVars | BeginScript | DeclareName | InitName | LoadName | DeleteName
-                | ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut
-                | CaptureLoose | ResolveLoose | MissingName | ProbeName | StoreName | PutLoose
-                | StoreLoose | Jump | IfTrue | IfFalse | Return | Raise | Guard | Throw
-                | FreshCells | ModuleAwait | GeneratorStart | Yield | YieldResult | ResumeKind
-                | NextCells | Enumerate | NextKey | RequireObject | ProbeScope | BoxScope
-                | ObjectFlag | UnscopablesKey | IteratorKey | AsyncIteratorKey | ImportMeta
-                | RegisterResource | ModuleJoin | ImportFunction | SyncContinuation
-                | ArrayPrefix => {
+                | GetterClosure | SetterClosure | Receiver | Arguments | TextModule
+                | BytesModule | RegisterModule | BeginModule | PublishModule | NewNamespace
+                | BindImport | BindExport | SealNamespace | MapArgument | LoadCell | InitCell
+                | StoreCell | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal
+                | MissingGlobal | EvalScope | OpenVars | BeginScript | DeclareName | InitName
+                | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
+                | ScopedResolve | ScopedPut | ShadowsScope | CaptureLoose | ResolveLoose
+                | MissingName | ProbeName | StoreName | PutLoose | StoreLoose | Jump | IfTrue
+                | IfFalse | Return | Raise | Guard | Throw | FreshCells | ModuleAwait
+                | GeneratorStart | Yield | YieldResult | ResumeKind | NextCells | Enumerate
+                | NextKey | RequireObject | ProbeScope | BoxScope | ObjectFlag | UnscopablesKey
+                | IteratorKey | AsyncIteratorKey | ImportMeta | RegisterResource | ModuleJoin
+                | ImportFunction | SyncContinuation | ArrayPrefix => {
                     unreachable!("control handled separately")
                 }
             };
@@ -834,12 +832,11 @@ impl Task<'_> {
             Get | GetIndex | GetLiteral | HomePrototype | GetSuper | SetSuper | StrictSetSuper
         ) && matches!(value, Err(Failure::Unsupported(Feature::ObjectPrototype)))
             && self.strings.realm().is_none()
+            && let Some(library) = self.library
         {
-            if let Some(library) = self.library {
-                (library.install)(&mut self.strings)?;
-                self.integer_work = work_before;
-                value = compute(&mut self.strings, slots, &mut self.integer_work);
-            }
+            (library.install)(&mut self.strings)?;
+            self.integer_work = work_before;
+            value = compute(&mut self.strings, slots, &mut self.integer_work);
         }
         if !scheduled
             && matches!(value, Err(Failure::Storage(StorageError::Limit)))
@@ -889,10 +886,11 @@ impl Task<'_> {
         {
             *self.calls.effects() = Default::default();
         }
-        if self.recycle && self.calls.depth() == 0 {
-            if let Value::String(Key::Dynamic(old)) = slots[dst] {
-                self.previous = Some(old);
-            }
+        if self.recycle
+            && self.calls.depth() == 0
+            && let Value::String(Key::Dynamic(old)) = slots[dst]
+        {
+            self.previous = Some(old);
         }
         slots[dst] = output;
         Ok(())

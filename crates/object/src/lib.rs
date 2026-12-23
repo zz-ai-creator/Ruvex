@@ -647,10 +647,10 @@ impl<V> Properties<V> {
         } else {
             array_index(&key)
         };
-        if let Some(writable) = self.entries.flags().length_writable {
-            if key == LENGTH || (!writable && index.is_some_and(|n| n >= self.entries.length())) {
-                return Ok(false);
-            }
+        if let Some(writable) = self.entries.flags().length_writable
+            && (key == LENGTH || (!writable && index.is_some_and(|n| n >= self.entries.length())))
+        {
+            return Ok(false);
         }
         let at = match index {
             Some(n) => self.index_bound(n),

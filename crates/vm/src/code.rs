@@ -235,11 +235,12 @@ impl<'p> Code<'p> {
             Constant => base.number,
             BigInt => base.integer,
             Closure | NamedClosure | GetterClosure | SetterClosure => base.function,
-            EvalScope | RegisterModule | DeclareName | InitName | Text | RegExpLiteral
-            | TemplateObject | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal
-            | MissingGlobal | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
-            | ScopedResolve | ScopedPut | ProbeScope | CaptureLoose | ResolveLoose
-            | MissingName | ProbeName | StoreName | PutLoose | StoreLoose => base.text,
+            EvalScope | TextModule | BytesModule | RegisterModule | DeclareName | InitName
+            | Text | RegExpLiteral | TemplateObject | LoadGlobal | StoreGlobal
+            | StrictStoreGlobal | ProbeGlobal | MissingGlobal | LoadName | DeleteName
+            | ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut | ProbeScope
+            | ShadowsScope | CaptureLoose | ResolveLoose | MissingName | ProbeName | StoreName
+            | PutLoose | StoreLoose => base.text,
             _ => return Some(d),
         };
         [d.b, d.c] = d.bc().checked_add(offset as u16)?.to_le_bytes();

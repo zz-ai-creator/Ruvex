@@ -67,6 +67,17 @@ pub(in crate::library) fn call(c: &mut Invocation<'_>, first: Slot, method: Meth
         {
             return Err(TYPE);
         }
+        if !matches!(
+            method,
+            AtomicLoad | AtomicNotify | AtomicWait | AtomicWaitAsync
+        ) && c
+            .heap
+            .block(c.heap.view_buffer(h)?.ok_or(TYPE)?)?
+            .ok_or(TYPE)?
+            .immutable()
+        {
+            return Err(TYPE);
+        }
         c.length = c.heap.element_count(h)?.ok_or(TYPE)? as u64;
         if matches!(method, AtomicWait | AtomicWaitAsync) {
             let buffer = c.heap.view_buffer(h)?.ok_or(TYPE)?;

@@ -239,19 +239,19 @@ impl Graph<'_> {
             if i.op == Op::Jump && i.displacement() == 0 {
                 continue;
             }
-            if matches!(i.op, Op::IfFalse | Op::IfTrue) {
-                if let Some(b) = read(i.a).truth(pool) {
-                    *word = Op::Jump
-                        .branch(
-                            0,
-                            if b == (i.op == Op::IfTrue) {
-                                i.displacement()
-                            } else {
-                                0
-                            },
-                        )
-                        .ok_or(Error::Malformed)?;
-                }
+            if matches!(i.op, Op::IfFalse | Op::IfTrue)
+                && let Some(b) = read(i.a).truth(pool)
+            {
+                *word = Op::Jump
+                    .branch(
+                        0,
+                        if b == (i.op == Op::IfTrue) {
+                            i.displacement()
+                        } else {
+                            0
+                        },
+                    )
+                    .ok_or(Error::Malformed)?;
             }
             if matches!(
                 i.op,

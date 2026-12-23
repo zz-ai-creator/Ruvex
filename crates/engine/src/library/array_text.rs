@@ -31,13 +31,13 @@ pub(super) fn to_string(c: &mut Invocation<'_>) -> Step {
     let Some(field) = c.descriptor_field(base, "join")? else {
         return Ok(None);
     };
-    if let Some(Value::Object(method)) = field {
-        if c.heap.is_callable(method)? {
-            // Ignore every argument passed to toString. A replacement join
-            // may return any JS value, including a non-string.
-            c.forward_list(method, Value::Object(base), None)?;
-            return Ok(None);
-        }
+    if let Some(Value::Object(method)) = field
+        && c.heap.is_callable(method)?
+    {
+        // Ignore every argument passed to toString. A replacement join
+        // may return any JS value, including a non-string.
+        c.forward_list(method, Value::Object(base), None)?;
+        return Ok(None);
     }
     c.length = 1;
     c.receiver = Value::Object(base);
@@ -63,10 +63,10 @@ fn method(c: &mut Invocation<'_>, receiver: Slot, name: &str) -> Result<Option<H
     let Some(field) = c.receiver_field(base, receiver, name)? else {
         return Ok(None);
     };
-    if let Some(Value::Object(f)) = field {
-        if c.heap.is_callable(f)? {
-            return Ok(Some(f));
-        }
+    if let Some(Value::Object(f)) = field
+        && c.heap.is_callable(f)?
+    {
+        return Ok(Some(f));
     }
     Err(TYPE)
 }

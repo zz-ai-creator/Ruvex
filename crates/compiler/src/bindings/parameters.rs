@@ -58,6 +58,20 @@ impl<'s> Plan<'s> {
         self.parameter_cells.get(index).copied().flatten()
     }
 
+    // A body var declared by direct eval may hide an outer formal. A
+    // statically declared body var already has its own distinct cell.
+    pub(super) fn shadowable_parameter(&self, b: &Binding<'_>) -> bool {
+        if !self.open_variables || !self.separate_formals || self.initializing.is_some() {
+            return false;
+        }
+        if self.arguments && b.spelling == "arguments" && b.span.start == b.span.end {
+            return true;
+        }
+        b.input.is_some_and(|input| {
+            b.cell.is_some() && self.parameter_cell(usize::from(input - 2)) == b.cell
+        })
+    }
+
     pub(super) fn parameter_access(&self, input: u8, cell: Option<u8>) -> Access {
         match cell {
             Some(index) => Access::Cell(Cell {
@@ -65,6 +79,7 @@ impl<'s> Plan<'s> {
                 index,
                 constant: false,
                 identity: false,
+                parameter: false,
                 element: None,
             }),
             None => Access::Local(input),
@@ -75,16 +90,18 @@ impl<'s> Plan<'s> {
     // the current scope already resolves it without a captured cell.
     pub(super) fn child_binding(&self, child: usize, name: &str) -> Option<Option<Cell>> {
         let at_entry = child < self.parameter_children;
-        if at_entry && name == "arguments" {
-            if let Some(index) = self.parameter_arguments_cell {
-                return Some(Some(Cell {
-                    depth: 1,
-                    index,
-                    constant: false,
-                    identity: false,
-                    element: None,
-                }));
-            }
+        if at_entry
+            && name == "arguments"
+            && let Some(index) = self.parameter_arguments_cell
+        {
+            return Some(Some(Cell {
+                depth: 1,
+                index,
+                constant: false,
+                identity: false,
+                parameter: false,
+                element: None,
+            }));
         }
         let (scope, i) = self.lookup_in(self.sites[child], name)?;
         let b = self.scopes[scope].names[i];
@@ -98,6 +115,7 @@ impl<'s> Plan<'s> {
             index,
             constant: b.kind == Kind::Const,
             identity: false,
+            parameter: !at_entry && self.shadowable_parameter(&b),
             element: None,
         }))
     }

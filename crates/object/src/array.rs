@@ -10,6 +10,7 @@ pub enum Resize {
     Complete(bool),
 }
 
+#[inline]
 pub(super) fn index_bytes(n: u32) -> usize {
     (n.checked_ilog10().unwrap_or(0) as usize + 1) * size_of::<u16>()
 }
@@ -162,6 +163,7 @@ impl<V> Properties<V> {
     }
 
     /// Admit the logical byte cost without constructing a decimal spelling.
+    #[inline]
     pub fn insert_index_charged<E: From<alloc::collections::TryReserveError>>(
         &mut self,
         index: u32,
@@ -191,6 +193,18 @@ impl<V> Properties<V> {
             *length = index + 1;
             return Ok(true);
         }
+        self.insert_other_index(index, value, bytes, admit)
+    }
+
+    // Keep sparse and named storage out of the numeric append path.
+    #[inline(never)]
+    fn insert_other_index<E: From<alloc::collections::TryReserveError>>(
+        &mut self,
+        index: u32,
+        value: V,
+        bytes: usize,
+        admit: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
         let at = self.index_bound(index);
         if index < self.entries.length() && self.entries.index(at) == Some(index) {
             return Ok(false);

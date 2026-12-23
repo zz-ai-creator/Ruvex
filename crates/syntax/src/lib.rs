@@ -18,7 +18,7 @@ pub use functions::{Function, FunctionKind, ParameterPattern};
 pub use object::FieldKind;
 use ruvex_source::Span;
 pub const MAX_BYTES: usize = 65536;
-const MAX_EXTENDED_BYTES: usize = 256 << 10;
+pub const MAX_EXTENDED_BYTES: usize = 16 << 20;
 const MAX_DEPTH: u16 = 96;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -1607,7 +1607,7 @@ mod tests {
         );
         assert!(parse_script_with_limit("42", 2).is_ok());
         assert_eq!(
-            parse_script_with_limit(&" ".repeat((256 << 10) + 1), usize::MAX)
+            parse_script_with_limit(&" ".repeat(MAX_EXTENDED_BYTES + 1), usize::MAX)
                 .err()
                 .unwrap()
                 .kind,

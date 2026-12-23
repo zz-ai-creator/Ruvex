@@ -232,9 +232,12 @@ methods! {
     BufferMaximum,
     BufferResizable,
     BufferDetached,
+    BufferImmutable,
     BufferResize,
     BufferSlice,
+    BufferSliceImmutable,
     BufferTransfer,
+    BufferTransferImmutable,
     BufferTransferFixed,
     DataView,
     ViewBuffer,
@@ -333,7 +336,7 @@ methods! {
     RegExpExec, StringMatch, RegExpMatch, StringSearch, StringReplace, StringReplaceAll, RegExpSearch, RegExpReplace, RegExpSplit, RegExpMatchAll, RegExpNext, StringMatchAll,
     AsyncDisposableStack, AsyncStackUse, AsyncStackAdopt, AsyncStackDefer, AsyncStackDispose, AsyncStackDisposed, AsyncStackMove, StackFulfilled, StackRejected,
     DisposableStack, StackUse, StackAdopt, StackDefer, StackDispose, StackDisposed, StackMove,
-    RegisterResource, ReleaseResource, AwaitResource,
+    RegisterResource, ReleaseResource, AwaitResource, GetCanonicalLocales, NumberFormatCtor, DateTimeCtor, DateTimeSupported, DateTimeGetter, DateTimeValue, DateTimeParts, DateTimeRange, DateTimeRangeParts, DateTimeResolved, PluralCtor, PluralSupported, PluralResolved, PluralSelect, PluralRange, CollatorCtor, NumberSupported, CollatorSupported, NumberResolved, CollatorResolved, CollatorGetter, CollatorCompare, NumberGetter, NumberFormatValue, NumberParts, NumberRange, NumberRangeParts, LocaleCtor, LocaleCollations, LocaleNumbers, LocaleZones, LocaleCalendars, LocaleHourCycles, LocaleWeekInfo, LocaleTextInfo, LocaleMaximize, LocaleMinimize, LocaleToString, LocaleBaseName, LocaleLanguage, LocaleScript, LocaleRegion, LocaleVariants, LocaleFirstDay, LocaleCalendar, LocaleCollation, LocaleHourCycle, LocaleCaseFirst, LocaleNumeric, LocaleNumberingSystem,
     EncodeUri, EncodeComponent, DecodeUri, DecodeComponent, Escape, Unescape,
     ErrorDisplay,
     SuppressedError,
@@ -772,4 +775,206 @@ mod tests {
         );
         assert!(!ctor.attributes.enumerable);
     }
+}
+
+#[cfg(feature = "intl")]
+pub fn install_intl(heap: &mut Heap, global: Handle) -> Result<(), StorageError> {
+    install(heap)?;
+    let intl = heap.object()?;
+    declare(
+        heap,
+        intl,
+        "getCanonicalLocales",
+        1,
+        Method::GetCanonicalLocales,
+    )?;
+    symbols::tag(
+        heap,
+        heap.realm().ok_or(StorageError::Kind)?.registry,
+        intl,
+        "Intl",
+    )?;
+    let registry = heap.realm().ok_or(StorageError::Kind)?.registry;
+    let proto = heap.object()?;
+    for (name, label, method, supported, resolved) in [
+        (
+            "NumberFormat",
+            "Intl.NumberFormat",
+            Method::NumberFormatCtor,
+            Method::NumberSupported,
+            Method::NumberResolved,
+        ),
+        (
+            "DateTimeFormat",
+            "Intl.DateTimeFormat",
+            Method::DateTimeCtor,
+            Method::DateTimeSupported,
+            Method::DateTimeResolved,
+        ),
+        (
+            "PluralRules",
+            "Intl.PluralRules",
+            Method::PluralCtor,
+            Method::PluralSupported,
+            Method::PluralResolved,
+        ),
+        (
+            "Collator",
+            "Intl.Collator",
+            Method::CollatorCtor,
+            Method::CollatorSupported,
+            Method::CollatorResolved,
+        ),
+    ] {
+        let constructor = function(heap, intl, name, 0, method)?;
+        let prototype = heap.object()?;
+        put(
+            heap,
+            constructor,
+            "prototype",
+            Value::Object(prototype),
+            FIXED,
+        )?;
+        put(
+            heap,
+            prototype,
+            "constructor",
+            Value::Object(constructor),
+            METHOD,
+        )?;
+        symbols::tag(heap, registry, prototype, label)?;
+        if method == Method::PluralCtor {
+            declare(heap, prototype, "select", 1, Method::PluralSelect)?;
+            declare(heap, prototype, "selectRange", 2, Method::PluralRange)?;
+        } else {
+            let (label, property, accessor, bound) = if method == Method::CollatorCtor {
+                (
+                    "get compare",
+                    "compare",
+                    Method::CollatorGetter,
+                    Method::CollatorCompare,
+                )
+            } else if method == Method::DateTimeCtor {
+                declare(heap, prototype, "formatToParts", 1, Method::DateTimeParts)?;
+                declare(heap, prototype, "formatRange", 2, Method::DateTimeRange)?;
+                declare(
+                    heap,
+                    prototype,
+                    "formatRangeToParts",
+                    2,
+                    Method::DateTimeRangeParts,
+                )?;
+                (
+                    "get format",
+                    "format",
+                    Method::DateTimeGetter,
+                    Method::DateTimeValue,
+                )
+            } else {
+                (
+                    "get format",
+                    "format",
+                    Method::NumberGetter,
+                    Method::NumberFormatValue,
+                )
+            };
+            let getter = callable(heap, label, 0, accessor)?;
+            if !heap.define_accessor(prototype, text(property)?, Some(getter), None, INFO)? {
+                return Err(StorageError::Kind);
+            }
+            let symbol = heap.new_symbol(None)?;
+            let mut key = heap.buffer(3)?;
+            key.extend([0, bound as u16, 0]);
+            heap.define_initial(registry, key, Data::ordinary(Value::Symbol(symbol)))?;
+        }
+        if method == Method::NumberFormatCtor {
+            declare(heap, prototype, "formatToParts", 1, Method::NumberParts)?;
+            declare(heap, prototype, "formatRange", 2, Method::NumberRange)?;
+            declare(
+                heap,
+                prototype,
+                "formatRangeToParts",
+                2,
+                Method::NumberRangeParts,
+            )?;
+        }
+        declare(heap, constructor, "supportedLocalesOf", 1, supported)?;
+        declare(heap, prototype, "resolvedOptions", 0, resolved)?;
+        let primary = heap.primary_realm().ok_or(StorageError::Kind)?.registry;
+        let brand = if registry == primary {
+            Value::Symbol(heap.new_symbol(None)?)
+        } else {
+            heap.own(primary, &[0, method as u16, 0])?
+                .ok_or(StorageError::Kind)?
+                .value
+        };
+        if method == Method::NumberFormatCtor {
+            let description = heap.insert(text("IntlLegacyConstructedSymbol")?)?;
+            let legacy = Value::Symbol(heap.new_symbol(Some(description))?);
+            let mut key = heap.buffer(3)?;
+            key.extend([0, method as u16, 2]);
+            heap.define_initial(registry, key, Data::ordinary(legacy))?;
+        }
+        for (index, value) in [brand, Value::Object(prototype)].into_iter().enumerate() {
+            let mut key = heap.buffer(3)?;
+            key.extend([0, method as u16, index as u16]);
+            heap.define_initial(registry, key, Data::ordinary(value))?;
+        }
+    }
+    let ctor = function(heap, intl, "Locale", 1, Method::LocaleCtor)?;
+    put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
+    put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
+    symbols::tag(heap, registry, proto, "Intl.Locale")?;
+    declare(heap, proto, "toString", 0, Method::LocaleToString)?;
+    declare(heap, proto, "getCollations", 0, Method::LocaleCollations)?;
+    declare(heap, proto, "getNumberingSystems", 0, Method::LocaleNumbers)?;
+    declare(heap, proto, "getTimeZones", 0, Method::LocaleZones)?;
+    declare(heap, proto, "getCalendars", 0, Method::LocaleCalendars)?;
+    declare(heap, proto, "getHourCycles", 0, Method::LocaleHourCycles)?;
+    declare(heap, proto, "getWeekInfo", 0, Method::LocaleWeekInfo)?;
+    declare(heap, proto, "getTextInfo", 0, Method::LocaleTextInfo)?;
+    declare(heap, proto, "maximize", 0, Method::LocaleMaximize)?;
+    declare(heap, proto, "minimize", 0, Method::LocaleMinimize)?;
+    for (name, label, method) in [
+        ("baseName", "get baseName", Method::LocaleBaseName),
+        ("language", "get language", Method::LocaleLanguage),
+        ("script", "get script", Method::LocaleScript),
+        ("region", "get region", Method::LocaleRegion),
+        ("variants", "get variants", Method::LocaleVariants),
+        (
+            "firstDayOfWeek",
+            "get firstDayOfWeek",
+            Method::LocaleFirstDay,
+        ),
+        ("calendar", "get calendar", Method::LocaleCalendar),
+        ("collation", "get collation", Method::LocaleCollation),
+        ("hourCycle", "get hourCycle", Method::LocaleHourCycle),
+        ("caseFirst", "get caseFirst", Method::LocaleCaseFirst),
+        ("numeric", "get numeric", Method::LocaleNumeric),
+        (
+            "numberingSystem",
+            "get numberingSystem",
+            Method::LocaleNumberingSystem,
+        ),
+    ] {
+        let get = callable(heap, label, 0, method)?;
+        if !heap.define_accessor(proto, text(name)?, Some(get), None, INFO)? {
+            return Err(StorageError::Kind);
+        }
+    }
+    // Locale slots share one private brand across the agent's realms.
+    let primary = heap.primary_realm().ok_or(StorageError::Kind)?.registry;
+    let brand = if registry == primary {
+        Value::Symbol(heap.new_symbol(None)?)
+    } else {
+        heap.own(primary, &[0, Method::LocaleCtor as u16, 0])?
+            .ok_or(StorageError::Kind)?
+            .value
+    };
+    for (index, value) in [brand, Value::Object(proto)].into_iter().enumerate() {
+        let mut key = heap.buffer(3)?;
+        key.extend([0, Method::LocaleCtor as u16, index as u16]);
+        heap.define_initial(registry, key, Data::ordinary(value))?;
+    }
+    put(heap, global, "Intl", Value::Object(intl), METHOD)
 }

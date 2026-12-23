@@ -4,6 +4,20 @@ import edition
 
 
 class EditionTests(unittest.TestCase):
+    def test_temporal_partitions_preserve_original_scopes(self):
+        cases = [dict(path=str(i), features=features, scope=scope, modes=["strict"])
+                 for i, (scope, features) in enumerate([
+                     ("edition-review", ["Temporal"]), ("edition-review", []),
+                     ("intl", ["Temporal", "Intl.DateTimeFormat"]), ("intl", []),
+                     ("staging", ["Temporal"])])]
+        rows = {(case["path"], "strict"): "mismatch" for case in cases}
+        result = edition.report(cases, rows)
+        self.assertEqual(result["feature_partitions"], {
+            key: {"mismatch": 1} for key in ("edition-review-temporal",
+                "edition-review-other", "intl-temporal", "intl-other", "staging")})
+        self.assertEqual(result["original_review"], {"mismatch": 2})
+        self.assertEqual(result["total"], 5)
+
     def test_preserves_all_modes_and_outcomes(self):
         cases = [
             dict(path=path, features=[feature], scope=scope, modes=["strict", "sloppy"])

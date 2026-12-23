@@ -205,3 +205,32 @@ fn export_failure_preserves_views_and_success_uses_shared_growth() {
     assert_eq!(peer.update(0, Width::Four, Update::Add(1)), Ok(42));
     assert_eq!(view.read_bits(&b, 0), Ok(43));
 }
+
+#[test]
+fn sealing_preserves_allocation_and_blocks_mutation() {
+    let mut b = Block::from_bytes(alloc::vec![3, 2, 1], 3).unwrap();
+    let original = b.bytes().unwrap().as_ptr();
+    b.seal().unwrap();
+    assert!(b.immutable());
+    assert_eq!(b.bytes().unwrap().as_ptr(), original);
+    assert_eq!(b.bytes_mut(), Err(Error::Fixed));
+    assert_eq!(b.write_at(0, &[9]), Err(Error::Fixed));
+    for op in [Update::Add(1), Update::CompareExchange(7, 8)] {
+        assert_eq!(b.update(0, Width::Byte, op), Err(Error::Fixed));
+    }
+    assert!(matches!(b.transfer(2, true, 3), Err(Error::Fixed)));
+    b.detach();
+    assert_eq!(b.bytes().unwrap(), &[3, 2, 1]);
+}
+
+#[test]
+fn only_attached_fixed_private_blocks_can_be_sealed() {
+    let mut b = Block::new(0, None, 0).unwrap();
+    b.detach();
+    assert_eq!(b.seal(), Err(Error::Detached));
+    assert_eq!(
+        Block::new_shared(0, None, 0).unwrap().seal(),
+        Err(Error::Fixed)
+    );
+    assert_eq!(Block::new(0, Some(0), 0).unwrap().seal(), Err(Error::Fixed));
+}

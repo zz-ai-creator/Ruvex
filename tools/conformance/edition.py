@@ -80,15 +80,21 @@ def report(cases, rows):
     remaining = dict(rows)
     groups = defaultdict(Counter)
     reviewed = defaultdict(Counter)
+    partitions = defaultdict(Counter)
     original = Counter()
     for case in cases:
         group = bucket(case)
+        # Split the historical scopes without removing later features from CI.
+        partition = case["scope"]
+        if partition in ("edition-review", "intl"):
+            partition += "-temporal" if "Temporal" in case["features"] else "-other"
         for mode in case["modes"]:
             key = case["path"], mode
             if key not in remaining:
                 raise ValueError(f"missing or duplicate test mode {key}")
             result = remaining.pop(key)
             groups[group][result] += 1
+            partitions[partition][result] += 1
             if case["scope"] == "edition-review":
                 original[result] += 1
                 if (rule := REVIEW_RULES.get(case["path"])) is not None:
@@ -96,7 +102,8 @@ def report(cases, rows):
     if remaining:
         raise ValueError("unexpected test modes")
     return dict(pin=PIN, total=len(rows), original_review=original,
-                groups=groups, reviewed_rules=reviewed, conformance="not-evaluated")
+                groups=groups, feature_partitions=dict(partitions),
+                reviewed_rules=reviewed, conformance="not-evaluated")
 
 
 if __name__ == "__main__":

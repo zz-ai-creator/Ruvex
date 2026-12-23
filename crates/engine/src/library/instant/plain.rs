@@ -91,6 +91,11 @@ fn parse(c: &Invocation<'_>, value: Slot) -> Result<Day, Failure> {
     }
     let units = c.string_units(value).ok_or(TYPE)?;
     calendar_support(units)?;
+    #[cfg(feature = "temporal-provider")]
+    if let Some(p) = c.temporal_provider {
+        let (year, month, day) = p.date(units).ok_or(RANGE)?;
+        return Day::new(Civil { year, month, day }).ok_or(RANGE);
+    }
     Day::parse_iso(units).ok_or(RANGE)
 }
 

@@ -1675,6 +1675,26 @@ fn variable_directory_operands_round_trip() {
             vec![root, Function { start: 2, ..root }],
         )
     };
+    let probe = |mode| {
+        let mut probe_words = words.clone();
+        probe_words[3] = ShadowsScope.indexed(0, 0);
+        Program::verify_unit(
+            2,
+            probe_words,
+            vec![],
+            vec![vec![1, 0, mode, 120], vec![120]],
+            vec![],
+            vec![root, Function { start: 2, ..root }],
+        )
+    };
+    let scoped = probe(0).unwrap();
+    assert_eq!(
+        decode(&encode(&scoped).unwrap()).unwrap().words(),
+        scoped.words()
+    );
+    assert!(probe(1).is_err());
+    let formal = verify(vec![0, 0, 3, 120]).unwrap();
+    assert_eq!(decode(&encode(&formal).unwrap()).unwrap().words(), words);
     let p = verify(vec![1, 0, 0, 120]).unwrap();
     let bytes = encode(&p).unwrap();
     let q = decode(&bytes).unwrap();
@@ -1697,7 +1717,7 @@ fn variable_directory_operands_round_trip() {
         vec![1, 0, 0],
         vec![2, 0, 0, 120],
         vec![1, 1, 0, 120],
-        vec![1, 0, 3, 120],
+        vec![1, 0, 4, 120],
     ] {
         assert!(verify(bad).is_err());
     }
@@ -1830,5 +1850,20 @@ fn nullish_operand_round_trip_and_validation() {
         (IsNullish.abc(1, 1, 0), Fault::Uninitialized),
     ] {
         assert_eq!(verify(word).unwrap_err().fault, fault);
+    }
+}
+
+#[test]
+fn image_crc_matches_bitwise_reference_at_all_tail_lengths() {
+    let data: Vec<_> = (0..2048).map(|i| (i * 73 + i / 7) as u8).collect();
+    for n in (HEADER..HEADER + 80).chain(2040..=2048) {
+        let mut x = u32::MAX;
+        for b in data[..CHECK].iter().chain(&data[HEADER..n]) {
+            x ^= u32::from(*b);
+            for _ in 0..8 {
+                x = (x >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(x & 1));
+            }
+        }
+        assert_eq!(checksum(&data[..n]), !x);
     }
 }

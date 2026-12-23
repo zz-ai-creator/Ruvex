@@ -16,7 +16,7 @@ The [pinned Test262 suite](https://github.com/tc39/test262/tree/61dc4de40b466df6
 
 ## Quick start
 
-From a checkout with Rust 1.88.0 and Cargo, run a script and read its final value.
+From a checkout with Rust 1.95.0 and Cargo, run a script and read its final value.
 
 ```sh
 cargo rv "let price = 14; price * 3"  # 42

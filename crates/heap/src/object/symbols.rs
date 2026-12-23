@@ -106,10 +106,10 @@ impl Heap {
         id: Symbol,
     ) -> Result<Option<Data<Member>>, StorageError> {
         self.symbol_description(id)?;
-        if let Some((k, d)) = self.argument_iterator(h)? {
-            if k == id {
-                return Ok(Some(d));
-            }
+        if let Some((k, d)) = self.argument_iterator(h)?
+            && k == id
+        {
+            return Ok(Some(d));
         }
         Ok(self.header(h)?.fields.symbol(id.0).copied())
     }

@@ -14,7 +14,7 @@ pub fn f16round(x: f64) -> f64 {
         let units = a * 16777216.0;
         let n = units as u32;
         let tail = units - f64::from(n);
-        let up = tail > 0.5 || (tail == 0.5 && n % 2 != 0);
+        let up = tail > 0.5 || (tail == 0.5 && !n.is_multiple_of(2));
         return (f64::from(n + u32::from(up)) / 16777216.0).copysign(x);
     }
     const DROP: u32 = 52 - 10;

@@ -36,8 +36,8 @@ def cohort(index, baseline, statuses, part):
 def profiles(status):
     if status == "limit-fuel":
         return ("fuel-only", "long-fuel")
-    if status == "limit-syntax":
-        return ("source-only", "source-functions")
+    if status in {"limit-syntax", "limit-compile", "limit-helper"}:
+        return ("source-only", "source-functions", "standard-source", "standard-source-resume")
     if status == "limit-work":
         return ("lookup-only", "work-only", "fuel-lookup", "fuel-work")
     return ()
@@ -65,6 +65,8 @@ def unpack(profile, fields):
     if size == 8:
         pc, pauses, depth, used, peak, collections = map(int, fields[2:])
         cap = 255 if profile == "long-fuel" else 63 if profile.startswith("fuel-") else 0
+        if profile == "standard-source-resume":
+            cap = 7
         if (peak > 8 << 20 or pauses > cap or not pauses * 1_000_000 <= used <= (pauses + 1) * 1_000_000
                 or not pauses and (pc or depth)):
             raise ValueError("inconsistent diagnostic counters")
@@ -80,11 +82,19 @@ def inspect(case, packet, host, deadline, *, reader=None):
     for profile in profiles(primary["status"]):
         if profile == "long-fuel" and attempts[-1]["status"] != "limit-fuel":
             break
-        if profile == "source-functions" and attempts[-1]["status"] != "limit-compile":
-            break
+        if profile == "standard-source-resume" and attempts[-1]["status"] != "limit-fuel":
+            continue
+        if profile == "source-functions" and attempts[-1]["status"] not in {
+                "limit-compile", "limit-helper"}:
+            continue
         result = reader(host, packet, profile, deadline)
-        if primary["status"] == "limit-fuel" and (
-                not result["pauses"] or result["first_pc"] != primary["offset"]):
+        # Compare only runs with identical non-fuel budgets. The work and
+        # lookup profiles can exhaust their first slice at different PCs.
+        control = {"fuel-lookup": "lookup-only", "fuel-work": "work-only",
+                   "standard-source-resume": "standard-source"}.get(profile)
+        first = next(a for a in attempts if a["profile"] == control) if control else primary
+        if first["status"] == "limit-fuel" and (
+                not result["pauses"] or result["first_pc"] != first["offset"]):
             raise ValueError("first suspension changed")
         attempts.append(result)
     for result in attempts:

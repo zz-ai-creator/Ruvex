@@ -169,7 +169,7 @@ fn species(c: &mut Invocation<'_>, h: Handle, kind: Element, op: Method) -> Step
             if op == TypedSubarray {
                 return Ok(Some(Value::Object(dst)));
             }
-            if len < c.length as usize {
+            if c.heap.immutable_view(dst)? || len < c.length as usize {
                 return Err(TYPE);
             }
             save(c, DEST, Value::Object(dst))?;

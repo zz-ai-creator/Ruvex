@@ -143,6 +143,7 @@ impl Block {
         Self {
             data: None,
             shared: true,
+            immutable: false,
             maximum: handle.0.maximum,
             external: Some(handle),
         }
@@ -222,7 +223,7 @@ impl SharedBlock {
         expected: u64,
     ) -> Result<Option<Ticket>, Error> {
         let n = width as usize;
-        if !matches!(width, Width::Four | Width::Eight) || offset % n != 0 {
+        if !matches!(width, Width::Four | Width::Eight) || !offset.is_multiple_of(n) {
             return Err(Error::Misaligned);
         }
         self.check(offset, n)?;

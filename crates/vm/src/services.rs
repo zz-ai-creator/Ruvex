@@ -33,6 +33,8 @@ pub enum Resume {
 }
 pub type GeneratorFamily = fn(&mut Heap, bool) -> Result<(Handle, Handle), StorageError>;
 pub struct Library {
+    pub resource_namespace:
+        fn(&mut Heap, usize, &ResourceModule<'_>, bool) -> Result<Slot, Failure>,
     pub array_push: NonZeroU16,
     pub script_entry: NonZeroU16,
     pub async_entry: NonZeroU16,
@@ -103,6 +105,11 @@ pub struct Invocation<'a> {
     pub agent: Option<&'a dyn crate::memory::AgentHost>,
     pub wall_clock: Option<fn() -> i64>,
     pub imports: Option<&'a [DataModule<'a>]>,
+    #[cfg(feature = "temporal-provider")]
+    pub temporal_provider: Option<&'a dyn TemporalProvider>,
+    #[cfg(feature = "intl")]
+    pub locale_provider: Option<&'a dyn LocaleProvider>,
+    pub resources: &'a [ResourceModule<'a>],
     pub heap: &'a mut Heap,
     program: &'a crate::Code<'a>,
     compiled: Vec<(Program, Option<code::EvalKey>)>,
@@ -1212,15 +1219,15 @@ impl Invocation<'_> {
         let Some(field) = self.lookup_field(base, receiver, name)? else {
             return Ok(None);
         };
-        if let Some(Value::Object(method)) = field {
-            if self.heap.is_callable(method)? {
-                self.phase = 1;
-                self.pending = Some(objects::Invoke {
-                    method,
-                    argument: objects::Argument::Pass(receiver, argument),
-                });
-                return Ok(None);
-            }
+        if let Some(Value::Object(method)) = field
+            && self.heap.is_callable(method)?
+        {
+            self.phase = 1;
+            self.pending = Some(objects::Invoke {
+                method,
+                argument: objects::Argument::Pass(receiver, argument),
+            });
+            return Ok(None);
         }
         Ok(Some(receiver))
     }
@@ -2023,6 +2030,11 @@ impl Task<'_> {
             agent: self.agent,
             wall_clock: self.wall_clock,
             imports: self.imports,
+            #[cfg(feature = "temporal-provider")]
+            temporal_provider: self.temporal_provider,
+            #[cfg(feature = "intl")]
+            locale_provider: self.locale_provider,
+            resources: self.resources,
             library,
             code,
             callee: invoke.method,
@@ -2195,6 +2207,11 @@ impl Task<'_> {
             agent: self.agent,
             wall_clock: self.wall_clock,
             imports: self.imports,
+            #[cfg(feature = "temporal-provider")]
+            temporal_provider: self.temporal_provider,
+            #[cfg(feature = "intl")]
+            locale_provider: self.locale_provider,
+            resources: self.resources,
             callee,
             library,
             code,

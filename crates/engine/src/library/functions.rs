@@ -552,6 +552,7 @@ pub(super) fn evaluate(c: &mut Invocation<'_>, input: Slot, script: bool) -> Ste
                 75 => EvalAccess::LexicalConstant,
                 86 => EvalAccess::Variable,
                 73 => EvalAccess::FunctionName,
+                80 => EvalAccess::Parameter,
                 _ => return Err(UNKNOWN),
             };
             names.try_reserve(1).map_err(|_| StorageError::Allocation)?;

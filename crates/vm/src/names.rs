@@ -228,6 +228,7 @@ impl Task<'_> {
             ins.op = MissingName;
         }
         let unresolved = if ins.op == PutLoose {
+            let strict = self.strict_caller();
             let out = usize::from(ins.a);
             let missing = match self.frame.slots()[out] {
                 Value::Boolean(b) => b,
@@ -242,21 +243,28 @@ impl Task<'_> {
                     if !self
                         .strings
                         .replace_hint(table, name, value, self.hints.at(ins.bc()))?
-                        && !self.strings.define(
+                    {
+                        if strict {
+                            return Err(Failure::Thrown(Exception::ReferenceError));
+                        }
+                        if !self.strings.define(
                             table,
                             objects::copy_key(name)?,
                             Data::ordinary(value),
                             |_, _| false,
-                        )?
-                    {
-                        return Err(StorageError::Kind.into());
+                        )? {
+                            return Err(StorageError::Kind.into());
+                        }
                     }
                     return Ok(());
                 }
                 _ => return Err(StorageError::Kind.into()),
             };
             ins.a += 1;
-            ins.op = StoreLoose;
+            if strict && missing {
+                return Err(Failure::Thrown(Exception::ReferenceError));
+            }
+            ins.op = if strict { StoreName } else { StoreLoose };
             missing
         } else {
             false
@@ -264,7 +272,7 @@ impl Task<'_> {
         let key = self.program.text(ins.bc()).ok_or(StorageError::Kind)?;
         if matches!(
             ins.op,
-            ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut
+            ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut | ShadowsScope
         ) {
             let [depth, cell, mode, name @ ..] = key else {
                 return Err(StorageError::Kind.into());
@@ -274,13 +282,27 @@ impl Task<'_> {
             let immutable = *mode == 1 || (*mode == 2 && self.strict_caller());
             let slots = self.frame.slots();
             let bound = self.strings.scoped_depth(env, *depth as u8, *cell as u8)?;
-            // A named function expression binds its identity outside its
-            // own variable environment. Direct eval can shadow it there.
-            let bound = if *mode == 2 {
+            // Function identities and formals from parameter expressions
+            // live outside the body's variable environment. Include it
+            // in the search for declarations introduced by direct eval.
+            let bound = if *mode >= 2 {
                 bound.checked_add(1).ok_or(StorageError::Limit)?
             } else {
                 bound
             };
+            if ins.op == ShadowsScope {
+                slots[out] = Value::Boolean(
+                    self.strings
+                        .variable_binding(
+                            Some(env),
+                            name,
+                            usize::from(bound),
+                            self.hints.at(ins.bc()),
+                        )?
+                        .is_some(),
+                );
+                return Ok(());
+            }
             if ins.op == ScopedResolve {
                 slots[out] = Value::Number(f64::from(self.strings.variable_depth_hint(
                     env,
@@ -361,7 +383,7 @@ impl Task<'_> {
                     slots[out] = v
                 } else if immutable {
                     return Err(Failure::Thrown(Exception::TypeError));
-                } else if *mode == 0
+                } else if matches!(*mode, 0 | 3)
                     && !self
                         .strings
                         .set_cell(env, *depth as u8, *cell as u8, slots[out], false)?

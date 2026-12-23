@@ -583,10 +583,10 @@ impl Task<'_> {
         {
             return self.route_callback(ins, request);
         }
-        if callback.is_none() {
-            if let Some(route) = self.calls.forwarded() {
-                return self.enter_forwarded(ins, route);
-            }
+        if callback.is_none()
+            && let Some(route) = self.calls.forwarded()
+        {
+            return self.enter_forwarded(ins, route);
         }
         let at = usize::from(ins.b);
         let handle = match callback {
@@ -943,6 +943,7 @@ impl Task<'_> {
             | Op::PrivateGet
             | Op::LoadName
             | Op::ProbeName
+            | Op::ShadowsScope
             | Op::CaptureLoose
             | Op::ResolveLoose
             | Op::MissingName
@@ -1257,6 +1258,7 @@ impl Task<'_> {
             | Op::ScopedDelete
             | Op::ScopedResolve
             | Op::ScopedPut
+            | Op::ShadowsScope
             | Op::CaptureLoose
             | Op::ResolveLoose
             | Op::MissingName
@@ -1388,6 +1390,27 @@ impl Task<'_> {
                         .settle(pending, ruvex_heap::Settlement::Fulfilled(value))?;
                 }
                 return Ok(());
+            }
+            Op::TextModule | Op::BytesModule => {
+                let name = self.program.text(ins.bc()).ok_or(StorageError::Kind)?;
+                if name.len() > 1024 {
+                    return Err(Failure::Unsupported(Feature::HostBinding));
+                }
+                let (index, resource) = self
+                    .resources
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| name.iter().copied().eq(m.specifier.encode_utf16()))
+                    .ok_or(Failure::Unsupported(Feature::HostBinding))?;
+                let lib = self
+                    .library
+                    .ok_or(Failure::Unsupported(Feature::HostBinding))?;
+                (lib.resource_namespace)(
+                    &mut self.strings,
+                    index,
+                    resource,
+                    ins.op == Op::BytesModule,
+                )?
             }
             Op::NewNamespace => {
                 let lib = self

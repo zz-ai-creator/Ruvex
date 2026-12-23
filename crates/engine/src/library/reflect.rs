@@ -395,10 +395,10 @@ pub(super) fn prototype(c: &mut Invocation<'_>, first: Slot, method: Method) -> 
                 return Ok(Some(Value::Undefined));
             }
             let next = parent(proto)?;
-            if let Value::Object(h) = target {
-                if !c.heap.set_prototype(h, next)? {
-                    return Err(TYPE);
-                }
+            if let Value::Object(h) = target
+                && !c.heap.set_prototype(h, next)?
+            {
+                return Err(TYPE);
             }
             Ok(Some(if legacy { Value::Undefined } else { target }))
         }

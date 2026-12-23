@@ -3,6 +3,14 @@ use ruvex_engine::{Value, evaluate_script};
 #[test]
 fn regexp_literals() {
     for src in [
+        "let r=/x/g,n=0;Object.defineProperty(r,'exec',{get(){n++;return n===1?RegExp.prototype.exec:()=>null}});'xx'.replace(r,'y')==='yx'&&n===2",
+        "let r=/a/g;r.exec=function(){throw 42};let x=0;try{'a'.replace(r,'b')}catch(e){x=e}x===42",
+        "let f=function(m,i,s){'use strict';return this===undefined&&arguments.length===3&&s==='abc'?i:'bad'};'abc'.replace(/./g,f)==='012'",
+        "let f=new Proxy(()=>0,{apply(t,v,a){return v===undefined?a[1]:'bad'}});'abc'.replace(/./g,f)==='012'",
+        "let r=/x/ymig; r.flags==='gimy'",
+        "let r=/a/g,n=0;Object.defineProperty(r,'hasIndices',{configurable:true,get(){delete this.hasIndices;n++;return true}});r.flags==='dg'&&n===1",
+        "let r=/a/g;Object.defineProperty(RegExp.prototype,'global',{get(){return false}});r.flags===''",
+        "let r=/a/g;Object.defineProperty(r,'unicode',{get(){throw 42}});let x=0;try{r.flags}catch(e){x=e}x===42",
         "let r=/a/dgimsuy;r.hasIndices&&r.global&&r.ignoreCase&&r.multiline&&r.dotAll&&r.unicode&&!r.unicodeSets&&r.sticky",
         "let r=/a/g;Object.defineProperty(r,'global',{value:false});r.flags===''",
         "let g=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(/x/),'flags').get;g.call({sticky:1,global:true})==='gy'",

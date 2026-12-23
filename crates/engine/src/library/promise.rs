@@ -5,7 +5,7 @@ mod asynchronous;
 mod combine;
 mod from_async;
 mod generator;
-mod imports;
+pub(super) mod imports;
 use Method::*;
 use ruvex_heap::{
     Handle,

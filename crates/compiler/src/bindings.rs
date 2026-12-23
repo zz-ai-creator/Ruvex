@@ -36,6 +36,7 @@ pub(super) struct Cell {
     pub index: u8,
     pub constant: bool,
     pub identity: bool,
+    pub parameter: bool,
     pub element: Option<u16>,
 }
 pub(super) type Outer<'s> = Vec<(&'s str, Cell)>;
@@ -120,6 +121,7 @@ pub(super) struct Plan<'s> {
     pub open_variables: bool,
     pub separate_body_variables: bool,
     parameter_variables: bool,
+    separate_formals: bool,
     pub dynamic_chain: bool,
     eval_access: Vec<EvalAccess>,
     self_name: Option<&'s str>,
@@ -395,6 +397,7 @@ impl<'s> Plan<'s> {
                 index: 0,
                 constant: true,
                 identity: false,
+                parameter: false,
                 element: None,
             });
             plan.cells = 3;
@@ -404,6 +407,7 @@ impl<'s> Plan<'s> {
                 index: u8::try_from(base).map_err(|_| Error::Limit(Span { start: 0, end: 0 }))?,
                 constant: true,
                 identity: false,
+                parameter: false,
                 element: None,
             });
             plan.cells += 1;
@@ -425,6 +429,7 @@ impl<'s> Plan<'s> {
                 index: 1,
                 constant: true,
                 identity: false,
+                parameter: false,
                 element: None,
             });
         } else if functions.iter().any(needs_target)
@@ -441,6 +446,7 @@ impl<'s> Plan<'s> {
                 index,
                 constant: true,
                 identity: false,
+                parameter: false,
                 element: None,
             });
             plan.cells += 1;
@@ -477,6 +483,7 @@ impl<'s> Plan<'s> {
                 index,
                 constant: true,
                 identity: false,
+                parameter: false,
                 element: None,
             });
             plan.cells += 1;
@@ -797,10 +804,10 @@ impl<'s> Plan<'s> {
                 _ => continue,
             };
             for node in &nodes[first..=last] {
-                if let Form::Function(i) = node.form {
-                    if functions[i].kind != FunctionKind::Declaration {
-                        plan.sites[i] = plan.scope;
-                    }
+                if let Form::Function(i) = node.form
+                    && functions[i].kind != FunctionKind::Declaration
+                {
+                    plan.sites[i] = plan.scope;
                 }
                 if let Form::Object {
                     duplicate: Some(span),
@@ -809,12 +816,11 @@ impl<'s> Plan<'s> {
                 {
                     return Err(conflict(span));
                 }
-                if matches!(node.form, Form::Name) {
-                    if let Some((scope, i)) =
+                if matches!(node.form, Form::Name)
+                    && let Some((scope, i)) =
                         plan.lookup(node.span.spelling(source).expect("identifier"))
-                    {
-                        plan.scopes[scope].names[i].referenced = true;
-                    }
+                {
+                    plan.scopes[scope].names[i].referenced = true;
                 }
                 if strict || shared {
                     continue;
@@ -847,6 +853,7 @@ impl<'s> Plan<'s> {
             first = last + 1;
         }
 
+        plan.separate_formals = function.is_some_and(Function::has_parameter_expressions);
         plan.open_variables = function.is_some() && !strict && has_direct_eval(source, nodes);
         // A default expression can create a closure or declare variables
         // through eval before the body variable environment exists.
@@ -1293,7 +1300,9 @@ impl<'s> Plan<'s> {
                 .map_err(|_| Error::Allocation)?;
             out.push(char::from(cell.depth));
             out.push(char::from(cell.index));
-            out.push(mode.unwrap_or(if cell.identity {
+            out.push(mode.unwrap_or(if cell.parameter {
+                'P'
+            } else if cell.identity {
                 'I'
             } else if cell.constant {
                 'C'
@@ -1374,10 +1383,13 @@ impl<'s> Plan<'s> {
                             index,
                             constant: b.kind == Kind::Const,
                             identity: false,
+                            parameter: false,
                             element: None,
                         },
                         Some(if self.initializing.is_some() {
                             'L'
+                        } else if self.shadowable_parameter(b) {
+                            'P'
                         } else if b.kind == Kind::Const {
                             'K'
                         } else if self.catch_allows_var(i, b) || self.catch_alias(b) {
@@ -1407,6 +1419,7 @@ impl<'s> Plan<'s> {
                                 index,
                                 constant: false,
                                 identity: false,
+                                parameter: false,
                                 element: None,
                             },
                             Some('V'),
@@ -1422,6 +1435,7 @@ impl<'s> Plan<'s> {
                         index,
                         constant: true,
                         identity: false,
+                        parameter: false,
                         element: None,
                     },
                     Some('W'),
@@ -1438,6 +1452,7 @@ impl<'s> Plan<'s> {
                             index,
                             constant: true,
                             identity: true,
+                            parameter: false,
                             element: None,
                         },
                         None,
@@ -1499,6 +1514,7 @@ impl<'s> Plan<'s> {
                     index: obj.index,
                     constant: true,
                     identity: false,
+                    parameter: false,
                     element: None,
                 },
                 Some('W'),
@@ -1532,7 +1548,7 @@ impl<'s> Plan<'s> {
     pub fn scoped_access(&self, cell: Cell) -> bool {
         self.dynamic_chain
             && (cell.depth != 0
-                || (cell.identity && self.open_variables)
+                || ((cell.identity || cell.parameter) && self.open_variables)
                 || (self.evaluation && usize::from(cell.index) < self.eval_access.len()))
     }
     pub fn shared_binding(&self, name: &str) -> bool {
@@ -1612,6 +1628,7 @@ impl<'s> Plan<'s> {
                     depth: 0,
                     constant: true,
                     identity: false,
+                    parameter: false,
                     element: None,
                 })
         } else if child.kind == FunctionKind::Arrow {
@@ -1629,6 +1646,7 @@ impl<'s> Plan<'s> {
                 depth: 0,
                 constant: true,
                 identity: false,
+                parameter: false,
                 element: f.packed.then_some(0),
             });
         if initializer.is_some() || keys.is_some() {
@@ -1694,6 +1712,7 @@ impl<'s> Plan<'s> {
                         index,
                         constant: true,
                         identity: false,
+                        parameter: false,
                         element: None,
                     }),
                 }
@@ -1718,6 +1737,7 @@ impl<'s> Plan<'s> {
                     index: class.index.ok_or(Error::Limit(class.span))?,
                     constant: true,
                     identity: false,
+                    parameter: false,
                     element: class.element,
                 }
             } else if let Some(binding) = self.child_binding(index, name) {
@@ -1729,6 +1749,7 @@ impl<'s> Plan<'s> {
                     index: self.self_cell.expect("captured name"),
                     constant: true,
                     identity: true,
+                    parameter: false,
                     element: None,
                 }
             } else if let Some(c) = self.outer(name) {
@@ -1801,10 +1822,10 @@ impl<'s> Plan<'s> {
                 if let Some(c) = b.cell {
                     words.push(Op::Empty.abc(tmp, 0, 0));
                     words.push(Op::InitCell.abc(tmp, 0, c));
-                } else if self.is_function || self.evaluation || !immutable(b.spelling) {
-                    if let Some(slot) = b.slot {
-                        words.push(Op::Empty.abc(slot, 0, 0))
-                    }
+                } else if (self.is_function || self.evaluation || !immutable(b.spelling))
+                    && let Some(slot) = b.slot
+                {
+                    words.push(Op::Empty.abc(slot, 0, 0))
                 }
             }
         }
@@ -1978,6 +1999,7 @@ impl<'s> Plan<'s> {
                 index: c.index.expect("private key cell"),
                 constant: true,
                 identity: false,
+                parameter: false,
                 element: c.element,
             })
             .or_else(|| self.outer(name))
@@ -2023,6 +2045,7 @@ impl<'s> Plan<'s> {
                     depth: 0,
                     constant: b.kind == Kind::Const,
                     identity: false,
+                    parameter: self.shadowable_parameter(&b),
                     element: None,
                 }));
             }
@@ -2052,6 +2075,7 @@ impl<'s> Plan<'s> {
                     index,
                     constant: true,
                     identity: true,
+                    parameter: false,
                     element: None,
                 }));
             }
@@ -2075,7 +2099,7 @@ impl<'s> Plan<'s> {
         if requires_realm(name) || (!self.shared && !self.module && inherited_name(name)) {
             return Err(Error::Unsupported(span));
         }
-        if self.shared || self.module {
+        if self.shared || self.module || name == "Intl" {
             return Ok(Access::ScriptName);
         }
         if let Some(i) = self.implicit.iter().position(|n| *n == name) {

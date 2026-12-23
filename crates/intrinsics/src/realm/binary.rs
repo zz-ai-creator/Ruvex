@@ -172,6 +172,7 @@ pub fn binary_constructor(
         for (key, id) in [
             ("byteLength", BufferLength),
             ("detached", BufferDetached),
+            ("immutable", BufferImmutable),
             ("maxByteLength", BufferMaximum),
             ("resizable", BufferResizable),
         ] {

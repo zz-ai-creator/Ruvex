@@ -27,6 +27,15 @@ impl Emitter<'_> {
             return Ok(false);
         }
         let name = span.spelling(self.source).ok_or(Error::Unsupported(span))?;
+        // A closer direct eval can introduce a name after closure creation.
+        // Do not probe inherited objects until the runtime checks that gap.
+        if self.objects.is_empty() && self.plan.dynamic_chain {
+            let Some(place) = self.object_lookup(span, depth)? else {
+                return Ok(false);
+            };
+            self.object_read(span, dst, place)?;
+            return Ok(true);
+        }
         let source = if let Some(&(reg, scope)) = self.objects.last() {
             if self.plan.shadows_object(name, scope) {
                 return Ok(false);
@@ -76,6 +85,12 @@ impl Emitter<'_> {
         if self.words.len() + 16 * total + 12 > ruvex_bytecode::MAX_WORDS {
             return Err(Error::Limit(span));
         }
+        let mut shadowed = Vec::new();
+        if self.plan.dynamic_chain {
+            shadowed
+                .try_reserve(self.plan.objects.len())
+                .map_err(|_| Error::Allocation)?;
+        }
         let mut done = Vec::new();
         done.try_reserve(total).map_err(|_| Error::Allocation)?;
         self.words
@@ -95,8 +110,26 @@ impl Emitter<'_> {
                 if self.plan.local_object_barrier(name) || obj.blocked.contains(&name) {
                     break;
                 }
-                self.words
-                    .push(Op::LoadCell.abc(base, obj.depth, obj.index));
+                let (owner, index) = (obj.depth, obj.index);
+                if self.plan.dynamic_chain {
+                    let probe = self.scoped(
+                        span,
+                        Op::ShadowsScope,
+                        test,
+                        bindings::Cell {
+                            depth: owner,
+                            index,
+                            constant: false,
+                            identity: false,
+                            parameter: false,
+                            element: None,
+                        },
+                    )?;
+                    self.words.push(probe);
+                    shadowed.push(self.words.len());
+                    self.words.push(0);
+                }
+                self.words.push(Op::LoadCell.abc(base, owner, index));
                 base
             };
             self.words.push(Op::Has.abc(test, key, object));
@@ -114,6 +147,9 @@ impl Emitter<'_> {
             done.push(self.words.len());
             self.words.push(0);
             control::patch(span, &mut self.words, absent, Op::IfFalse, test)?;
+        }
+        for at in shadowed {
+            control::patch(span, &mut self.words, at, Op::IfTrue, test)?;
         }
         self.words.push(Op::Empty.abc(base, 0, 0));
         for at in done {
@@ -193,7 +229,9 @@ impl Emitter<'_> {
                 Some((resolve, put))
             }
             Access::ScriptName | Access::Global
-                if !self.plan.strict && (!compound || self.plan.dynamic_chain) =>
+                if (!self.plan.strict && !compound)
+                    || (self.plan.dynamic_chain
+                        && (!self.plan.strict || matches!(access, Access::ScriptName))) =>
             {
                 let op = if compound {
                     Op::CaptureLoose
@@ -217,7 +255,11 @@ impl Emitter<'_> {
         compound: bool,
         access: Access,
     ) -> Result<Option<(u32, SavedWrite)>, Error> {
-        if self.plan.strict && !compound && matches!(access, Access::ScriptName | Access::Global) {
+        if self.plan.strict
+            && !compound
+            && (matches!(access, Access::Global)
+                || (!self.plan.dynamic_chain && matches!(access, Access::ScriptName)))
+        {
             let op = if matches!(access, Access::Global) {
                 Op::MissingGlobal
             } else {

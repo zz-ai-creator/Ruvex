@@ -275,9 +275,13 @@ impl Heap {
 
     /// Drop only the unshared backing store. Existing views keep their
     /// buffer identity. Repeated calls have no further effect on the charge.
+    pub fn seal_buffer(&mut self, h: Handle) -> Result<(), StorageError> {
+        self.block_mut(h)?.seal().map_err(storage)
+    }
+
     pub fn detach_buffer(&mut self, h: Handle) -> Result<(), StorageError> {
         let state = self.block_mut(h)?;
-        if state.shared() {
+        if state.shared() || state.immutable() {
             return Err(StorageError::Kind);
         }
         let bytes = state.reserved();
@@ -491,6 +495,27 @@ mod tests {
             }
         }
         panic!("expected a successful transfer")
+    }
+
+    #[test]
+    fn sealed_storage_is_readable_through_existing_aliases_and_stays_charged() {
+        let mut heap = Heap::new(65536);
+        let p = heap.object().unwrap();
+        let b = heap.byte_buffer(p, 4, None).unwrap();
+        let dst = heap.byte_buffer(p, 4, None).unwrap();
+        let alias = heap.data_view(p, b, 1, Some(2)).unwrap();
+        heap.write_buffer(b, 0, &[1, 2, 3, 4]).unwrap();
+        let used = heap.used();
+        heap.seal_buffer(b).unwrap();
+        assert_eq!(heap.view_range(alias).unwrap(), Some(1..3));
+        assert!(heap.write_buffer(b, 0, &[9]).is_err());
+        assert!(heap.buffer_bytes_mut(b).is_err());
+        assert!(heap.copy_buffer(dst, 0, b, 4).is_err());
+        assert!(heap.copy_buffer_range(b, 0, b, 1, 2).is_err());
+        assert_eq!(heap.detach_buffer(b), Err(StorageError::Kind));
+        assert_eq!(heap.used(), used);
+        heap.copy_buffer(b, 0, dst, 4).unwrap();
+        assert_eq!(heap.buffer_bytes_mut(dst).unwrap(), &[1, 2, 3, 4]);
     }
 
     #[test]

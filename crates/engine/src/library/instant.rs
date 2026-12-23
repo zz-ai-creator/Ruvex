@@ -80,6 +80,14 @@ fn convert(c: &mut Invocation<'_>, arg: Slot) -> Result<Option<Time>, Failure> {
         v => v,
     };
     let units = c.string_units(text).ok_or(TYPE)?;
+    #[cfg(feature = "temporal-provider")]
+    if let Some(p) = c.temporal_provider {
+        return Ok(Some(
+            p.instant_ns(units)
+                .and_then(Time::from_nanoseconds)
+                .ok_or(RANGE)?,
+        ));
+    }
     Ok(Some(Time::parse_iso(units).ok_or(RANGE)?))
 }
 pub(super) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step {
@@ -185,7 +193,7 @@ fn rounded(
     .ok_or(RANGE)?
     .1;
     let step = scale.checked_mul(increment).ok_or(RANGE)?;
-    if step == 0 || 86400000000000u64 % step != 0 {
+    if step == 0 || !86400000000000u64.is_multiple_of(step) {
         return Err(RANGE);
     }
     create(c, t.round(step, mode).ok_or(RANGE)?)

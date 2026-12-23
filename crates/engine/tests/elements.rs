@@ -744,3 +744,22 @@ fn shared_views_track_growth_and_slice_owns_its_storage() {
         "let b=new SharedArrayBuffer(2,{maxByteLength:8});let n=0;try{b.grow({valueOf(){b.grow(6);return 4}})}catch(e){if(e instanceof RangeError)n=36}n+b.byteLength",
     );
 }
+
+#[test]
+fn dense_search_resumes_and_preserves_observable_lookups() {
+    check(
+        r#"let o={},a=[];for(let i=0;i<70;i++)a.push(i);
+ a[31]=o;a[64]=o;a[47]=NaN;
+ a.includes(NaN)&&a.indexOf(NaN)===-1&&a.indexOf(o,32)===64&&a.lastIndexOf(o,-7)===31&&a.indexOf(-0)===0?42:0"#,
+    );
+    check(
+        r#"let a=[0,1,2,3,4,5], n=0;
+ Object.defineProperty(a,2,{get(){n++;a[4]=42;return 2}});
+ a.indexOf(42)===4&&n===1&&a.lastIndexOf(42)===4&&n===1?42:0"#,
+    );
+    check(
+        r#"let a=[0,1,2,3], n=0;
+ let p=new Proxy(a,{get(t,k){n++;return t[k]}});
+ Array.prototype.includes.call(p,2)&&n===4?42:0"#,
+    );
+}

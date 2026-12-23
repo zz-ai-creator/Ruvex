@@ -13,6 +13,11 @@ pub(super) struct RealmState {
 }
 
 impl Heap {
+    /// Agent-wide intrinsic identities are rooted in the initial realm.
+    pub fn primary_realm(&self) -> Option<Realm> {
+        self.realm_at(0)
+    }
+
     // Slot n-1 contains realm n except while n is active, when it
     // contains the primary realm. Always switch through the primary.
     fn exchange(&mut self, id: u16) {

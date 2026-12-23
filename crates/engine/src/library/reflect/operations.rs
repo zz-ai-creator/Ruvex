@@ -152,6 +152,9 @@ fn access(c: &mut Invocation<'_>, target: Handle, key: PropertyKey, op: Method) 
             return Ok(Some(Value::Boolean(has)));
         }
         let kind = numeric(c, h, &key)?;
+        if set && kind != NumericKey::Ordinary && c.heap.immutable_view(h)? {
+            return Ok(Some(Value::Boolean(false)));
+        }
         if set && receiver == Value::Object(h) && kind != NumericKey::Ordinary {
             return element(c, h, kind);
         }
@@ -261,6 +264,9 @@ const DEFINE: usize = 6;
 const DELEGATE: usize = 7;
 
 fn element(c: &mut Invocation<'_>, h: Handle, kind: NumericKey) -> Step {
+    if c.heap.immutable_view(h)? {
+        return Ok(Some(Value::Boolean(false)));
+    }
     c.output = Some(h);
     if let NumericKey::Element(i) = kind {
         c.cursor = BYTE;

@@ -486,6 +486,11 @@ fn host_drives_finite_wait_after_script_returns() {
     assert_eq!(t.advance_waits(Duration::from_millis(7)).unwrap(), 0);
     assert_eq!(t.waiting_ms(), Some(3.0));
     let mut fuel = 20;
+    assert_eq!(
+        t.resume_interruptible(&mut fuel, core::num::NonZeroU64::MIN, || panic!()),
+        core::ops::ControlFlow::Continue(Progress::Paused)
+    );
+    assert_eq!(fuel, 20);
     assert_eq!(t.resume(&mut fuel), Progress::Paused);
     assert_eq!(fuel, 20);
     assert_eq!(t.advance_waits(Duration::from_millis(3)).unwrap(), 1);

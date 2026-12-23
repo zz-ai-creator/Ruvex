@@ -65,8 +65,8 @@ fn features(p: &Program) -> u32 {
     }
     for pc in 0..p.words().len() {
         match p.at(pc).expect("verified").op {
-            RegisterModule | BeginModule | PublishModule | NewNamespace | BindImport
-            | BindExport | SealNamespace => bits |= OBJECTS | FUNCTIONS,
+            TextModule | BytesModule | RegisterModule | BeginModule | PublishModule
+            | NewNamespace | BindImport | BindExport | SealNamespace => bits |= OBJECTS | FUNCTIONS,
             ImportMeta | RegisterResource | ModuleJoin | ImportFunction | Call | EvalCall
             | StrictEvalCall | Construct | Closure | InitCell | LoadCell | StoreCell | Receiver
             | Arguments | MapArgument => bits |= FUNCTIONS,
@@ -75,8 +75,10 @@ fn features(p: &Program) -> u32 {
                 bits |= GLOBALS
             }
             OpenVars | EvalScope | BeginScript | DeclareName | InitName | LoadName | DeleteName
-            | ScopedLoad | ScopedStore | ScopedDelete | CaptureLoose | ResolveLoose
-            | MissingName | ProbeName | StoreName | PutLoose | StoreLoose => bits |= SCRIPT_NAMES,
+            | ScopedLoad | ScopedStore | ScopedDelete | ShadowsScope | CaptureLoose
+            | ResolveLoose | MissingName | ProbeName | StoreName | PutLoose | StoreLoose => {
+                bits |= SCRIPT_NAMES
+            }
             Enumerate | NextKey => bits |= ENUMERATION,
             ReferenceKey => bits |= REFERENCE_KEY | OBJECTS,
             IteratorKey | AsyncIteratorKey | SyncContinuation | RequireObject => bits |= ITERATION,
@@ -211,12 +213,38 @@ impl Layout {
     }
 }
 
+// Four consecutive CRC-32/ISO-HDLC byte transitions, generated at compile time.
+static CRC: [[u32; 256]; 4] = {
+    let mut tables = [[0; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut x = i as u32;
+        let mut n = 0;
+        while n < 4 {
+            let mut bit = 0;
+            while bit < 8 {
+                x = (x >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(x & 1));
+                bit += 1;
+            }
+            tables[n][i] = x;
+            n += 1;
+        }
+        i += 1;
+    }
+    tables
+};
+
 fn checksum(bytes: &[u8]) -> u32 {
     let mut x = u32::MAX;
-    for b in bytes[..CHECK].iter().chain(&bytes[HEADER..]) {
-        x ^= u32::from(*b);
-        for _ in 0..8 {
-            x = (x >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(x & 1));
+    for part in [&bytes[..CHECK], &bytes[HEADER..]] {
+        let mut chunks = part.chunks_exact(4);
+        for word in &mut chunks {
+            let [a, b, c, d] =
+                (x ^ u32::from_le_bytes([word[0], word[1], word[2], word[3]])).to_le_bytes();
+            x = CRC[3][a as usize] ^ CRC[2][b as usize] ^ CRC[1][c as usize] ^ CRC[0][d as usize];
+        }
+        for &b in chunks.remainder() {
+            x = (x >> 8) ^ CRC[0][(x as u8 ^ b) as usize];
         }
     }
     !x

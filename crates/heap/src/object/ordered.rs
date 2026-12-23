@@ -94,7 +94,9 @@ impl Ordered {
             return None;
         }
         let node = self.slots[..self.used].get(cursor / 2)?;
-        let value = node.pair.map(|(k, v)| if cursor % 2 == 0 { k } else { v });
+        let value = node
+            .pair
+            .map(|(k, v)| if cursor.is_multiple_of(2) { k } else { v });
         Some(crate::environment::root(value))
     }
     fn bucket(&self, hash: u64) -> usize {

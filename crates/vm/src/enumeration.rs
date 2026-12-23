@@ -67,12 +67,13 @@ impl Task<'_> {
         if ins.op == Op::NextKey {
             return step(&mut self.strings, input);
         }
-        if let (Some(h), Some(names)) = (self.calls.global, self.calls.names) {
-            if self.library.is_none() && input == Value::Object(h) {
-                return Ok(Some(Value::Object(
-                    self.strings.enumerate_script_names(names, h)?,
-                )));
-            }
+        if let (Some(h), Some(names)) = (self.calls.global, self.calls.names)
+            && self.library.is_none()
+            && input == Value::Object(h)
+        {
+            return Ok(Some(Value::Object(
+                self.strings.enumerate_script_names(names, h)?,
+            )));
         }
         begin(&mut self.strings, &self.program, self.library, input).map(Some)
     }

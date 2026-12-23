@@ -66,10 +66,12 @@ impl Decoded {
             Constant | Text | RegExpLiteral | TemplateObject | BigInt | Empty | Null | True
             | False | NewObject | NewArray | PrivateName | NewTarget | SuperBase | Rest
             | Closure | LoadCell | Receiver | IteratorKey | UnscopablesKey | AsyncIteratorKey
-            | NewNamespace | ImportMeta | RegisterResource | ModuleJoin | ImportFunction
-            | SyncContinuation | LoadGlobal | ProbeGlobal | MissingGlobal | LoadName
-            | DeleteName | ScopedLoad | ScopedDelete | ScopedResolve | CaptureLoose
-            | ResolveLoose | MissingName | ProbeName => ([None; 3], write),
+            | TextModule | BytesModule | NewNamespace | ImportMeta | RegisterResource
+            | ModuleJoin | ImportFunction | SyncContinuation | LoadGlobal | ProbeGlobal
+            | MissingGlobal | LoadName | DeleteName | ScopedLoad | ScopedDelete | ScopedResolve
+            | ShadowsScope | CaptureLoose | ResolveLoose | MissingName | ProbeName => {
+                ([None; 3], write)
+            }
             BoxScope | ObjectFlag | IsNullish | Copy | Negate | Positive | Not | TypeOf
             | BitNot | ToKey | ToText | ToNumeric | Increment | Decrement | Enumerate | NextKey
             | ArrayPrefix | GetIndex | GetLiteral => ([Some(self.b), None, None], write),

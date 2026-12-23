@@ -4,6 +4,11 @@ on:
     branches: [master_dev]
   pull_request:
   workflow_dispatch:
+    inputs:
+      replay_limits:
+        description: Replay resource-limited ECMAScript modes after the primary run
+        type: boolean
+        default: false
   release:
     types: [published]
   schedule:
@@ -385,6 +390,8 @@ jobs:
           retention-days: 1
 
   inventory:
+    outputs:
+      merged: ${{ steps.merge.outputs.ready }}
     needs: [conformance, linux-cli]
     runs-on: ubuntu-latest
     steps:
@@ -403,10 +410,12 @@ jobs:
         with:
           pattern: ledger-*
           path: target/work/parts
-      - run: |
+      - id: merge
+        run: |
           python -B tools/conformance/merge.py target/work/input/index/cases.jsonl target/work/merged target/work/parts/ledger-* || test -s target/work/merged/summary.json
           jq .results target/work/merged/summary.json >> "$GITHUB_STEP_SUMMARY"
           jq -e '[.results | .unrun, .timeout, ."driver-error", ."harness-error", ."storage-error", ."invalid-bytecode"] | all(. == null or . == 0)' target/work/merged/summary.json
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Locate previous successful mainline acceptance
         id: baseline
         env:
@@ -439,6 +448,87 @@ jobs:
           path: target/work/merged/
           if-no-files-found: error
           retention-days: 90
+
+  limit-replay:
+    needs: inventory
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.replay_limits && needs.inventory.outputs.merged == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-summary
+          path: target/work/primary
+      - name: Replay the current ledger with the original host
+        run: |
+          base=target/work/input
+          host="$base/ruvex-conformance"
+          test "$(sha256sum "$host" | cut -d' ' -f1)" = "$(jq -er .driver target/work/primary/summary.json)"
+          chmod +x "$host"
+          python -B tools/conformance/limits.py "$base/tests.tar.gz" "$base/index/cases.jsonl" target/work/primary "$host" target/work/replay --partition ${{ matrix.part }} 8 --jobs 2 || test -s target/work/replay/diagnostics.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replay-part-${{ matrix.part }}
+          path: target/work/replay/
+          if-no-files-found: error
+          retention-days: 1
+
+  limit-report:
+    needs: limit-replay
+    if: ${{ !cancelled() && needs.limit-replay.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-summary
+          path: target/work/primary
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: replay-part-*
+          path: target/work/parts
+      - name: Verify all replay partitions and publish separate counts
+        run: |
+          base=target/work/input
+          parts=(target/work/parts/replay-part-*)
+          test "${#parts[@]}" -eq 8
+          python -B tools/conformance/limits.py "$base/tests.tar.gz" "$base/index/cases.jsonl" target/work/primary "$base/ruvex-conformance" target/work/diagnostics --merge "${parts[@]}" || test -s target/work/diagnostics/diagnostics.json
+          report=target/work/diagnostics/diagnostics.json
+          echo '### Supplemental diagnostics only' >> "$GITHUB_STEP_SUMMARY"
+          jq '{total, primary, supplemental, dispositions, observed_limits}' "$report" >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.driver == .historical_driver and (.dispositions.unexpected // 0) == 0' "$report"
+        shell: bash
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-diagnostics
+          path: target/work/diagnostics/
+          if-no-files-found: error
+          retention-days: 30
 
   acceptance:
     if: always()

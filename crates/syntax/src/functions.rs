@@ -22,6 +22,8 @@ impl FunctionKind {
 
 #[derive(Debug)]
 pub struct ParameterPattern {
+    /// ContainsExpression includes computed keys and nested initializers.
+    pub expressions: bool,
     pub position: usize,
     pub bindings_end: usize,
     pub span: Span,
@@ -49,6 +51,10 @@ pub struct Function {
 }
 
 impl Function {
+    pub fn has_parameter_expressions(&self) -> bool {
+        self.defaults.iter().any(Option::is_some) || self.patterns.iter().any(|p| p.expressions)
+    }
+
     pub fn arity(&self) -> usize {
         self.defaults.len()
     }
@@ -187,7 +193,7 @@ impl Parser<'_> {
                 let start = self.pos as u32;
                 child.pos = self.pos;
                 child.newline_at = self.newline_at;
-                let steps = child.parameter_pattern()?;
+                let (steps, expressions) = child.parameter_pattern()?;
                 self.pos = child.pos;
                 self.newline_at = child.newline_at;
                 for step in &steps {
@@ -202,6 +208,7 @@ impl Parser<'_> {
                     .try_reserve(1)
                     .map_err(|_| self.error(ErrorKind::Allocation))?;
                 patterns.push(ParameterPattern {
+                    expressions,
                     position: defaults.len(),
                     bindings_end: bindings.len(),
                     span: Span {

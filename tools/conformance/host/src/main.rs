@@ -4,14 +4,14 @@
 #[cfg(test)]
 use ruvex_compiler::compile_modules;
 use ruvex_compiler::{Error, ModuleError, ModuleLimits, ModuleSource};
-use ruvex_engine::{
-    MemoryNamespace, MemoryOperation, Progress, Task, compile_script, compile_scripts,
-};
+use ruvex_engine::{MemoryNamespace, MemoryOperation, Progress, Task};
 use ruvex_heap::StorageError;
 use ruvex_syntax::ErrorKind;
 use std::io::{self, BufReader, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(test)]
+use ruvex_engine::compile_scripts;
 const LIMIT: usize = 16 << 20;
 const MAX_HARNESS: usize = 128;
 const MODULE: u8 = 1;
@@ -46,11 +46,14 @@ fn number(input: &mut impl Read) -> io::Result<usize> {
 }
 
 fn text(input: &mut impl Read, bytes: &mut usize) -> io::Result<String> {
+    String::from_utf8(payload(input, bytes)?).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+fn payload(input: &mut impl Read, bytes: &mut usize) -> io::Result<Vec<u8>> {
     let n = number(input)?;
     *bytes = bytes.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
     let mut src = vec![0u8; n];
     input.read_exact(&mut src)?;
-    String::from_utf8(src).map_err(|_| io::ErrorKind::InvalidData.into())
+    Ok(src)
 }
 
 // Diagnostic reason codes stay on the test transport. Integrity failures
@@ -74,6 +77,8 @@ enum Profile {
     Resume,
     FuelOnly,
     LongFuel,
+    StandardSource,
+    StandardSourceResume,
     SourceOnly,
     SourceFunctions,
     WorkOnly,
@@ -89,8 +94,12 @@ impl Profile {
     fn max_resumes(self) -> u8 {
         match self {
             Self::LongFuel => u8::MAX,
-            Self::SourceOnly | Self::SourceFunctions | Self::WorkOnly | Self::LookupOnly => 0,
-            Self::Resume => 7,
+            Self::StandardSource
+            | Self::SourceOnly
+            | Self::SourceFunctions
+            | Self::WorkOnly
+            | Self::LookupOnly => 0,
+            Self::Resume | Self::StandardSourceResume => 7,
             Self::FuelOnly
             | Self::FuelWork
             | Self::FuelLookup
@@ -116,12 +125,35 @@ struct Measurement {
 fn execute(flags: u8, source: &str, harness: &[String]) -> (&'static str, usize) {
     execute_with(flags, source, harness, &[], None)
 }
+#[cfg(test)]
 fn execute_with(
     flags: u8,
     source: &str,
     harness: &[String],
     files: &[(String, String)],
+    replay: Option<&mut Measurement>,
+) -> (&'static str, usize) {
+    execute_graph(flags, source, harness, files, replay)
+}
+type Configure = fn(&mut Task<'_>) -> Result<(), StorageError>;
+
+#[cfg(test)]
+fn execute_graph<T: AsRef<[u8]>>(
+    flags: u8,
+    source: &str,
+    harness: &[String],
+    files: &[(String, T)],
+    replay: Option<&mut Measurement>,
+) -> (&'static str, usize) {
+    execute_configured(flags, source, harness, files, replay, |_| Ok(()))
+}
+fn execute_configured<T: AsRef<[u8]>>(
+    flags: u8,
+    source: &str,
+    harness: &[String],
+    files: &[(String, T)],
     mut replay: Option<&mut Measurement>,
+    configure: Configure,
 ) -> (&'static str, usize) {
     let extended = replay.as_ref().is_some_and(|m| {
         matches!(
@@ -146,17 +178,35 @@ fn execute_with(
         });
     }
     if !files.is_empty() {
-        graph.extend(files.iter().skip(1).map(|(key, body)| ModuleSource {
-            specifier: key,
-            source: body,
+        graph.extend(files.iter().skip(1).filter_map(|(key, body)| {
+            if key.ends_with(".bin") || key.ends_with(".png") || key.ends_with(".txt") {
+                return None;
+            }
+            Some(ModuleSource {
+                specifier: key,
+                source: core::str::from_utf8(body.as_ref()).ok()?,
+            })
         }));
     }
-    let limits = if large_functions && !extended {
-        ModuleLimits::new(256 << 10, 256 << 10)
+    // Pin the reference profile independently of the embedding defaults.
+    let limits = if replay.as_ref().is_some_and(|m| {
+        matches!(
+            m.profile,
+            Profile::StandardSource | Profile::StandardSourceResume
+        )
+    }) {
+        ModuleLimits::standard()
+    } else if large_functions && !extended {
+        ModuleLimits::custom(256 << 10, 256 << 10, 1 << 20)
     } else if larger_source {
-        ModuleLimits::new(256 << 10, 64 << 10)
+        ModuleLimits::custom(256 << 10, 64 << 10, 1 << 20)
     } else {
-        ModuleLimits::default()
+        ModuleLimits::embedded()
+    };
+    let script_limits = if extended && graph.is_empty() && !module {
+        ModuleLimits::custom(256 << 10, 256 << 10, 1 << 20)
+    } else {
+        limits
     };
     let compiled = if module {
         match limits.compile(&[], &graph, entry) {
@@ -177,12 +227,8 @@ fn execute_with(
             }
             Err(_) => return ("unsupported-module", 0),
         }
-    } else if large_functions && (!extended || graph.is_empty()) {
-        ruvex_engine::compile_script_with_large_functions(source, 256 << 10)
-    } else if larger_source {
-        ruvex_engine::compile_script_with_limit(source, 256 << 10)
     } else {
-        compile_script(source)
+        script_limits.script(source)
     };
     match compiled {
         Ok(_) => {}
@@ -214,7 +260,7 @@ fn execute_with(
             parts.push(agents::MAIN);
         }
         for (index, script) in harness.iter().enumerate() {
-            match compile_script(script) {
+            match script_limits.script(script) {
                 Ok(_) => {}
                 Err(Error::Invalid(err)) => return ("invalid-bytecode", err.pc),
                 Err(Error::Allocation) => return ("limit-allocation", index),
@@ -245,13 +291,7 @@ fn execute_with(
         } else {
             parts.push(source);
             if graph.is_empty() {
-                if large_functions {
-                    ruvex_engine::compile_scripts_with_large_functions(&parts, 256 << 10)
-                } else if larger_source {
-                    ruvex_engine::compile_scripts_with_limit(&parts, 256 << 10)
-                } else {
-                    compile_scripts(&parts)
-                }
+                script_limits.scripts(&parts)
             } else {
                 match limits.script_bundle(&parts, &graph) {
                     Ok(p) => Ok(p),
@@ -297,6 +337,18 @@ fn execute_with(
         name: MEMORY.name,
         exports: &exports,
     };
+    let resources: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (key, body))| ruvex_engine::ResourceModule {
+            specifier: key,
+            bytes: if i == 0 {
+                source.as_bytes()
+            } else {
+                body.as_ref()
+            },
+        })
+        .collect();
     let mut task = match Task::with_memory(
         &program,
         1 << 20,
@@ -342,12 +394,18 @@ fn execute_with(
     }));
     // A supplied graph is a closed set. A missing specifier rejects the
     // import promise. Without a graph no resolver has been granted.
+    if let Err(e) = task.configure_resources(&resources) {
+        return (storage(e), 0);
+    }
     if let Err(e) = task.configure_imports(if files.is_empty() { None } else { Some(&[]) }) {
         return (storage(e), 0);
     }
     if asynchronous {
         task.set_text_sink(&observer);
     } else if let Err(e) = task.bind_text_global("print", &|_| {}) {
+        return (storage(e), 0);
+    }
+    if let Err(e) = configure(&mut task) {
         return (storage(e), 0);
     }
     let result = loop {
@@ -446,7 +504,7 @@ fn execute_with(
 fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
     drive(input, output, None)
 }
-fn read_graph(input: &mut impl Read, bytes: &mut usize) -> io::Result<Vec<(String, String)>> {
+fn read_graph(input: &mut impl Read, bytes: &mut usize) -> io::Result<Vec<(String, Vec<u8>)>> {
     let count = number(input)?;
     if count > 255 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -461,15 +519,24 @@ fn read_graph(input: &mut impl Read, bytes: &mut usize) -> io::Result<Vec<(Strin
             return Err(io::ErrorKind::InvalidData.into());
         }
         let value = if i == 0 {
-            String::new()
+            Vec::new()
         } else {
-            text(input, bytes)?
+            payload(input, bytes)?
         };
         table.push((key, value));
     }
     Ok(table)
 }
-fn drive(mut input: impl Read, mut output: impl Write, replay: Option<Profile>) -> io::Result<()> {
+#[cfg(test)]
+fn drive(input: impl Read, output: impl Write, replay: Option<Profile>) -> io::Result<()> {
+    drive_configured(input, output, replay, |_| Ok(()))
+}
+fn drive_configured(
+    mut input: impl Read,
+    mut output: impl Write,
+    replay: Option<Profile>,
+    configure: Configure,
+) -> io::Result<()> {
     let mut head = [0u8; 1];
     while input.read(&mut head)? != 0 {
         let flags = head[0];
@@ -496,8 +563,14 @@ fn drive(mut input: impl Read, mut output: impl Write, replay: Option<Profile>) 
             profile: replay.unwrap_or_default(),
             ..Measurement::default()
         };
-        let (status, offset) =
-            execute_with(flags, &source, &harness, &files, replay.map(|_| &mut stats));
+        let (status, offset) = execute_configured(
+            flags,
+            &source,
+            &harness,
+            &files,
+            replay.map(|_| &mut stats),
+            configure,
+        );
         if stats.profile != Profile::Resume {
             writeln!(
                 output,
@@ -521,7 +594,12 @@ fn drive(mut input: impl Read, mut output: impl Write, replay: Option<Profile>) 
     }
     Ok(())
 }
-fn main() -> io::Result<()> {
+pub fn main() -> io::Result<()> {
+    run_with(|_| Ok(()))
+}
+
+/// Install optional services after the test host has configured each fresh task.
+pub fn run_with(configure: Configure) -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let replay = match (args.next(), args.next()) {
         (None, None) => None,
@@ -531,6 +609,8 @@ fn main() -> io::Result<()> {
         (Some(a), None) if a == "--work-only" => Some(Profile::WorkOnly),
         (Some(a), None) if a == "--lookup-only" => Some(Profile::LookupOnly),
         (Some(a), None) if a == "--source-functions" => Some(Profile::SourceFunctions),
+        (Some(a), None) if a == "--standard-source-resume" => Some(Profile::StandardSourceResume),
+        (Some(a), None) if a == "--standard-source" => Some(Profile::StandardSource),
         (Some(a), None) if a == "--source-only" => Some(Profile::SourceOnly),
         (Some(a), None) if a == "--long-fuel" => Some(Profile::LongFuel),
         (Some(a), None) if a == "--fuel-only" => Some(Profile::FuelOnly),
@@ -540,16 +620,64 @@ fn main() -> io::Result<()> {
         (Some(a), None) if a == "--extended-entries" => Some(Profile::Entries),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    drive(
+    drive_configured(
         BufReader::new(io::stdin().lock()),
         io::stdout().lock(),
         replay,
+        configure,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resources_bind_after_source_free_image_loading() {
+        let image = {
+            let input = [ModuleSource {
+                specifier: "entry",
+                source: "import a from 'data' with {type:'bytes'};import t from 'data' with {type:'text'};if(a[0]!==65||t!=='A'||(await import('data',{with:{type:'bytes'}})).default!==a)throw 1;",
+            }];
+            let program = ModuleLimits::embedded()
+                .compile(&[], &input, "entry")
+                .unwrap();
+            ruvex_image::encode(&program).unwrap()
+        };
+        let loaded = ruvex_image::decode(&image).unwrap();
+        assert_eq!(ruvex_image::encode(&loaded).unwrap(), image);
+        let grants = [ruvex_engine::ResourceModule {
+            specifier: "data",
+            bytes: b"A",
+        }];
+        let mut task = Task::start(&loaded, 1 << 18).unwrap();
+        task.configure_resources(&grants).unwrap();
+        assert!(matches!(task.resume(&mut 50000), Progress::Done(_)));
+        let mut denied = Task::start(&loaded, 1 << 18).unwrap();
+        assert!(matches!(
+            denied.resume(&mut 50000),
+            Progress::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn binary_resources_survive_transport_without_script_decoding() {
+        let mut packet = 1u32.to_le_bytes().to_vec();
+        for field in [b"./entry.js".as_slice(), b"./data.bin", &[0, 0xff, 0x80]] {
+            packet.extend((field.len() as u32).to_le_bytes());
+            packet.extend(field);
+        }
+        let mut limit = LIMIT;
+        let files = read_graph(&mut &packet[..], &mut limit).unwrap();
+        assert_eq!(files[1].1, [0, 0xff, 0x80]);
+        let src = "let ns=await import('./data.bin',{with:{type:'bytes'}});if(ns.default[1]!==255||!ns.default.buffer.immutable)throw 1";
+        assert_eq!(
+            execute_graph(MODULE | GRAPH, src, &[], &files, None).0,
+            "normal"
+        );
+        let mut budget = 2;
+        assert!(read_graph(&mut &packet[..], &mut budget).is_err());
+    }
 
     #[test]
     fn module_failures_preserve_phase() {
@@ -1935,6 +2063,36 @@ mod tests {
             assert_eq!(run(Profile::SourceOnly), expected);
             assert_eq!(run(Profile::SourceFunctions), "normal");
         }
+    }
+
+    #[test]
+    fn helper_preflight_observes_the_selected_source_profile() {
+        let run = |script: String, profile| {
+            let mut stats = Measurement {
+                profile,
+                ..Measurement::default()
+            };
+            execute_with(0, "f()", &[script], &[], Some(&mut stats)).0
+        };
+        let padding = " ".repeat(64 << 10);
+        let script = format!("{padding}function f(){{}}");
+        assert_eq!(
+            execute(0, "f()", std::slice::from_ref(&script)).0,
+            "limit-helper"
+        );
+        assert_eq!(run(script, Profile::SourceOnly), "normal");
+        let large = format!("function f(){{/*{}*/return 42}}", "x".repeat(300000));
+        assert_eq!(run(large.clone(), Profile::SourceFunctions), "limit-helper");
+        assert_eq!(run(large.clone(), Profile::StandardSourceResume), "normal");
+        assert_eq!(run(large, Profile::StandardSource), "normal");
+        assert_eq!(Profile::StandardSource.max_resumes(), 0);
+        let long = format!("function f(){{{padding}}}");
+        assert_eq!(run(long.clone(), Profile::SourceOnly), "limit-helper");
+        assert_eq!(run(long, Profile::SourceFunctions), "normal");
+        assert_eq!(
+            run(" ".repeat((256 << 10) + 1), Profile::SourceFunctions),
+            "limit-helper"
+        );
     }
 
     #[test]

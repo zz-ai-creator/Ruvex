@@ -89,6 +89,9 @@ pub enum Progress<'a> {
     RaisedObject,
 }
 
+#[cfg(all(feature = "intl", feature = "host-memory"))]
+type InstallIntl = fn(&mut ruvex_heap::Heap, ruvex_heap::Handle) -> Result<(), StorageError>;
+
 pub struct Task<'p> {
     program: Code<'p>,
     frame: Window,
@@ -106,6 +109,13 @@ pub struct Task<'p> {
     script_strict: Option<bool>,
     wall_clock: Option<fn() -> i64>,
     imports: Option<&'p [DataModule<'p>]>,
+    #[cfg(feature = "temporal-provider")]
+    temporal_provider: Option<&'p dyn TemporalProvider>,
+    #[cfg(feature = "intl")]
+    locale_provider: Option<&'p dyn LocaleProvider>,
+    #[cfg(all(feature = "intl", feature = "host-memory"))]
+    install_intl: Option<InstallIntl>,
+    resources: &'p [ResourceModule<'p>],
     unavailable_globals: &'p [&'p str],
     #[cfg(feature = "host-memory")]
     memory: Option<&'p memory::MemoryNamespace<'p>>,
@@ -186,6 +196,13 @@ impl<'p> Task<'p> {
             script_strict: None,
             wall_clock: None,
             imports: Some(&[]),
+            #[cfg(feature = "temporal-provider")]
+            temporal_provider: None,
+            #[cfg(feature = "intl")]
+            locale_provider: None,
+            #[cfg(all(feature = "intl", feature = "host-memory"))]
+            install_intl: None,
+            resources: &[],
             unavailable_globals: &[],
             #[cfg(feature = "host-memory")]
             memory: None,
@@ -259,6 +276,74 @@ impl<'p> Task<'p> {
             }
         }
         self.imports = imports;
+        Ok(())
+    }
+    #[cfg(feature = "temporal-provider")]
+    pub fn configure_temporal(
+        &mut self,
+        provider: &'p dyn TemporalProvider,
+    ) -> Result<(), StorageError> {
+        if self.reentered
+            || self.pc != 0
+            || self.temporal_provider.is_some()
+            || self.calls.names.is_some()
+        {
+            return Err(StorageError::Kind);
+        }
+        self.temporal_provider = Some(provider);
+        Ok(())
+    }
+    #[cfg(feature = "intl")]
+    pub fn configure_locales(
+        &mut self,
+        provider: &'p dyn LocaleProvider,
+        install: fn(&mut ruvex_heap::Heap, ruvex_heap::Handle) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        if self.reentered
+            || self.pc != 0
+            || self.locale_provider.is_some()
+            || self.calls.names.is_some()
+        {
+            return Err(StorageError::Kind);
+        }
+        let global = match self.calls.global {
+            Some(h) => h,
+            None => self.strings.global_object()?,
+        };
+        install(&mut self.strings, global)?;
+        self.calls.global = Some(global);
+        self.locale_provider = Some(provider);
+        #[cfg(feature = "host-memory")]
+        {
+            self.install_intl = Some(install);
+        }
+        Ok(())
+    }
+
+    /// Grant access to named text and binary resources without granting file I/O.
+    pub fn configure_resources(
+        &mut self,
+        entries: &'p [ResourceModule<'p>],
+    ) -> Result<(), StorageError> {
+        if self.reentered || self.pc != 0 || self.strings.realm().is_some() {
+            return Err(StorageError::Kind);
+        }
+        if entries.len() > 256 {
+            return Err(StorageError::Limit);
+        }
+        let mut remaining = 1usize << 20;
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.specifier.len() > 1024 || entry.bytes.len() > 256 << 10 {
+                return Err(StorageError::Limit);
+            }
+            remaining = remaining
+                .checked_sub(entry.bytes.len())
+                .ok_or(StorageError::Limit)?;
+            if entries[..i].iter().any(|m| m.specifier == entry.specifier) {
+                return Err(StorageError::Kind);
+            }
+        }
+        self.resources = entries;
         Ok(())
     }
     /// Reserve unavailable host globals for linked Scripts. Referencing one
@@ -398,20 +483,66 @@ impl<'p> Task<'p> {
         Ok(())
     }
 
+    /// Poll a host interruption request before each nonempty fuel slice.
+    ///
+    /// A true return from `interrupt` yields `Break(())` without throwing
+    /// into guest code. Resume the same task to continue, or drop it to
+    /// discard its state. Completed tasks, host waits and zero fuel return
+    /// the usual progress without polling. Only consumed fuel is deducted.
+    ///
+    /// The interval bounds VM fuel between polls, not wall time. In-flight
+    /// native operations, host callbacks and collection finish normally.
+    /// The callback runs synchronously and is never retained by the task.
+    pub fn resume_interruptible(
+        &mut self,
+        budget: &mut u64,
+        interval: core::num::NonZeroU64,
+        mut interrupt: impl FnMut() -> bool,
+    ) -> core::ops::ControlFlow<(), Progress<'_>> {
+        use core::ops::ControlFlow::{Break, Continue};
+        while *budget != 0 && self.result.is_none() && self.waiting_ms.is_none() {
+            if interrupt() {
+                return Break(());
+            }
+            if *budget <= interval.get() {
+                return Continue(self.resume(budget));
+            }
+            let mut slice = interval.get();
+            let completed = self.run_slice(&mut slice);
+            *budget -= interval.get() - slice;
+            if completed {
+                return Continue(self.terminal_progress());
+            }
+            if slice != 0 {
+                return Continue(Progress::Paused);
+            }
+        }
+        Continue(self.resume(budget))
+    }
+
     #[inline]
     pub fn resume(&mut self, budget: &mut u64) -> Progress<'_> {
+        if self.run_slice(budget) {
+            self.terminal_progress()
+        } else {
+            Progress::Paused
+        }
+    }
+
+    #[inline]
+    fn run_slice(&mut self, budget: &mut u64) -> bool {
         if self.waiting_ms.is_some() {
-            return Progress::Paused;
+            return false;
         }
         while self.result.is_none() {
             if let Some(failure) = self.unwinding {
                 if !self.unwind_step(failure, budget) {
-                    return Progress::Paused;
+                    return false;
                 }
                 continue;
             }
             self.result = match self.dispatch(budget) {
-                Ok(None) => return Progress::Paused,
+                Ok(None) => return false,
                 Ok(Some(v)) => Some(Ok(v)),
                 Err(e @ (Failure::Thrown(_) | Failure::Uncaught)) => {
                     self.pc -= 1;
@@ -427,6 +558,11 @@ impl<'p> Task<'p> {
         if self.strings.pending_waits() != 0 {
             self.strings.cancel_waits();
         }
+        true
+    }
+
+    #[inline]
+    fn terminal_progress(&self) -> Progress<'_> {
         match self.result.as_ref().expect("terminal result") {
             Ok(Value::Object(_)) => Progress::Object,
             Ok(Value::Number(n)) => Progress::Done(Value::Number(*n)),
@@ -594,12 +730,12 @@ impl<'p> Task<'p> {
                 | StrictEvalCall | EvalList | StrictEvalList | Construct | ConstructList
                 | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal
                 | DeclareName | InitName | LoadName | DeleteName | ScopedLoad | ScopedStore
-                | ScopedDelete | ScopedResolve | ScopedPut | CaptureLoose | ResolveLoose
-                | MissingName | ProbeName | StoreName | PutLoose | StoreLoose | Rest | Closure
-                | NamedClosure | GetterClosure | SetterClosure | Receiver | Arguments
-                | RegisterModule | BeginModule | PublishModule | NewNamespace | BindImport
-                | BindExport | SealNamespace | MapArgument | FreshCells | NextCells | Enumerate
-                | NextKey => {
+                | ScopedDelete | ScopedResolve | ScopedPut | ShadowsScope | CaptureLoose
+                | ResolveLoose | MissingName | ProbeName | StoreName | PutLoose | StoreLoose
+                | Rest | Closure | NamedClosure | GetterClosure | SetterClosure | Receiver
+                | Arguments | TextModule | BytesModule | RegisterModule | BeginModule
+                | PublishModule | NewNamespace | BindImport | BindExport | SealNamespace
+                | MapArgument | FreshCells | NextCells | Enumerate | NextKey => {
                     self.control(ins)?;
                     continue;
                 }
@@ -782,10 +918,11 @@ impl<'p> Task<'p> {
             };
             if let Some(output) = direct {
                 let slots = self.frame.slots();
-                if self.recycle && self.calls.depth() == 0 {
-                    if let Value::String(Key::Dynamic(old)) = slots[dst] {
-                        self.previous = Some(old);
-                    }
+                if self.recycle
+                    && self.calls.depth() == 0
+                    && let Value::String(Key::Dynamic(old)) = slots[dst]
+                {
+                    self.previous = Some(old);
                 }
                 slots[dst] = output;
                 if ins.op == NewObject
@@ -1026,7 +1163,150 @@ pub enum ExportValue<'a> {
     Number(f64),
     Text(&'a str),
 }
+/// A task-local payload available only through explicit text or bytes imports.
+pub struct ResourceModule<'a> {
+    pub specifier: &'a str,
+    pub bytes: &'a [u8],
+}
+
 pub struct DataModule<'a> {
     pub specifier: &'a str,
     pub exports: &'a [(&'a str, ExportValue<'a>)],
+}
+
+/// Region preferences, with ISO weekdays numbered Monday (1) through Sunday (7).
+#[cfg(feature = "intl")]
+pub struct RegionPreferences<'a> {
+    pub calendars: &'a [&'a str],
+    pub hour_cycle: &'a str,
+    pub first_day: u8,
+    pub weekend: (u8, u8),
+}
+
+/// Resolved options passed to the host without transferring JS handles.
+#[cfg(feature = "intl")]
+pub struct Collation<'a> {
+    pub locale: &'a str,
+    pub usage: &'a str,
+    pub sensitivity: &'a str,
+    pub ignore_punctuation: bool,
+    pub collation: &'a str,
+    pub numeric: bool,
+    pub case_first: &'a str,
+}
+
+/// Decimal formatting parameters after locale and option resolution.
+#[cfg(feature = "intl")]
+#[derive(Clone, Copy)]
+pub struct DecimalFormat<'a> {
+    pub locale: &'a str,
+    pub numbering_system: &'a str,
+    pub percent: bool,
+    pub notation: &'a str,
+    pub unit: Option<(&'a str, &'a str)>,
+    pub currency: Option<(&'a str, &'a str, bool)>,
+    pub compact_long: bool,
+    pub increment: u16,
+    pub integer: u8,
+    pub minimum: u8,
+    pub maximum: u8,
+    pub significant: Option<(u8, u8)>,
+    pub priority: &'a str,
+    pub grouping: &'a str,
+    pub sign: &'a str,
+    pub rounding: &'a str,
+    pub strip: bool,
+}
+
+/// Trusted parsers receive borrowed UTF-16 and return checked ISO components.
+/// Clock fields are hour, minute, second, millisecond, microsecond, nanosecond.
+#[cfg(feature = "temporal-provider")]
+pub trait TemporalProvider {
+    fn instant_ns(&self, input: &[u16]) -> Option<i128>;
+    fn date(&self, input: &[u16]) -> Option<(i32, u8, u8)>;
+    fn time(&self, input: &[u16]) -> Option<[i64; 6]>;
+    fn date_time(&self, input: &[u16]) -> Option<((i32, u8, u8), [i64; 6])>;
+}
+
+/// Task-local language services. No guest handles cross the boundary.
+#[cfg(feature = "intl")]
+pub trait LocaleProvider: Sync {
+    /// Locale identifiers exclude extensions. Results are provider-owned.
+    /// Match a canonical base name against the available locale data.
+    fn lookup<'a>(&self, base: &'a str) -> Option<&'a str>;
+    /// Default case ordering and punctuation handling for this locale.
+    fn collation_defaults(&self, _base: &str) -> (&str, bool) {
+        ("false", false)
+    }
+    /// Locale patterns containing {0} and, for an interval, {1}.
+    fn number_range_patterns(&self, _locale: &str, _system: &str) -> (&str, &str) {
+        ("{0}\u{2013}{1}", "~{0}")
+    }
+    fn currency_digits(&self, _code: &str) -> u8 {
+        2
+    }
+    /// Select a CLDR category using the rounded decimal operands, including visible zeros.
+    fn plural(
+        &self,
+        _options: DecimalFormat<'_>,
+        _ordinal: bool,
+        _start: &str,
+        _end: Option<&str>,
+    ) -> Option<&'static str> {
+        None
+    }
+    /// Categories in ECMA-402 order, without guest heap references.
+    fn plural_categories(
+        &self,
+        _locale: &str,
+        _ordinal: bool,
+    ) -> Option<alloc::vec::Vec<&'static str>> {
+        None
+    }
+    /// When requested, record part names and exclusive UTF-8 byte ends in output order.
+    fn decimal(
+        &self,
+        options: DecimalFormat<'_>,
+        input: &str,
+        parts: Option<&mut alloc::vec::Vec<(&'static str, usize)>>,
+    ) -> Option<alloc::string::String>;
+    fn compare(
+        &self,
+        options: Collation<'_>,
+        left: &[u16],
+        right: &[u16],
+    ) -> Option<core::cmp::Ordering>;
+    fn collations(&self, base: &str) -> &[&str];
+    /// Whether this numbering system can format digits independently of locale defaults.
+    fn supports_digits(&self, system: &str) -> bool {
+        system == "latn"
+    }
+    fn numbering_systems(&self, base: &str) -> &[&str];
+    /// Format local civil fields (one-based month) using a validated skeleton.
+    fn date_time(
+        &self,
+        _locale: &str,
+        _zone: &str,
+        _start: (i64, [i32; 7]),
+        _end: Option<(i64, [i32; 7])>,
+        _skeleton: &str,
+        _parts: Option<&mut alloc::vec::Vec<(&'static str, usize, &'static str)>>,
+    ) -> Option<alloc::string::String> {
+        None
+    }
+    /// Resolve an IANA identifier or a signed minute-precision offset.
+    fn canonical_time_zone(&self, _name: &str) -> Option<alloc::string::String> {
+        None
+    }
+    /// Offset east of UTC at a Unix timestamp in seconds, including historical DST.
+    fn time_zone_offset(&self, _name: &str, _unix_seconds: i64) -> Option<i32> {
+        None
+    }
+    fn time_zones(&self, region: &str) -> &[&str];
+    fn preferences(&self, language: &str, region: &str) -> RegionPreferences<'_>;
+    /// Some(true) denotes right-to-left, Some(false) left-to-right.
+    fn right_to_left(&self, tag: &str) -> Option<bool>;
+    fn canonicalize(&self, tag: &str) -> Option<alloc::string::String>;
+    /// Return a canonical locale or None if no likely subtags are available.
+    fn likely_subtags(&self, tag: &str, minimize: bool) -> Option<alloc::string::String>;
 }

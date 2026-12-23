@@ -89,7 +89,9 @@ impl Agents {
         !self.state.failed.load(Ordering::Acquire)
     }
     fn run(&self, src: &str) -> Result<(), StorageError> {
-        let p = compile_scripts(&[WORKER, src]).map_err(|_| StorageError::Kind)?;
+        let p = ModuleLimits::embedded()
+            .scripts(&[WORKER, src])
+            .map_err(|_| StorageError::Kind)?;
         let ns = MemoryNamespace {
             name: "$262",
             exports: &[

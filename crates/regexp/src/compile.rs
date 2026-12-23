@@ -79,6 +79,7 @@ impl Pattern {
             path_units: 0,
             paths: Vec::new(),
             p: Self {
+                plan: runs::Plan::Ordered,
                 code: Vec::new(),
                 members: Vec::new(),
                 singles: Vec::new(),
@@ -139,6 +140,7 @@ impl Pattern {
             }
         }
         b.emit(Op::Accept)?;
+        b.p.plan = b.p.execution_plan();
         Ok(b.p)
     }
 }
@@ -191,7 +193,7 @@ struct Frame {
 impl Builder<'_> {
     fn emit(&mut self, op: Op) -> Result<usize> {
         let at = self.p.code.len();
-        if at >= 131072 {
+        if at >= PROGRAM_LIMIT {
             return Err(Limit);
         }
         if self.mode != self.p.flags {

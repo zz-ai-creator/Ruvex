@@ -55,6 +55,7 @@ pub struct Block {
     data: Option<Vec<u8>>,
     maximum: Option<usize>,
     shared: bool,
+    immutable: bool,
     #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
     external: Option<SharedBlock>,
 }
@@ -66,6 +67,7 @@ impl Block {
         let mut block = Self {
             data: Some(Vec::new()),
             shared: false,
+            immutable: false,
             #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
             external: None,
             maximum,
@@ -82,6 +84,7 @@ impl Block {
         Ok(Self {
             data: Some(bytes),
             shared: false,
+            immutable: false,
             #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
             external: None,
             maximum: None,
@@ -126,7 +129,24 @@ impl Block {
         self.data.as_deref().ok_or(Error::Detached)
     }
 
+    pub fn immutable(&self) -> bool {
+        self.immutable
+    }
+
+    /// Seal a fixed, attached, private allocation without copying the bytes.
+    pub fn seal(&mut self) -> Result<(), Error> {
+        if self.shared || self.resizable() {
+            return Err(Error::Fixed);
+        }
+        self.attached_len()?;
+        self.immutable = true;
+        Ok(())
+    }
+
     pub fn bytes_mut(&mut self) -> Result<&mut [u8], Error> {
+        if self.immutable {
+            return Err(Error::Fixed);
+        }
         self.data.as_deref_mut().ok_or(Error::Detached)
     }
 
@@ -171,8 +191,11 @@ impl Block {
         Ok(())
     }
     pub fn update(&mut self, pos: usize, width: Width, op: Update) -> Result<u64, Error> {
+        if self.immutable {
+            return Err(Error::Fixed);
+        }
         let n = width as usize;
-        if pos % n != 0 {
+        if !pos.is_multiple_of(n) {
             return Err(Error::Misaligned);
         }
         if pos
@@ -216,7 +239,7 @@ impl Block {
         self.change(len, self.maximum, limit)
     }
     pub fn detach(&mut self) {
-        if self.shared {
+        if self.shared || self.immutable {
             return;
         }
         self.data = None;
@@ -232,7 +255,7 @@ impl Block {
     /// Detach only after the successor can be returned without allocation.
     /// A fixed successor can have a different maximum from its source.
     pub fn transfer(&mut self, len: usize, fixed: bool, limit: usize) -> Result<Self, Error> {
-        if self.shared {
+        if self.shared || self.immutable {
             return Err(Error::Fixed);
         }
         let maximum = if fixed { None } else { self.maximum };
@@ -240,6 +263,7 @@ impl Block {
         Ok(Self {
             data: self.data.take(),
             shared: false,
+            immutable: false,
             #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
             external: None,
             maximum,

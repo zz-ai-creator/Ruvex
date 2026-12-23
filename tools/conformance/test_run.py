@@ -14,6 +14,26 @@ import resume
 
 
 class WireTests(unittest.TestCase):
+    def test_resource_packets_keep_arbitrary_octets_and_empty_files(self):
+        case = dict(flags=[], locale=[], scope="proposal")
+        raw = run.packet(case, "module", b"42", [])
+        files = {"a.bin": b"", "b.png": bytes(range(256)), "c.txt": b"\xef\xbb\xbftext\r\n"}
+        packet = run.module_packet(raw, "test/sample/main.js", files)
+        expected = [b"./main.js"]
+        for key, data in files.items():
+            expected.extend([("./" + key).encode(), data])
+        self.assertEqual(packet[len(raw):], struct.pack("<I", len(files)) +
+                         b"".join(struct.pack("<I", len(v)) + v for v in expected))
+
+    def test_locale_requirements_are_separate_from_host_grants(self):
+        case = dict(flags=[], locale=["de", "ar-SA"], scope="intl")
+        args = (case, "strict", b"42", [])
+        self.assertEqual(run.packet(*args)[0], run.HOST)
+        self.assertEqual(run.packet(*args, locales={"de", "ar"})[0], run.HOST)
+        self.assertEqual(run.packet(*args, locales={"de", "ar-SA"})[0], 0)
+        case["scope"] = "host"
+        self.assertEqual(run.packet(*args, locales={"de", "ar-SA"})[0], run.HOST)
+
     def test_agent_grants_and_blocking_policy(self):
         case = dict(flags=[], locale=[], scope="edition-review")
         self.assertEqual(run.packet(case, "sloppy", b"42", [])[0], 0)

@@ -1107,3 +1107,125 @@ fn parameter_closures_keep_their_own_eval_environment() {
         stepped::check(&format!("(function(){{{body}}})()"));
     }
 }
+
+#[test]
+fn eval_declarations_hide_formals_but_assignments_mutate_them() {
+    for body in [
+        r##"return (function(x=42,get=()=>x){{eval('var x=2')}return get()===42&&x===2?42:0})()"##,
+        r##"return (function(x=42,get=()=>eval("x")){with({}){eval('var x=2')}return get()===42&&x===2?42:0})()"##,
+        r##"return (function(x=42,get=()=>x){{eval('var [x]=[2]')}return get()===42&&x===2?42:0})()"##,
+        r##"return (function(x=42,get=()=>eval("x")){with({}){eval('var [x]=[2]')}return get()===42&&x===2?42:0})()"##,
+        r##"return (function(x=42,get=()=>x){{eval('function x(){return 2}')}return get()===42&&x()===2?42:0})()"##,
+        r##"return (function(x=42,get=()=>eval("x")){with({}){eval('function x(){return 2}')}return get()===42&&x()===2?42:0})()"##,
+        r##"return (function(x=41,get=()=>x){x=42;return get()===42&&eval("x")===42?42:0})()"##,
+        r##"return (function(x=41,get=()=>x){eval("x=42");return get()===42&&eval("x")===42?42:0})()"##,
+        r##"return (function(x=41,get=()=>x){(()=>x=42)();return get()===42&&eval("x")===42?42:0})()"##,
+        r##"return (function(x=41,get=()=>x){x++;return get()===42&&eval("x")===42?42:0})()"##,
+        r##"return (function(x=41,get=()=>x){eval("++x");return get()===42&&eval("x")===42?42:0})()"##,
+        r##"return (function(x=41,get=()=>x){eval("var x=1");delete x;x=42;return get()===42&&eval("x")===42?42:0})()"##,
+        r##"return (function(x=41,get=()=>x){eval("var x=1");eval("delete x");x=42;return get()===42&&eval("x")===42?42:0})()"##,
+    ] {
+        stepped::check(&format!("(function(){{{body}}})()"));
+    }
+}
+
+#[test]
+fn only_parameter_expressions_separate_eval_declarations() {
+    for body in [
+        r##"return (function(x){eval("var arguments=2");return (delete arguments)===false?42:0})(42)"##,
+        r##"return (function(x){eval("var x=2");return (delete x)===false?42:0})(42)"##,
+        r##"return (function(x=1){eval("var arguments=2");return (delete arguments)===true?42:0})(42)"##,
+        r##"return (function(x=1){eval("var x=2");return (delete x)===true?42:0})(42)"##,
+        r##"return (function({x}){eval("var arguments=2");return (delete arguments)===false?42:0})({x:42})"##,
+        r##"return (function({x}){eval("var x=2");return (delete x)===false?42:0})({x:42})"##,
+        r##"return (function({x=1}){eval("var arguments=2");return (delete arguments)===true?42:0})({x:42})"##,
+        r##"return (function({x=1}){eval("var x=2");return (delete x)===true?42:0})({x:42})"##,
+        r##"return (function([x]){eval("var arguments=2");return (delete arguments)===false?42:0})([42])"##,
+        r##"return (function([x]){eval("var x=2");return (delete x)===false?42:0})([42])"##,
+        r##"return (function([x=1]){eval("var arguments=2");return (delete arguments)===true?42:0})([42])"##,
+        r##"return (function([x=1]){eval("var x=2");return (delete x)===true?42:0})([42])"##,
+        r##"return (function(...x){eval("var arguments=2");return (delete arguments)===false?42:0})(42)"##,
+        r##"return (function(...x){eval("var x=2");return (delete x)===false?42:0})(42)"##,
+        r##"return (function({["x"]:x}){eval("var x=2");return (delete x)===true?42:0})({x:42,a:{x:42}})"##,
+        r##"return (function({"x":x}){eval("var x=2");return (delete x)===false?42:0})({x:42,a:{x:42}})"##,
+        r##"return (function({a:{x}}){eval("var x=2");return (delete x)===false?42:0})({x:42,a:{x:42}})"##,
+        r##"return (function({a:{x=1}}){eval("var x=2");return (delete x)===true?42:0})({x:42,a:{x:42}})"##,
+        r##"return (function({a:{["x"]:x}}){eval("var x=2");return (delete x)===true?42:0})({x:42,a:{x:42}})"##,
+        r##"return (function(x=42,get=()=>arguments){eval('var arguments=2');return get()[0]===42&&arguments===2?42:0})(42)"##,
+        r##"return (function(x=42,get=()=>arguments){eval('var [arguments]=[2]');return get()[0]===42&&eval("arguments")===2?42:0})(42)"##,
+        r##"return (function(x=42,get=()=>arguments){eval('function arguments(){return 2}');return get()[0]===42&&((()=>arguments)())()===2?42:0})(42)"##,
+        r##"return (function(x=42,get=()=>eval("arguments")){eval('var [arguments]=[2]');return get()[0]===42&&arguments===2?42:0})(42)"##,
+        r##"return (function(x=42,get=()=>eval("arguments")){eval('function arguments(){return 2}');return get()[0]===42&&(eval("arguments"))()===2?42:0})(42)"##,
+    ] {
+        stepped::check(&format!("(function(){{{body}}})()"));
+    }
+}
+
+#[test]
+fn dynamic_variables_precede_only_outer_object_environments() {
+    for body in [
+        r##"with({x:1}){return (function(){{eval('var x=42');return x}})()}"##,
+        r##"with({x:1}){return (function(){{eval('function x(){return 42}');return (x)()}})()}"##,
+        r##"with({x:1}){return (function(){{eval('var x=42');return eval("x")}})()}"##,
+        r##"with({x:1}){return (function(){{eval('function x(){return 42}');return (eval("x"))()}})()}"##,
+        r##"with({x:1}){return (function(){{eval('var x=42');return (()=>x)()}})()}"##,
+        r##"with({x:1}){return (function(){{eval('function x(){return 42}');return ((()=>x)())()}})()}"##,
+        r##"with({x:1}){return (function(){{eval('var x=42');return (()=>eval("x"))()}})()}"##,
+        r##"with({x:1}){return (function(){{eval('function x(){return 42}');return ((()=>eval("x"))())()}})()}"##,
+        r##"with(new Proxy({x:0},{has(t,k){if(k==='x')throw 1;return k in t}})){return (function(){eval('var x=42');return x})()}"##,
+        r##"with(new Proxy({x:0},{has(t,k){if(k==='x')throw 1;return k in t}})){return (function(){eval('var [x]=[42]');return eval("x")})()}"##,
+        r##"with(new Proxy({x:0},{has(t,k){if(k==='x')throw 1;return k in t}})){return (function(){eval('var x=41');return ++x})()}"##,
+        r##"with(new Proxy({x:0},{has(t,k){if(k==='x')throw 1;return k in t}})){return (function(){eval('var [x]=[41]');x+=1;return x})()}"##,
+        r##"with(new Proxy({x:0},{has(t,k){if(k==='x')throw 1;return k in t}})){return (function(){eval('var x=41');return eval("x+=1;x")})()}"##,
+        r##"with(new Proxy({x:0},{has(t,k){if(k==='x')throw 1;return k in t}})){return (function(){eval('var [x]=[42]');return eval("eval(\"x\")")})()}"##,
+        r##"with(new Proxy({x:0},{has(t,k){if(k==='x')throw 1;return k in t}})){return (function(){eval('var x=42');return delete x?42:0})()}"##,
+        r##"with({x:42}){return (function(){eval("var x=41");with({x:42}){return x}})()}"##,
+        r##"with({x:42}){return (function(){eval("var x=41");return x+1})()}"##,
+        r##"with({x:42}){return (function(){eval("var x=41");with({x:1,[Symbol.unscopables]:{x:true}}){return eval("x")+1}})()}"##,
+        r##"with({x:42}){return (function(){eval("var x=41");delete x;return (()=>x)()})()}"##,
+        r##"with({x:42}){return (function(){eval("var x=41");with({x:42}){return (()=>eval("x"))()}})()}"##,
+        r##"with({x:42}){return (function(){eval("var x=41");return (()=>eval("x"))()+1})()}"##,
+    ] {
+        stepped::check(&format!("(function(){{{body}}})()"));
+    }
+}
+
+#[test]
+fn deleted_eval_binding_keeps_its_assignment_base() {
+    // A saved declarative reference cannot fall through to globalThis.
+    // A computed RHS of a destructuring assignment precedes target lookup.
+    for assignment in [
+        "v=(drop(),42)",
+        "v+=(drop(),41)",
+        "v&&=(drop(),42)",
+        "[v=(drop(),42)]=[]",
+        "({v=(drop(),42)}={})",
+    ] {
+        for (directive, result) in [("", "v===42"), ("'use strict';", "caught && v===7")] {
+            stepped::check(&format!(
+                r#"
+                globalThis.v=7;
+                (function() {{
+                    eval("var v=1");
+                    function drop() {{ delete v }}
+                    let caught=false;
+                    try {{ (function() {{ {directive} {assignment} }})() }}
+                    catch (e) {{ caught=e instanceof ReferenceError }}
+                    return {result} && globalThis.v===7 ? 42 : 0
+                }})()
+            "#
+            ));
+        }
+    }
+    stepped::check(
+        r#"
+        globalThis.v=7;
+        (function() {
+            eval("var v=1");
+            function drop() { delete v }
+            (function() { "use strict"; [v]=[(drop(),42)] })();
+            return globalThis.v
+        })()
+    "#,
+    );
+}

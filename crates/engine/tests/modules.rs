@@ -976,7 +976,12 @@ fn explicit_module_source_and_function_budgets() {
                 source: dependency,
             },
         ];
-        assert!(compile_modules(&table, "main").is_err());
+        assert!(
+            ModuleLimits::embedded()
+                .compile(&[], &table, "main")
+                .is_err()
+        );
+        assert!(compile_modules(&table, "main").is_ok());
         assert_eq!(
             source_only.compile(&[], &table, "main").is_err(),
             needs_function
@@ -1005,7 +1010,7 @@ fn explicit_module_source_and_function_budgets() {
 #[test]
 fn extended_module_limits_keep_per_unit_and_total_caps() {
     use ruvex_engine::ModuleLimits;
-    let limits = ModuleLimits::new(usize::MAX, usize::MAX);
+    let limits = ModuleLimits::custom(256 << 10, 256 << 10, 1 << 20);
     let raw = " ".repeat(256 << 10);
     let graph: Vec<_> = ["main", "a", "b", "c"]
         .into_iter()
@@ -1031,4 +1036,243 @@ fn extended_module_limits_keep_per_unit_and_total_caps() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn typed_resources_are_private_bounded_and_cached_by_format() {
+    use ruvex_engine::ResourceModule;
+    let p = compile_modules(&[ModuleSource {specifier: "main", source: r#"
+        let a = await import('payload', {with:{type:'bytes'}});
+        let b = await import('payload', {with:{type:'text'}});
+        if (a === b || b.default !== 'hi' || a.default[0] !== 104 ||
+            !a.default.buffer.immutable || !(a.default instanceof Uint8Array)) throw 1;
+        if (a !== await import('payload',{with:{type:'bytes'}})) throw 2;
+        if ((await import('binary',{with:{type:'bytes'}})).default[1] !== 255) throw 3;
+        let rejected = 0;
+        try { await import('binary',{with:{type:'text'}}) } catch (e) { if(e instanceof TypeError) rejected++ }
+        try { await import('payload') } catch (e) { if(e instanceof TypeError) rejected++ }
+        if(rejected !== 2) throw 4;
+    "#}], "main").unwrap();
+    let entries = [
+        ResourceModule {
+            specifier: "payload",
+            bytes: b"hi",
+        },
+        ResourceModule {
+            specifier: "binary",
+            bytes: &[0, 255],
+        },
+    ];
+    let mut task = Task::start(&p, 1 << 18).unwrap();
+    task.configure_resources(&entries).unwrap();
+    assert_eq!(task.resume(&mut 20000), Progress::Done(Value::Undefined));
+    assert!(task.configure_resources(&[]).is_err());
+}
+
+#[test]
+fn resource_configuration_fails_atomically_without_exposing_ungranted_bytes() {
+    use ruvex_engine::ResourceModule;
+    let program = compile_modules(
+        &[ModuleSource {
+            specifier: "entry",
+            source: r#"
+        let item=await import('a',{with:{type:"bytes"}});
+        if(item.default[0]!==42)throw 1;
+        let denied=false;
+        try { await import('b',{with:{type:"text"}}) }catch(e){denied=e instanceof TypeError}
+        if(!denied)throw 2;
+    "#,
+        }],
+        "entry",
+    )
+    .unwrap();
+    let allowed = [ResourceModule {
+        specifier: "a",
+        bytes: &[42],
+    }];
+    let duplicate = [
+        ResourceModule {
+            specifier: "b",
+            bytes: b"x",
+        },
+        ResourceModule {
+            specifier: "b",
+            bytes: b"y",
+        },
+    ];
+    let large = vec![0; (256 << 10) + 1];
+    let oversized = [ResourceModule {
+        specifier: "a",
+        bytes: &large,
+    }];
+    let mut task = Task::start(&program, 1 << 18).unwrap();
+    task.configure_resources(&allowed).unwrap();
+    assert!(task.configure_resources(&duplicate).is_err());
+    assert!(task.configure_resources(&oversized).is_err());
+    for _ in 0..10000 {
+        match task.resume(&mut 1) {
+            Progress::Paused => {
+                task.collect().unwrap();
+            }
+            Progress::Done(Value::Undefined) => return,
+            other => panic!("{other:?}"),
+        };
+    }
+    panic!("resource evaluation did not finish");
+}
+
+#[test]
+fn static_resource_cells_share_dynamic_namespaces_without_executing_source() {
+    use ruvex_engine::ResourceModule;
+    let modules = [
+        ModuleSource {
+            specifier: "entry",
+            source: r#"
+            import bytes, * as ns from 'asset' with {type:'bytes'};
+            import {again} from 'other';
+            import text from 'asset' with {type:'text'};
+            if(bytes !== again || text !== 'hi' || bytes[1] !== 105 || !bytes.buffer.immutable)throw 1;
+            if(ns !== await import('asset',{with:{type:'bytes'}})) throw 2;
+        "#,
+        },
+        ModuleSource {
+            specifier: "other",
+            source: "export {default as again} from 'asset' with {type:'bytes'};",
+        },
+        ModuleSource {
+            specifier: "asset",
+            source: "throw 3;",
+        },
+    ];
+    let p = compile_modules(&modules, "entry").unwrap();
+    let grants = [ResourceModule {
+        specifier: "asset",
+        bytes: b"hi",
+    }];
+    let mut task = Task::start(&p, 1 << 18).unwrap();
+    task.configure_resources(&grants).unwrap();
+    assert_eq!(task.resume(&mut 50000), Progress::Done(Value::Undefined));
+    let mut denied = Task::start(&p, 1 << 18).unwrap();
+    assert!(!matches!(denied.resume(&mut 50000), Progress::Done(_)));
+}
+
+#[test]
+fn resource_exports_are_default_only_and_do_not_leak_through_stars() {
+    let graph = [ModuleSource {
+        specifier: "main",
+        source: "import {absent} from 'file' with {type:'bytes'};",
+    }];
+    assert!(matches!(
+        compile_modules(&graph, "main"),
+        Err(ModuleError::MissingExport)
+    ));
+    let graph = [
+        ModuleSource {
+            specifier: "main",
+            source: "import * as ns from 'bridge';if(Object.keys(ns).length!==0) throw 1;",
+        },
+        ModuleSource {
+            specifier: "bridge",
+            source: "export * from 'file' with {type:'text'};",
+        },
+    ];
+    let p = compile_modules(&graph, "main").unwrap();
+    let grants = [ruvex_engine::ResourceModule {
+        specifier: "file",
+        bytes: b"text",
+    }];
+    let mut task = Task::start(&p, 1 << 18).unwrap();
+    task.configure_resources(&grants).unwrap();
+    assert_eq!(task.resume(&mut 10000), Progress::Done(Value::Undefined));
+}
+
+#[test]
+fn deferred_resource_imports_keep_attributes_and_bind_to_namespace_cells() {
+    let graph = [
+        ModuleSource {
+            specifier: "entry",
+            source: r#"
+            let m=await import('bridge');
+            let ns=await import('file',{with:{type:'bytes'}});
+            if(m.data!==ns.default || m.text!=='AB' || m.data[1]!==66)throw 1;
+            if(Reflect.set(ns,'default',0) || Object.getPrototypeOf(ns)!==null)throw 2;
+            if(!Object.getOwnPropertyDescriptor(ns,'default').writable)throw 3;
+        "#,
+        },
+        ModuleSource {
+            specifier: "bridge",
+            source: r#"
+            import data from 'file' with {type:'bytes'};
+            import text from 'file' with {type:'text'};
+            export {data,text};
+        "#,
+        },
+    ];
+    let p = ruvex_engine::compile_module_bundle(&[], &graph, "entry").unwrap();
+    let grants = [ruvex_engine::ResourceModule {
+        specifier: "file",
+        bytes: b"AB",
+    }];
+    let mut task = Task::start(&p, 1 << 18).unwrap();
+    task.configure_resources(&grants).unwrap();
+    assert_eq!(task.resume(&mut 50000), Progress::Done(Value::Undefined));
+}
+
+#[test]
+fn standard_graph_budget_includes_unreachable_sources_and_prelude() {
+    use ruvex_engine::CompileLimits;
+    let raw = " ".repeat(16 << 20);
+    let graph = ["main", "a", "b", "c"].map(|specifier| ModuleSource {
+        specifier,
+        source: &raw,
+    });
+    let limits = CompileLimits::standard();
+    assert!(limits.compile(&[], &graph, "main").is_ok());
+    assert!(matches!(
+        limits.compile(&["1"], &graph, "main"),
+        Err(ModuleError::Limit)
+    ));
+    assert!(matches!(
+        limits.script_bundle(&["1"], &graph),
+        Err(ModuleError::Limit)
+    ));
+}
+
+#[test]
+fn graph_budgets_apply_before_and_after_json_lowering() {
+    use ruvex_engine::CompileLimits;
+    let check = |raw: &str, source, total, accepted| {
+        let config = CompileLimits::custom(source, source, total);
+        let graph = [
+            ModuleSource {
+                specifier: "main",
+                source: "1",
+            },
+            ModuleSource {
+                specifier: "v.json",
+                source: raw,
+            },
+        ];
+        for result in [
+            config.compile(&["42"], &graph, "main"),
+            config.bundle(&["42"], &graph, "main"),
+            config.script_bundle(&["42"], &graph),
+        ] {
+            if accepted {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(ModuleError::Limit)));
+            }
+        }
+    };
+    // A single digit becomes a 16-byte default export.
+    check("1", 16, 19, true);
+    check("1", 15, 19, false);
+    check("1", 16, 18, false);
+    let padded = format!("{}1", " ".repeat(31));
+    check(&padded, 32, 35, true);
+    check(&padded, 32, 34, false);
+    check(&padded, 31, 35, false);
+    // Invalid, unreferenced JSON remains deferred.
+    check("[", 2, 4, true);
 }

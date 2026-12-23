@@ -19,6 +19,8 @@ mod enumerable;
 mod errors;
 mod functions;
 mod instant;
+#[cfg(feature = "intl")]
+mod intl;
 mod iterators;
 mod json_parse;
 mod math;
@@ -36,6 +38,7 @@ mod visit;
 mod weak;
 mod wrappers;
 static LIBRARY: Library = Library {
+    resource_namespace: promise::imports::resource_namespace,
     array_push: core::num::NonZeroU16::new(Method::Push as u16).unwrap(),
     script_entry: core::num::NonZeroU16::new(Method::RunScript as u16).unwrap(),
     async_entry: core::num::NonZeroU16::new(Method::AsyncEntry as u16).unwrap(),
@@ -193,7 +196,8 @@ static LIBRARY: Library = Library {
     },
     synchronous: |code| {
         Method::resolve(code).is_some_and(|method| {
-            binary::is_getter(method)
+            (!cfg!(feature = "intl") && method == Method::BigIntLocale)
+                || binary::is_getter(method)
                 || matches!(
                     method,
                     Method::GetParent
@@ -211,7 +215,6 @@ static LIBRARY: Library = Library {
                         | Method::SymbolPrimitive
                         | Method::SymbolToString
                         | Method::BigIntValue
-                        | Method::BigIntLocale
                         | Method::Boolean
                         | Method::IsInteger
                         | Method::IsSafeInteger
@@ -224,6 +227,22 @@ static LIBRARY: Library = Library {
 };
 pub struct Task<'p>(ruvex_vm::Task<'p>);
 impl<'p> Task<'p> {
+    /// Select the Temporal parser before the first resume.
+    #[cfg(feature = "temporal-provider")]
+    pub fn enable_temporal(
+        &mut self,
+        provider: &'p dyn crate::TemporalProvider,
+    ) -> Result<(), StorageError> {
+        self.0.configure_temporal(provider)
+    }
+    #[cfg(feature = "intl")]
+    pub fn enable_intl(
+        &mut self,
+        provider: &'p dyn crate::LocaleProvider,
+    ) -> Result<(), StorageError> {
+        self.0.configure_locales(provider, standard::install_intl)
+    }
+
     /// Identify a native error without relying on its mutable name or constructor.
     pub fn uncaught_is_builtin_error(&self, name: &[u16]) -> bool {
         let Some(code) = self.0.uncaught_intrinsic_error(name) else {
@@ -353,6 +372,11 @@ fn is_constructor(method: Method) -> bool {
             | Method::Boolean
             | Method::String
             | Method::PromiseCtor
+            | Method::NumberFormatCtor
+            | Method::PluralCtor
+            | Method::DateTimeCtor
+            | Method::CollatorCtor
+            | Method::LocaleCtor
             | Method::RegistryCtor
             | Method::WeakRefCtor
             | Method::WeakMapCtor
@@ -439,6 +463,22 @@ fn step_in_realm(c: &mut Invocation<'_>, method: Method) -> Step {
         return Err(TYPE);
     }
     let first = c.argument(0)?;
+    #[cfg(feature = "intl")]
+    if c.locale_provider.is_some() && matches!(method, Method::NumberLocale | Method::BigIntLocale)
+    {
+        return intl::services::dispatch(c, method, first);
+    }
+    #[cfg(feature = "intl")]
+    if method == Method::LocaleCtor {
+        return intl::construct(c, first);
+    }
+    #[cfg(feature = "intl")]
+    if matches!(
+        method,
+        Method::NumberFormatCtor | Method::DateTimeCtor | Method::PluralCtor | Method::CollatorCtor
+    ) {
+        return intl::services::dispatch(c, method, first);
+    }
     if let Some(target) = c.alternate_target {
         return functions::alternate(c, method, first, target);
     }
@@ -990,6 +1030,110 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::ReflectPreventExtensions
         | Method::ReflectSet
         | Method::ReflectSetPrototypeOf => reflect::operation(c, first, method),
+        #[cfg(feature = "intl")]
+        Method::GetCanonicalLocales => intl::canonical(c, first),
+        #[cfg(feature = "intl")]
+        Method::NumberFormatCtor
+        | Method::CollatorCtor
+        | Method::NumberSupported
+        | Method::CollatorSupported
+        | Method::PluralCtor
+        | Method::PluralSupported
+        | Method::DateTimeCtor
+        | Method::DateTimeSupported
+        | Method::DateTimeResolved
+        | Method::DateTimeGetter
+        | Method::DateTimeValue
+        | Method::DateTimeParts
+        | Method::DateTimeRange
+        | Method::DateTimeRangeParts
+        | Method::PluralResolved
+        | Method::PluralSelect
+        | Method::PluralRange
+        | Method::NumberResolved
+        | Method::NumberGetter
+        | Method::NumberRange
+        | Method::NumberRangeParts
+        | Method::NumberParts
+        | Method::NumberFormatValue
+        | Method::CollatorGetter
+        | Method::CollatorCompare
+        | Method::CollatorResolved => intl::services::dispatch(c, method, first),
+        #[cfg(feature = "intl")]
+        Method::LocaleCtor
+        | Method::LocaleCollations
+        | Method::LocaleNumbers
+        | Method::LocaleZones
+        | Method::LocaleCalendars
+        | Method::LocaleHourCycles
+        | Method::LocaleWeekInfo
+        | Method::LocaleTextInfo
+        | Method::LocaleMaximize
+        | Method::LocaleMinimize
+        | Method::LocaleToString
+        | Method::LocaleBaseName
+        | Method::LocaleLanguage
+        | Method::LocaleScript
+        | Method::LocaleRegion
+        | Method::LocaleVariants
+        | Method::LocaleFirstDay
+        | Method::LocaleCalendar
+        | Method::LocaleCollation
+        | Method::LocaleHourCycle
+        | Method::LocaleCaseFirst
+        | Method::LocaleNumeric
+        | Method::LocaleNumberingSystem => intl::get(c, method),
+        #[cfg(not(feature = "intl"))]
+        Method::GetCanonicalLocales
+        | Method::NumberFormatCtor
+        | Method::CollatorCtor
+        | Method::NumberSupported
+        | Method::CollatorSupported
+        | Method::PluralCtor
+        | Method::PluralSupported
+        | Method::DateTimeCtor
+        | Method::DateTimeSupported
+        | Method::DateTimeResolved
+        | Method::DateTimeGetter
+        | Method::DateTimeValue
+        | Method::DateTimeParts
+        | Method::DateTimeRange
+        | Method::DateTimeRangeParts
+        | Method::PluralResolved
+        | Method::PluralSelect
+        | Method::PluralRange
+        | Method::NumberResolved
+        | Method::NumberGetter
+        | Method::NumberRange
+        | Method::NumberRangeParts
+        | Method::NumberParts
+        | Method::NumberFormatValue
+        | Method::CollatorGetter
+        | Method::CollatorCompare
+        | Method::CollatorResolved
+        | Method::LocaleCtor
+        | Method::LocaleCollations
+        | Method::LocaleNumbers
+        | Method::LocaleZones
+        | Method::LocaleCalendars
+        | Method::LocaleHourCycles
+        | Method::LocaleWeekInfo
+        | Method::LocaleTextInfo
+        | Method::LocaleMaximize
+        | Method::LocaleMinimize
+        | Method::LocaleToString
+        | Method::LocaleBaseName
+        | Method::LocaleLanguage
+        | Method::LocaleScript
+        | Method::LocaleRegion
+        | Method::LocaleVariants
+        | Method::LocaleFirstDay
+        | Method::LocaleCalendar
+        | Method::LocaleCollation
+        | Method::LocaleHourCycle
+        | Method::LocaleCaseFirst
+        | Method::LocaleNumeric
+        | Method::LocaleNumberingSystem => Err(UNKNOWN),
         Method::ReflectApply | Method::ReflectConstruct => functions::reflect(c, first, method),
         Method::IsError => Ok(Some(Value::Boolean(
             matches!(first, Value::Object(h) if c.heap.error_code(h)?.is_some()),
@@ -1032,9 +1176,12 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::BufferMaximum
         | Method::BufferResizable
         | Method::BufferDetached
+        | Method::BufferImmutable
         | Method::BufferResize
         | Method::BufferSlice
+        | Method::BufferSliceImmutable
         | Method::BufferTransfer
+        | Method::BufferTransferImmutable
         | Method::BufferTransferFixed
         | Method::DataView
         | Method::TypedArray
@@ -1135,10 +1282,10 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::SymbolDescription
         | Method::SymbolToString => symbols::call(c, first, method),
         Method::String => {
-            if let Value::Symbol(id) = first {
-                if !c.construct {
-                    return symbols::show(c, id);
-                }
+            if let Value::Symbol(id) = first
+                && !c.construct
+            {
+                return symbols::show(c, id);
             }
             let value = if c.count == 0 {
                 Value::String(ruvex_heap::PayloadKey::Empty)

@@ -68,10 +68,20 @@ impl Heap {
                     _ => {}
                 }
                 self.entries[i].marked = false;
-            } else if self.entries[i].payload.is_some()
-                && let Some(Payload::Object(object)) = self.reclaim(i)
-            {
-                self.recycle_object(object);
+            } else if self.entries[i].payload.is_some() {
+                match self.reclaim(i) {
+                    Some(Payload::Object(object)) => self.recycle_object(object),
+                    Some(Payload::Environment(mut v, _))
+                        if self.limit >= 32768
+                            && (1..=4).contains(&v.capacity())
+                            && self.spare_bindings[v.capacity() - 1].capacity() == 0 =>
+                    {
+                        v.clear();
+                        let index = v.capacity() - 1;
+                        self.spare_bindings[index] = v;
+                    }
+                    _ => (),
+                }
             }
         }
         self.threshold = self.stats.live_entries.saturating_add(self.interval);

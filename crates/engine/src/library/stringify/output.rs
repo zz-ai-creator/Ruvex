@@ -33,8 +33,23 @@ fn segment(c: &mut Invocation<'_>, value: Vec<u16>, close: bool) -> Result<(), F
     let comma = !close && emitted;
     let gap = c.string_units(option(c, GAP)?).ok_or(StorageError::Kind)?;
     let indent = !gap.is_empty() && (!close || emitted);
+    // Ordinary keys can be quoted directly in the final segment. Borrow
+    // only until append; escaped keys still use the full UTF-16 encoder.
+    let escaped;
+    let mut plain = false;
     let key = if !close && matches!(slot(c, KEYS)?, Value::Object(_)) {
-        Some(quote(c, slot(c, NAME)?)?)
+        let name = slot(c, NAME)?;
+        let raw = c.string_units(name).ok_or(StorageError::Kind)?;
+        if raw
+            .iter()
+            .all(|&u| u >= 32 && u != 34 && u != 92 && !(0xd800..=0xdfff).contains(&u))
+        {
+            plain = true;
+            Some(raw)
+        } else {
+            escaped = quote(c, name)?;
+            Some(escaped.as_slice())
+        }
     } else {
         None
     };
@@ -46,10 +61,9 @@ fn segment(c: &mut Invocation<'_>, value: Vec<u16>, close: bool) -> Result<(), F
         .checked_mul(if indent { gap.len() } else { 0 })
         .and_then(|n| n.checked_add(usize::from(indent) + usize::from(comma)))
         .and_then(|n| {
-            n.checked_add(
-                key.as_ref()
-                    .map_or(0, |k| k.len() + 1 + usize::from(!gap.is_empty())),
-            )
+            n.checked_add(key.as_ref().map_or(0, |k| {
+                k.len() + 2 * usize::from(plain) + 1 + usize::from(!gap.is_empty())
+            }))
         })
         .and_then(|n| n.checked_add(value.len()))
         .ok_or(StorageError::Limit)?;
@@ -64,7 +78,13 @@ fn segment(c: &mut Invocation<'_>, value: Vec<u16>, close: bool) -> Result<(), F
         }
     }
     if let Some(k) = key {
-        text.extend_from_slice(&k);
+        if plain {
+            text.push(34)
+        }
+        text.extend_from_slice(k);
+        if plain {
+            text.push(34)
+        }
         text.push(u16::from(b':'));
         if !gap.is_empty() {
             text.push(u16::from(b' '));

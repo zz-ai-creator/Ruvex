@@ -90,12 +90,44 @@ fn finish(
         .map(|v| units(c, v).map(|s| s.len()))
         .transpose()?
         .unwrap_or(0);
+    // A one-unit literal has no substitution tokens, including a lone
+    // dollar. Preserve the work debit for each match, then map in one pass.
+    if all && cost == 1 && units(c, needle)?.len() == 1 {
+        let replacement = units(c, template.ok_or(UNKNOWN)?)?[0];
+        let needle = units(c, needle)?[0];
+        let len = c.with_string_work(source, source, |s, _, work| {
+            *work = work.checked_sub(s.len() as u64).ok_or(StorageError::Work)?;
+            let mut matched = false;
+            for &unit in s {
+                if unit == needle {
+                    *work = work.checked_sub(2).ok_or(StorageError::Work)?;
+                    matched = true;
+                }
+            }
+            Ok(if matched { s.len() } else { 0 })
+        })?;
+        if len == 0 {
+            return Ok(Some(source));
+        }
+        if len > available / 2 {
+            return Err(StorageError::Limit.into());
+        }
+        let mut out = c.heap.buffer(len)?;
+        out.extend(
+            units(c, source)?
+                .iter()
+                .map(|&x| if x == needle { replacement } else { x }),
+        );
+        return result(c, out);
+    }
+    let mut first = None;
     let found = c.with_string_work(source, needle, |s, p, work| {
         *work = work.checked_sub(s.len() as u64).ok_or(StorageError::Work)?;
         let mut start = 0;
         let mut found = false;
         while let Some(pos) = next(s, p, start, available)? {
             found = true;
+            first.get_or_insert(pos);
             *work = work
                 .checked_sub(2 * cost as u64)
                 .ok_or(StorageError::Work)?;
@@ -108,6 +140,26 @@ fn finish(
     })?;
     if !found {
         return Ok(Some(source));
+    }
+    // For literal replacement reuse the search already paid for.
+    // Templates with substitution tokens follow the general renderer.
+    if !all
+        && let (Some(pos), Some(v)) = (first, template)
+        && !units(c, v)?.contains(&36)
+    {
+        let width = units(c, needle)?.len();
+        let len = (units(c, source)?.len() - width)
+            .checked_add(cost)
+            .ok_or(StorageError::Limit)?;
+        if len > available / 2 {
+            return Err(StorageError::Limit.into());
+        }
+        let mut out = c.heap.buffer(len)?;
+        let s = units(c, source)?;
+        out.extend_from_slice(&s[..pos]);
+        out.extend_from_slice(units(c, v)?);
+        out.extend_from_slice(&s[pos + width..]);
+        return result(c, out);
     }
     let mut size = 0usize;
     render(c, source, needle, all, template, |part| {
@@ -136,6 +188,16 @@ pub(in crate::library) fn call(c: &mut Invocation<'_>, all: bool) -> Step {
     }
     let pattern = c.argument(0)?;
     let replacement = c.argument(1)?;
+    // Primitive strings require no coercion callbacks. The invocation
+    // already roots all three values, so no temporary pair is needed.
+    if c.phase == 0
+        && matches!(
+            (c.receiver, pattern, replacement),
+            (Value::String(_), Value::String(_), Value::String(_))
+        )
+    {
+        return finish(c, c.receiver, pattern, all, Some(replacement));
+    }
     loop {
         match c.phase {
             0 => {

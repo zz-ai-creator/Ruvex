@@ -1522,6 +1522,42 @@ impl Heap {
 
     /// Read own data or probe explicit ordinary links on a field miss.
     #[inline]
+    pub fn load_cached_literal(
+        &self,
+        h: Handle,
+        key: &[u16],
+        positions: &mut [u16; 4],
+        global: Option<Handle>,
+    ) -> Result<Option<PropertyValue>, StorageError> {
+        let head = self.header(h)?;
+        if key == LENGTH
+            && let Some(length) = head.fields.length()
+        {
+            return Ok(Some(Value::Number(length.value.into())));
+        }
+        if let Some(i) = head.fields.probe_positions(key, positions) {
+            return Ok(Self::own_value(head.fields.data_at(i)));
+        }
+        // Always rewalk links and shadowing descriptors. Method values
+        // are read afresh even when their slot is stable.
+        self.load_literal(h, key, &mut positions[0], global)
+    }
+
+    pub fn replace_cached_literal(
+        &mut self,
+        h: Handle,
+        key: &[u16],
+        value: PropertyValue,
+        positions: &mut [u16; 4],
+    ) -> Result<bool, StorageError> {
+        self.validate_member(value)?;
+        let fields = &mut self.header_mut(h)?.fields;
+        let Some(i) = fields.probe_positions(key, positions) else {
+            return Ok(false);
+        };
+        Ok(Self::replace_value(fields.writable_at(i), value))
+    }
+
     pub fn load_literal(
         &self,
         h: Handle,
@@ -1594,7 +1630,7 @@ impl Heap {
             return Ok(None);
         }
         let mut parent = head.parent.resolve(self.owner);
-        for _ in 0..4 {
+        for _ in 0..32 {
             let Prototype::Link(next) = parent else { break };
             if Some(next) == global {
                 break;

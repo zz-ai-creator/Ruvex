@@ -179,6 +179,8 @@ pub struct Heap {
     pub(super) suspended: Vec<super::realms::RealmState>,
     pub(super) entries: Vec<Entry>,
     pub(super) objects: usize,
+    // One cleared buffer per small capacity (1–4). No live edges.
+    pub(super) spare_bindings: [Vec<super::environment::Binding>; 4],
     pub(super) recycled: Vec<super::object::Object>,
     pub(super) atoms: Vec<Handle>,
     pub(super) owner: u32,
@@ -212,6 +214,7 @@ impl Heap {
             suspended: Vec::new(),
             objects: 0,
             recycled: Vec::new(),
+            spare_bindings: Default::default(),
             atoms: Vec::new(),
             owner: 0,
             free: NONE,

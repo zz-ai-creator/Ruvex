@@ -1,11 +1,11 @@
-//! No external symbols, calls, dynamic indexing or guest addresses.
+//! No external symbols, calls, unbounded indexing or guest addresses.
 //! All machine code is local to this process and owned by a single task.
 use cranelift_codegen::{
     Context,
     ir::{
-        AbiParam, InstBuilder, MemFlags,
+        AbiParam, InstBuilder, MemFlags, Value,
         condcodes::{FloatCC, IntCC},
-        types::{F64, I64},
+        types::{F64, I32, I64},
     },
     isa::OwnedTargetIsa,
     settings::{self, Configurable},
@@ -14,6 +14,18 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use ruvex_bytecode::Op::*;
 use ruvex_vm::jit::{Compiler, Kernel, Region};
 
+// Reduce in binary64 before truncating. Powers of two keep the
+// remainder exact even beyond i64. Saturating conversion maps NaN (also
+// infinity minus infinity) to zero as required by ECMAScript ToInt32.
+fn int32(b: &mut FunctionBuilder<'_>, x: Value) -> Value {
+    let scale = b.ins().f64const(4294967296.);
+    let q = b.ins().fdiv(x, scale);
+    let q = b.ins().trunc(q);
+    let high = b.ins().fmul(q, scale);
+    let rem = b.ins().fsub(x, high);
+    let n = b.ins().fcvt_to_sint_sat(I64, rem);
+    b.ins().ireduce(I32, n)
+}
 pub struct Backend {
     isa: OwnedTargetIsa,
     dump: bool,
@@ -52,22 +64,73 @@ impl Backend {
                 .load(F64, MemFlags::trusted(), regs, 8 * i32::from(slot));
             b.def_var(vars[slot as usize], x);
         }
+        let skipped = b.declare_var(I64);
+        let zero = b.ins().iconst(I64, 0);
+        b.def_var(skipped, zero);
+        let mut diamond = None;
         b.ins().jump(body, &[limit.into()]);
         b.switch_to_block(body);
         let left = b.block_params(body)[0];
         let (branch, words) = r.instructions().split_last()?;
-        let (cmp, ops) = words.split_last()?;
+        let (cmp, ops) = if branch.op == Return {
+            (branch, words)
+        } else {
+            words.split_last()?
+        };
         for (i, d) in ops.iter().enumerate() {
             let value = match d.op {
+                Less => {
+                    let x = b.use_var(vars[d.b as usize]);
+                    let y = b.use_var(vars[d.c as usize]);
+                    let flag = b.ins().fcmp(FloatCC::LessThan, x, y);
+                    let bit = b.ins().uextend(I64, flag);
+                    b.ins().fcvt_from_sint(F64, bit)
+                }
+                IfFalse => {
+                    let yes = b.create_block();
+                    let no = b.create_block();
+                    let join = b.create_block();
+                    diamond = Some((no, join));
+                    let x = b.use_var(vars[d.a as usize]);
+                    let z = b.ins().f64const(0.);
+                    let flag = b.ins().fcmp(FloatCC::Equal, x, z);
+                    b.ins().brif(flag, no, &[], yes, &[]);
+                    b.switch_to_block(yes);
+                    b.seal_block(yes);
+                    continue;
+                }
+                Jump => {
+                    let (no, join) = diamond?;
+                    b.ins().jump(join, &[]);
+                    b.switch_to_block(no);
+                    b.seal_block(no);
+                    let n = b.use_var(skipped);
+                    let n = b.ins().iadd_imm(n, 1);
+                    b.def_var(skipped, n);
+                    continue;
+                }
+                Get => {
+                    let offset = b.ins().isub(limit, left);
+                    let offset = b.ins().band_imm(offset, 63);
+                    let offset = b.ins().ishl_imm(offset, 3);
+                    let address = b.ins().iadd(cells, offset);
+                    b.ins().load(F64, MemFlags::trusted(), address, 0)
+                }
                 Constant => b.ins().f64const(r.constants()[i]),
-                LoadCell => b
-                    .ins()
-                    .load(F64, MemFlags::trusted(), cells, (8 * i) as i32),
+                GetLiteral | LoadCell => {
+                    b.ins()
+                        .load(F64, MemFlags::trusted(), cells, (8 * i) as i32)
+                }
                 _ => {
                     let x = b.use_var(vars[d.b as usize]);
                     match d.op {
                         Copy | Positive | ToNumeric => x,
                         Negate => b.ins().fneg(x),
+                        BitNot => {
+                            let n = int32(&mut b, x);
+                            let v = b.ins().bnot(n);
+                            b.ins().fcvt_from_sint(F64, v)
+                        }
                         Increment | Decrement => {
                             let one = b.ins().f64const(1.);
                             if d.op == Increment {
@@ -79,6 +142,23 @@ impl Backend {
                         _ => {
                             let y = b.use_var(vars[d.c as usize]);
                             match d.op {
+                                BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight => {
+                                    let a = int32(&mut b, x);
+                                    let c = int32(&mut b, y);
+                                    let v = match d.op {
+                                        BitAnd => b.ins().band(a, c),
+                                        BitOr => b.ins().bor(a, c),
+                                        BitXor => b.ins().bxor(a, c),
+                                        ShiftLeft => b.ins().ishl(a, c),
+                                        ShiftRight => b.ins().sshr(a, c),
+                                        _ => b.ins().ushr(a, c),
+                                    };
+                                    if d.op == LogicalRight {
+                                        b.ins().fcvt_from_uint(F64, v)
+                                    } else {
+                                        b.ins().fcvt_from_sint(F64, v)
+                                    }
+                                }
                                 Plus => b.ins().fadd(x, y),
                                 Minus => b.ins().fsub(x, y),
                                 Times => b.ins().fmul(x, y),
@@ -90,40 +170,60 @@ impl Backend {
                 }
             };
             b.def_var(vars[d.a as usize], value);
+            if i == 5
+                && let Some((_, join)) = diamond
+            {
+                b.ins().jump(join, &[]);
+                b.switch_to_block(join);
+                b.seal_block(join);
+            }
         }
-        let x = b.use_var(vars[cmp.b as usize]);
-        let y = b.use_var(vars[cmp.c as usize]);
-        let cc = match cmp.op {
-            Less => FloatCC::LessThan,
-            AtMost => FloatCC::LessThanOrEqual,
-            Greater => FloatCC::GreaterThan,
-            AtLeast => FloatCC::GreaterThanOrEqual,
-            Equal | StrictEq => FloatCC::Equal,
-            NotEqual | StrictNe => FloatCC::NotEqual,
-            _ => return None,
-        };
-        let flag = b.ins().fcmp(cc, x, y);
-        let taken = if branch.op == IfTrue {
-            flag
-        } else {
-            b.ins().bxor_imm(flag, 1)
-        };
-        let remaining = b.ins().iadd_imm(left, -1);
-        let more = b.ins().icmp_imm(IntCC::NotEqual, remaining, 0);
-        let repeat = b.ins().band(taken, more);
-        b.ins().brif(repeat, body, &[remaining.into()], exit, &[]);
-        b.seal_block(body);
-        b.switch_to_block(exit);
-        b.seal_block(exit);
-        for &slot in r.outputs() {
-            let x = b.use_var(vars[slot as usize]);
+        let result = if branch.op == Return {
+            b.seal_block(body);
+            let v = b.use_var(vars[branch.a as usize]);
             b.ins()
-                .store(MemFlags::trusted(), x, regs, 8 * i32::from(slot));
-        }
-        let n = b.ins().isub(limit, remaining);
-        let bits = b.ins().ishl_imm(n, 1);
-        let bit = b.ins().uextend(I64, taken);
-        let result = b.ins().bor(bits, bit);
+                .store(MemFlags::trusted(), v, regs, 8 * i32::from(branch.a));
+            b.ins().iconst(I64, 2)
+        } else {
+            let x = b.use_var(vars[cmp.b as usize]);
+            let y = b.use_var(vars[cmp.c as usize]);
+            let cc = match cmp.op {
+                Less => FloatCC::LessThan,
+                AtMost => FloatCC::LessThanOrEqual,
+                Greater => FloatCC::GreaterThan,
+                AtLeast => FloatCC::GreaterThanOrEqual,
+                Equal | StrictEq => FloatCC::Equal,
+                NotEqual | StrictNe => FloatCC::NotEqual,
+                _ => return None,
+            };
+            let flag = b.ins().fcmp(cc, x, y);
+            let taken = if branch.op == IfTrue {
+                flag
+            } else {
+                b.ins().bxor_imm(flag, 1)
+            };
+            let remaining = b.ins().iadd_imm(left, -1);
+            let more = b.ins().icmp_imm(IntCC::NotEqual, remaining, 0);
+            let repeat = b.ins().band(taken, more);
+            b.ins().brif(repeat, body, &[remaining.into()], exit, &[]);
+            b.seal_block(body);
+            b.switch_to_block(exit);
+            b.seal_block(exit);
+            for &slot in r.outputs() {
+                let x = b.use_var(vars[slot as usize]);
+                b.ins()
+                    .store(MemFlags::trusted(), x, regs, 8 * i32::from(slot));
+            }
+            if diamond.is_some() {
+                let n = b.use_var(skipped);
+                let n = b.ins().fcvt_from_sint(F64, n);
+                b.ins().store(MemFlags::trusted(), n, regs, 255 * 8);
+            }
+            let n = b.ins().isub(limit, remaining);
+            let bits = b.ins().ishl_imm(n, 1);
+            let bit = b.ins().uextend(I64, taken);
+            b.ins().bor(bits, bit)
+        };
         b.ins().return_(&[result]);
         b.finalize();
         if self.dump {
@@ -210,7 +310,7 @@ impl Kernel for Mapping {
     fn run(&self, regs: &mut [f64; 256], cells: &[f64; 96], limit: u64) -> (u64, bool) {
         type Entry = unsafe extern "C" fn(*mut f64, *const f64, u64) -> u64;
         // SAFETY: only lower() publishes mappings. SysV x86-64, two pointers
-        // and a bounded iteration count. All memory offsets are compile-time
+        // and a bounded iteration count. All memory offsets are masked to 0..64 or compile-time
         // u8 slots or region indices <96. The borrow pins both arrays and
         // keeps the RX allocation alive for the entire synchronous call.
         let f: Entry = unsafe { std::mem::transmute(self.ptr) };

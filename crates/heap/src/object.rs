@@ -1594,7 +1594,7 @@ impl Heap {
             return Ok(None);
         }
         let mut parent = head.parent.resolve(self.owner);
-        for _ in 0..4 {
+        for _ in 0..32 {
             let Prototype::Link(next) = parent else { break };
             if Some(next) == global {
                 break;

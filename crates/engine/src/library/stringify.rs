@@ -218,17 +218,55 @@ fn set_names(c: &mut Invocation<'_>, list: Slot) -> Result<(), Failure> {
     Ok(())
 }
 
-// Walk a single parent per step. References shared by siblings are fine.
+// Deep frames reuse the root-only GAP position in their own scratch record.
+const PATH: u8 = GAP;
+const INDEX_DEPTH: u64 = 12;
+
+fn path_hash(value: Slot) -> Result<u64, Failure> {
+    Ok(u64::from(object(value)?.cache_hint()))
+}
+
+// Index only committed holders. A collection retry can repeat an insertion
+// without mistaking the pending child for a cycle.
+fn ancestors(c: &mut Invocation<'_>, value: Slot) -> Result<Handle, Failure> {
+    let mut record = frame(c)?;
+    let (set, count) = if c.length == INDEX_DEPTH {
+        (
+            c.heap.collection(ruvex_heap::CollectionKind::Set, record)?,
+            INDEX_DEPTH,
+        )
+    } else {
+        (object(slot(c, PATH)?)?, 1)
+    };
+    for _ in 0..count {
+        let key = item(c, record, HOLDER)?;
+        c.heap
+            .collection_put(set, path_hash(key)?, key, key, |_, k| k == key)?;
+        record = object(item(c, record, PARENT)?)?;
+    }
+    if c.heap
+        .collection_get(set, path_hash(value)?, |_, k| k == value)?
+        .is_some()
+    {
+        return Err(TYPE);
+    }
+    Ok(set)
+}
+
 fn descend(c: &mut Invocation<'_>) -> Step {
     let value = slot(c, ITEM)?;
     let ancestor = c.prototype.take().ok_or(StorageError::Kind)?;
-    if let Value::Object(parent) = item(c, ancestor, PARENT)? {
+    let path = if c.length >= INDEX_DEPTH {
+        Some(ancestors(c, value)?)
+    } else if let Value::Object(parent) = item(c, ancestor, PARENT)? {
         if item(c, ancestor, HOLDER)? == value {
             return Err(TYPE);
         }
         c.prototype = Some(parent);
         return Ok(None);
-    }
+    } else {
+        None
+    };
     let array = slot(c, SEEN)? == Value::Boolean(true);
     // Prepare the private child first. Until publication the parent
     // must still hold the original value for a collection and retry.
@@ -237,6 +275,9 @@ fn descend(c: &mut Invocation<'_>) -> Step {
     save(c, PARENT, Value::Object(parent))?;
     save(c, INDEX, Value::Number(0.))?;
     save(c, EMITTED, Value::Boolean(false))?;
+    if let Some(set) = path {
+        save(c, PATH, Value::Object(set))?;
+    }
     let depth = c.length.checked_add(1).ok_or(StorageError::Limit)?;
     if array {
         save(c, KEYS, Value::Undefined)?;
@@ -266,6 +307,12 @@ fn next(c: &mut Invocation<'_>) -> Step {
     if index == integer(slot(c, SIZE)?)? {
         c.length = c.length.checked_sub(1).ok_or(StorageError::Kind)?;
         output::token(c, if list == Value::Undefined { b']' } else { b'}' }, true)?;
+        if c.length >= INDEX_DEPTH {
+            let set = object(slot(c, PATH)?)?;
+            let key = slot(c, HOLDER)?;
+            c.heap
+                .collection_delete(set, path_hash(key)?, |_, k| k == key)?;
+        }
         c.saved = Some(slot(c, PARENT)?);
         return output::advance(c);
     }

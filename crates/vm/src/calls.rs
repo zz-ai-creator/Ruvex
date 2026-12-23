@@ -493,6 +493,15 @@ impl Task<'_> {
                 return Some(());
             }
         }
+        #[cfg(feature = "jit")]
+        if let Some(state) = self.jit.as_mut()
+            && let Some((v, cost)) = state.leaf(&self.program, start, inputs, *budget)
+        {
+            self.frame.slots()[usize::from(ins.a)] = Value::Number(v);
+            self.previous = None;
+            *budget -= cost;
+            return Some(());
+        }
         let mut registers = [Value::Undefined; WIDTH];
         registers.get_mut(..count)?.copy_from_slice(inputs);
         let mut pending = None;

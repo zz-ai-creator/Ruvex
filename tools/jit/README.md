@@ -1,4 +1,4 @@
-# Experimental Cranelift numeric loops
+# Experimental Cranelift numeric regions
 
 This standalone embedding host targets Linux x86-64. It keeps the main
 workspace's dependency audit, no_std libraries and unsafe-code prohibition.
@@ -29,10 +29,20 @@ Use a single task per execution thread.
   backward branch identify an eligible header. The triggering pair is
   already paid for. The cache survives task restart and holds no guest values.
 * Up to 96 words including the final comparison and conditional backedge.
-  The body is straight-line copies, constants, unary numeric operations,
+  The body supports copies, constants, unary numeric operations,
   addition, subtraction, multiplication, division and read-only lexical loads.
-  No guest calls, writes to cells, allocation, internal branches, or guest
-  memory access from native code. An inner loop may qualify independently.
+  Bitwise operations and shifts use ECMAScript 32-bit conversion.
+  A single diamond with a less-than test, matching arithmetic arms and
+  common increment can branch internally. The kernel counts skipped jumps
+  in reserved slot 255 to refund the exact unused fuel.
+* Numeric leaf functions up to 32 words use the scalar call guards. One
+  lexical call at the loop header can inline a closed unary leaf after
+  rechecking its target and stack budget. Inlined locals use slots 240–255.
+  Native code cannot allocate, call guest functions or access the heap.
+* A header property load from an invariant receiver can use four field
+  position hints per site. Each entry checks the descriptor and any
+  intervening prototype links. A consecutive TypedArray reduction can
+  read a private copy of at most 64 numeric elements per entry.
   Dynamic input types and captured cells are checked again on each entry.
   Slots read before definition must be numbers. The comparison destination
   cannot be a numeric loop-carried input.
@@ -48,7 +58,7 @@ Use a single task per execution thread.
   No mid-iteration speculation or GC roots are needed. Interrupt polling
   still follows the host's fuel slices. Compilation consumes host time.
 * Default retained code budget 4 MiB, maximum 256 compiled sites, 1,024
-  observed sites, 64 KiB per region. Stop admitting code on saturation.
+  loop sites and 512 leaf sites, 64 KiB per region. Stop admitting code on saturation.
   Mapping size is page-rounded and checked on admission. Temporary compiler
   allocations, candidate mappings and metadata are outside this bound.
   Dropping or replacing the task's JIT releases all mappings. No persistent
@@ -59,7 +69,7 @@ Use a single task per execution thread.
 The only generated ABI is SysV x86-64 with two nonaliasing pointers to
 naturally aligned local f64 arrays and a positive bounded u64 iteration limit.
 All register offsets derive from u8 indices, and cell offsets from a bounded
-region. No indirect calls, guest-derived memory addresses, external relocations
+region or a masked index in the first 64 cells. No indirect calls, guest-derived memory addresses, external relocations
 or traps are admitted. The CLIF verifier is enabled. Cranelift generates a
 self-contained leaf, so the host uses codegen and frontend directly, without
 a symbol resolver. The private mapping is written RW, sealed RX, borrowed

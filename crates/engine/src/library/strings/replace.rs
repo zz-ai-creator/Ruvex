@@ -90,6 +90,36 @@ fn finish(
         .map(|v| units(c, v).map(|s| s.len()))
         .transpose()?
         .unwrap_or(0);
+    // A one-unit literal has no substitution tokens, including a lone
+    // dollar. Preserve the work debit for each match, then map in one pass.
+    if all && cost == 1 && units(c, needle)?.len() == 1 {
+        let replacement = units(c, template.ok_or(UNKNOWN)?)?[0];
+        let needle = units(c, needle)?[0];
+        let len = c.with_string_work(source, source, |s, _, work| {
+            *work = work.checked_sub(s.len() as u64).ok_or(StorageError::Work)?;
+            let mut matched = false;
+            for &unit in s {
+                if unit == needle {
+                    *work = work.checked_sub(2).ok_or(StorageError::Work)?;
+                    matched = true;
+                }
+            }
+            Ok(if matched { s.len() } else { 0 })
+        })?;
+        if len == 0 {
+            return Ok(Some(source));
+        }
+        if len > available / 2 {
+            return Err(StorageError::Limit.into());
+        }
+        let mut out = c.heap.buffer(len)?;
+        out.extend(
+            units(c, source)?
+                .iter()
+                .map(|&x| if x == needle { replacement } else { x }),
+        );
+        return result(c, out);
+    }
     let found = c.with_string_work(source, needle, |s, p, work| {
         *work = work.checked_sub(s.len() as u64).ok_or(StorageError::Work)?;
         let mut start = 0;

@@ -165,3 +165,39 @@ fn loop_carried_float_results_preserve_sign_and_nan() {
         assert!(t.jit_stats().iterations > 0);
     }
 }
+
+#[test]
+fn extended_regions_preserve_fuel_and_dispatch() {
+    for source in [
+        "function f(x){return (x+2)*x-1}function g(n){let s=0;for(let i=0;i<n;i++)s+=f(i);return s}let a=g(18);f=x=>x+3;a+g(18)",
+        "function g(n){let s=0;for(let i=0;i<n;i++){if(i<9)s+=i;else s-=i}return s}g(18)",
+        "function g(x){for(let i=0;i<18;i++)x=((~x<<35)^i)|(x>>>-5);return x}g(1e100)+g(-4294967297.3)+g(Infinity)+g(NaN)",
+        "function g(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s}let a=new Float64Array(67);a[66]=7;g(a,67)===7 && g(a,68)!==0",
+        "function g(a,n){let s=0;for(let i=0;i<n;i++)s+=a.x;return s}let p={x:2},a=Object.create(p),r=g(a,18);a.x=3;r+=g(a,18);delete a.x;let n=0;Object.defineProperty(p,'x',{get(){return ++n}});r+g(a,18)+n",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        for cut in 0..420 {
+            let (mut x, mut y) = (cut, cut);
+            let result = a.resume(&mut x);
+            assert_eq!(result, b.resume(&mut y), "{source} at {cut}");
+            let paused = matches!(result, Progress::Paused);
+            assert_eq!((a.position(), x), (b.position(), y), "{source} at {cut}");
+            if paused {
+                let (mut x, mut y) = (10000, 10000);
+                let expected = a.resume(&mut x);
+                assert!(
+                    matches!(expected, Progress::Done(_)),
+                    "{source}: {expected:?}"
+                );
+                assert_eq!(expected, b.resume(&mut y), "{source} at {cut}");
+                assert_eq!(x, y, "{source} at {cut}");
+            }
+            a.restart().unwrap();
+            b.restart().unwrap();
+        }
+        assert!(b.jit_stats().iterations > 0, "{source}");
+    }
+}

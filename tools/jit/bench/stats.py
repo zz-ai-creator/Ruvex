@@ -20,13 +20,14 @@ def load(src):
         rows=[r.split() for r in lines[1:]]
         results[k]=[marker(row[-1]) for row in rows]
         times,cpu,rss,dirty=[list(map(int,x)) for x in list(zip(*rows))[:4]]
-        hits=compiled=ns=0
+        leaves=hits=compiled=ns=0
         if e in ['interp','auto']:
             v=[list(map(int,re.findall(r': (\d+)',line))) for line in err.splitlines() if 'Stats {' in line]
             assert len(v)==2 and v[0][:2]==v[1][:2],err
             compiled,ns=v[0][:2]
             hits=v[1][5]-v[0][5]
-        good[k]=[st.median(times)/1e6,st.median(cpu)/1e6,warm/1024,max(warm,peak,*rss)/1024,st.median(dirty)/1024,compiled,ns/1e6,hits]
+            if len(v[0])>8:leaves=v[1][8]-v[0][8]
+        good[k]=[st.median(times)/1e6,st.median(cpu)/1e6,warm/1024,max(warm,peak,*rss)/1024,st.median(dirty)/1024,compiled,ns/1e6,leaves,hits]
     return good,failed,results
 
 if __name__=='__main__':
@@ -36,7 +37,7 @@ if __name__=='__main__':
     common=[]
     with open('details.csv','w') as d:
         w=csv.writer(d)
-        w.writerow(['case','engine','status','ms','cpu_ms','warm_MiB','high_MiB','dirty_MiB','compiled','compile_ms','timed_native_iterations'])
+        w.writerow(['case','engine','status','ms','cpu_ms','warm_MiB','high_MiB','dirty_MiB','compiled','compile_ms','timed_leaf_calls','timed_native_iterations'])
         for n in names:
             if all((n,e) in g for e in engines):
                 if len({tuple(res[n,e]) for e in engines})==1:common.append(n)
@@ -46,9 +47,9 @@ if __name__=='__main__':
     print('success',Counter(e for n,e in g),'failed',Counter((e,v) for (n,e),v in f.items()))
     with open('paired.csv','w') as d:
         w=csv.writer(d)
-        w.writerow(['case']+[e+'_'+unit for unit in ['ms','cpu_ms','warm_MiB','high_MiB','dirty_MiB'] for e in engines]+['auto_iterations'])
-        for n in common:w.writerow([n]+[g[n,e][i] for i in range(5) for e in engines]+[g[n,'auto'][-1]])
-    for label,group in [('all',common),('regular',[n for n in common if not n.startswith('v8')]),('v8',[n for n in common if n.startswith('v8')]),('native',[n for n in common if g[n,'auto'][-1]]),('fallback',[n for n in common if not g[n,'auto'][-1]])]:
+        w.writerow(['case']+[e+'_'+unit for unit in ['ms','cpu_ms','warm_MiB','high_MiB','dirty_MiB'] for e in engines]+['auto_iterations','auto_leaf_calls'])
+        for n in common:w.writerow([n]+[g[n,e][i] for i in range(5) for e in engines]+[g[n,'auto'][-1],g[n,'auto'][-2]])
+    for label,group in [('all',common),('regular',[n for n in common if not n.startswith('v8')]),('v8',[n for n in common if n.startswith('v8')]),('native',[n for n in common if any(g[n,'auto'][-2:])]),('fallback',[n for n in common if not any(g[n,'auto'][-2:])])]:
         print(label,len(group))
         if group:
             for e in engines:

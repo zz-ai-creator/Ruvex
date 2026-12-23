@@ -1,0 +1,56 @@
+use ruvex_engine::{Progress, Task, Value, compile_script};
+
+fn check(source: &str) {
+    let program = compile_script(source).unwrap();
+    let mut task = Task::start(&program, 65536).unwrap();
+    for _ in 0..1000 {
+        match task.resume(&mut 127) {
+            Progress::Paused => task.collect().unwrap(),
+            result => {
+                assert_eq!(result, Progress::Done(Value::Boolean(true)));
+                return;
+            }
+        };
+    }
+    panic!("script did not finish");
+}
+
+#[test]
+fn captured_load_observes_writes_and_distinct_owners() {
+    check(
+        "function make(x){return [()=>x, v=>{x=v}]} let a=make(1), b=make(2);
+        let ok=a[0]()===1 && b[0]()===2; a[1](3);
+        ok && a[0]()===3 && b[0]()===2",
+    );
+}
+
+#[test]
+fn deep_json_allows_siblings_and_rejects_back_edges() {
+    check("let a=[1], x=[a], root=[x,x], top=root;
+        for(let i=0;i<20;i++) top=[top];
+        let ok=JSON.stringify(top)==='['.repeat(20)+'[[[1]],[[1]]]'+']'.repeat(20);
+        function cyclic(){try{JSON.stringify(top)}catch(e){return e instanceof TypeError}return false}
+        a[0]=root; ok=ok && cyclic(); a[0]=top; ok && cyclic()");
+}
+
+#[test]
+fn inherited_load_rechecks_shadowing_and_links() {
+    check(
+        "let mid={x:1}, a=Object.create(mid), o=a;
+        for(let i=0;i<10;i++) o=Object.create(o);
+        function read(){return o.x}
+        let ok=read()===1; a.x=2; ok=ok && read()===2;
+        delete a.x; Object.setPrototypeOf(a,{get x(){return 3}});
+        ok && read()===3",
+    );
+}
+
+#[test]
+fn literal_replacement_uses_utf16_code_units() {
+    check(
+        r#"'aba'.replaceAll('a','$')==='$b$' &&
+        'abc'.replaceAll('x','y')==='abc' &&
+        '😀'.replaceAll('\ud83d','a')==='a\ude00' &&
+        'ab'.replaceAll('a',"$&$&")==='aab'"#,
+    );
+}

@@ -11,6 +11,8 @@ const READ: u8 = 3;
 const LOOKUP: u8 = 4;
 const EXPORT: u8 = 5;
 const READY: u8 = 6;
+const JSON_LOOKUP: u8 = 8;
+const UNKNOWN_ATTRIBUTES: u8 = 9;
 
 pub(super) fn step(c: &mut Invocation<'_>, op: Method, first: Slot) -> Step {
     if op == ImportResolve {
@@ -99,13 +101,11 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
         }
         READ => {
             if c.cursor as u64 == c.length {
-                if c.length != 0 {
-                    // An embedding without a resolver cannot classify valid requests.
-                    c.imports
-                        .ok_or(Failure::Unsupported(Feature::HostBinding))?;
-                    return Err(TYPE);
-                }
-                c.phase = LOOKUP;
+                c.phase = if c.length == 0 {
+                    LOOKUP
+                } else {
+                    UNKNOWN_ATTRIBUTES
+                };
                 return Ok(None);
             }
             let Some(Value::Object(pair)) = c
@@ -114,12 +114,20 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
             else {
                 return Err(UNKNOWN);
             };
-            if !matches!(c.heap.direct_index(pair, 1)?, Some(Value::String(_))) {
+            let Some(value @ Value::String(_)) = c.heap.direct_index(pair, 1)? else {
                 return Err(TYPE);
+            };
+            if c.length == 1
+                && c.string_units(value) == Some(&b"json".map(u16::from))
+                && let Some(key) = c.heap.direct_index(pair, 0)?
+                && c.string_units(key) == Some(&b"type".map(u16::from))
+            {
+                c.phase = JSON_LOOKUP;
+                return Ok(None);
             }
             c.cursor += 1;
         }
-        LOOKUP => {
+        LOOKUP | JSON_LOOKUP | UNKNOWN_ATTRIBUTES => {
             let name = c.string_units(c.saved.ok_or(UNKNOWN)?).ok_or(UNKNOWN)?;
             let registry = c.heap.realm().ok_or(UNKNOWN)?.registry;
             // Linked specifiers are bounded to 1024 UTF-8 bytes. A longer
@@ -127,6 +135,11 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
             if name.len() <= 1024 {
                 let key = c.heap.source_module_key(name)?;
                 if let Some(entry) = c.heap.own(registry, &key)? {
+                    if c.phase == UNKNOWN_ATTRIBUTES
+                        || name.ends_with(&b".json".map(u16::from)) != (c.phase == JSON_LOOKUP)
+                    {
+                        return Err(TYPE);
+                    }
                     if entry.value == Value::Undefined {
                         return Err(Failure::Unsupported(Feature::HostBinding));
                     }
@@ -139,20 +152,9 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
                         // Replace the initializer before the first evaluation job.
                         // Concurrent and recursive requests share its settlement.
                         let (_, proto) = standard::promise_family(c.heap)?;
-                        let pending = c.heap.promise(proto)?;
-                        let (yes, no) = resolvers(c, pending)?;
-                        let reaction = c.heap.array()?;
-                        for item in [
-                            Value::Object(yes),
-                            Value::Object(no),
-                            entry.value,
-                            Value::Undefined,
-                        ] {
-                            standard::append(c.heap, reaction, item)?;
-                        }
                         let start = c.heap.promise(proto)?;
                         c.heap.settle(start, Fulfilled(Value::Undefined))?;
-                        c.heap.react(start, reaction)?;
+                        let pending = chain(c, start, f)?;
                         if !c
                             .heap
                             .replace_data(registry, &key, Value::Object(pending))?
@@ -161,8 +163,18 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
                         }
                         return Ok(Some(Value::Object(pending)));
                     }
+                    if let Value::Object(record) = entry.value
+                        && c.heap.length(record)?.is_some()
+                    {
+                        return start_ring(c, registry, record);
+                    }
                     return Ok(Some(entry.value));
                 }
+            }
+            if c.phase != LOOKUP {
+                c.imports
+                    .ok_or(Failure::Unsupported(Feature::HostBinding))?;
+                return Err(TYPE);
             }
             let entries = c
                 .imports
@@ -251,4 +263,73 @@ fn text(c: &mut Invocation<'_>, s: &str) -> Result<Slot, Failure> {
     let mut t = c.heap.buffer(s.len())?;
     t.extend(s.encode_utf16());
     Ok(Value::String(PayloadKey::Dynamic(c.heap.insert(t)?)))
+}
+
+// Side-effect rings have no bindings to exchange before evaluation. Walk
+// once from the first requested member and evaluate in DFS postorder.
+fn start_ring(c: &mut Invocation<'_>, registry: Handle, root: Handle) -> Step {
+    let mut members = alloc::vec::Vec::new();
+    let mut name = c.saved.ok_or(UNKNOWN)?;
+    loop {
+        let units = c.string_units(name).ok_or(UNKNOWN)?;
+        if units.len() > 1024 {
+            return Err(UNKNOWN);
+        }
+        let key = c.heap.source_module_key(units)?;
+        let Value::Object(h) = c.heap.own(registry, &key)?.ok_or(UNKNOWN)?.value else {
+            return Err(UNKNOWN);
+        };
+        if !members.is_empty() && h == root {
+            break;
+        }
+        if members.len() >= 256 {
+            return Err(UNKNOWN);
+        }
+        let Some(Value::Object(init)) = c.heap.direct_index(h, 0)? else {
+            return Err(UNKNOWN);
+        };
+        name = c.heap.direct_index(h, 1)?.ok_or(UNKNOWN)?;
+        members
+            .try_reserve(1)
+            .map_err(|_| StorageError::Allocation)?;
+        members.push((key, init));
+    }
+    let (_, proto) = standard::promise_family(c.heap)?;
+    let mut tail = c.heap.promise(proto)?;
+    c.heap.settle(tail, Fulfilled(Value::Undefined))?;
+    for (_, init) in members.iter_mut().rev() {
+        tail = chain(c, tail, *init)?;
+        *init = tail;
+    }
+    // Each request waits for the root, then receives its own namespace.
+    // A root rejection propagates unchanged even to completed members.
+    for (key, member) in members {
+        let ready = if member == tail {
+            tail
+        } else {
+            let identity = standard::internal_method(c.heap, ObjectValue)?;
+            let (get, _) = c.heap.begin_binding(identity, Value::Object(member))?;
+            chain(c, tail, get)?
+        };
+        if !c.heap.replace_data(registry, &key, Value::Object(ready))? {
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(Some(Value::Object(tail)))
+}
+fn chain(c: &mut Invocation<'_>, source: Handle, callback: Handle) -> Result<Handle, Failure> {
+    let (_, proto) = standard::promise_family(c.heap)?;
+    let target = c.heap.promise(proto)?;
+    let (yes, no) = resolvers(c, target)?;
+    let reaction = c.heap.array()?;
+    for item in [
+        Value::Object(yes),
+        Value::Object(no),
+        Value::Object(callback),
+        Value::Undefined,
+    ] {
+        standard::append(c.heap, reaction, item)?;
+    }
+    c.heap.react(source, reaction)?;
+    Ok(target)
 }

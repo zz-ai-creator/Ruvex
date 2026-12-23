@@ -11,6 +11,7 @@ const INDEX: u8 = 5;
 const INNER: u8 = 6;
 const INNER_NEXT: u8 = 7;
 const LOOKUP: u8 = 26;
+const PROXY_PARENT: u8 = 27;
 
 pub(in crate::library) fn adapter(c: &mut Invocation<'_>, op: Method, arg: Slot) -> Step {
     match op {
@@ -153,10 +154,28 @@ fn create(c: &mut Invocation<'_>, op: Method, arg: Slot) -> Step {
             };
             build(c, op, arg)
         }
-        LOOKUP => {
-            let h = c.output.ok_or(StorageError::Kind)?;
-            let Prototype::Link(parent) = c.heap.prototype(h)? else {
-                return build(c, op, arg);
+        LOOKUP | PROXY_PARENT => {
+            // OrdinaryHasInstance observes [[GetPrototypeOf]] at each link.
+            // Keep the captured next method even if a trap changes the owner.
+            let parent = if c.phase == PROXY_PARENT {
+                c.phase = LOOKUP;
+                match c.callback_result()? {
+                    Value::Null => return build(c, op, arg),
+                    Value::Object(parent) => parent,
+                    _ => return Err(TYPE),
+                }
+            } else {
+                let h = c.output.ok_or(StorageError::Kind)?;
+                if c.heap.is_proxy(h)? {
+                    let f = standard::internal_method(c.heap, Method::ReflectGetPrototypeOf)?;
+                    c.call_one(f, Value::Undefined, Value::Object(h));
+                    c.phase = PROXY_PARENT;
+                    return Ok(None);
+                }
+                let Prototype::Link(parent) = c.heap.prototype(h)? else {
+                    return build(c, op, arg);
+                };
+                parent
             };
             if parent == standard::iterator_family(c.heap)?.1 {
                 return Ok(Some(slot(c, OWNER)?));

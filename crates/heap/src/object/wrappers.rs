@@ -45,14 +45,25 @@ impl Scalar {
 #[derive(Clone, Copy)]
 pub(super) enum Identity {
     Ordinary,
+    WeakReference(Handle),
+    FinalizationRegistry(Handle),
     RegExpLiteral(u16),
     RegExpDynamic(Handle),
+    RegExpDerived(Handle),
     Namespace(Namespace),
+    // Store nanoseconds without imposing i64 alignment on every object.
+    PlainTime([u8; 8]),
+    PlainYearMonth(ruvex_calendar::Civil),
+    PlainMonthDay(ruvex_calendar::Civil),
+    PlainDate(ruvex_calendar::PlainDate),
+    PlainDateTime(ruvex_calendar::PlainDateTime),
+    ZonedDateTime(ruvex_calendar::ZonedDateTime),
+    Duration(Handle),
     Enumeration(Handle),
     Generator(Handle),
     CompletedGenerator,
     AsyncGenerator(Handle),
-    Iterating(u32, u32, [u8; 7]),
+    Iterating(u32, core::num::NonZeroU32, [u8; 7]),
     RegExpIterator(Handle),
     RegExpIteratorDone,
     Exhausted(Iteration),
@@ -99,6 +110,140 @@ impl Identity {
 }
 
 impl Heap {
+    pub fn year_month_object(
+        &mut self,
+        parent: Handle,
+        date: ruvex_calendar::Civil,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::PlainYearMonth(date);
+        Ok(h)
+    }
+    pub fn year_month(&self, h: Handle) -> Result<Option<ruvex_calendar::Civil>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::PlainYearMonth(d) => Some(d),
+            _ => None,
+        })
+    }
+    pub fn month_day_object(
+        &mut self,
+        parent: Handle,
+        date: ruvex_calendar::Civil,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::PlainMonthDay(date);
+        Ok(h)
+    }
+    pub fn month_day(&self, h: Handle) -> Result<Option<ruvex_calendar::Civil>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::PlainMonthDay(d) => Some(d),
+            _ => None,
+        })
+    }
+    pub fn plain_date_object(
+        &mut self,
+        parent: Handle,
+        date: ruvex_calendar::PlainDate,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::PlainDate(date);
+        Ok(h)
+    }
+    pub fn plain_date(&self, h: Handle) -> Result<Option<ruvex_calendar::PlainDate>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::PlainDate(d) => Some(d),
+            _ => None,
+        })
+    }
+    pub fn plain_date_time_object(
+        &mut self,
+        parent: Handle,
+        date: ruvex_calendar::PlainDateTime,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::PlainDateTime(date);
+        Ok(h)
+    }
+    pub fn plain_date_time(
+        &self,
+        h: Handle,
+    ) -> Result<Option<ruvex_calendar::PlainDateTime>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::PlainDateTime(d) => Some(d),
+            _ => None,
+        })
+    }
+    pub fn zoned_date_time_object(
+        &mut self,
+        parent: Handle,
+        date: ruvex_calendar::ZonedDateTime,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::ZonedDateTime(date);
+        Ok(h)
+    }
+    pub fn zoned_date_time(
+        &self,
+        h: Handle,
+    ) -> Result<Option<ruvex_calendar::ZonedDateTime>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::ZonedDateTime(d) => Some(d),
+            _ => None,
+        })
+    }
+    pub fn plain_time_object(
+        &mut self,
+        parent: Handle,
+        time: ruvex_calendar::PlainTime,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::PlainTime(time.nanos().to_le_bytes());
+        Ok(h)
+    }
+    pub fn plain_time(&self, h: Handle) -> Result<Option<ruvex_calendar::PlainTime>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::PlainTime(d) => Some(ruvex_calendar::PlainTime::wrapping(i128::from(
+                i64::from_le_bytes(d),
+            ))),
+            _ => None,
+        })
+    }
+    pub fn duration_object(
+        &mut self,
+        parent: Handle,
+        record: Handle,
+    ) -> Result<Handle, StorageError> {
+        let h = self.object()?;
+        if !self.set_prototype(h, crate::Prototype::Link(parent))? {
+            return Err(StorageError::Kind);
+        }
+        self.header_mut(h)?.identity = Identity::Duration(record);
+        Ok(h)
+    }
+    pub fn duration_record(&self, h: Handle) -> Result<Option<Handle>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::Duration(r) => Some(r),
+            _ => None,
+        })
+    }
     pub fn instant_object(
         &mut self,
         parent: Handle,
@@ -200,7 +345,7 @@ impl Heap {
         self.validate_member(value.value())?;
         let h = self.object()?;
         let head = self.header_mut(h)?;
-        head.parent = Prototype::Link(parent);
+        head.set_parent(h, Prototype::Link(parent))?;
         head.identity = match value {
             Scalar::Number(n) => Identity::Numeric(n.to_le_bytes()),
             Scalar::Boolean(b) => Identity::Logical(b),

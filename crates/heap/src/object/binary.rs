@@ -13,7 +13,15 @@ pub use indexed::NumericKey;
 pub(crate) struct Layout {
     indexed: Option<Element>,
     pub(crate) buffer: Handle,
-    view: View,
+    bounds: ruvex_buffer::Bounds,
+}
+
+impl Layout {
+    fn view(&self) -> View {
+        self.bounds
+            .view(self.indexed.map_or(Width::Byte, Element::width))
+            .expect("validated view width")
+    }
 }
 
 fn storage(error: Error) -> StorageError {
@@ -37,7 +45,7 @@ impl Heap {
         let h = self.object()?;
         let key = self.publish(data, false)?;
         let head = self.header_mut(h)?;
-        head.parent = Prototype::Link(parent);
+        head.set_parent(h, Prototype::Link(parent))?;
         head.identity = Identity::Memory(key);
         Ok(h)
     }
@@ -65,6 +73,65 @@ impl Heap {
         state.try_reserve_exact(1)?;
         state.push(Block::new(len, max, self.available()).map_err(storage)?);
         self.attach(parent, Payload::Bytes(state))
+    }
+
+    pub fn shared_buffer(
+        &mut self,
+        parent: Handle,
+        len: usize,
+        max: Option<usize>,
+    ) -> Result<Handle, StorageError> {
+        self.reservation()?;
+        let mut state = Vec::new();
+        state.try_reserve_exact(1)?;
+        state.push(Block::new_shared(len, max, self.available()).map_err(storage)?);
+        self.attach(parent, Payload::Bytes(state))
+    }
+
+    #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+    pub fn export_shared(&mut self, h: Handle) -> Result<crate::SharedBlock, StorageError> {
+        let b = self.block(h)?.ok_or(StorageError::Kind)?;
+        if !b.shared() {
+            return Err(StorageError::Kind);
+        }
+        if let Some(handle) = b.exported() {
+            return Ok(handle.clone());
+        }
+        let before = b.reserved();
+        let available = self.available();
+        self.reservation()?;
+        let handle = self.block_mut(h)?.export(available).map_err(storage)?;
+        self.resize_charge(before, handle.reserved());
+        Ok(handle)
+    }
+    #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+    pub fn import_shared(
+        &mut self,
+        parent: Handle,
+        handle: crate::SharedBlock,
+    ) -> Result<Handle, StorageError> {
+        self.preflight(handle.reserved())?;
+        self.reservation()?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(1)?;
+        data.push(Block::import(handle));
+        self.attach(parent, Payload::Bytes(data))
+    }
+    pub fn same_buffer_storage(&self, a: Handle, b: Handle) -> Result<bool, StorageError> {
+        if a == b {
+            return Ok(true);
+        }
+        #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+        if let (Some(x), Some(y)) = (
+            self.block(a)?.and_then(Block::exported),
+            self.block(b)?.and_then(Block::exported),
+        ) {
+            return Ok(x.same_storage(y));
+        }
+        Ok(false)
+    }
+    pub fn write_buffer(&mut self, h: Handle, pos: usize, src: &[u8]) -> Result<(), StorageError> {
+        self.block_mut(h)?.write_at(pos, src).map_err(storage)
     }
 
     pub fn block(&self, h: Handle) -> Result<Option<&Block>, StorageError> {
@@ -110,6 +177,31 @@ impl Heap {
         target: usize,
         len: usize,
     ) -> Result<(), StorageError> {
+        let a = self.block(src)?.ok_or(StorageError::Kind)?;
+        let b = self.block(dst)?.ok_or(StorageError::Kind)?;
+        if a.external() || b.external() {
+            if offset.checked_add(len).is_none_or(|n| n > a.byte_length())
+                || target.checked_add(len).is_none_or(|n| n > b.byte_length())
+                || a.detached()
+                || b.detached()
+            {
+                return Err(StorageError::Kind);
+            }
+            let reverse = target > offset && self.same_buffer_storage(src, dst)?;
+            let mut buf = [0u8; 256];
+            let mut left = len;
+            while left > 0 {
+                let n = left.min(buf.len());
+                let start = if reverse { left - n } else { len - left };
+                self.block(src)?
+                    .ok_or(StorageError::Kind)?
+                    .read_into(offset + start, &mut buf[..n])
+                    .map_err(storage)?;
+                self.write_buffer(dst, target + start, &buf[..n])?;
+                left -= n;
+            }
+            return Ok(());
+        }
         if src == dst {
             let bytes = self.buffer_bytes_mut(src)?;
             let end = offset.checked_add(len).ok_or(StorageError::Kind)?;
@@ -185,9 +277,21 @@ impl Heap {
     /// buffer identity. Repeated calls have no further effect on the charge.
     pub fn detach_buffer(&mut self, h: Handle) -> Result<(), StorageError> {
         let state = self.block_mut(h)?;
+        if state.shared() {
+            return Err(StorageError::Kind);
+        }
         let bytes = state.reserved();
         state.detach();
         self.resize_charge(bytes, 0);
+        Ok(())
+    }
+
+    pub fn grow_buffer(&mut self, h: Handle, len: usize) -> Result<(), StorageError> {
+        let (before, limit) = self.change_budget(h, len)?;
+        let state = self.block_mut(h)?;
+        state.grow(len, limit).map_err(storage)?;
+        let after = state.reserved();
+        self.resize_charge(before, after);
         Ok(())
     }
 
@@ -249,22 +353,21 @@ impl Heap {
             return Err(StorageError::Limit);
         }
         let view = View::new(block, offset, len, width).map_err(storage)?;
-        self.reservation()?;
-        let mut state = Vec::new();
-        state.try_reserve_exact(1)?;
-        state.push(Layout {
-            buffer,
-            view,
-            indexed,
-        });
-        self.attach(parent, Payload::View(state))
+        self.attach(
+            parent,
+            Payload::View(Layout {
+                buffer,
+                bounds: view.bounds(),
+                indexed,
+            }),
+        )
     }
 
     /// An invalidated view retains the buffer identity. Always recompute the
     /// range after an operation that can re-enter guest code.
     pub fn view_buffer(&self, h: Handle) -> Result<Option<Handle>, StorageError> {
         Ok(match self.memory(h)? {
-            Some(Payload::View(v)) => Some(v[0].buffer),
+            Some(Payload::View(v)) => Some(v.buffer),
             _ => None,
         })
     }
@@ -273,8 +376,8 @@ impl Heap {
         let Some(Payload::View(v)) = self.memory(h)? else {
             return Err(StorageError::Kind);
         };
-        let block = self.block(v[0].buffer)?.ok_or(StorageError::Kind)?;
-        Ok(v[0].view.range(block).ok())
+        let block = self.block(v.buffer)?.ok_or(StorageError::Kind)?;
+        Ok(v.view().range(block).ok())
     }
 }
 
@@ -433,4 +536,33 @@ mod tests {
         a.collect(&[]).unwrap();
         assert_eq!(a.used(), 0);
     }
+}
+
+#[cfg(all(test, target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[test]
+fn exported_storage_is_budgeted_and_survives_collection_of_the_exporter() {
+    let mut h = Heap::new(1 << 20);
+    let parent = h.object().unwrap();
+    let b = h.shared_buffer(parent, 4, Some(2048)).unwrap();
+    h.write_buffer(b, 0, &[42]).unwrap();
+    let shared = h.export_shared(b).unwrap();
+    let used = h.used();
+    assert!(h.export_shared(b).unwrap().same_storage(&shared));
+    assert_eq!(h.used(), used);
+    h.collect(&[]).unwrap();
+    assert_eq!(h.used(), 0);
+    let mut peer = Heap::new(1 << 20);
+    let parent = peer.object().unwrap();
+    let before = peer.used();
+    let b = peer.import_shared(parent, shared.clone()).unwrap();
+    assert!(peer.used() >= before + shared.reserved());
+    let mut data = [0; 4];
+    peer.block(b)
+        .unwrap()
+        .unwrap()
+        .read_into(0, &mut data)
+        .unwrap();
+    assert_eq!(data, [42, 0, 0, 0]);
+    peer.collect(&[]).unwrap();
+    assert_eq!(peer.used(), 0);
 }

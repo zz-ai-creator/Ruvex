@@ -210,8 +210,8 @@ fn construct(c: &mut Invocation<'_>, op: Method, source: Slot) -> Step {
         };
         let proto = match custom {
             Some(Value::Object(proto)) => proto,
-            _ if weak => standard::weak_family(c.heap, map)?.1,
-            _ => standard::collection_family(c.heap, map)?.1,
+            _ if weak => in_target_realm(c, |heap| standard::weak_family(heap, map))?.1,
+            _ => in_target_realm(c, |heap| standard::collection_family(heap, map))?.1,
         };
         let h = c.heap.collection(
             match (weak, map) {

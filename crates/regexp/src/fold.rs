@@ -1,6 +1,6 @@
 //! ECMAScript Canonicalize equivalence classes. Each cycle covers all
 //! spellings, including classes with more than two members.
-use super::{Pattern, cycles, word};
+use super::{Scoped, cycles, word};
 
 fn next(cp: u32, unicode: bool) -> u32 {
     let table = if unicode {
@@ -22,7 +22,7 @@ fn next(cp: u32, unicode: bool) -> u32 {
     }
 }
 
-impl Pattern {
+impl Scoped<'_> {
     pub(super) fn in_range(&self, cp: u32, lo: u32, hi: u32) -> bool {
         if (lo..=hi).contains(&cp) {
             return true;
@@ -88,4 +88,14 @@ impl Pattern {
         }
         true
     }
+}
+
+pub(super) fn representative(cp: u32) -> u32 {
+    let mut key = cp;
+    let mut other = next(cp, true);
+    while other != cp {
+        key = key.min(other);
+        other = next(other, true);
+    }
+    key
 }

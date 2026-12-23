@@ -19,6 +19,7 @@ struct Binding<'s> {
 }
 #[derive(Default)]
 struct Scope<'s> {
+    simple_catch: Option<Span>,
     object: Option<u8>,
     entry: usize,
     functions: Vec<(Span, usize)>,
@@ -113,8 +114,12 @@ pub(super) struct Plan<'s> {
     pub module: bool,
     shared: bool,
     pub evaluation: bool,
+    pub nested_script: bool,
     field_eval: bool,
+    derived_eval: bool,
     pub open_variables: bool,
+    pub separate_body_variables: bool,
+    parameter_variables: bool,
     pub dynamic_chain: bool,
     eval_access: Vec<EvalAccess>,
     self_name: Option<&'s str>,
@@ -138,74 +143,91 @@ fn immutable(name: &str) -> bool {
 }
 
 // Unsupported intrinsics cannot be treated as unresolvable references.
-// This list becomes a realm lookup when global objects are available.
-fn requires_realm(name: &str) -> bool {
+/// Names supplied by the standard realm, excluding optional host services.
+pub fn realm_global(name: &str) -> bool {
+    immutable(name) || requires_realm(name)
+}
+
+// Keep reflection and the compiler's fast spelling test in sync.
+macro_rules! realm_names {
+    ($($name:literal),+ $(,)?) => {
+        pub const REALM_NAMES: &[&str] = &["NaN", "Infinity", "undefined", $($name),+];
+        fn requires_realm(name: &str) -> bool {
+            matches!(name, $($name)|+)
+        }
+    };
+}
+realm_names! {
+    "globalThis",
+    "eval",
+    "isFinite",
+    "isNaN",
+    "parseFloat",
+    "parseInt",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+    "escape",
+    "unescape",
+    "Array",
+    "ArrayBuffer",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Boolean",
+    "DataView",
+    "Date",
+    "Error",
+    "AggregateError",
+    "EvalError",
+    "FinalizationRegistry",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "Int8Array",
+    "Int16Array",
+    "Int32Array",
+    "Map",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "RangeError",
+    "ReferenceError",
+    "RegExp",
+    "Set",
+    "SharedArrayBuffer",
+    "String",
+    "Symbol",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Uint16Array",
+    "Uint32Array",
+    "WeakMap",
+    "WeakRef",
+    "WeakSet",
+    "Atomics",
+    "JSON",
+    "Math",
+    "Reflect",
+    "Iterator",
+    "AsyncDisposableStack",
+    "DisposableStack",
+    "SuppressedError",
+    "Temporal",
+}
+
+// Inherited properties do not reserve names in a script's declarative
+// environment. Nested functions must look up these bindings at run time.
+pub(super) fn inherited_name(name: &str) -> bool {
     matches!(
         name,
-        "globalThis"
-            | "eval"
-            | "isFinite"
-            | "isNaN"
-            | "parseFloat"
-            | "parseInt"
-            | "decodeURI"
-            | "decodeURIComponent"
-            | "encodeURI"
-            | "encodeURIComponent"
-            | "escape"
-            | "unescape"
-            | "Array"
-            | "ArrayBuffer"
-            | "BigInt"
-            | "BigInt64Array"
-            | "BigUint64Array"
-            | "Boolean"
-            | "DataView"
-            | "Date"
-            | "Error"
-            | "AggregateError"
-            | "EvalError"
-            | "FinalizationRegistry"
-            | "Float16Array"
-            | "Float32Array"
-            | "Float64Array"
-            | "Function"
-            | "Int8Array"
-            | "Int16Array"
-            | "Int32Array"
-            | "Map"
-            | "Number"
-            | "Object"
-            | "Promise"
-            | "Proxy"
-            | "RangeError"
-            | "ReferenceError"
-            | "RegExp"
-            | "Set"
-            | "SharedArrayBuffer"
-            | "String"
-            | "Symbol"
-            | "SyntaxError"
-            | "TypeError"
-            | "URIError"
-            | "Uint8Array"
-            | "Uint8ClampedArray"
-            | "Uint16Array"
-            | "Uint32Array"
-            | "WeakMap"
-            | "WeakRef"
-            | "WeakSet"
-            | "Atomics"
-            | "JSON"
-            | "Math"
-            | "Reflect"
-            | "Intl"
-            | "Iterator"
-            | "AsyncDisposableStack"
-            | "DisposableStack"
-            | "SuppressedError"
-            | "Temporal"
-            | "constructor"
+        "constructor"
             | "toString"
             | "valueOf"
             | "hasOwnProperty"
@@ -386,6 +408,8 @@ impl<'s> Plan<'s> {
             });
             plan.cells += 1;
         }
+        plan.derived_eval = function.is_some_and(|f| f.kind.derived())
+            || plan.outer("[[DerivedConstructor]]").is_some();
         plan.field_eval = function
             .is_some_and(|f| f.kind == FunctionKind::Method && f.source.is_none())
             || plan.outer("[[FieldTarget]]").is_some();
@@ -551,6 +575,9 @@ impl<'s> Plan<'s> {
                         Statement::Function { .. } if module => Kind::Let,
                         _ => Kind::Var,
                     };
+                    if matches!(stmt, Statement::BindCatch(Some(_))) {
+                        plan.scopes[plan.scope].simple_catch = Some(name);
+                    }
                     let owner = if kind == Kind::Var { 0 } else { plan.scope };
                     let spelling = name.spelling(source).expect("identifier");
                     // Block functions are initialized before the first statement.
@@ -801,6 +828,7 @@ impl<'s> Plan<'s> {
                         && plan.outer(name).is_none()
                         && plan.self_name != Some(name)
                         && !requires_realm(name)
+                        && !inherited_name(name)
                         && !plan.implicit.contains(&name)
                     {
                         if function.is_some() || !functions.is_empty() {
@@ -820,6 +848,12 @@ impl<'s> Plan<'s> {
         }
 
         plan.open_variables = function.is_some() && !strict && has_direct_eval(source, nodes);
+        // A default expression can create a closure or declare variables
+        // through eval before the body variable environment exists.
+        plan.parameter_variables = plan.open_variables
+            && function.is_some_and(|f| has_direct_eval(source, &nodes[..f.parameter_nodes]));
+        plan.separate_body_variables =
+            plan.open_variables && (plan.parameter_children != 0 || plan.parameter_variables);
         if !module && !potential_eval {
             plan.projections(source, nodes, statements, functions, &captured)?;
         }
@@ -838,7 +872,10 @@ impl<'s> Plan<'s> {
                     && function.is_none()
                     && (!evaluation || (!strict && b.kind == Kind::Var))
                 {
-                    if requires_realm(b.spelling) {
+                    if b.kind == Kind::Var
+                        && requires_realm(b.spelling)
+                        && !realm_global(b.spelling)
+                    {
                         return Err(Error::Unsupported(b.span));
                     }
                     continue;
@@ -1124,15 +1161,41 @@ impl<'s> Plan<'s> {
                 Some((_, EvalAccess::Lexical | EvalAccess::LexicalConstant)) => {
                     return Err(conflict(b.span));
                 }
-                Some((i, EvalAccess::Variable)) => b.cell = Some(i),
+                Some((i, EvalAccess::Variable | EvalAccess::CatchParameter)) => b.cell = Some(i),
                 _ => {}
             }
         }
 
         Ok(())
     }
+    fn catch_alias(&self, b: &Binding<'_>) -> bool {
+        self.evaluation
+            && b.kind == Kind::Var
+            && b.cell.is_some_and(|i| {
+                self.eval_access.get(usize::from(i)) == Some(&EvalAccess::CatchParameter)
+            })
+    }
+    pub fn catch_variable(&self, name: &str) -> Option<u8> {
+        if !self.catch_declaration(name) {
+            return None;
+        }
+        self.parent.iter().find_map(|(key, cell)| {
+            (key.strip_prefix("[[CatchVar]]") == Some(name)).then_some(cell.index)
+        })
+    }
+    pub fn catch_declaration(&self, name: &str) -> bool {
+        self.evaluation
+            && self
+                .lookup(name)
+                .is_some_and(|(s, i)| s == 0 && self.catch_alias(&self.scopes[0].names[i]))
+    }
     pub fn has_script_declarations(&self) -> bool {
-        self.shared && !self.is_function && self.scopes[0].names.iter().any(|b| self.global_kind(b))
+        self.shared
+            && !self.is_function
+            && self.scopes[0]
+                .names
+                .iter()
+                .any(|b| self.global_kind(b) || self.catch_alias(b))
     }
     pub fn declarations(
         &self,
@@ -1175,7 +1238,9 @@ impl<'s> Plan<'s> {
             }
             order.push(match statements[pc] {
                 Statement::Declare { kind, name, .. } => (kind, name, false),
-                Statement::Function { name, .. } => (Kind::Var, name, true),
+                // A legacy block function contributes only a var binding here.
+                // Its value is assigned when the declaration is evaluated.
+                Statement::Function { name, block, .. } => (Kind::Var, name, !block),
                 _ => unreachable!("top-level declaration"),
             });
         }
@@ -1202,6 +1267,23 @@ impl<'s> Plan<'s> {
         }
         !self.evaluation || self.scopes[0].names.iter().all(|b| self.global_kind(b))
     }
+    fn catch_allows_var(&self, scope: usize, b: &Binding<'_>) -> bool {
+        if self.scopes[scope].simple_catch != Some(b.span) {
+            return false;
+        }
+        let mut at = scope;
+        while at != 0 {
+            let Some((outer, index)) = self.lookup_in(self.scopes[at].parent, b.spelling) else {
+                break;
+            };
+            let binding = &self.scopes[outer].names[index];
+            if self.scopes[outer].simple_catch != Some(binding.span) {
+                return binding.kind == Kind::Var;
+            }
+            at = outer;
+        }
+        true
+    }
     pub fn eval_scope(&self) -> Result<alloc::string::String, Error> {
         let mut out = alloc::string::String::new();
         out.try_reserve(1).map_err(|_| Error::Allocation)?;
@@ -1222,6 +1304,36 @@ impl<'s> Plan<'s> {
             out.push('\0');
             Ok(())
         };
+        // SuperBase and BindThis address the derived activation's first
+        // three cells. Preserve this layout across every direct eval link.
+        if self.derived_eval {
+            let receiver = Cell {
+                constant: true,
+                ..self
+                    .receiver
+                    .ok_or(Error::Unsupported(Span { start: 0, end: 0 }))?
+            };
+            append("this", receiver, Some('M'))?;
+            append(
+                "new.target",
+                Cell {
+                    index: 1,
+                    ..receiver
+                },
+                None,
+            )?;
+            append(
+                "[[DerivedConstructor]]",
+                Cell {
+                    index: 2,
+                    ..receiver
+                },
+                None,
+            )?;
+            if let Some(fields) = self.outer("[[fields]]") {
+                append("[[fields]]", fields, None)?;
+            }
+        }
         let parameter = |name: &str| {
             if name == "arguments" {
                 if let Some(index) = self.parameter_arguments_cell {
@@ -1240,7 +1352,9 @@ impl<'s> Plan<'s> {
             if self.initializing.is_some() {
                 parameter(name).is_some()
             } else {
-                self.lookup(name).is_some()
+                self.lookup(name).is_some_and(|(scope, i)| {
+                    scope != 0 || self.blocks_outer_object(&self.scopes[0].names[i])
+                })
             }
         };
         let mut i = self.scope;
@@ -1250,7 +1364,8 @@ impl<'s> Plan<'s> {
                     parameter(b.spelling)
                 } else {
                     b.cell
-                } && self.lookup(b.spelling).is_some_and(|(at, _)| at == i)
+                } && (i != 0 || self.blocks_outer_object(b))
+                    && self.lookup(b.spelling).is_some_and(|(at, _)| at == i)
                 {
                     append(
                         b.spelling,
@@ -1265,12 +1380,38 @@ impl<'s> Plan<'s> {
                             'L'
                         } else if b.kind == Kind::Const {
                             'K'
+                        } else if self.catch_allows_var(i, b) || self.catch_alias(b) {
+                            'H'
                         } else if b.kind != Kind::Var {
                             'L'
                         } else {
                             'V'
                         }),
                     )?;
+                    // Preserve the hidden variable cell for hoisted eval functions.
+                    // It cannot be addressed by a guest identifier.
+                    if self.is_function
+                        && self.catch_allows_var(i, b)
+                        && let Some((_, root)) = self.lookup_in(0, b.spelling)
+                        && let Some(index) = self.scopes[0].names[root].cell
+                    {
+                        let mut key = alloc::string::String::new();
+                        key.try_reserve(12 + b.spelling.len())
+                            .map_err(|_| Error::Allocation)?;
+                        key.push_str("[[CatchVar]]");
+                        key.push_str(b.spelling);
+                        append(
+                            &key,
+                            Cell {
+                                depth: 0,
+                                index,
+                                constant: false,
+                                identity: false,
+                                element: None,
+                            },
+                            Some('V'),
+                        )?;
+                    }
                 }
             }
             if let Some(index) = self.scopes[i].object {
@@ -1287,11 +1428,70 @@ impl<'s> Plan<'s> {
                 )?;
             }
             if i == 0 {
+                if let (Some(name), Some(index)) = (self.self_name, self.self_cell)
+                    && !visible(name)
+                {
+                    append(
+                        name,
+                        Cell {
+                            depth: 0,
+                            index,
+                            constant: true,
+                            identity: true,
+                            element: None,
+                        },
+                        None,
+                    )?;
+                }
                 break;
             }
             i = self.scopes[i].parent;
         }
-        for obj in &self.objects {
+        // Serialize inherited bindings before the first object they shadow.
+        // The next eval reconstructs visibility from this order.
+        let mut pending = Vec::new();
+
+        for &(name, cell) in &self.parent {
+            if !visible(name)
+                && self.self_name != Some(name)
+                && cell.element.is_none()
+                && !matches!(
+                    name,
+                    "this"
+                        | "new.target"
+                        | "[[FieldTarget]]"
+                        | "[[keys]]"
+                        | "[[fields]]"
+                        | "[[DerivedConstructor]]"
+                )
+            {
+                let mode = match self.eval_access.get(usize::from(cell.index)) {
+                    Some(EvalAccess::Lexical) => Some('L'),
+                    Some(EvalAccess::CatchParameter) => Some('H'),
+                    Some(EvalAccess::LexicalConstant) => Some('K'),
+                    Some(EvalAccess::Variable) => Some('V'),
+                    _ => None,
+                };
+                if self.objects.is_empty() {
+                    append(name, cell, mode)?;
+                    continue;
+                }
+                pending.try_reserve(1).map_err(|_| Error::Allocation)?;
+                let before = self
+                    .objects
+                    .iter()
+                    .position(|obj| obj.blocked.contains(&name))
+                    .unwrap_or(self.objects.len());
+                pending.push((before, name, cell, mode));
+            }
+        }
+        pending.sort_unstable_by_key(|v| v.0);
+        let mut pending = pending.into_iter().peekable();
+        for (index, obj) in self.objects.iter().enumerate() {
+            while pending.peek().is_some_and(|v| v.0 == index) {
+                let (_, name, cell, mode) = pending.next().expect("pending binding");
+                append(name, cell, mode)?;
+            }
             append(
                 "[[With]]",
                 Cell {
@@ -1304,38 +1504,11 @@ impl<'s> Plan<'s> {
                 Some('W'),
             )?;
         }
-        for &(name, cell) in &self.parent {
-            if !visible(name)
-                && self.self_name != Some(name)
-                && cell.element.is_none()
-                && !matches!(
-                    name,
-                    "this" | "new.target" | "[[FieldTarget]]" | "[[keys]]" | "[[fields]]"
-                )
-            {
-                let mode = match self.eval_access.get(usize::from(cell.index)) {
-                    Some(EvalAccess::Lexical) => Some('L'),
-                    Some(EvalAccess::LexicalConstant) => Some('K'),
-                    Some(EvalAccess::Variable) => Some('V'),
-                    _ => None,
-                };
-                append(name, cell, mode)?;
-            }
+        for (_, name, cell, mode) in pending {
+            append(name, cell, mode)?;
         }
-        if let (Some(name), Some(index)) = (self.self_name, self.self_cell)
-            && !visible(name)
-        {
-            append(
-                name,
-                Cell {
-                    depth: 0,
-                    index,
-                    constant: true,
-                    identity: true,
-                    element: None,
-                },
-                None,
-            )?;
+        if self.derived_eval {
+            return Ok(out);
         }
         if let Some(cell) = self.target {
             append(
@@ -1355,6 +1528,12 @@ impl<'s> Plan<'s> {
     }
     fn global_kind(&self, b: &Binding<'_>) -> bool {
         !self.evaluation || (!self.strict && b.kind == Kind::Var && b.cell.is_none())
+    }
+    pub fn scoped_access(&self, cell: Cell) -> bool {
+        self.dynamic_chain
+            && (cell.depth != 0
+                || (cell.identity && self.open_variables)
+                || (self.evaluation && usize::from(cell.index) < self.eval_access.len()))
     }
     pub fn shared_binding(&self, name: &str) -> bool {
         self.shared
@@ -1416,6 +1595,10 @@ impl<'s> Plan<'s> {
                 "new.target"
             });
         }
+        if self.derived_eval && child.kind == FunctionKind::Arrow && nested_eval(source, child) {
+            used.try_reserve(1).map_err(|_| Error::Allocation)?;
+            used.push("[[DerivedConstructor]]");
+        }
         if needs_receiver(source, child) {
             used.try_reserve(1).map_err(|_| Error::Allocation)?;
             used.push("this");
@@ -1475,7 +1658,13 @@ impl<'s> Plan<'s> {
             used.extend(self.parent.iter().map(|(n, _)| *n).filter(|n| {
                 !matches!(
                     *n,
-                    "this" | "super" | "new.target" | "[[FieldTarget]]" | "[[keys]]" | "[[fields]]"
+                    "this"
+                        | "super"
+                        | "new.target"
+                        | "[[FieldTarget]]"
+                        | "[[keys]]"
+                        | "[[fields]]"
+                        | "[[DerivedConstructor]]"
                 )
             }));
         }
@@ -1485,10 +1674,17 @@ impl<'s> Plan<'s> {
         for name in used {
             if matches!(
                 name,
-                "this" | "new.target" | "[[FieldTarget]]" | "super" | "[[fields]]" | "[[keys]]"
+                "this"
+                    | "new.target"
+                    | "[[FieldTarget]]"
+                    | "super"
+                    | "[[fields]]"
+                    | "[[keys]]"
+                    | "[[DerivedConstructor]]"
             ) {
                 let c = match name {
                     "this" => self.receiver,
+                    "[[DerivedConstructor]]" => self.receiver.map(|cell| Cell { index: 2, ..cell }),
                     "new.target" | "[[FieldTarget]]" => self.target,
                     "[[fields]]" => initializer,
                     "[[keys]]" => keys,
@@ -1552,7 +1748,7 @@ impl<'s> Plan<'s> {
         Ok(visible)
     }
     pub fn initialize(&self, words: &mut Vec<u32>, tmp: u8, derived: bool) -> Result<(), Error> {
-        if self.open_variables {
+        if self.open_variables && (!self.separate_body_variables || self.parameter_variables) {
             words.push(Op::OpenVars.abc(0, 0, 0));
         }
         if let Some(Cell {
@@ -1595,7 +1791,11 @@ impl<'s> Plan<'s> {
                 continue;
             }
             if b.kind == Kind::Var && b.input.is_none() && self.projection(b.spelling).is_none() {
-                if !self.is_function && !self.module && requires_realm(b.spelling) {
+                if !self.is_function
+                    && !self.module
+                    && !self.shared
+                    && (requires_realm(b.spelling) || inherited_name(b.spelling))
+                {
                     return Err(Error::Unsupported(b.span));
                 }
                 if let Some(c) = b.cell {
@@ -1652,8 +1852,15 @@ impl<'s> Plan<'s> {
     pub fn object_slot(&self) -> Option<u8> {
         self.scopes.get(self.next + 1)?.object
     }
+    // Sloppy eval var declarations reuse the caller's variable environment.
+    // A shared cell changes storage, not the order of object environments.
+    fn blocks_outer_object(&self, binding: &Binding<'_>) -> bool {
+        !self.evaluation || self.strict || binding.kind != Kind::Var
+    }
     pub fn local_object_barrier(&self, name: &str) -> bool {
-        self.lookup(name).is_some() || self.self_name == Some(name)
+        self.lookup(name).is_some_and(|(scope, i)| {
+            scope != 0 || self.blocks_outer_object(&self.scopes[0].names[i])
+        }) || self.self_name == Some(name)
     }
     pub fn capture_objects(&self, child: usize) -> Result<Vec<ObjectScope<'s>>, Error> {
         let mut result = Vec::new();
@@ -1692,7 +1899,13 @@ impl<'s> Plan<'s> {
                 .map_err(|_| Error::Allocation)?;
             names.extend_from_slice(&obj.blocked);
             names.extend_from_slice(&blocked);
-            names.extend(self.scopes[0].names.iter().map(|b| b.spelling));
+            names.extend(
+                self.scopes[0]
+                    .names
+                    .iter()
+                    .filter(|b| self.blocks_outer_object(b))
+                    .map(|b| b.spelling),
+            );
             names.extend(self.self_name);
             result.try_reserve(1).map_err(|_| Error::Allocation)?;
             result.push(ObjectScope {
@@ -1738,7 +1951,7 @@ impl<'s> Plan<'s> {
     pub fn restricted(&self, name: &str) -> bool {
         !self.is_function
             && !self.module
-            && (!self.evaluation || self.shared_binding(name))
+            && (!self.evaluation || (!self.dynamic_chain && self.shared_binding(name)))
             && immutable(name)
     }
     pub fn field_layout(&self, constructor: u16) -> Option<FieldLayout> {
@@ -1831,78 +2044,35 @@ impl<'s> Plan<'s> {
             });
         }
         if self.self_name == Some(name) {
+            if self.open_variables
+                && let Some(index) = self.self_cell
+            {
+                return Ok(Access::Cell(Cell {
+                    depth: 0,
+                    index,
+                    constant: true,
+                    identity: true,
+                    element: None,
+                }));
+            }
             return Ok(Access::Identity);
         }
         if let Some(cell) = self.outer(name) {
             return Ok(Access::Cell(cell));
         }
-        if immutable(name) {
+        if !self.dynamic_chain && immutable(name) {
             return Ok(Access::Immutable);
         }
-        if matches!(
-            name,
-            "Object"
-                | "parseInt"
-                | "parseFloat"
-                | "globalThis"
-                | "escape"
-                | "unescape"
-                | "encodeURI"
-                | "encodeURIComponent"
-                | "decodeURI"
-                | "decodeURIComponent"
-                | "Function"
-                | "String"
-                | "JSON"
-                | "ArrayBuffer"
-                | "DataView"
-                | "Int8Array"
-                | "Uint8Array"
-                | "Uint8ClampedArray"
-                | "Int16Array"
-                | "Uint16Array"
-                | "Int32Array"
-                | "Uint32Array"
-                | "Float16Array"
-                | "Float32Array"
-                | "Float64Array"
-                | "BigInt64Array"
-                | "BigUint64Array"
-                | "Math"
-                | "Reflect"
-                | "Proxy"
-                | "Temporal"
-                | "Date"
-                | "RegExp"
-                | "eval"
-                | "isFinite"
-                | "isNaN"
-                | "Number"
-                | "Boolean"
-                | "BigInt"
-                | "Symbol"
-                | "Promise"
-                | "WeakMap"
-                | "WeakSet"
-                | "Map"
-                | "Set"
-                | "AsyncDisposableStack"
-                | "DisposableStack"
-                | "Iterator"
-                | "Array"
-                | "Error"
-                | "TypeError"
-                | "RangeError"
-                | "SyntaxError"
-                | "ReferenceError"
-                | "URIError"
-                | "SuppressedError"
-                | "AggregateError"
-                | "EvalError"
-        ) {
-            return Ok(Access::Global);
+        if realm_global(name) {
+            // A sloppy direct eval can introduce a closer variable even
+            // after a nested function has captured its environment.
+            return Ok(if self.dynamic_chain {
+                Access::ScriptName
+            } else {
+                Access::Global
+            });
         }
-        if requires_realm(name) {
+        if requires_realm(name) || (!self.shared && !self.module && inherited_name(name)) {
             return Err(Error::Unsupported(span));
         }
         if self.shared || self.module {

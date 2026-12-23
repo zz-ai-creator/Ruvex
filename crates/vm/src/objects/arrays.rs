@@ -124,8 +124,7 @@ impl Access<'_> {
         let n = self.heap.length(h)?.ok_or(TYPE)?.value;
         let next = n.checked_add(1).ok_or(RANGE)?;
         let ok = if let Some(value) = value {
-            self.heap
-                .define(h, argument_key(n)?, Data::ordinary(value), |_, _| false)?
+            self.heap.append_element(h, value)?
         } else {
             self.heap.resize_step(h, next, true)? == Resize::Complete(true)
         };
@@ -200,9 +199,16 @@ impl Access<'_> {
                 } else {
                     let len = match self.heap.length(h)? {
                         Some(d) => d.value,
-                        None => match lookup(self.heap, self.global, h, LENGTH)? {
+                        None => match lookup(
+                            self.heap,
+                            self.library,
+                            self.names,
+                            self.global,
+                            h,
+                            LENGTH,
+                        )? {
                             Found::Data(_, d) => self.number(d.value)? as u32,
-                            Found::Absent | Found::InvalidIndex => 0,
+                            Found::Absent | Found::InvalidIndex(_) => 0,
                             Found::Restricted => return Err(TYPE),
                             _ => return Err(PROTOTYPE),
                         },
@@ -258,20 +264,29 @@ impl Access<'_> {
             let Value::Object(h) = receiver else {
                 return Err(TYPE);
             };
-            Ok(match lookup(access.heap, access.global, h, &k)? {
-                Found::Data(_, d) => Some(d.value),
-                Found::Accessor {
-                    get: Some(method), ..
-                } => {
-                    *access.invoke = Some(Invoke {
-                        method,
-                        argument: Argument::Get(receiver),
-                    });
-                    None
-                }
-                Found::Restricted => return Err(TYPE),
-                _ => Some(Value::Undefined),
-            })
+            Ok(
+                match lookup(
+                    access.heap,
+                    access.library,
+                    access.names,
+                    access.global,
+                    h,
+                    &k,
+                )? {
+                    Found::Data(_, d) => Some(d.value),
+                    Found::Accessor {
+                        get: Some(method), ..
+                    } => {
+                        *access.invoke = Some(Invoke {
+                            method,
+                            argument: Argument::Get(receiver),
+                        });
+                        None
+                    }
+                    Found::Restricted => return Err(TYPE),
+                    _ => Some(Value::Undefined),
+                },
+            )
         };
         match state.native_phase {
             METHOD => {
@@ -346,7 +361,7 @@ impl Access<'_> {
                 let Some(v) = read(self, state, state.saved.ok_or(kind)?, "done")? else {
                     return Ok(true);
                 };
-                if matches!(v, Value::Object(_)) || view(&v, self.program, self.heap).truthy() {
+                if crate::truthy(v, self.program, self.heap) {
                     return Ok(false);
                 }
                 state.native_phase = VALUE;

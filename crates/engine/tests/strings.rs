@@ -3,6 +3,43 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn literal_appends_preserve_snapshots_and_fuel() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let source = r"(function(){
+        let s='', saved='';
+        for(let i=0;i<128;i++){
+            s+='x';
+            if(i===17) saved=s;
+        }
+        let fork=saved+'!';
+        return saved.length===18 && fork[18]==='!' && s[18]==='x' && s.length===128 && 42;
+    })()";
+    check(source);
+    let program = compile_script(source).unwrap();
+    let mut remaining = None;
+    for reuse in [false, true] {
+        let mut task = Task::start(&program, 65536).unwrap();
+        task.set_text_reuse(reuse);
+        let mut fuel = 20000;
+        assert_eq!(task.resume(&mut fuel), Progress::Done(Value::Number(42.)));
+        assert_eq!(*remaining.get_or_insert(fuel), fuel);
+    }
+}
+
+#[test]
+fn concatenation_preserves_shared_prefixes_across_callbacks() {
+    check(
+        r"let a='x'.repeat(63)+'\ud800',b=a+'\udc00',c=a+'!',d=b+b[63];a.length===64&&b.codePointAt(63)===65536&&c[64]==='!'&&d.charCodeAt(65)===55296&&42",
+    );
+    check(
+        "let a='x'.repeat(512),b=a+a,box=Object(b),f=()=>b,c=b+b,d=c+b,e=b+'y'.repeat(8);f().length===1024&&box.length===1024&&box[1023]==='x'&&c.length===2048&&d.length===3072&&e[1024]==='y'&&42",
+    );
+    check(
+        "let a='a'.repeat(512),b=a+a,arr=[b];for(let i=0;i<8;i++)arr.push(arr[i]+String(i));arr[0]===b&&arr[7].slice(-7)==='0123456'&&arr[8].length===1032&&42",
+    );
+}
+
+#[test]
 fn exotic_properties_and_identity() {
     for s in [
         "let x=new String('42');typeof x==='object'&&x instanceof String&&x.length===2&&+x",
@@ -113,6 +150,10 @@ fn template_and_code_conversions_resume_once() {
         "let k=0;try{String.raw({raw:['a','b']},{toString(){k++;throw 41}})}catch(e){k+e}",
         "try{String.raw({raw:null})}catch(e){e instanceof TypeError&&42}",
         "let k=0;let x={valueOf(){k++;return 52}};let r=String.fromCharCode(x,x);r==='44'&&k+40",
+        "let s=String.fromCodePoint.apply(null,[0,65535,65536,1114111,55296]);s.length===7&&s.codePointAt(4)===1114111&&s.charCodeAt(6)===55296&&42",
+        "String.fromCodePoint(65536,'1114111',false).length===5&&42",
+        "try{String.fromCodePoint(Symbol(),1114112)}catch(e){e instanceof TypeError&&42}",
+        "try{String.fromCodePoint(65536,65536.5)}catch(e){e instanceof RangeError&&42}",
         "let k=0;let a={get valueOf(){k++;return function(){k++;return 128578}}};String.fromCodePoint(a).length===2&&k+40",
         "let i=0;try{String.fromCodePoint(-1,{valueOf(){i++;return 0}})}catch(e){e instanceof RangeError&&i+42}",
         "let i=0;try{String.fromCharCode({valueOf(){i++;throw 41}},42)}catch(e){i+e}",
@@ -223,4 +264,88 @@ fn regexp_iterators_and_splitting() {
     ] {
         check(src)
     }
+}
+
+#[test]
+fn global_coercion_observes_script_bindings_and_accessors() {
+    for source in [
+        "var toString=function(){return this===globalThis?'42':'0'};+String(globalThis)",
+        "var valueOf=function(){return 42};+globalThis",
+        "let toString=()=>0;String(globalThis)==='[object Object]'&&42",
+        "let n=0;Object.defineProperty(globalThis,'toString',{get(){n++;return function(){return this===globalThis?'41':'0'}}});+String(globalThis)+n",
+        "var toString=0,valueOf=function(){return 42};+String(globalThis)",
+        "var toString=function(){throw 42};try{String(globalThis)}catch(e){e}",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn short_results_survive_escape_and_width_changes() {
+    for source in [
+        r"let a='123456789'+'\ud800', b=a+'\udc00'; a.length===10&&a.charCodeAt(9)===55296&&b.length===11&&b.codePointAt(9)===65536&&42",
+        r"let s='A\ud800\udc00Z', left=s.slice(0,2), right=s.slice(2);left+right===s&&left.charCodeAt(1)===55296&&right.charCodeAt(0)===56320&&42",
+        "let a=''+(-12345678n), b=''+false, c=''+null, d=''+undefined; a==='-12345678'&&b==='false'&&c==='null'&&d==='undefined'&&42",
+        "let a=''+(-0), b=''+Infinity, c=''+NaN; a==='0'&&b==='Infinity'&&c==='NaN'&&42",
+        "let s='p'+1, a={[s]:42}, f=()=>s; for(let i=0;i<50;i++){let t='p'+i; if(i!==1)a[t]=0} a[f()]",
+        "let a='0123456789'+'x', b=a.slice(0,10), c=a.slice(1); b==='0123456789'&&c==='123456789x'&&a===b+'x'&&42",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn bulk_code_arguments_preserve_reads_errors_and_utf16() {
+    for src in [
+        "let a=[0,0,0,0,0,0,Symbol(),-1];try{String.fromCodePoint.apply(null,a)}catch(e){e instanceof TypeError&&42}",
+        "let a=[0,0,0,0,0,0,NaN,Symbol()];try{String.fromCodePoint.apply(null,a)}catch(e){e instanceof RangeError&&42}",
+        "let a=[1,2,3,4,5,6,0x1f600,42];String.fromCodePoint.apply(null,a).charCodeAt(8)",
+        "let a=[0,0,0,0,0,0,0,42];Object.defineProperty(a,6,{get(){a[7]=41;return 1}});let s=String.fromCodePoint.apply(null,a);s.charCodeAt(6)+s.charCodeAt(7)",
+        "let a=[-1,2,3,4,5,6,7,8];Object.defineProperty(a,7,{get(){throw 42}});try{String.fromCodePoint.apply(null,a)}catch(e){e}",
+        "let a=[1,2,3,4,5,6,7,1114112];try{String.fromCodePoint.apply(null,a)}catch(e){e instanceof RangeError&&42}",
+        "let a=[1,2,3,4,5,6,{valueOf(){a[7]=1;return 0}},42];String.fromCharCode.apply(null,a).charCodeAt(7)",
+        "let a=[Infinity,-Infinity,NaN,2**90,65536,-65536,0,-65494.75];let s=String.fromCharCode.apply(null,a);s.slice(0,7)==='\\0'.repeat(7)&&s.charCodeAt(7)",
+        "let a=[1,2,3,4,5,6,7,,];Array.prototype[7]=42;String.fromCharCode.apply(null,a).charCodeAt(7)",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn html_wrappers_preserve_code_units_and_coercion_order() {
+    for src in [
+        r#""x".anchor('a"b&<')==='<a name="a&quot;b&<">x</a>'&&42"#,
+        r#""x".big('a"b&<')==='<big>x</big>'&&42"#,
+        r#""x".blink('a"b&<')==='<blink>x</blink>'&&42"#,
+        r#""x".bold('a"b&<')==='<b>x</b>'&&42"#,
+        r#""x".fontcolor('a"b&<')==='<font color="a&quot;b&<">x</font>'&&42"#,
+        r#""x".fontsize('a"b&<')==='<font size="a&quot;b&<">x</font>'&&42"#,
+        r#""x".fixed('a"b&<')==='<tt>x</tt>'&&42"#,
+        r#""x".italics('a"b&<')==='<i>x</i>'&&42"#,
+        r#""x".link('a"b&<')==='<a href="a&quot;b&<">x</a>'&&42"#,
+        r#""x".small('a"b&<')==='<small>x</small>'&&42"#,
+        r#""x".strike('a"b&<')==='<strike>x</strike>'&&42"#,
+        r#""x".sub('a"b&<')==='<sub>x</sub>'&&42"#,
+        r#""x".sup('a"b&<')==='<sup>x</sup>'&&42"#,
+        r#"let s='',v={toString(){s+='v';return '<&"'}},a={toString(){s+='a';return '"x"'}};String.prototype.link.call(v,a)==='<a href="&quot;x&quot;"><&"</a>'&&s==='va'&&42"#,
+        r#"let a={toString(){throw 1}};let n=0;try{String.prototype.anchor.call(null,a)}catch(e){if(e instanceof TypeError)n=42};'x'.big(a)==='<big>x</big>'&&n"#,
+        r#"'\ud800'.fontcolor()==='<font color="undefined">\ud800</font>'&&42"#,
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn invalid_dense_point_does_not_need_an_output_buffer() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let program = compile_script(
+        "let a=new Array(8192).fill(65536);a[8191]=-1;try{String.fromCodePoint.apply(null,a)}catch(e){e instanceof RangeError&&42}"
+    ).unwrap();
+    // The list fits, but creating an unused 16K-unit string can exhaust
+    // the remaining heap before the last argument raises RangeError.
+    let mut task = Task::with_limits(&program, 1 << 18, 560 << 10).unwrap();
+    assert_eq!(
+        task.resume(&mut 1_000_000),
+        Progress::Done(Value::Number(42.))
+    );
 }

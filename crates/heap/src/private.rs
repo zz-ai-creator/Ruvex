@@ -3,24 +3,6 @@
 //! elements pay for a table. A link carries no address or host pointer.
 use crate::{Handle, Heap, PropertyValue, StorageError, Symbol, arena::Payload};
 use alloc::vec::Vec;
-use core::num::NonZeroU32;
-
-#[derive(Clone, Copy)]
-pub(super) struct Link {
-    index: u32,
-    generation: NonZeroU32,
-}
-impl Link {
-    pub(super) fn handle(self, owner: u32) -> Handle {
-        Handle {
-            owner,
-            index: self.index,
-            generation: self.generation.get(),
-        }
-    }
-}
-const _: () = assert!(size_of::<Option<Link>>() == 8);
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PrivateElement {
     Field(PropertyValue),
@@ -163,10 +145,7 @@ impl Heap {
             let Some(Payload::Object(object)) = &mut self.entries[h.index as usize].payload else {
                 unreachable!()
             };
-            object.1 = Some(Link {
-                index: t.index,
-                generation: NonZeroU32::new(t.generation).expect("live generation"),
-            });
+            object.1 = Some(t.into());
         }
         Ok(true)
     }

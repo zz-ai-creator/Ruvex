@@ -131,6 +131,21 @@ pub(super) fn compare(
     Ok(a.compare_float(b.numeric(&mut []).expect("primitive numeric conversion")))
 }
 
+/// Integral powers of two have an empty significand fraction. Narrow
+/// only exact magnitudes and restore the dividend sign, including -0.
+#[inline]
+pub(super) fn remainder(x: f64, y: f64) -> f64 {
+    let bits = y.abs().to_bits();
+    if bits & ((1 << 52) - 1) == 0 && (1023..1055).contains(&(bits >> 52)) {
+        let n = x.abs() as u32;
+        if f64::from(n) == x.abs() {
+            let mask = (1u32 << ((bits >> 52) - 1023)) - 1;
+            return f64::from(n & mask).copysign(x);
+        }
+    }
+    x % y
+}
+
 pub(super) use ruvex_value::to_uint32 as unsigned;
 
 /// Both primitive register inputs and the results of observable conversions
@@ -171,6 +186,36 @@ pub(super) fn equal(
 #[cfg(test)]
 mod tests {
     use super::unsigned;
+
+    #[test]
+    fn masked_remainders_preserve_number_semantics() {
+        for exp in 0u64..=2047 {
+            let y = f64::from_bits(exp << 52);
+            for x in [
+                0.,
+                0.5,
+                1.,
+                17.,
+                65535.,
+                u32::MAX as f64,
+                4294967296.,
+                f64::MAX,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                for a in [x, -x] {
+                    for b in [y, -y, y + 0.5, 7.] {
+                        let result = super::remainder(a, b);
+                        let expected = a % b;
+                        assert!(
+                            result.to_bits() == expected.to_bits()
+                                || (result.is_nan() && expected.is_nan())
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn to_uint32_matches_modulo_for_all_exponents() {

@@ -83,3 +83,61 @@ fn reverse_observes_effects_and_holes() {
         check(s);
     }
 }
+
+#[test]
+fn fill_stops_before_observable_assignments() {
+    for src in [
+        "let a=Array(12).fill(1);Object.defineProperty(a,7,{writable:false});try{a.fill(6)}catch(e){}a[6]===6&&a[7]===1&&a[8]===1?42:0",
+        "let a=Array(12).fill(1),n=0;Object.defineProperty(a,5,{set(v){n+=v;this[3]=2}});a.fill(7);n===7&&a[3]===2&&a[11]===7?42:0",
+        "let a=Array(16),v={x:42};a.fill(v,4,15);a.fill(1,6,14);!(3 in a)&&!(15 in a)&&a[4]===a[14]&&a[13]===1?a[4].x:0",
+        "let a=Array(42);a.fill(1);a.reduce((x,y)=>x+y,0)",
+        "let a=Array(8);Object.defineProperty(a, 'length', {writable:false});a.fill(7,1,-1);a.reduce((x,y)=>x+y,0)",
+        "let a=Array(8);Object.defineProperty(a,5,{value:2,writable:false});try{a.fill(8)}catch(e){}a.reduce((x,y)=>x+y,0)",
+        "let a=Array(5),n=0;Object.defineProperty(Array.prototype,3,{set(v){n+=v}});a.fill(14);n+a[2]+a[4]",
+        "let a=Array(5);Object.defineProperty(a,2,{set(v){this.length=1}});a.fill(14);a[0]+a[3]+a[4]",
+        "let a=[1,2,,3];Object.preventExtensions(a);try{a.fill(20)}catch(e){}a[0]+a[1]+(2 in a?0:2)",
+        "let a=Array(7);a.fill({x:6});a.reduce((x,y)=>x+y.x,0)",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn dense_moves_preserve_overlap_descriptors_and_partial_writes() {
+    for src in [
+        "let a=[0,1,2,3,4,5,6,7];a.copyWithin(2,0,6);a.join('')==='01012345'&&42",
+        "let a=[0,1,2,3,4,5,6,7];a.copyWithin(0,2);a.join('')==='23456767'&&42",
+        "let a=[1,2,3,4,5,6,7,8,9];a.reverse();a.join('')==='987654321'&&42",
+        "let a=[1,2,3,4,5,6,7,8];Object.defineProperty(a,5,{writable:false});try{a.reverse()}catch(e){}a.join('')==='87645621'&&42",
+        "let a=[1,2,3,4,5,6,7,8];Object.defineProperty(a,5,{writable:false});try{a.copyWithin(3,0,5)}catch(e){}a.join('')==='12345645'&&42",
+        "let a=[1,2,3,4,5,6,7,8],n=0;Object.defineProperty(a,2,{get(){n++;return 3},set(v){n+=v}});a.reverse();n===7&&a[5]===3&&42",
+        "let a=[1,2,3,4,5,6,7,8];Object.defineProperty(a,3,{enumerable:false});a.reverse();!Object.keys(a).includes('3')&&a[3]===5&&42",
+        "let a=[1,2,3,4,5,6,7,8];a.copyWithin(0,0);a[2]*a[6]*2",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn dense_moves_resume_across_partial_pair_budgets() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let p=compile_script("let a=[];for(let i=0;i<64;i++)a[i]={v:i};a.reverse();a.copyWithin(5,0,48);a.copyWithin(0,5,53);a[21].v").unwrap();
+    let mut total = None;
+    for quantum in [50000, 1, 5, 6, 7, 13, 37, 101] {
+        let mut task = Task::start(&p, 1 << 18).unwrap();
+        let mut consumed = 0;
+        loop {
+            let mut left = quantum;
+            let result = task.resume(&mut left);
+            consumed += quantum - left;
+            assert!(consumed < 50000 && left < quantum);
+            if result == Progress::Paused {
+                task.collect().unwrap();
+            } else {
+                assert_eq!(result, Progress::Done(Value::Number(42.)));
+                break;
+            }
+        }
+        assert_eq!(*total.get_or_insert(consumed), consumed);
+    }
+}

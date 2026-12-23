@@ -1,7 +1,7 @@
 //! Private traced cells. Index zero contains the parent identity, never
 //! returned as a guest value. An empty binding is distinct from undefined.
 use crate::{
-    Handle, Heap, PayloadKey, PropertyValue as Slot, StorageError,
+    Data, Handle, Heap, PayloadKey, PropertyValue as Slot, Prototype, StorageError,
     arena::{Entry, Payload},
 };
 use alloc::vec::Vec;
@@ -23,15 +23,21 @@ pub(super) fn root(value: Option<Slot>) -> Option<Handle> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Binding {
+    // Slot zero has room for a non-tracing hint alongside the parent.
+    Parent(Option<Handle>, Option<WeakChild>),
     Local(Option<Slot>),
     Shared(Handle),
+    // Shared storage, distance to the lexical owner, and write protection.
+    // Only eval aliases can cross intervening dynamic variable tables.
+    Eval(Handle, u8, bool),
     Import(Handle),
 }
 impl Binding {
     pub(super) fn edge(self) -> Option<Handle> {
         match self {
+            Self::Parent(parent, _) => parent,
             Self::Local(value) => root(value),
-            Self::Shared(h) | Self::Import(h) => Some(h),
+            Self::Shared(h) | Self::Import(h) | Self::Eval(h, ..) => Some(h),
         }
     }
 }
@@ -57,41 +63,53 @@ impl Heap {
         let (0, Some(outer)) = (count, parent) else {
             return self.environment(parent, count);
         };
-        if let Some(h) = active {
-            if matches!(self.scope(h)?, [Binding::Local(Some(Value::Object(p)))] if *p==outer) {
-                return Ok(h);
-            }
+        if let Some(child) = self.cached_call_environment(active, outer)? {
+            return Ok(child);
         }
-        self.empty_child(outer)
+        let index = self.check(outer)?;
+        let child = self.environment(Some(outer), 0)?;
+        let Some(Payload::Environment(values, _)) = &mut self.entries[index].payload else {
+            unreachable!("publishing a scope preserves its parent")
+        };
+        let Binding::Parent(_, cached) = &mut values[0] else {
+            unreachable!("scope header")
+        };
+        *cached = Some(WeakChild {
+            index: child.index,
+            generation: child.generation,
+        });
+        Ok(child)
     }
 
-    fn empty_child(&mut self, outer: Handle) -> Result<Handle, StorageError> {
+    /// Probe an existing zero-cell activation without allocating or rooting
+    /// it. A caller must revalidate after any intervening collection.
+    pub fn cached_call_environment(
+        &self,
+        active: Option<Handle>,
+        outer: Handle,
+    ) -> Result<Option<Handle>, StorageError> {
+        if let Some(h) = active {
+            if matches!(self.scope(h)?, [Binding::Parent(Some(p), _)] if *p==outer) {
+                return Ok(Some(h));
+            }
+        }
         // Repeated sibling calls can share the same empty edge even when
         // the caller has locals. A dead child's generation never matches
         // a new occupant of the slot. The hint keeps neither endpoint alive.
-        let index = self.check(outer)?;
-        let Some(Payload::Environment(_, cached, _)) = &self.entries[index].payload else {
+        let Binding::Parent(_, cached) = &self.scope(outer)?[0] else {
             return Err(StorageError::Kind);
         };
         if let Some(hint) = *cached {
             let h = Handle {
                 owner: outer.owner,
                 index: hint.index,
-                generation: hint.generation.get(),
+                generation: hint.generation,
             };
             if self.check(h).is_ok() {
-                return Ok(h);
+                return Ok(Some(h));
             }
         }
-        let child = self.environment(Some(outer), 0)?;
-        let Some(Payload::Environment(_, cached, _)) = &mut self.entries[index].payload else {
-            unreachable!("publishing a scope preserves its parent")
-        };
-        *cached = Some(WeakChild {
-            index: child.index,
-            generation: core::num::NonZeroU32::new(child.generation).expect("live slot"),
-        });
-        Ok(child)
+        Ok(None)
     }
 
     pub fn environment(
@@ -112,8 +130,8 @@ impl Heap {
             .try_reserve_exact(len)
             .map_err(|_| StorageError::Allocation)?;
         values.resize(len, Binding::Local(None));
-        values[0] = Binding::Local(parent.map(Value::Object));
-        self.publish(Payload::Environment(values, None, None), false)
+        values[0] = Binding::Parent(parent, None);
+        self.publish(Payload::Environment(values, None), false)
     }
     pub(super) fn scope(&self, h: Handle) -> Result<&[Binding], StorageError> {
         match self.lookup(h) {
@@ -128,9 +146,15 @@ impl Heap {
         if self.scope(h)?.len() < 2 || self.variable_table(h)?.is_some() {
             return Err(StorageError::Kind);
         }
+        self.install_variables(h, Prototype::Null)
+    }
+    fn install_variables(&mut self, h: Handle, parent: Prototype) -> Result<(), StorageError> {
         let table = self.object()?;
+        if !self.set_prototype(table, parent)? {
+            return Err(StorageError::Kind);
+        }
         let i = self.check(h)?;
-        let Some(Payload::Environment(_, _, vars)) = &mut self.entries[i].payload else {
+        let Some(Payload::Environment(_, vars)) = &mut self.entries[i].payload else {
             return Err(StorageError::Kind);
         };
         *vars = Some(table);
@@ -138,7 +162,7 @@ impl Heap {
     }
     fn variable_table(&self, h: Handle) -> Result<Option<Handle>, StorageError> {
         match self.lookup(h) {
-            Some(Payload::Environment(_, _, table)) => Ok(*table),
+            Some(Payload::Environment(_, table)) => Ok(*table),
             _ => Err(StorageError::Kind),
         }
     }
@@ -150,47 +174,132 @@ impl Heap {
     ) -> Result<Option<Handle>, StorageError> {
         self.variable_before(current, name, declare, usize::MAX)
     }
+    // The low byte records activation depth. Bit 8 selects its parameter
+    // table, keeping saved assignment references independent of later writes.
     pub fn activation_variables(
         &self,
         h: Handle,
-        depth: u8,
+        location: u16,
     ) -> Result<Option<Handle>, StorageError> {
-        self.variable_table(self.owner(h, depth)?)
+        let table = self.variable_table(self.owner(h, location as u8)?)?;
+        match (location >> 8, table) {
+            (0, _) => Ok(table),
+            (1, Some(body)) => self.parameter_table(body),
+            _ => Err(StorageError::Kind),
+        }
+    }
+    // Private variable directories have null prototypes except for this
+    // traced link. Never walk guest prototypes or invoke property hooks.
+    fn parameter_table(&self, body: Handle) -> Result<Option<Handle>, StorageError> {
+        match self.prototype(body)? {
+            Prototype::Link(h) => Ok(Some(h)),
+            Prototype::Null => Ok(None),
+            Prototype::Intrinsic => Err(StorageError::Kind),
+        }
+    }
+    fn find_variable(
+        &self,
+        env: Handle,
+        name: &[u16],
+        hint: &mut u16,
+    ) -> Result<Option<(Handle, Data<Slot>, u16)>, StorageError> {
+        if let Some(table) = self.variable_table(env)? {
+            if let Some(data) = self.own_hint(table, name, hint)? {
+                return Ok(Some((table, data, 0)));
+            }
+            if let Some(parent) = self.parameter_table(table)?
+                && let Some(data) = self.own_hint(parent, name, hint)?
+            {
+                return Ok(Some((parent, data, 256)));
+            }
+        }
+        Ok(None)
+    }
+    /// Record only the distance to a dynamic binding, never its table handle.
+    pub fn binding_distance(
+        &self,
+        mut current: Option<Handle>,
+        name: &[u16],
+        hint: &mut u16,
+    ) -> Result<Option<u16>, StorageError> {
+        let mut level = 0usize;
+        while let Some(env) = current {
+            if let Some((_, _, tag)) = self.find_variable(env, name, hint)? {
+                return Ok(Some(
+                    u16::from(u8::try_from(level).map_err(|_| StorageError::Limit)?) | tag,
+                ));
+            }
+            current = self.scope(env)?[0].edge();
+            level += 1;
+        }
+        Ok(None)
     }
     pub fn variable_depth(
+        &self,
+        env: Handle,
+        name: &[u16],
+        limit: u8,
+    ) -> Result<u16, StorageError> {
+        self.variable_depth_hint(env, name, limit, &mut 0)
+    }
+    pub fn variable_depth_hint(
         &self,
         mut env: Handle,
         name: &[u16],
         limit: u8,
-    ) -> Result<u8, StorageError> {
+        hint: &mut u16,
+    ) -> Result<u16, StorageError> {
         for level in 0..limit {
-            if let Some(table) = self.variable_table(env)?
-                && self.own(table, name)?.is_some()
-            {
-                return Ok(level);
+            if let Some((_, _, tag)) = self.find_variable(env, name, hint)? {
+                return Ok(u16::from(level) | tag);
+            }
+            if level + 1 == limit {
+                break;
             }
             env = self.scope(env)?[0]
                 .edge()
                 .ok_or(StorageError::InvalidHandle)?;
         }
-        Ok(limit)
+        Ok(u16::from(limit))
     }
     pub fn variable_before(
         &self,
-        mut current: Option<Handle>,
+        current: Option<Handle>,
         name: &[u16],
         declare: bool,
-        mut levels: usize,
+        levels: usize,
     ) -> Result<Option<Handle>, StorageError> {
+        if !declare {
+            return Ok(self
+                .variable_binding(current, name, levels, &mut 0)?
+                .map(|(table, _)| table));
+        }
+        let mut current = current;
+        for _ in 0..levels {
+            let Some(h) = current else { break };
+            if let Some(table) = self.variable_table(h)? {
+                return Ok(Some(table));
+            }
+            current = self.scope(h)?[0].edge();
+        }
+        Ok(None)
+    }
+    /// Resolve from the innermost activation on every access. The offset
+    /// only accelerates a spelling check inside the current candidate.
+    pub fn variable_binding(
+        &self,
+        mut current: Option<Handle>,
+        name: &[u16],
+        mut levels: usize,
+        hint: &mut u16,
+    ) -> Result<Option<(Handle, Data<Slot>)>, StorageError> {
         while let Some(h) = current {
             if levels == 0 {
                 break;
             }
             levels -= 1;
-            if let Some(table) = self.variable_table(h)?
-                && (declare || self.own(table, name)?.is_some())
-            {
-                return Ok(Some(table));
+            if let Some((table, binding, _)) = self.find_variable(h, name, hint)? {
+                return Ok(Some((table, binding)));
             }
             current = self.scope(h)?[0].edge();
         }
@@ -207,11 +316,14 @@ impl Heap {
 
     fn binding_value(&self, b: Binding) -> Result<Option<Slot>, StorageError> {
         match b {
+            Binding::Parent(..) => Err(StorageError::Kind),
             Binding::Local(v) => Ok(v),
-            Binding::Shared(h) | Binding::Import(h) => match self.lookup(h) {
-                Some(Payload::Shared(value)) => Ok(*value),
-                _ => Err(StorageError::Kind),
-            },
+            Binding::Shared(h) | Binding::Import(h) | Binding::Eval(h, ..) => {
+                match self.lookup(h) {
+                    Some(Payload::Shared(value)) => Ok(*value),
+                    _ => Err(StorageError::Kind),
+                }
+            }
         }
     }
     fn binding(&self, h: Handle, at: usize) -> Result<Binding, StorageError> {
@@ -240,9 +352,33 @@ impl Heap {
     ) -> Result<Handle, StorageError> {
         let start = usize::from(first) + 1;
         let end = usize::from(last) + 1;
+        if start > end {
+            return Err(StorageError::InvalidHandle);
+        }
+        self.fork_cells(h, start, end, copy)
+    }
+
+    /// Retain shared parameter bindings and leave earlier closures on the
+    /// original directory. The empty interval promotes every local cell.
+    pub fn body_environment(&mut self, h: Handle) -> Result<Handle, StorageError> {
+        let parameters = self
+            .variable_table(h)?
+            .map_or(Prototype::Null, Prototype::Link);
+        let body = self.fork_cells(h, 0, 0, false)?;
+        self.install_variables(body, parameters)?;
+        Ok(body)
+    }
+
+    fn fork_cells(
+        &mut self,
+        h: Handle,
+        start: usize,
+        end: usize,
+        copy: bool,
+    ) -> Result<Handle, StorageError> {
         let old = self.scope(h)?;
         let len = old.len();
-        if start > end || end >= len || len > 257 {
+        if end >= len || len > 257 {
             return Err(StorageError::InvalidHandle);
         }
         let extra = old
@@ -258,7 +394,7 @@ impl Heap {
         let mut next = Vec::new();
         next.try_reserve_exact(len)
             .map_err(|_| StorageError::Allocation)?;
-        next.push(self.scope(h)?[0]);
+        next.push(Binding::Parent(self.scope(h)?[0].edge(), None));
         for i in 1..len {
             let binding = self.binding(h, i)?;
             next.push(if (start..=end).contains(&i) {
@@ -278,7 +414,7 @@ impl Heap {
             });
         }
         let vars = self.variable_table(h)?;
-        self.publish(Payload::Environment(next, None, vars), false)
+        self.publish(Payload::Environment(next, vars), false)
     }
 
     pub(crate) fn alias_import(
@@ -288,7 +424,7 @@ impl Heap {
         source: Handle,
         key: u8,
     ) -> Result<(), StorageError> {
-        self.link_binding(dest, slot, source, key, true)
+        self.link_binding(dest, slot, source, key, true, 0)
     }
 
     /// Share a visible caller binding with a newly allocated evaluation scope.
@@ -303,7 +439,20 @@ impl Heap {
         readonly: bool,
     ) -> Result<(), StorageError> {
         let source = self.owner(caller, depth)?;
-        self.link_binding(dest, slot, source, key, readonly)
+        let distance = self.scoped_depth(caller, depth, key)?;
+        // Each eval contributes one environment, even for a cell owned
+        // directly by its caller. Preserve the full distance through aliases.
+        let extra = distance.checked_add(1).ok_or(StorageError::Limit)?;
+        self.link_binding(dest, slot, source, key, readonly, extra)
+    }
+
+    /// Search through eval aliases up to, but excluding, the lexical owner.
+    pub fn scoped_depth(&self, env: Handle, depth: u8, key: u8) -> Result<u8, StorageError> {
+        let owner = self.owner(env, depth)?;
+        match self.binding(owner, usize::from(key) + 1)? {
+            Binding::Eval(_, extra, _) => depth.checked_add(extra).ok_or(StorageError::Limit),
+            _ => Ok(depth),
+        }
     }
 
     fn link_binding(
@@ -313,6 +462,7 @@ impl Heap {
         source: Handle,
         key: u8,
         readonly: bool,
+        distance: u8,
     ) -> Result<(), StorageError> {
         let at = usize::from(slot) + 1;
         let from = usize::from(key) + 1;
@@ -322,9 +472,11 @@ impl Heap {
             return Err(StorageError::Kind);
         }
         let binding = self.binding(source, from)?;
-        let readonly = readonly || matches!(binding, Binding::Import(_));
+        let readonly =
+            readonly || matches!(binding, Binding::Import(_) | Binding::Eval(_, _, true));
         let shared = match binding {
-            Binding::Shared(h) | Binding::Import(h) => h,
+            Binding::Parent(..) => return Err(StorageError::Kind),
+            Binding::Shared(h) | Binding::Import(h) | Binding::Eval(h, ..) => h,
             Binding::Local(value) => {
                 self.preflight(size_of::<Option<Slot>>())?;
                 self.reservation()?;
@@ -333,7 +485,9 @@ impl Heap {
                 h
             }
         };
-        *self.binding_mut(dest, at)? = if readonly {
+        *self.binding_mut(dest, at)? = if distance != 0 {
+            Binding::Eval(shared, distance, readonly)
+        } else if readonly {
             Binding::Import(shared)
         } else {
             Binding::Shared(shared)
@@ -358,9 +512,10 @@ impl Heap {
         let owner = self.owner(h, depth)?;
         let at = usize::from(key) + 1;
         let slot = match self.binding_mut(owner, at)? {
+            Binding::Parent(..) => return Err(StorageError::Kind),
             Binding::Local(slot) => slot,
-            Binding::Import(_) => return Ok(false),
-            Binding::Shared(shared) => {
+            Binding::Import(_) | Binding::Eval(_, _, true) => return Ok(false),
+            Binding::Shared(shared) | Binding::Eval(shared, _, false) => {
                 let h = *shared;
                 let id = self.check(h)?;
                 let Some(Payload::Shared(slot)) = &mut self.entries[id].payload else {
@@ -481,9 +636,17 @@ mod tests {
         assert_eq!(heap.cell(first, 1, 0), Err(StorageError::InvalidHandle));
         let occupant = heap.environment(Some(sibling), 1).unwrap();
         assert_eq!(occupant.index, first.index);
+        assert_eq!(
+            heap.cached_call_environment(Some(sibling), parent),
+            Ok(None)
+        );
         let second = heap
             .call_environment(Some(sibling), Some(parent), 0)
             .unwrap();
+        assert_eq!(
+            heap.cached_call_environment(Some(sibling), parent),
+            Ok(Some(second))
+        );
         assert_ne!(second, first);
         assert_ne!(second, occupant);
         assert!(
@@ -502,6 +665,7 @@ mod tests {
         let outer = heap.environment(None, 1).unwrap();
         let old = heap.call_environment(None, Some(outer), 0).unwrap();
         let renewed = heap.renew_cells(outer, 0, 0, false).unwrap();
+        assert_eq!(heap.cached_call_environment(None, renewed), Ok(None));
         let new = heap.call_environment(Some(old), Some(renewed), 0).unwrap();
         assert_ne!(old, new);
         assert!(heap.set_cell(new, 1, 0, Value::Number(42.), true).unwrap());

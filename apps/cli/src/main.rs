@@ -24,7 +24,7 @@ use std::{
 const FUEL: u64 = 1_000_000;
 const FRAME_BYTES: usize = 65536;
 const SOURCE_BYTES: usize = 65536;
-const USAGE: &str = "use a script, stdin, compile [--strip-source] input.js -o output.rvbc, run input.rvbc or disasm input.rvbc";
+const USAGE: &str = "use [--fuel N] with a script, stdin or run input.rvbc, or use compile [--large-source] [--strip-source] input.js -o output.rvbc or disasm input.rvbc";
 
 fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -42,10 +42,30 @@ fn file(path: &OsStr, limit: usize) -> Result<Vec<u8>, String> {
     read_limited(File::open(path).map_err(|e| e.to_string())?, limit)
 }
 
-fn compile(src: &OsStr, dest: &OsStr, strip: bool) -> Result<(), String> {
-    let bytes = file(src, SOURCE_BYTES)?;
-    let source = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-    let program = compile_script(source).map_err(|e| format!("{e:?}"))?;
+fn source_program(bytes: &[u8], limit: usize) -> Result<ruvex_engine::Program, String> {
+    let (payload, decode) = match bytes {
+        [0xff, 0xfe, rest @ ..] => (rest, u16::from_le_bytes as fn([u8; 2]) -> u16),
+        [0xfe, 0xff, rest @ ..] => (rest, u16::from_be_bytes as fn([u8; 2]) -> u16),
+        _ => {
+            let source = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            return ruvex_engine::compile_script_with_large_functions(source, limit)
+                .map_err(|e| format!("{e:?}"));
+        }
+    };
+    if payload.len() & 1 != 0 {
+        return Err("truncated UTF-16 code unit".into());
+    }
+    let units: Vec<_> = payload
+        .chunks_exact(2)
+        .map(|v| decode([v[0], v[1]]))
+        .collect();
+    ruvex_engine::compile_script_utf16_with_large_functions(&units, limit)
+        .map_err(|e| format!("{e:?}"))
+}
+
+fn compile(src: &OsStr, dest: &OsStr, strip: bool, limit: usize) -> Result<(), String> {
+    let bytes = file(src, limit)?;
+    let program = source_program(&bytes, limit)?;
     let program = if strip {
         program.without_function_text()
     } else {
@@ -67,15 +87,42 @@ impl std::fmt::Write for Listing {
 }
 
 fn host() -> Result<(), String> {
-    let args: Vec<_> = env::args_os().skip(1).take(6).collect();
-    let result = match args.as_slice() {
-        [cmd, src, flag, dest] if cmd == "compile" && flag == "-o" => {
-            return compile(src, dest, false);
+    let args: Vec<_> = env::args_os().skip(1).take(7).collect();
+    let (fuel, command) = match args.as_slice() {
+        [flag, amount, rest @ ..] if flag == "--fuel" => {
+            if !matches!(rest, [] | [_]) && !matches!(rest, [cmd, _] if cmd == "run") {
+                return Err(USAGE.into());
+            }
+            let fuel = amount
+                .to_str()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n != 0)
+                .ok_or(USAGE)?;
+            (fuel, rest)
         }
-        [cmd, strip, src, flag, dest]
-            if cmd == "compile" && strip == "--strip-source" && flag == "-o" =>
-        {
-            return compile(src, dest, true);
+        [flag] if flag == "--fuel" => return Err(USAGE.into()),
+        args => (FUEL, args),
+    };
+    let result = match command {
+        [cmd, flags @ .., src, flag, dest] if cmd == "compile" && flag == "-o" => {
+            let mut large = false;
+            let mut strip = false;
+            for option in flags {
+                if option == "--large-source" && !large {
+                    large = true;
+                } else if option == "--strip-source" && !strip {
+                    strip = true;
+                } else {
+                    return Err(USAGE.into());
+                }
+            }
+            return compile(
+                src,
+                dest,
+                strip,
+                if large { 256 << 10 } else { SOURCE_BYTES },
+            );
         }
         [cmd, path] if cmd == "run" || cmd == "disasm" => {
             let bytes = file(path, ruvex_image::MAX_BYTES)?;
@@ -86,17 +133,18 @@ fn host() -> Result<(), String> {
                 ruvex_image::disassemble(&program, &mut out).map_err(|e| e.to_string())?;
                 return out.0.flush().map_err(|e| e.to_string());
             }
-            execute_with_clock(&program, FUEL, FRAME_BYTES, Some(wall_clock))
+            execute_with_clock(&program, fuel, FRAME_BYTES, Some(wall_clock))
         }
         [] => {
             let bytes = read_limited(io::stdin(), SOURCE_BYTES)?;
-            evaluate_script(
-                std::str::from_utf8(&bytes).map_err(|e| e.to_string())?,
-                FUEL,
+            execute_with_clock(
+                &source_program(&bytes, SOURCE_BYTES)?,
+                fuel,
                 FRAME_BYTES,
+                Some(wall_clock),
             )
         }
-        [src] => evaluate_script(src.to_str().ok_or("expected UTF-8")?, FUEL, FRAME_BYTES),
+        [src] => evaluate_script(src.to_str().ok_or("expected UTF-8")?, fuel, FRAME_BYTES),
         _ => return Err(USAGE.into()),
     };
     let value = result.map_err(|e| format!("{e:?}"))?;

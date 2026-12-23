@@ -130,3 +130,17 @@ fn distinct_random_streams_and_preserved_aliases() {
     };
     assert_ne!(run(), run());
 }
+
+#[test]
+fn numeric_calls_follow_identity_and_preserve_observable_conversions() {
+    for source in [
+        "let f=Math.abs;Math.abs=x=>x+1;f(-40)+Math.abs(1)",
+        "let f=new Proxy(Math.abs,{apply(){return 42}});f(-1)",
+        "let f=Math.abs,n=0;f({valueOf(){n++;return -41}})+n",
+        "let f=Math.abs;try{new f(1)}catch(e){e instanceof TypeError&&42}",
+        "let f=Math.floor;Object.is(f(-0),-0)&&isNaN(f(NaN))&&f(42.8)",
+        "let f=Math.sqrt;f.call(null,1764)",
+    ] {
+        check(source);
+    }
+}

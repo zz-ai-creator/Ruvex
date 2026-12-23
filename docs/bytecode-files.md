@@ -2,6 +2,15 @@
 
 The file support gate follows verified in-memory execution. It runs before the wider language and native-code milestones. Keep decoding outside the default VM development graph. The interpreter accepts only verified programs regardless of origin.
 
+## Script input
+
+The CLI accepts UTF-8 by default. For file compilation and standard input,
+an initial FF FE or FE FF selects UTF-16 little-endian or big-endian respectively.
+The marker is consumed. A trailing partial code unit is rejected. The 65,536-byte
+input limit includes the marker. Parser and retained source limits also apply
+after conversion. Embedded callers can supply code units directly with
+`compile_script_utf16` without a byte order marker.
+
 ## Required checks
 
 - Serialize and load an immutable Program with magic, format version, feature bits, explicit byte order, register slots, 32-bit instruction words, numeric and UTF-16 constant pools, checksum and reserved space for optional debug information.
@@ -57,6 +66,8 @@ The Script starts at word zero with parent zero, no parameters and zero attribut
 
 If present, the integer table follows the text table. Each entry has a u32 limb count followed by that many little-endian u32 limbs in ascending significance. Zero has no limbs. A zero high limb is invalid. Literals encode magnitudes only. Negation is an operation. The total count of limbs is derived from the remaining payload size after subtracting all table lengths and the metadata length and is capped at 262,144. The loader checks that the remaining units are a multiple of four bytes. It validates the inferred total and consumes exactly that many limbs across all entries.
 
+The object instruction `NewObject A B 0` uses B as a bounded allocation hint. Zero selects ordinary growth. Values 1 through 3 suggest an initial field capacity. Larger values and nonzero C are invalid. The hint does not establish any properties or change logical charges. Readers that reserve B as zero reject nonzero hints.
+
 Bit 0 is present exactly when the integer table is nonempty. Bit 1 is required for bitwise operations, shifts and loose equality. Bit 2 is required exactly when any instruction is `Raise`, even in unreachable code. Its A byte encodes TypeError (0), RangeError (1), ReferenceError (2) or SyntaxError (3). B and C must be zero. Bit 3 denotes `Get` with a destination A and two required source registers B and C. Bit 4 covers `NewObject`, `Define`, `Set`, `StrictSet`, `SetPrototype`, `Has`, `Delete`, `StrictDelete` and `ToKey`. Bit 5 covers `ToNumeric`, `Increment` and `Decrement`. Bit 6 covers `Spread` and bit 7 covers `Power`. Bit 8 is required by a nonempty table or any closure, call, construction, cell, arguments or receiver instruction. Bit 9 is required by `Getter` or `Setter`. Bit 10 is required by `NewArray`, `Elide`, `Append`, `Extend`, `Rest`, `CallList` or `ConstructList`. The final three also require bit 8. Bit 11 marks global loads or stores and bit 12 marks `TypeOf`. Bit 13 is required for `Guard` or `Throw`, bit 14 for `InstanceOf`. Bit 15 covers `FreshCells` and `NextCells`, bit 16 covers shared Script names. Bit 17 is required for `NamedClosure`, `GetterClosure` and `SetterClosure`. These instructions also require bit 8. Each consumes a live string in A before replacing it with the closure for function BC. The function table layout stays fixed. The verifier reconstructs handler ownership from the checked words and discards all derived tables when the program is dropped. No heap object, cursor or runtime pointer enters the file. A stream with unknown, missing or redundant feature bits is rejected. Integer instructions and operator extensions were appended after the original set. A program without these features retains the original representation.
 
 The maximum encoded length is 6,160,436 bytes. The reader validates the envelope and checksum before allocating decoded tables. It subtracts each string length from the declared remaining unit count before reserving and demands exact exhaustion of the unit and file budgets. The bytecode verifier then checks instruction structure, data flow and control flow and reconstructs live maps. The file contains no native addresses, persistent heap handles, verifier results or machine code. Verification uses bounded work and additional scratch memory. The encoded size is not an overall process memory limit.
@@ -77,7 +88,17 @@ Append the native executable suffix where applicable. CI uses one producer job a
 
 ## Function text metadata
 
-The optional trailer starts with the four ASCII bytes `FTXT`. Each function row, including the Script, has a pair of little-endian u32 byte offsets into the following UTF-8 text. The end is exclusive. The Script requires (0, 0), which also marks synthetic functions without source. At least one nonempty range is required. Ranges may overlap. Each must be at most 65,536 bytes long, ordered and on UTF-8 boundaries. The text after the pairs must be nonempty and at most 1,048,576 bytes. No padding or terminator follows it. The file length and checksum include the entire trailer. Unknown tags, incompatible counts and malformed ranges prevent loading.
+The optional trailer starts with the four ASCII bytes `STXT`, `FTXT` or `LTXT`. Each function row, including the Script, has a pair of little-endian u32 byte offsets into the following UTF-8 text. The end is exclusive. The Script requires (0, 0), which also marks synthetic functions without source. At least one nonempty range is required. Ranges may overlap. Ranges must be ordered and on UTF-8 boundaries. The ordinary `FTXT` limit is 65,536 bytes per range. The extended `LTXT` form requires at least one longer range and caps every range at 262,144 bytes. The FTXT and LTXT tags share the same layout and aggregate budget. Decoders must reject unknown or noncanonical tags. The text after the pairs must be nonempty and at most 1,048,576 bytes. No padding or terminator follows it. The file length and checksum include the entire trailer. Unknown tags, incompatible counts and malformed ranges prevent loading.
+
+STXT preserves isolated UTF-16 surrogate code units from dynamically compiled
+source. It uses the FTXT range limit. Between the range pairs and UTF-8 text
+it stores a nonzero little-endian u32 count followed by that many little-endian
+u32 byte offsets into the text. Each offset identifies a synthetic \uXXXX or
+uXXXX spelling of a surrogate (D800 through DFFF). Replace only those spans
+with their single original code unit when exposing source to JavaScript.
+Spans must be sorted, disjoint and never cross a range boundary. The count,
+offsets and text together must fit the same 1,048,576-byte budget.
+
 
 The default compiler preserves the original spelling of functions and classes, including comments inside them. To omit this metadata, run `ruvex compile --strip-source input.js -o output.rvbc` or pass `program.without_function_text()` to the encoder. This changes the result of [function reflection](calls.md#function-source). Constants and names used by executable code remain visible. Stripping provides no confidentiality guarantee.
 

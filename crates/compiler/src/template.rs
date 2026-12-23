@@ -7,7 +7,24 @@ impl Emitter<'_> {
         let fragment = span
             .in_text(self.source.raw)
             .ok_or(Error::Unsupported(span))?;
-        let Some(units) = ruvex_syntax::template_units(fragment, raw).map_err(Error::Syntax)?
+        if raw && !self.source.originals.is_empty() {
+            let mut units = encode_text(self.source, span, fragment, true)?;
+            // Raw template strings still normalize CR and CRLF to LF.
+            if fragment.contains('\r') {
+                let mut cr = false;
+                units.retain_mut(|unit| {
+                    let keep = !cr || *unit != 10;
+                    cr = *unit == 13;
+                    if cr {
+                        *unit = 10;
+                    }
+                    keep
+                });
+            }
+            return self.pool_text(units, span).map(Some);
+        }
+        let Some(units) = ruvex_syntax::template_units_with_limit(fragment, raw, fragment.len())
+            .map_err(Error::Syntax)?
         else {
             return Ok(None);
         };

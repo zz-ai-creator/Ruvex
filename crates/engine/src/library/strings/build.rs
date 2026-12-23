@@ -234,3 +234,49 @@ pub(super) fn raw(c: &mut Invocation<'_>) -> Step {
     }
     result(c, out)
 }
+
+/// Annex B CreateHTML. Only ASCII quotation marks in the attribute are escaped.
+pub(super) fn html(
+    c: &mut Invocation<'_>,
+    value: Slot,
+    tag: &str,
+    attribute: Option<&str>,
+) -> Step {
+    let attr = if let Some(name) = attribute {
+        let Some(v) = c.string_step(c.argument(0)?)? else {
+            return Ok(None);
+        };
+        Some((name, units(c, v)?))
+    } else {
+        None
+    };
+    let body = units(c, value)?;
+    let mut size = body.len() as u64 + 2 * tag.len() as u64 + 5;
+    if let Some((name, text)) = attr {
+        let quotes = text.iter().filter(|&&u| u == 34).count() as u64;
+        size += name.len() as u64 + 4 + text.len() as u64 + 5 * quotes;
+    }
+    let mut out = buffer(c, size)?;
+    out.push(60);
+    out.extend(tag.encode_utf16());
+    if let Some((name, text)) = attr {
+        out.push(32);
+        out.extend(name.encode_utf16());
+        out.extend([61, 34]);
+        for &u in text {
+            if u == 34 {
+                out.extend("&quot;".encode_utf16());
+            } else {
+                out.push(u);
+            }
+        }
+        out.push(34);
+    }
+    out.push(62);
+    out.extend_from_slice(body);
+    out.extend([60, 47]);
+    out.extend(tag.encode_utf16());
+    out.push(62);
+    debug_assert_eq!(out.len() as u64, size);
+    result(c, out)
+}

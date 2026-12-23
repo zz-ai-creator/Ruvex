@@ -138,8 +138,16 @@ pub fn candidate(words: &[u32]) -> bool {
             continue;
         }
         last = None;
-        if (id == Op::IfFalse as u8 || id == Op::IfTrue as u8) && known.has(a) {
-            return true;
+        if id == Op::IfFalse as u8 || id == Op::IfTrue as u8 {
+            // Conditional back edges also expose unreachable loop steps
+            // after a terminal body. Preserve the same folding opportunity
+            // as an unconditional jump to the loop header.
+            let delta = i16::from_le_bytes([b, c]);
+            if known.has(a)
+                || terminal.is_some_and(|exit| pc as i64 + 1 + i64::from(delta) <= exit as i64)
+            {
+                return true;
+            }
         }
         if (id == Op::StrictEq as u8
             || id == Op::StrictNe as u8

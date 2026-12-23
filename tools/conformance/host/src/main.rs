@@ -1,7 +1,9 @@
 //! Stateless test transport. The engine never receives an expected outcome,
 //! inventory metadata, feature list, or assertion substitute. Module identities
 //! are required to resolve cycles.
-use ruvex_compiler::{Error, ModuleError, ModuleSource, compile_modules};
+#[cfg(test)]
+use ruvex_compiler::compile_modules;
+use ruvex_compiler::{Error, ModuleError, ModuleLimits, ModuleSource};
 use ruvex_engine::{
     MemoryNamespace, MemoryOperation, Progress, Task, compile_script, compile_scripts,
 };
@@ -17,6 +19,9 @@ const ASYNC: u8 = 2;
 const HOST: u8 = 4;
 const RAW: u8 = 8;
 const GRAPH: u8 = 16;
+const AGENT: u8 = 32;
+const NO_BLOCK: u8 = 64;
+mod agents;
 
 // This test host grants only operations implemented by the engine.
 // Unsupported hooks must never satisfy a test by throwing a guest error.
@@ -26,10 +31,10 @@ const MEMORY: MemoryNamespace<'static> = MemoryNamespace {
         ("gc", MemoryOperation::Collect),
         ("detachArrayBuffer", MemoryOperation::DetachArrayBuffer),
         ("AbstractModuleSource", MemoryOperation::Unavailable),
-        ("global", MemoryOperation::Unavailable),
-        ("createRealm", MemoryOperation::Unavailable),
-        ("evalScript", MemoryOperation::Unavailable),
-        ("IsHTMLDDA", MemoryOperation::Unavailable),
+        ("global", MemoryOperation::GlobalObject),
+        ("createRealm", MemoryOperation::CreateRealm),
+        ("evalScript", MemoryOperation::RunScript),
+        ("IsHTMLDDA", MemoryOperation::HtmlDda),
         ("agent", MemoryOperation::Unavailable),
     ],
 };
@@ -63,8 +68,45 @@ fn storage(error: StorageError) -> &'static str {
 
 const SLICE: u64 = 1_000_000;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Profile {
+    #[default]
+    Resume,
+    FuelOnly,
+    LongFuel,
+    SourceOnly,
+    SourceFunctions,
+    WorkOnly,
+    LookupOnly,
+    FuelWork,
+    FuelLookup,
+    Growth,
+    GrowthWork,
+    GrowthLookup,
+    Entries,
+}
+impl Profile {
+    fn max_resumes(self) -> u8 {
+        match self {
+            Self::LongFuel => u8::MAX,
+            Self::SourceOnly | Self::SourceFunctions | Self::WorkOnly | Self::LookupOnly => 0,
+            Self::Resume => 7,
+            Self::FuelOnly
+            | Self::FuelWork
+            | Self::FuelLookup
+            | Self::Growth
+            | Self::GrowthWork
+            | Self::GrowthLookup
+            | Self::Entries => 63,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Measurement {
+    profile: Profile,
+    peak: usize,
+    collections: u64,
     first_pc: usize,
     pauses: u8,
     max_sampled_depth: usize,
@@ -81,21 +123,43 @@ fn execute_with(
     files: &[(String, String)],
     mut replay: Option<&mut Measurement>,
 ) -> (&'static str, usize) {
+    let extended = replay.as_ref().is_some_and(|m| {
+        matches!(
+            m.profile,
+            Profile::Growth | Profile::GrowthWork | Profile::GrowthLookup | Profile::Entries
+        )
+    });
+    let large_functions = extended
+        || replay
+            .as_ref()
+            .is_some_and(|m| m.profile == Profile::SourceFunctions);
+    let larger_source = replay
+        .as_ref()
+        .is_some_and(|m| m.profile == Profile::SourceOnly);
     let module = flags & MODULE != 0;
     let entry = files.first().map_or("", |(k, _)| k.as_str());
     let mut graph = Vec::new();
-    if module {
+    if module || !entry.is_empty() {
         graph.push(ModuleSource {
             specifier: entry,
             source,
         });
+    }
+    if !files.is_empty() {
         graph.extend(files.iter().skip(1).map(|(key, body)| ModuleSource {
             specifier: key,
             source: body,
         }));
     }
+    let limits = if large_functions && !extended {
+        ModuleLimits::new(256 << 10, 256 << 10)
+    } else if larger_source {
+        ModuleLimits::new(256 << 10, 64 << 10)
+    } else {
+        ModuleLimits::default()
+    };
     let compiled = if module {
-        match compile_modules(&graph, entry) {
+        match limits.compile(&[], &graph, entry) {
             Ok(p) => Ok(p),
             Err(ModuleError::Compile(e)) => Err(e),
             Err(ModuleError::DependencySyntax(e)) => {
@@ -113,6 +177,10 @@ fn execute_with(
             }
             Err(_) => return ("unsupported-module", 0),
         }
+    } else if large_functions && (!extended || graph.is_empty()) {
+        ruvex_engine::compile_script_with_large_functions(source, 256 << 10)
+    } else if larger_source {
+        ruvex_engine::compile_script_with_limit(source, 256 << 10)
     } else {
         compile_script(source)
     };
@@ -133,6 +201,7 @@ fn execute_with(
         Err(Error::Invalid(err)) => return ("invalid-bytecode", err.pc),
     };
     let asynchronous = flags & ASYNC != 0;
+    let agents = (flags & AGENT != 0).then(|| agents::Agents::new(flags & NO_BLOCK == 0));
     if flags & HOST != 0 {
         return ("unsupported-host", 0);
     }
@@ -141,6 +210,9 @@ fn execute_with(
     // Raw mode omits all helpers but still has host-defined names.
     let program = {
         let mut parts = Vec::with_capacity(harness.len() + 1);
+        if agents.is_some() {
+            parts.push(agents::MAIN);
+        }
         for (index, script) in harness.iter().enumerate() {
             match compile_script(script) {
                 Ok(_) => {}
@@ -160,7 +232,7 @@ fn execute_with(
             parts.push("var print = $262.emitText;");
         }
         let compiled = if module {
-            let compiled = ruvex_compiler::compile_module_bundle(&parts, &graph, entry);
+            let compiled = limits.bundle(&parts, &graph, entry);
             match compiled {
                 Ok(p) => Ok(p),
                 Err(ModuleError::Compile(e)) => Err(e),
@@ -172,7 +244,22 @@ fn execute_with(
             }
         } else {
             parts.push(source);
-            compile_scripts(&parts)
+            if graph.is_empty() {
+                if large_functions {
+                    ruvex_engine::compile_scripts_with_large_functions(&parts, 256 << 10)
+                } else if larger_source {
+                    ruvex_engine::compile_scripts_with_limit(&parts, 256 << 10)
+                } else {
+                    compile_scripts(&parts)
+                }
+            } else {
+                match limits.script_bundle(&parts, &graph) {
+                    Ok(p) => Ok(p),
+                    Err(ModuleError::Compile(e)) => Err(e),
+                    Err(ModuleError::Limit) => return ("limit-link", 0),
+                    Err(_) => return ("unsupported-module", 0),
+                }
+            }
         };
         match compiled {
             Ok(program) => program,
@@ -195,17 +282,57 @@ fn execute_with(
         }
     };
     let mut exports = MEMORY.exports.to_vec();
-    if asynchronous {
-        exports.push(("emitText", MemoryOperation::EmitText));
+    if agents.is_some() {
+        exports.retain(|(name, _)| *name != "agent");
+        exports.extend([
+            ("startAgent", MemoryOperation::StartAgent),
+            ("broadcast", MemoryOperation::Broadcast),
+            ("readReport", MemoryOperation::ReadReport),
+            ("now", MemoryOperation::MonotonicNow),
+            ("sleep", MemoryOperation::Sleep),
+        ]);
     }
+    exports.push(("emitText", MemoryOperation::EmitText));
     let namespace = MemoryNamespace {
         name: MEMORY.name,
         exports: &exports,
     };
-    let mut task = match Task::with_memory(&program, 1 << 20, 8 << 20, &namespace) {
+    let mut task = match Task::with_memory(
+        &program,
+        1 << 20,
+        if extended { 64 << 20 } else { 8 << 20 },
+        &namespace,
+    ) {
         Ok(task) => task,
         Err(e) => return (storage(e), 0),
     };
+    if let Some(host) = &agents {
+        task.set_agent_host(host);
+        task.set_wait_for_timers(true);
+    }
+    let diagnostic = replay.as_ref().map(|m| m.profile);
+    if matches!(
+        diagnostic,
+        Some(Profile::WorkOnly | Profile::FuelWork | Profile::GrowthWork)
+    ) {
+        task.set_integer_work(512_000_000);
+    }
+    if matches!(
+        diagnostic,
+        Some(Profile::LookupOnly | Profile::FuelLookup | Profile::GrowthLookup)
+    ) {
+        task.set_metered_literal_hits(true);
+    }
+    match diagnostic {
+        Some(Profile::Growth | Profile::GrowthWork | Profile::GrowthLookup) => {
+            task.set_collection_growth(core::num::NonZeroUsize::new(8 << 20));
+        }
+        Some(Profile::Entries) => {
+            task.set_collection_growth(None);
+            task.set_collection_interval(core::num::NonZeroU32::new(256));
+        }
+        _ => {}
+    }
     task.set_wall_clock(Some(|| {
         use std::time::{SystemTime, UNIX_EPOCH};
         match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -213,21 +340,30 @@ fn execute_with(
             Err(e) => -(e.duration().as_millis() as i64),
         }
     }));
-    // The static graph grants no dynamic import capabilities.
-    if let Err(e) = task.configure_imports(None) {
+    // A supplied graph is a closed set. A missing specifier rejects the
+    // import promise. Without a graph no resolver has been granted.
+    if let Err(e) = task.configure_imports(if files.is_empty() { None } else { Some(&[]) }) {
         return (storage(e), 0);
     }
     if asynchronous {
         task.set_text_sink(&observer);
-    } else {
-        task.reserve_script_globals(&["print"]);
+    } else if let Err(e) = task.bind_text_global("print", &|_| {}) {
+        return (storage(e), 0);
     }
     let result = loop {
         let mut fuel = SLICE;
-        let outcome = task.resume(&mut fuel);
+        let mut outcome = task.resume(&mut fuel);
+        if let Some(host) = &agents {
+            while matches!(outcome, Progress::Paused) && fuel > 0 {
+                if let Err(e) = host.poll(&mut task) {
+                    return (storage(e), task.position());
+                }
+                outcome = task.resume(&mut fuel);
+            }
+        }
         if let Some(stats) = replay.as_deref_mut() {
             stats.used += SLICE - fuel;
-            if matches!(outcome, Progress::Paused) && stats.pauses < 7 {
+            if matches!(outcome, Progress::Paused) && stats.pauses < stats.profile.max_resumes() {
                 if stats.pauses == 0 {
                     stats.first_pc = task.position();
                 }
@@ -253,6 +389,16 @@ fn execute_with(
             Progress::RaisedObject => {
                 let status = if task.uncaught_has_prototype(&b"Test262Error".map(u16::from)) {
                     "runtime-Test262Error"
+                } else if task.uncaught_is_builtin_error(&b"EvalError".map(u16::from)) {
+                    "runtime-EvalError"
+                } else if task.uncaught_is_builtin_error(&b"URIError".map(u16::from)) {
+                    "runtime-URIError"
+                } else if task.uncaught_is_builtin_error(&b"AggregateError".map(u16::from)) {
+                    "runtime-AggregateError"
+                } else if task.uncaught_is_builtin_error(&b"SuppressedError".map(u16::from)) {
+                    "runtime-SuppressedError"
+                } else if task.uncaught_is_builtin_error(&b"Error".map(u16::from)) {
+                    "runtime-Error"
                 } else {
                     "runtime-Thrown"
                 };
@@ -267,7 +413,19 @@ fn execute_with(
             Progress::Object | Progress::Done(_) => ("normal", task.position()),
         };
     };
-    if usize::from(task.script_index()) < harness.len() + usize::from(asynchronous) {
+    if let Some(stats) = replay {
+        let heap = task.heap_stats();
+        stats.peak = heap.peak_bytes;
+        stats.collections = heap.collections;
+    }
+    if let Some(host) = &agents
+        && !host.finish()
+    {
+        return ("unsupported-host", task.position());
+    }
+    if usize::from(task.script_index())
+        < harness.len() + usize::from(asynchronous) + usize::from(agents.is_some())
+    {
         return match result.0 {
             "unsupported-runtime" => (
                 "unsupported-helper-runtime",
@@ -286,7 +444,7 @@ fn execute_with(
 
 #[cfg(test)]
 fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
-    drive(input, output, false)
+    drive(input, output, None)
 }
 fn read_graph(input: &mut impl Read, bytes: &mut usize) -> io::Result<Vec<(String, String)>> {
     let count = number(input)?;
@@ -311,13 +469,13 @@ fn read_graph(input: &mut impl Read, bytes: &mut usize) -> io::Result<Vec<(Strin
     }
     Ok(table)
 }
-fn drive(mut input: impl Read, mut output: impl Write, replay: bool) -> io::Result<()> {
+fn drive(mut input: impl Read, mut output: impl Write, replay: Option<Profile>) -> io::Result<()> {
     let mut head = [0u8; 1];
     while input.read(&mut head)? != 0 {
         let flags = head[0];
         let count = number(&mut input)?;
-        if flags & !(MODULE | ASYNC | HOST | RAW | GRAPH) != 0
-            || flags & GRAPH != 0 && flags & MODULE == 0
+        if flags & !(MODULE | ASYNC | HOST | RAW | GRAPH | AGENT | NO_BLOCK) != 0
+            || flags & NO_BLOCK != 0 && flags & AGENT == 0
             || count > MAX_HARNESS
             || flags & RAW != 0 && count != 0
         {
@@ -334,15 +492,24 @@ fn drive(mut input: impl Read, mut output: impl Write, replay: bool) -> io::Resu
         } else {
             Vec::new()
         };
-        let mut stats = Measurement::default();
-        let (status, offset) = execute_with(
-            flags,
-            &source,
-            &harness,
-            &files,
-            replay.then_some(&mut stats),
-        );
-        if replay {
+        let mut stats = Measurement {
+            profile: replay.unwrap_or_default(),
+            ..Measurement::default()
+        };
+        let (status, offset) =
+            execute_with(flags, &source, &harness, &files, replay.map(|_| &mut stats));
+        if stats.profile != Profile::Resume {
+            writeln!(
+                output,
+                "{status} {offset} {} {} {} {} {} {}",
+                stats.first_pc,
+                stats.pauses,
+                stats.max_sampled_depth,
+                stats.used,
+                stats.peak,
+                stats.collections
+            )?;
+        } else if replay.is_some() {
             writeln!(
                 output,
                 "{status} {offset} {} {} {} {}",
@@ -357,8 +524,20 @@ fn drive(mut input: impl Read, mut output: impl Write, replay: bool) -> io::Resu
 fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let replay = match (args.next(), args.next()) {
-        (None, None) => false,
-        (Some(a), None) if a == "--resume" => true,
+        (None, None) => None,
+        (Some(a), None) if a == "--resume" => Some(Profile::Resume),
+        (Some(a), None) if a == "--fuel-work" => Some(Profile::FuelWork),
+        (Some(a), None) if a == "--fuel-lookup" => Some(Profile::FuelLookup),
+        (Some(a), None) if a == "--work-only" => Some(Profile::WorkOnly),
+        (Some(a), None) if a == "--lookup-only" => Some(Profile::LookupOnly),
+        (Some(a), None) if a == "--source-functions" => Some(Profile::SourceFunctions),
+        (Some(a), None) if a == "--source-only" => Some(Profile::SourceOnly),
+        (Some(a), None) if a == "--long-fuel" => Some(Profile::LongFuel),
+        (Some(a), None) if a == "--fuel-only" => Some(Profile::FuelOnly),
+        (Some(a), None) if a == "--extended" => Some(Profile::Growth),
+        (Some(a), None) if a == "--extended-lookup" => Some(Profile::GrowthLookup),
+        (Some(a), None) if a == "--extended-work" => Some(Profile::GrowthWork),
+        (Some(a), None) if a == "--extended-entries" => Some(Profile::Entries),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     drive(
@@ -426,6 +605,22 @@ mod tests {
         }
     }
     #[test]
+    fn sync_text_output_does_not_override_guest_completion() {
+        assert_eq!(
+            execute(RAW, "if(print!==globalThis.print)throw 1;print('ok')", &[]).0,
+            "normal"
+        );
+        assert_eq!(
+            execute(RAW, "print('Test262:AsyncTestComplete');throw 1", &[]).0,
+            "runtime-Thrown"
+        );
+        assert_eq!(
+            execute(RAW, "let print=42;if(print!==42)throw 1", &[]).0,
+            "normal"
+        );
+    }
+
+    #[test]
     fn outcome_is_not_based_on_expectation() {
         assert_eq!(execute(RAW, "; {} /* ok */", &[]).0, "normal");
         assert_eq!(execute(RAW, "1 + 2", &[]).0, "normal");
@@ -450,8 +645,17 @@ mod tests {
         assert_eq!(execute(RAW, "'x'.toString()", &[]).0, "normal");
         assert_eq!(execute(RAW, "'x'.trim()", &[]).0, "normal");
         assert_eq!(
-            execute(RAW, "'x'.normalize()", &[]).0,
-            "unsupported-runtime"
+            execute(RAW, "if ('é'.normalize() !== 'é') throw 1", &[]).0,
+            "normal"
+        );
+        assert_eq!(execute(RAW, "Intl", &[]).0, "runtime-ReferenceError");
+        assert_eq!(
+            execute(RAW, "if(typeof Intl !== 'undefined') throw 1", &[]).0,
+            "normal"
+        );
+        assert_eq!(
+            execute(HOST | RAW, "typeof Intl", &[]).0,
+            "unsupported-host"
         );
         assert_eq!(execute(RAW, "f(1)", &[]).0, "runtime-ReferenceError");
         assert_eq!(
@@ -509,12 +713,302 @@ mod tests {
     }
 
     #[test]
+    fn nested_iteration_closes_in_order_across_suspension() {
+        for (header, key) in [("of", "iterator"), ("await", "asyncIterator")] {
+            let prefix = if header == "await" { "await" } else { "" };
+            for (step, init, log, expected) in [
+                ("throw 42", "1", "no", 42),
+                ("return {get value(){throw 42}}", "1", "no", 42),
+                ("return {}", "await Promise.reject(42)", "nio", 42),
+                ("return {}", "1", "nio", 43),
+            ] {
+                let src = format!(
+                    r#"
+                    async function run(){{
+                        let log='',x;
+                        let inner={{[Symbol.iterator](){{return this}},next(){{log+='n';{step}}},return(){{log+='i';throw 43}}}};
+                        let outer={{[Symbol.{key}](){{return this}},next(){{return {{value:inner}}}},return(){{log+='o';throw 44}}}};
+                        try{{for {prefix} ([x={init}] of outer){{break}}}}
+                        catch(e){{return e==={expected} && log==='{log}'}}
+                    }}
+                    run().then(ok=>print(ok?'Test262:AsyncTestComplete':'Test262:AsyncTestFailure:close'));
+                "#
+                );
+                assert_eq!(execute(ASYNC, &src, &[]).0, "normal", "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn destructuring_preserves_references_and_closes_on_abrupt_resume() {
+        for body in [
+            r#"let n=0;let it={[Symbol.iterator](){return this},next(){return {}},return(){n++;throw 3}};let x;try{[x=await Promise.reject(42)]=it}catch(e){return n===1&&x===undefined?e:0}"#,
+            r#"let n=0;let o={};let it={[Symbol.iterator](){return this},next(){return {}},return(){n++;return {}}};let a=o;[a.x=await(a={},42)]=it;return n===1&&o.x===42&&!('x' in a)?42:0"#,
+            r#"let n=0;function* g(){let x;[x=yield 1]={[Symbol.iterator](){return this},next(){return {}},return(){n++;return {}}}}let i=g();i.next();i.return();return n===1?42:0"#,
+            r#"let n=0;async function* g(){let x;[x=yield 1]={[Symbol.iterator](){return this},next(){return {}},return(){n++;return {}}}}let i=g();await i.next();await i.return();return n===1?42:0"#,
+            r#"let n=0;async function* g(){let x;[x=yield 1]={[Symbol.iterator](){return this},next(){return {}},return(){n++;throw 42}}}let i=g();await i.next();try{await i.return()}catch(e){return n===1?e:0}"#,
+            r#"let l='',o={};let k={toString(){l+='k';return 'x'}};[o[k]]={[Symbol.iterator](){return this},next(){l+='n';return {value:42}},return(){l+='r';return {}}};return l==='nkr'?o.x:0"#,
+            r#"let l='',o={};let k={toString(){l+='k';return 'x'}};({a:o[k]}={get a(){l+='a';return 42}});return l==='ak'?o.x:0"#,
+            r#"let l='',o={};let k={toString(){l+='k';return 'x'}};[o[k]=await(l+='a',42)]=[];return l==='ak'?o.x:0"#,
+            r#"let l='',o={};let k={toString(){l+='k';return 'x'}};({...o[k]}={get a(){l+='a';return 42}});return l==='ak'?o.x.a:0"#,
+            r#"let l='',o={};let k={toString(){l+='k';return 'x'}};[...o[k]]={[Symbol.iterator](){return this},next(){l+='n';return {done:true}}};return l==='nk'?42:0"#,
+            r#"let l='',o={};let k={toString(){l+='k';throw 42}};let it={[Symbol.iterator](){return this},next(){l+='n';return {value:1}},return(){l+='r';return {}}};try{[o[k]]=it}catch(e){return l==='nkr'?e:0}"#,
+        ] {
+            let src = format!(
+                r#"
+                async function test(){{{body}}}
+                test().then(v=>print(v===42?'Test262:AsyncTestComplete':'Test262:AsyncTestFailure:destructure'),
+                    ()=>print('Test262:AsyncTestFailure:rejection'));
+            "#
+            );
+            assert_eq!(execute(ASYNC, &src, &[]).0, "normal", "{body}");
+        }
+    }
+
+    #[test]
+    fn suspended_eval_references_keep_their_original_environment() {
+        for body in [
+            r#"function outer(x){async function f(){eval('var x=1');x&&=await (delete x,42);return x===42}let answer=f();return answer.then(v=>v&&x===5?42:0)}return await outer(5)"#,
+            r#"function outer(x){async function f(){eval('var x=0');x||=await (delete x,42);return x===42}let answer=f();return answer.then(v=>v&&x===5?42:0)}return await outer(5)"#,
+            r#"function outer(x){async function f(){eval('var x=null');x??=await (delete x,42);return x===42}let answer=f();return answer.then(v=>v&&x===5?42:0)}return await outer(5)"#,
+            r#"function outer(x){async function f(){eval('var x=2');x+=await (delete x,40);return x}return f()}return await outer(5)"#,
+            r#"function outer(x){async function f(){let g=eval('async()=>{await 0;return x}');let p=g();eval('var x=42');return p}return f()}return await outer(5)"#,
+            r#"function outer(x){async function f(){let g=eval('async()=>{try{await Promise.reject(1)}catch(e){return x+e}}');let p=g();eval('var x=41');return p}return f()}return await outer(5)"#,
+            r#"function outer(x){async function f(){let g=eval('async()=>{x+=await 40}');let p=g();eval('var x=5');await p}return f().then(()=>x)}return await outer(2)"#,
+            r#"function outer(x){function f(){let g=eval('(function*(){yield 1;return x})');let i=g();i.next();eval('var x=42');return i.next().value}return f()}return outer(1)"#,
+            r#"function outer(x){async function f(){eval('var x=2');let g=eval('async()=>{x+=await drop()}');function drop(){delete x;return 40}await g();return x}return f()}return await outer(5)"#,
+            r#"function outer(x){async function f(){eval('var x=2');let g=eval('async()=>{\"use strict\";x+=await drop()}');function drop(){delete x;return 40}try{await g()}catch(e){return e instanceof ReferenceError?42:0}}return f()}return await outer(5)"#,
+            r#"function outer(x){async function f(){eval('var x=2');try{x+=await (delete x,Promise.reject(1))}catch(e){return e+x}}return f()}return await outer(41)"#,
+        ] {
+            let src = format!(
+                r#"
+                async function test(){{{body}}}
+                test().then(v=>print(v===42?'Test262:AsyncTestComplete':'Test262:AsyncTestFailure:reference'),
+                    ()=>print('Test262:AsyncTestFailure:rejection'));
+            "#
+            );
+            assert_eq!(execute(ASYNC, &src, &[]).0, "normal", "{body}");
+        }
+    }
+
+    #[test]
+    fn sync_adapter_rejections_resume_after_the_caller() {
+        let scripts = [r#"function check(ok){print(ok?'Test262:AsyncTestComplete':'Test262:AsyncTestFailure:order')}"#.to_owned()];
+        for method in [
+            "next(){throw reason}",
+            "next(){return 1}",
+            "next(){return {get done(){throw reason}}}",
+            "next(){return {get value(){throw reason}}}",
+        ] {
+            for body in [
+                "async function f(){try{for await(let x of t){}}catch(e){caught(e)}}let z=f()",
+                "async function* f(){try{yield* t}catch(e){caught(e)}}let z=f().next()",
+            ] {
+                let src = format!(
+                    r#"
+                    let log='', reason={{get then(){{check(false)}}}};
+                    function caught(e){{if(e!==reason && !(e instanceof TypeError)) check(false);log+='c'}}
+                    let t={{[Symbol.iterator](){{return this}},{method}}};
+                    {body};log+='s';z.then(()=>check(log==='sc'),()=>check(false));
+                "#
+                );
+                assert_eq!(execute(ASYNC, &src, &scripts).0, "normal", "{src}");
+            }
+        }
+        for method in ["return", "throw"] {
+            let delay = if method == "return" { "await 0;" } else { "" };
+            let src = format!(
+                r#"
+                let log='',t={{[Symbol.iterator](){{return this}},next(){{return {{}}}},
+                    get {method}(){{log+='g';throw 42}}}};
+                async function* f(){{try{{yield* t}}catch(e){{if(e===42)log+='c'}}}}
+                async function run(){{let g=f();await g.next();let z=g.{method}(0);{delay}log+='s';await z;check(log==='gsc')}}
+                run();
+            "#
+            );
+            assert_eq!(execute(ASYNC, &src, &scripts).0, "normal", "{src}");
+        }
+    }
+
+    #[test]
+    fn async_close_without_sync_return_observes_result_resolution() {
+        let scripts = [r#"function check(ok){print(ok?'Test262:AsyncTestComplete':'Test262:AsyncTestFailure:close')}"#.to_owned()];
+        for source in [
+            "[1]",
+            "({[Symbol.iterator](){return this},next(){return {value:1}},get return(){return null}})",
+        ] {
+            for exit in ["break", "throw 1", "return 42"] {
+                let src = format!(
+                    r#"
+                    let log='';
+                    async function run(){{
+                        try {{
+                            for await(let v of {source}) {{
+                                Promise.resolve().then(()=>log+='j');
+                                {exit}
+                            }}
+                        }} catch(e) {{if(e!==1)check(false)}}
+                        finally {{log+='f'}}
+                    }}
+                    run().then(v=>check(log==='jf' && v==={expected}),()=>check(false));
+                "#,
+                    expected = if exit == "return 42" {
+                        "42"
+                    } else {
+                        "undefined"
+                    }
+                );
+                assert_eq!(execute(ASYNC, &src, &scripts).0, "normal", "{src}");
+            }
+        }
+        for (exit, expected) in [("break", 2), ("throw 1", 1)] {
+            let src = format!(
+                r#"
+                async function run(){{
+                    let keys='';
+                    try {{
+                        for await(let v of [1]) {{
+                            Object.defineProperty(Object.prototype,'then',{{configurable:true,get(){{
+                                keys=Object.keys(this).join();
+                                delete Object.prototype.then;
+                                throw 2;
+                            }}}});
+                            {exit}
+                        }}
+                    }} catch(e) {{check(keys==='value,done' && e==={expected})}}
+                    finally {{delete Object.prototype.then}}
+                }}
+                run();
+            "#
+            );
+            assert_eq!(execute(ASYNC, &src, &scripts).0, "normal", "{src}");
+        }
+    }
+
+    #[test]
+    fn moved_empty_resources_preserve_wait_and_callback_order() {
+        for (register, expected) in [
+            ("", "ej"),
+            ("s.use(null);s.use(undefined);s.use(null)", "je"),
+            (
+                "s.use(null);s.use(null);s.defer(()=>{log+='a'});s.use(undefined);s.use(null);s.defer(()=>{log+='b'});s.use(null);s.use(undefined)",
+                "baje",
+            ),
+        ] {
+            let src = format!(
+                r#"
+                let s=new AsyncDisposableStack(), log='';
+                {register}
+                let t=s.move();
+                t.disposeAsync().then(()=>{{
+                    log+='e';
+                    Promise.resolve().then(()=>print(s.disposed && t.disposed && log==='{expected}' ?
+                        'Test262:AsyncTestComplete':'Test262:AsyncTestFailure:order'));
+                }});
+                Promise.resolve().then(()=>log+='j');
+            "#
+            );
+            assert_eq!(execute(ASYNC, &src, &[]).0, "normal", "{src}");
+        }
+    }
+
+    #[test]
+    fn lexical_disposal_preserves_microtasks_and_error_order() {
+        let scripts = [r#"function check(v){print(v===42?'Test262:AsyncTestComplete':'Test262:AsyncTestFailure:dispose')}"#.to_owned()];
+        for (value, expected) in [
+            ("null", "bsej"),
+            ("undefined", "bsej"),
+            ("{[Symbol.asyncDispose](){}}", "bsej"),
+            (
+                "{[Symbol.asyncDispose](){return Promise.resolve()}}",
+                "bsej",
+            ),
+            ("{[Symbol.dispose](){}}", "bsej"),
+            ("{[Symbol.asyncDispose](){throw 1}}", "besj"),
+            ("{[Symbol.dispose](){throw 1}}", "bsej"),
+        ] {
+            let src = format!(
+                r#"
+                let log='';
+                async function run(){{try{{{{await using a={value};log+='b'}}}}catch(e){{}}log+='e'}}
+                let p=run();log+='s';
+                Promise.resolve().then(()=>log+='j');
+                p.then(()=>check(log==='{expected}'?42:0));
+            "#
+            );
+            assert_eq!(execute(ASYNC, &src, &scripts).0, "normal", "{src}");
+        }
+        for (body, expected) in [
+            ("await using a=null,b=undefined", "sej"),
+            ("await using a=null,b={[Symbol.asyncDispose](){}}", "sej"),
+            ("await using a={[Symbol.asyncDispose](){}},b=null", "sej"),
+            (
+                "await using a=null; using b=null; await using c=null",
+                "sej",
+            ),
+            ("await using a=null; {await using b=null}", "sje"),
+            ("await using a=null,b=null,c=1", "sej"),
+            (
+                "await using a={[Symbol.asyncDispose](){throw 1}},b=null",
+                "sej",
+            ),
+            ("for(;;){await using a=null,b=null;break}", "sej"),
+            (
+                "using a={[Symbol.dispose](){log+='d'}};await using b=null,c=null",
+                "sdej",
+            ),
+        ] {
+            let src = format!(
+                r#"
+                let log='';
+                async function run(){{try{{{{{body}}}}}catch(e){{}}log+='e'}}
+                let p=run();log+='s';
+                Promise.resolve().then(()=>log+='j');
+                p.then(()=>check(log==='{expected}'?42:0));
+            "#
+            );
+            assert_eq!(execute(ASYNC, &src, &scripts).0, "normal", "{src}");
+        }
+        let declarations = [
+            "using @={[Symbol.dispose](){log+='@';throw '@'}}",
+            "await using @={[Symbol.dispose](){log+='@';throw '@'}}",
+            "await using @={[Symbol.asyncDispose](){log+='@';throw '@'}}",
+            "await using @={[Symbol.asyncDispose](){log+='@';return Promise.reject('@')}}",
+        ];
+        for first in declarations {
+            for second in declarations {
+                let src = format!(
+                    r#"
+                    async function run(){{
+                        let log='';
+                        try{{{};{};throw 'z'}}catch(e){{
+                            return log==='ba' && e instanceof SuppressedError && e.error==='a'
+                                && e.suppressed instanceof SuppressedError && e.suppressed.error==='b'
+                                && e.suppressed.suppressed==='z' ?42:0;
+                        }}
+                    }}
+                    run().then(check);
+                "#,
+                    first.replace('@', "a"),
+                    second.replace('@', "b")
+                );
+                assert_eq!(execute(ASYNC, &src, &scripts).0, "normal", "{src}");
+            }
+        }
+    }
+
+    #[test]
     fn async_generator_queue() {
         let scripts = [r#"function done(){print("Test262:AsyncTestComplete")}
             function fail(){print("Test262:AsyncTestFailure:incorrect")}
             function check(v){v===42?done():fail()}"#
             .to_owned()];
         for src in [
+            "let l='',reason={get then(){fail()}};async function* g(){try{yield*{[Symbol.iterator](){return this},next(){return {}},return(){l+='r';throw reason}}}catch(e){if(e!==reason)fail();l+='c'}}let a=g();a.next().then(()=>{let b=a.throw(0);l+='s';b.then(()=>l==='rsc'?done():fail(),fail)})",
+            "let n=0;async function* g(){yield*{[Symbol.iterator](){return this},next(){return {}},return(){n++;return {get done(){throw 1},get value(){throw 2}}}}}let a=g();a.next();a.throw(0).then(fail,e=>e instanceof TypeError&&n===1?done():fail())",
+            "async function* g(){yield*{[Symbol.iterator](){return this},next(){return {}},return(){throw 42}}}let a=g();a.next();a.throw(0).then(fail,check)",
+            "async function* g(){yield*{[Symbol.asyncIterator](){return this},next(){return {}},return(){return Promise.reject(42)}}}let a=g();a.next();a.throw(0).then(fail,check)",
+            "async function* g(){yield*{[Symbol.iterator](){return this},next(){return {}},return(){return {get done(){throw 42}}}}}let a=g();a.next();a.return(0).then(fail,check)",
             "async function* g(){}let f=g()[Symbol.asyncDispose];f.call({get return(){throw 42}}).then(fail,check)",
             "async function* g(){}let f=g()[Symbol.asyncDispose];f.call({return(){return Promise.reject(42)}}).then(fail,check)",
             "async function* g(){}let f=g()[Symbol.asyncDispose];f.call({return(){return Promise.resolve(42)}}).then(x=>x===undefined?done():fail(),fail)",
@@ -560,6 +1054,15 @@ mod tests {
             "async function f(){let p=Promise.resolve(42);p.then=()=>fail();return await p}f().then(check,fail)",
             "let f=async x=>x+1;f.bind(null,41)().then(check,fail)",
             "async function f(){return 42}try{new f();fail()}catch(e){e instanceof TypeError?done():fail()}",
+            "function C(){return globalThis}Array.fromAsync.call(C,[42]).then(a=>a===globalThis&&a.length===1?check(a[0]):fail(),fail)",
+            "function C(){return globalThis}Array.fromAsync.call(C,{length:1,0:Promise.resolve(42)}).then(a=>a===globalThis?check(a[0]):fail(),fail)",
+            "function C(){return globalThis}Object.defineProperty(globalThis,'length',{set(){throw 42}});Array.fromAsync.call(C,[1]).then(fail,check)",
+            "function C(){return globalThis}Object.defineProperty(globalThis,0,{value:1});let n=0;let it={[Symbol.asyncIterator](){return this},next(){return {value:2}},return(){n++;return {}}};Array.fromAsync.call(C,it).then(fail,e=>e instanceof TypeError&&n===1?done():fail())",
+            "class A {set length(x){throw 42}}Array.fromAsync.call(A,[1]).then(fail,check)",
+            "let it={[Symbol.iterator](){return this},next(){return {value:1}},return(){return {done:true,value:{then(r){n++;r()}}}}};let n=0;Array.fromAsync(it,()=>{throw 42}).then(fail,e=>n===1?check(e):fail())",
+            "Array.fromAsync([Promise.resolve(39),40],async(x,i)=>x+i+1).then(a=>check(a[1]),fail)",
+            "Array.fromAsync({length:1,0:{then(r){r(42)}}}).then(a=>check(a[0]),fail)",
+            "let n=0;let it={[Symbol.asyncIterator](){return this},next(){return {value:1}},return(){n++;throw 1}};Array.fromAsync(it,()=>{throw 42}).then(fail,e=>n===1?check(e):fail())",
             "async function f(){try{return 0}finally{return await 42}}f().then(check,fail)",
             "async function f(){return {then(r){r(42)}}}f().then(check,fail)",
             "async function f(){let n=0;for(let i=0;i<42;i++)n+=await 1;return n}f().then(check,fail)",
@@ -573,6 +1076,125 @@ mod tests {
             "async function f(){await 0;await 1;return 42}Promise.all([f(),f(),f()]).then(a=>check(a[1]),fail)",
         ] {
             assert_eq!(execute(ASYNC, src, &scripts).0, "normal", "{src}");
+        }
+    }
+
+    #[test]
+    fn ring_in_image_runs_once_per_task() {
+        let image = {
+            let graph = [
+                ModuleSource {
+                    specifier: "a",
+                    source: "import 'b';globalThis.order+='a'",
+                },
+                ModuleSource {
+                    specifier: "b",
+                    source: "import 'a';await 0;globalThis.order+='b'",
+                },
+            ];
+            let script =
+                r#"globalThis.order='';import('a').then(()=>out.emit(globalThis.order));42"#;
+            let program = ruvex_compiler::compile_script_bundle(&[script], &graph).unwrap();
+            ruvex_image::encode(&program).unwrap()
+        };
+        let program = ruvex_image::decode(&image).unwrap();
+        let ns = MemoryNamespace {
+            name: "out",
+            exports: &[("emit", MemoryOperation::EmitText)],
+        };
+        for _ in 0..2 {
+            let trace = std::sync::Mutex::new(Vec::<u16>::new());
+            let sink = |u: &[u16]| trace.lock().unwrap().extend_from_slice(u);
+            let mut task = Task::with_memory(&program, 1 << 18, 1 << 20, &ns).unwrap();
+            task.set_text_sink(&sink);
+            assert_eq!(
+                task.resume(&mut 100000),
+                Progress::Done(ruvex_engine::Value::Number(42.))
+            );
+            assert_eq!(String::from_utf16(&trace.lock().unwrap()).unwrap(), "ba");
+        }
+    }
+
+    #[test]
+    fn side_effect_ring_uses_first_request_as_root() {
+        let mut files = [
+            ("./main.js".to_owned(), String::new()),
+            (
+                "a".into(),
+                "import 'b';await 0;globalThis.order+='a'".into(),
+            ),
+            (
+                "b".into(),
+                "import 'a';await 0;globalThis.order+='b'".into(),
+            ),
+        ];
+        for (first, second, expected) in [("a", "b", "ba"), ("b", "a", "ab")] {
+            let script = format!(
+                r#"globalThis.order='';Promise.all([import('{first}'),import('{second}'),import('{first}')]).then(([a,b,c])=>{{
+                if(a===c && a!==b && globalThis.order==='{expected}') print("Test262:AsyncTestComplete")
+            }})"#
+            );
+            assert_eq!(
+                execute_with(ASYNC | GRAPH, &script, &[], &files, None).0,
+                "normal"
+            );
+        }
+        files[1].1.push_str(";throw globalThis.problem");
+        let script = r#"globalThis.order='';globalThis.problem=new Error('failed');
+            import('a').catch(e=>import('b').catch(f=>{
+                if(e===f && f===globalThis.problem && globalThis.order==='ba') print("Test262:AsyncTestComplete")
+            }))"#;
+        assert_eq!(
+            execute_with(ASYNC | GRAPH, script, &[], &files, None).0,
+            "normal"
+        );
+    }
+
+    #[test]
+    fn script_url_has_one_separate_module_instance() {
+        let files = [("./main.js".to_owned(), String::new())];
+        let source = r#"
+            globalThis.runs = (globalThis.runs || 0) + 1;
+            if (globalThis.runs === 1) {
+                const url = './' + 'main.js';
+                Promise.all([import(url), import(url)]).then(([a,b]) => {
+                    if (a === b && globalThis.runs === 2) print("Test262:AsyncTestComplete");
+                });
+            }
+        "#;
+        assert_eq!(
+            execute_with(ASYNC | GRAPH, source, &[], &files, None).0,
+            "normal"
+        );
+    }
+
+    #[test]
+    fn script_bundle_preserves_self_aliases_across_image_loads() {
+        let scripts = [
+            "Promise.all([import('counter'),import('counter')]).then(([a,b])=>{a.inc();if(a===b&&b.alias===42)out.emit('ok')});42",
+        ];
+        let sources = [ModuleSource {
+            specifier: "counter",
+            source: "export let n=41;export function inc(){n++}export {n as alias} from 'counter'",
+        }];
+        let program = ruvex_compiler::compile_script_bundle(&scripts, &sources).unwrap();
+        let bytes = ruvex_image::encode(&program).unwrap();
+        let image = ruvex_image::decode(&bytes).unwrap();
+        let ns = MemoryNamespace {
+            name: "out",
+            exports: &[("emit", MemoryOperation::EmitText)],
+        };
+        for _ in 0..2 {
+            let trace = std::sync::Mutex::new(Vec::<u16>::new());
+            let sink = |u: &[u16]| trace.lock().unwrap().extend_from_slice(u);
+            let mut task = Task::with_memory(&image, 1 << 18, 1 << 20, &ns).unwrap();
+            task.set_text_sink(&sink);
+            task.configure_imports(Some(&[])).unwrap();
+            assert_eq!(
+                task.resume(&mut 100000),
+                Progress::Done(ruvex_engine::Value::Number(42.))
+            );
+            assert_eq!(String::from_utf16(&trace.lock().unwrap()).unwrap(), "ok");
         }
     }
 
@@ -634,6 +1256,62 @@ mod tests {
                 Progress::Done(ruvex_engine::Value::Undefined)
             );
         }
+    }
+
+    #[test]
+    fn sibling_initializers_survive_image_roundtrip() {
+        let bytes = {
+            let graph = [
+                ModuleSource {
+                    specifier: "entry",
+                    source: "import {n} from 'wait';import 'wake';if(n!==42)throw 1;",
+                },
+                ModuleSource {
+                    specifier: "wait",
+                    source: "export const n=await new Promise(r=>globalThis.resume=r);",
+                },
+                ModuleSource {
+                    specifier: "wake",
+                    source: "globalThis.resume(42);",
+                },
+            ];
+            ruvex_image::encode(&compile_modules(&graph, "entry").unwrap()).unwrap()
+        };
+        let program = ruvex_image::decode(&bytes).unwrap();
+        assert_eq!(ruvex_image::encode(&program).unwrap(), bytes);
+        let mut task = Task::start(&program, 1 << 18).unwrap();
+        assert_eq!(
+            task.resume(&mut 10000),
+            Progress::Done(ruvex_engine::Value::Undefined)
+        );
+    }
+
+    #[test]
+    fn large_deferred_module_retains_function_text_after_image_round_trip() {
+        let bytes = {
+            let body = format!("export function f(){{/*{}*/return 42}}", "x".repeat(66000));
+            let graph = [
+                ModuleSource {
+                    specifier: "main",
+                    source: "let {f}=await import('lib');if(f()!==42||String(f).length!==66027)throw 1",
+                },
+                ModuleSource {
+                    specifier: "lib",
+                    source: &body,
+                },
+            ];
+            let p = ModuleLimits::new(128 << 10, 128 << 10)
+                .bundle(&[], &graph, "main")
+                .unwrap();
+            ruvex_image::encode(&p).unwrap()
+        };
+        let program = ruvex_image::decode(&bytes).unwrap();
+        assert_eq!(ruvex_image::encode(&program).unwrap(), bytes);
+        let mut task = Task::start(&program, 1 << 18).unwrap();
+        assert_eq!(
+            task.resume(&mut 20000),
+            Progress::Done(ruvex_engine::Value::Undefined)
+        );
     }
 
     #[test]
@@ -726,6 +1404,21 @@ mod tests {
     }
 
     #[test]
+    fn linked_eval_keeps_distinct_catch_and_variable_cells_after_image_load() {
+        use ruvex_engine::Value;
+        let bytes = {
+            let program = compile_scripts(&[
+                "function f(x){let read;try{throw 1}catch(x){eval('function x(){return 41}');read=()=>x}return x()+read()}",
+                "f(0)",
+            ]).unwrap();
+            ruvex_image::encode(&program).unwrap()
+        };
+        let program = ruvex_image::decode(&bytes).unwrap();
+        let mut task = Task::start(&program, 1 << 18).unwrap();
+        assert_eq!(task.resume(&mut 10000), Progress::Done(Value::Number(42.)));
+    }
+
+    #[test]
     fn portable_image_contains_no_grant() {
         use ruvex_engine::{Feature, Value};
         let bytes = ruvex_image::encode(
@@ -765,6 +1458,136 @@ mod tests {
     }
 
     #[test]
+    fn blocking_policy_is_per_agent_and_checks_conversion_first() {
+        let script = r#"
+            let a=new Int32Array(new SharedArrayBuffer(4)), order="";
+            let value={valueOf(){order+="v";return 1}};
+            let timeout={valueOf(){order+="t";return 0}};
+            let r=Atomics.wait(a,0,value,timeout);
+            if(order!=="vt" || r!=="not-equal")throw 1;
+        "#;
+        assert_eq!(execute(AGENT, script, &[]).0, "normal");
+        assert_eq!(
+            execute(AGENT | NO_BLOCK, script, &[]).0,
+            "runtime-TypeError"
+        );
+        assert_eq!(execute(AGENT|NO_BLOCK,r#"
+            let a=new Int32Array(new SharedArrayBuffer(4)), order="";
+            try { Atomics.wait(a,0,{valueOf(){order+="v";return 1}},{valueOf(){order+="t";return 0}}); }
+            catch(e){if(e instanceof TypeError)order+="e"}
+            if(order!=="vte")throw 1;
+        "#,&[]).0,"normal");
+        assert_eq!(execute(AGENT,"let a=new Int32Array(new SharedArrayBuffer(4));if(Atomics.wait(a,0,0,1)!=='timed-out')throw 1",&[]).0,"normal");
+    }
+    #[test]
+    fn reports_and_shared_memory_cross_worker_boundaries_only_with_a_grant() {
+        let script = r#"
+            $262.agent.start("$262.agent.receiveBroadcast(function(b,id){let a=new Int32Array(b);Atomics.add(a,0,2);$262.agent.report(id);$262.agent.leaving()})");
+            let a=new Int32Array(new SharedArrayBuffer(4));a[0]=40;
+            $262.agent.broadcast(a.buffer,7);
+            let message;
+            while((message=$262.agent.getReport())===null)$262.agent.sleep(1);
+            if(message!=="7" || Atomics.load(a,0)!==42)throw 1;
+        "#;
+        assert_eq!(execute(AGENT, script, &[]).0, "normal");
+        assert_eq!(execute(0, script, &[]).0, "unsupported-host");
+        assert_eq!(
+            execute(AGENT, "if($262.agent.getReport()!==null)throw 1", &[]).0,
+            "normal"
+        );
+        assert_eq!(
+            execute(
+                AGENT,
+                "$262.agent.start('$262.agent.receiveBroadcast(()=>{})')",
+                &[]
+            )
+            .0,
+            "normal"
+        );
+    }
+
+    #[test]
+    fn html_dda_requires_an_explicit_grant_for_the_same_image() {
+        use ruvex_engine::Value;
+        let bytes = ruvex_image::encode(&compile_scripts(&[
+            "let d = typeof host === 'undefined' ? undefined : host.exotic; (d ?? 17) === 17 ? 17 : d?.() === null && !d && d == null && 42"
+        ]).unwrap()).unwrap();
+        let program = ruvex_image::decode(&bytes).unwrap();
+        let empty = MemoryNamespace {
+            name: "host",
+            exports: &[],
+        };
+        let granted = MemoryNamespace {
+            name: "host",
+            exports: &[("exotic", MemoryOperation::HtmlDda)],
+        };
+        for (spec, expected) in [(None, 17.), (Some(&empty), 17.), (Some(&granted), 42.)] {
+            let mut task = match spec {
+                None => Task::start(&program, 1 << 18),
+                Some(spec) => Task::with_memory(&program, 1 << 18, 1 << 20, spec),
+            }
+            .unwrap();
+            assert_eq!(
+                task.resume(&mut 1000),
+                Progress::Done(Value::Number(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn intrinsic_error_reports_require_brand_and_immediate_prototype() {
+        for (source, status) in [
+            ("throw new EvalError()", "runtime-EvalError"),
+            ("throw new URIError()", "runtime-URIError"),
+            ("throw new Error()", "runtime-Error"),
+            ("throw new AggregateError([])", "runtime-AggregateError"),
+            ("throw new SuppressedError()", "runtime-SuppressedError"),
+            (
+                "throw new ($262.createRealm().global.EvalError)()",
+                "runtime-EvalError",
+            ),
+            ("throw Object.create(EvalError.prototype)", "runtime-Thrown"),
+            (
+                "throw Object.setPrototypeOf(new Error(),EvalError.prototype)",
+                "runtime-Thrown",
+            ),
+            (
+                "throw {name:'EvalError',constructor:EvalError}",
+                "runtime-Thrown",
+            ),
+            (
+                "throw new (class E extends EvalError{})()",
+                "runtime-Thrown",
+            ),
+            (
+                "let e=new EvalError();Object.defineProperty(e,'name',{get(){throw 1}});throw e",
+                "runtime-EvalError",
+            ),
+        ] {
+            assert_eq!(execute(RAW, source, &[]).0, status, "{source}");
+        }
+    }
+
+    #[test]
+    fn html_dda_brand_is_local_and_does_not_make_the_object_nullish() {
+        for check in [
+            "if(typeof d!=='undefined'||d||!(!d)||Boolean(d)||d===undefined||d===null||d!=null||undefined!=d||!(d==null))throw 1",
+            "if(d()!==null||d('')!==null||d(1)!==undefined||d(null)!==undefined)throw 1",
+            "if((d??42)!==d||d?.()!==null||d?.name!==d.name)throw 1",
+            "let {name}=d;if(name!==d.name)throw 1",
+            "let p=new Proxy(d,{});if(!p||typeof p!=='function'||p==null||p()!==null)throw 1",
+            "let b=Function.prototype.bind.call(d,null);if(!b||typeof b!=='function'||b==null||b()!==null)throw 1",
+            "let e=$262.createRealm().IsHTMLDDA;if(e===d||e||e!=null||e()!==null)throw 1",
+            "if([1,2].filter(()=>d).length!==0||[1].some(()=>d)||[1].every(()=>d))throw 1",
+            "let o={ [Symbol.hasInstance](){return d} };if({} instanceof o)throw 1",
+            "let o={};Object.defineProperty(o,'x',{enumerable:d});if(Object.keys(o).length)throw 1",
+        ] {
+            let src = format!("let d=$262.IsHTMLDDA;{check}");
+            assert_eq!(execute(RAW, &src, &[]).0, "normal", "{check}");
+        }
+    }
+
+    #[test]
     fn memory_hooks_are_real_and_bounded() {
         let detach = "let b=new ArrayBuffer(4);let a=new Uint8Array(b);$262.detachArrayBuffer(b);$262.gc();if(a.length!==0||!b.detached)throw 0";
         assert_eq!(execute(RAW, detach, &[]).0, "normal");
@@ -785,17 +1608,159 @@ mod tests {
             "runtime-TypeError"
         );
         assert_eq!(
-            execute(0, "try{$262.createRealm()}catch(e){}", &[]).0,
+            execute(0, "try{$262.agent}catch(e){}", &[]).0,
             "unsupported-host"
         );
         assert_eq!(execute(HOST, "$262.gc()", &[]).0, "unsupported-host");
     }
 
     #[test]
+    fn nested_script_declarations_are_task_local() {
+        assert_eq!(
+            execute(
+                0,
+                "$262.evalScript('let nested=42');if(nested!==42)throw 0",
+                &[]
+            )
+            .0,
+            "normal"
+        );
+        assert_eq!(execute(0, "nested", &[]).0, "runtime-ReferenceError");
+    }
+
+    #[test]
+    fn compound_and_pattern_references_survive_image_loading() {
+        for source in [
+            "var x=40;function f(){x+=eval('var x=7;2');return x}f()===7&&x",
+            "var x=1;function f(){[x=eval('var x=7;42')]=[];return x}f()===7&&x",
+            "var x=40;function f(){with({}){x+=eval('var x=7;2')}return x}f()===7&&x",
+            "let f;with({}){f=function(){'use strict';try{[x=(globalThis.x=7,1)]=[]}catch(e){if(e instanceof ReferenceError)return 42}}}f()",
+            "let n=0;let s={x:0,get [Symbol.unscopables](){throw 41}};try{with(s){[x]={[Symbol.iterator](){return this},next(){n+=100;return {}},return(){n++;throw 0}}}}catch(e){n+=e}n",
+        ] {
+            let bytes =
+                ruvex_image::encode(&ruvex_engine::compile_scripts(&[source]).unwrap()).unwrap();
+            let program = ruvex_image::decode(&bytes).unwrap();
+            let mut task = Task::start(&program, 1 << 18).unwrap();
+            assert_eq!(
+                task.resume(&mut 20000),
+                Progress::Done(ruvex_engine::Value::Number(42.))
+            );
+        }
+    }
+
+    #[test]
+    fn saved_reference_survives_image_loading() {
+        let program = ruvex_engine::compile_scripts(&[
+            "var x=1;function f(){x=eval('var x=2;42');return x}f()===2&&x",
+        ])
+        .unwrap();
+        let image = ruvex_image::encode(&program).unwrap();
+        let decoded = ruvex_image::decode(&image).unwrap();
+        assert_eq!(decoded.words(), program.words());
+        let mut task = Task::start(&decoded, 1 << 18).unwrap();
+        assert_eq!(
+            task.resume(&mut 20000),
+            Progress::Done(ruvex_engine::Value::Number(42.))
+        );
+    }
+
+    #[test]
+    fn linked_script_modes_survive_image_loading() {
+        let image = {
+            let program = ruvex_engine::compile_scripts(&[
+                "let n=0;Object.setPrototypeOf(this,new Proxy({x:1},{has(){return ++n%2===1}}))",
+                "'use strict';try{x;throw 1}catch(e){if(!(e instanceof ReferenceError))throw e}",
+                "if(x!==undefined)throw 2;42",
+            ])
+            .unwrap();
+            ruvex_image::encode(&program).unwrap()
+        };
+        let program = ruvex_image::decode(&image).unwrap();
+        assert_eq!(ruvex_image::encode(&program).unwrap(), image);
+        let mut task = Task::start(&program, 1 << 18).unwrap();
+        assert_eq!(
+            task.resume(&mut 20000),
+            Progress::Done(ruvex_engine::Value::Number(42.))
+        );
+        assert_eq!(task.script_index(), 2);
+    }
+
+    #[test]
+    fn nested_proxy_invariants_use_the_reflect_callers_realm() {
+        let script = r#"
+            let g = $262.createRealm().global;
+            let t = Object.defineProperty({}, 'x', {value: 42});
+            for (let C of [Proxy, g.Proxy]) {
+                let p = new C(t, {});
+                let q = new Proxy(p, {get(){return 2}, defineProperty(){return true}});
+                for (let realm of [globalThis, g]) {
+                    let r = realm.Reflect;
+                    if (!(r.ownKeys(q) instanceof realm.Array)) throw 1;
+                    if (!(r.getOwnPropertyDescriptor(q, 'x') instanceof realm.Object)) throw 2;
+                    for (let op of [()=>r.get(q,'x'), ()=>r.defineProperty(q,'x',{value:1})]) {
+                        try { op(); throw 3 }
+                        catch (e) { if (!(e instanceof realm.TypeError)) throw e }
+                    }
+                }
+            }
+            let home = { f(){ super.Array = 42 } };
+            home.f.call(g);
+            if (g.Array !== 42 || typeof Array !== 'function') throw 4;
+        "#;
+        assert_eq!(execute(0, script, &[]).0, "normal");
+    }
+
+    #[test]
+    fn global_reflection_uses_the_target_realm() {
+        let script = r#"
+            var exposed = 42;
+            let hidden = 9;
+            let g = $262.createRealm().global;
+            let other = $262.createRealm().global;
+            let d = Object.getOwnPropertyDescriptor(g, 'Date');
+            if (d.value !== g.Date || !(d instanceof Object) || d.value === Date) throw 1;
+            if (!Object.hasOwn(g, 'Math') || Reflect.get(g, 'Math') !== g.Math) throw 2;
+            if (!Reflect.has(g, 'Date') || !Reflect.ownKeys(g).includes('Math')) throw 3;
+            if (Object.getOwnPropertyNames(g).includes('exposed')) throw 4;
+            if (g.Reflect.get(this, 'exposed') !== 42 || g.Object.hasOwn(this, 'hidden')) throw 5;
+            if (!other.Reflect.deleteProperty(g, 'Date') || Reflect.has(g, 'Date')) throw 6;
+            if (typeof Date !== 'function' || typeof other.Date !== 'function') throw 7;
+            Object.freeze(g);
+            if (Reflect.set(g, 'Math', 0) || !Object.isFrozen(g) || Object.isFrozen(this)) throw 8;
+            if (g.Object.getOwnPropertyDescriptor(g, 'Math').writable) throw 9;
+            g.Object.freeze(this);
+            if (!Object.isFrozen(this) || Object.isFrozen(other)) throw 10;
+        "#;
+        assert_eq!(execute(0, script, &[]).0, "normal");
+    }
+
+    #[test]
+    fn borrowed_binary_getters_throw_in_the_getter_realm() {
+        let script = r#"
+            let foreign = $262.createRealm().global;
+            for (let C of [foreign.Uint8Array, foreign.DataView, foreign.ArrayBuffer]) {
+                let receiver = Object.create(C.prototype);
+                let caught = false;
+                try { receiver.byteLength; }
+                catch (error) {
+                    caught = error instanceof foreign.TypeError && !(error instanceof TypeError);
+                }
+                if (!caught) throw 1;
+            }
+        "#;
+        assert_eq!(execute(0, script, &[]).0, "normal");
+    }
+
+    #[test]
     fn helper_execution_is_required_and_isolated() {
         assert_eq!(
-            execute(0, "try{$262.global}catch(e){}", &[]).0,
-            "unsupported-host"
+            execute(
+                0,
+                "if($262.global!==this||$262.createRealm().global===this)throw 1",
+                &[]
+            )
+            .0,
+            "normal"
         );
         assert_eq!(execute(0, "let $262=42;$262", &[]).0, "normal");
         let functions = ["let start=40; function test(){return start+2}".to_owned()];
@@ -867,6 +1832,180 @@ mod tests {
         );
     }
     #[test]
+    fn extra_work_requires_an_explicit_diagnostic_profile() {
+        let src = format!(
+            "let r=/[{}]/;for(let i=0;i<16000;i++)r.test('a');",
+            r"\u0061".repeat(683)
+        );
+        assert_eq!(execute(RAW, &src, &[]).0, "limit-work");
+        for profile in [
+            Profile::Growth,
+            Profile::WorkOnly,
+            Profile::LookupOnly,
+            Profile::FuelWork,
+            Profile::FuelLookup,
+            Profile::GrowthWork,
+            Profile::GrowthLookup,
+            Profile::Growth,
+        ] {
+            let mut stats = Measurement {
+                profile,
+                ..Measurement::default()
+            };
+            let result = execute_with(RAW, &src, &[], &[], Some(&mut stats));
+            assert_eq!(
+                result.0,
+                if profile != Profile::Growth {
+                    "normal"
+                } else {
+                    "limit-work"
+                }
+            );
+        }
+    }
+    #[test]
+    fn work_diagnostics_isolate_scheduling_and_source_limits() {
+        let long = format!("{}42", " ".repeat(65536));
+        for profile in [
+            Profile::WorkOnly,
+            Profile::LookupOnly,
+            Profile::FuelWork,
+            Profile::FuelLookup,
+        ] {
+            let mut stats = Measurement {
+                profile,
+                ..Measurement::default()
+            };
+            assert_eq!(
+                execute_with(RAW, &long, &[], &[], Some(&mut stats)).0,
+                "limit-syntax"
+            );
+            let mut run = Measurement {
+                profile,
+                ..Measurement::default()
+            };
+            let result = execute_with(
+                RAW,
+                "for(let i=0;i<1200000;i++){};42",
+                &[],
+                &[],
+                Some(&mut run),
+            );
+            if matches!(profile, Profile::WorkOnly | Profile::LookupOnly) {
+                assert_eq!(result.0, "limit-fuel");
+                assert_eq!(run.used, SLICE);
+                assert_eq!(run.pauses, 0);
+            } else {
+                assert_eq!(result.0, "normal");
+                assert!(run.pauses > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn module_replay_keeps_source_and_function_budgets_independent() {
+        let padding = "x".repeat(66000);
+        let script = "import { f } from 'dep'; if(f()!==42) throw 1";
+        for (body, expected) in [
+            (
+                format!("/*{padding}*/export function f(){{return 42}}"),
+                "normal",
+            ),
+            (
+                format!("export function f(){{/*{padding}*/return 42}}"),
+                "limit-compile",
+            ),
+        ] {
+            let files = [
+                ("entry".to_owned(), script.to_owned()),
+                ("dep".to_owned(), body),
+            ];
+            let run = |profile| {
+                let mut stats = Measurement {
+                    profile,
+                    ..Measurement::default()
+                };
+                execute_with(MODULE, script, &[], &files, Some(&mut stats)).0
+            };
+            assert_eq!(
+                execute_with(MODULE, script, &[], &files, None).0,
+                "limit-syntax"
+            );
+            assert_eq!(run(Profile::Growth), "limit-syntax");
+            assert_eq!(run(Profile::SourceOnly), expected);
+            assert_eq!(run(Profile::SourceFunctions), "normal");
+        }
+    }
+
+    #[test]
+    fn source_only_preserves_the_function_text_limit() {
+        for (head, tail) in [("function f(){", "}"), ("class C {", "}")] {
+            let mut src = format!(
+                "{head}{}{tail}",
+                " ".repeat((64 << 10) - head.len() - tail.len())
+            );
+            src.push_str(";42");
+            let run = |src: &str, profile| {
+                let mut stats = Measurement {
+                    profile,
+                    ..Measurement::default()
+                };
+                execute_with(RAW, src, &[], &[], Some(&mut stats)).0
+            };
+            assert_eq!(execute(RAW, &src, &[]).0, "limit-syntax");
+            assert_eq!(run(&src, Profile::SourceOnly), "normal");
+            src.insert(head.len(), ' ');
+            assert_eq!(run(&src, Profile::SourceOnly), "limit-compile");
+            assert_eq!(run(&src, Profile::SourceFunctions), "normal");
+            assert_eq!(run(&src, Profile::Growth), "normal");
+            assert_eq!(Profile::SourceFunctions.max_resumes(), 0);
+        }
+    }
+
+    #[test]
+    fn extended_diagnostics_keep_default_limits_and_coordinates() {
+        let src = format!("{}throw 1", " ".repeat(70_000));
+        assert_eq!(execute(RAW, &src, &[]).0, "limit-syntax");
+        let mut fixed = Measurement {
+            profile: Profile::FuelOnly,
+            ..Measurement::default()
+        };
+        assert_eq!(
+            execute_with(RAW, &src, &[], &[], Some(&mut fixed)).0,
+            "limit-syntax"
+        );
+        let mut source = Measurement {
+            profile: Profile::SourceOnly,
+            ..Measurement::default()
+        };
+        let result = execute_with(RAW, &src, &[], &[], Some(&mut source));
+        assert!(result.0.starts_with("runtime-"), "{result:?}");
+        assert_eq!(source.pauses, 0);
+        let mut single = Measurement {
+            profile: Profile::SourceOnly,
+            ..Measurement::default()
+        };
+        let loop_src = "for(;;){}";
+        assert_eq!(
+            execute_with(RAW, loop_src, &[], &[], Some(&mut single)),
+            execute(RAW, loop_src, &[])
+        );
+        assert_eq!(single.pauses, 0);
+        assert_eq!(single.used, SLICE);
+        let mut stats = Measurement {
+            profile: Profile::Growth,
+            ..Measurement::default()
+        };
+        let result = execute_with(RAW, &src, &[], &[], Some(&mut stats));
+        assert!(result.0.starts_with("runtime-"), "{result:?}");
+        assert!(stats.used > 0);
+        let too_large = " ".repeat((256 << 10) + 1);
+        assert_eq!(
+            execute_with(RAW, &too_large, &[], &[], Some(&mut stats)).0,
+            "limit-syntax"
+        );
+    }
+    #[test]
     fn charge_new_slices_only_for_a_replay() {
         // Keep this synthetic slicing test beyond one budget even with
         // direct input registers. The suite and its budget are unchanged.
@@ -880,6 +2019,28 @@ mod tests {
         assert_eq!(stats.max_sampled_depth, 1);
         assert!(stats.used > SLICE && stats.used <= SLICE * 8);
     }
+    #[test]
+    fn fuel_only_continues_beyond_short_replay_without_restarting() {
+        let source = "let n=0;while(n<2000000)n++;if(n!==2000000)throw 1";
+        let mut short = Measurement::default();
+        let mut long = Measurement {
+            profile: Profile::FuelOnly,
+            ..Measurement::default()
+        };
+        assert_eq!(
+            execute_with(RAW, source, &[], &[], Some(&mut short)).0,
+            "limit-fuel"
+        );
+        assert_eq!(short.pauses, 7);
+        assert_eq!(
+            execute_with(RAW, source, &[], &[], Some(&mut long)).0,
+            "normal"
+        );
+        assert_eq!(short.first_pc, long.first_pc);
+        assert!((8..=63).contains(&long.pauses));
+        assert!(long.peak <= 8 << 20);
+    }
+
     #[test]
     fn storage_faults_are_never_budget_outcomes() {
         assert_eq!(storage(StorageError::InvalidHandle), "storage-error");
@@ -919,6 +2080,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn diagnostics_are_distinct_from_primary_and_resume_packets() {
+        let mut packet = vec![RAW];
+        packet.extend(0u32.to_le_bytes());
+        packet.extend(2u32.to_le_bytes());
+        packet.extend(b"42");
+        for (profile, count) in [
+            (None, 2),
+            (Some(Profile::Resume), 6),
+            (Some(Profile::FuelOnly), 8),
+            (Some(Profile::LongFuel), 8),
+            (Some(Profile::SourceOnly), 8),
+            (Some(Profile::SourceFunctions), 8),
+            (Some(Profile::WorkOnly), 8),
+            (Some(Profile::LookupOnly), 8),
+            (Some(Profile::FuelWork), 8),
+            (Some(Profile::FuelLookup), 8),
+            (Some(Profile::Growth), 8),
+            (Some(Profile::Entries), 8),
+        ] {
+            let mut output = vec![];
+            drive(packet.as_slice(), &mut output, profile).unwrap();
+            let reply = core::str::from_utf8(&output).unwrap();
+            assert!(reply.starts_with("normal "));
+            assert_eq!(reply.split_ascii_whitespace().count(), count);
+        }
+    }
     #[test]
     fn frames_preserve_lines_and_fail_closed() {
         let mut stream = vec![];

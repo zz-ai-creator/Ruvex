@@ -13,7 +13,10 @@ mod names;
 mod objects;
 mod operations;
 mod property;
+mod runs;
 mod scalar;
+#[doc(hidden)]
+pub use scalar::try_execute_scalar;
 pub mod services;
 pub use integer::format_integer;
 mod template;
@@ -24,6 +27,28 @@ use ruvex_heap::{Handle, Heap, HeapStats, StorageError};
 use ruvex_value::{Value, View};
 use text::{joined, numeric, view};
 use window::{Key, Slot, Window};
+
+#[inline]
+fn html_dda(heap: &Heap, h: Handle) -> bool {
+    #[cfg(feature = "host-memory")]
+    {
+        matches!(heap.native(h), Ok(Some(code)) if code.get() == memory::MemoryOperation::HtmlDda as u16)
+    }
+    #[cfg(not(feature = "host-memory"))]
+    {
+        let _ = (heap, h);
+        false
+    }
+}
+
+#[inline]
+fn truthy(v: Slot, program: &Code<'_>, heap: &Heap) -> bool {
+    match v {
+        Value::Object(h) => !html_dda(heap, h),
+        Value::Boolean(b) => b,
+        _ => view(&v, program, heap).truthy(),
+    }
+}
 
 pub use ruvex_bytecode::Exception;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +103,7 @@ pub struct Task<'p> {
     reused: u64,
     pc: usize,
     script: u16,
+    script_strict: Option<bool>,
     wall_clock: Option<fn() -> i64>,
     imports: Option<&'p [DataModule<'p>]>,
     unavailable_globals: &'p [&'p str],
@@ -85,11 +111,29 @@ pub struct Task<'p> {
     memory: Option<&'p memory::MemoryNamespace<'p>>,
     #[cfg(feature = "host-memory")]
     sink: Option<&'p memory::TextSink<'p>>,
+    #[cfg(all(
+        feature = "host-memory",
+        target_has_atomic = "64",
+        target_has_atomic = "ptr"
+    ))]
+    agent: Option<&'p dyn memory::AgentHost>,
+    #[cfg(all(
+        feature = "host-memory",
+        target_has_atomic = "64",
+        target_has_atomic = "ptr"
+    ))]
+    shared_proto: Option<memory::SharedPrototype>,
 
+    wait_for_timers: bool,
+    waiting_ms: Option<f64>,
+    terminal_collected: bool,
+    reentered: bool,
     result: Option<Result<Slot, Failure>>,
     unwinding: Option<Failure>,
     literal_state: services::LiteralState,
     integer_work: u64,
+    native_steps: u16,
+    next_service: Option<core::num::NonZeroU16>,
 }
 impl<'p> Task<'p> {
     /// Supply UTC milliseconds since the Unix epoch. No ambient clock is read.
@@ -122,6 +166,10 @@ impl<'p> Task<'p> {
         let entry = program.entry();
         let frame = Window::allocate(entry.slots.into(), frame_limit)?;
         let mut strings = Heap::new(text_limit);
+        // Give large tasks headroom before entering allocation-heavy callbacks.
+        if text_limit >= 1 << 20 {
+            strings.set_collection_growth(core::num::NonZeroUsize::new(text_limit / 4));
+        }
         let calls = calls::Calls::new(entry.cells, &mut strings, frame_limit)?;
         Ok(Self {
             program: Code::new(program),
@@ -135,6 +183,7 @@ impl<'p> Task<'p> {
             reused: 0,
             pc: 0,
             script: 0,
+            script_strict: None,
             wall_clock: None,
             imports: Some(&[]),
             unavailable_globals: &[],
@@ -142,11 +191,29 @@ impl<'p> Task<'p> {
             memory: None,
             #[cfg(feature = "host-memory")]
             sink: None,
+            #[cfg(all(
+                feature = "host-memory",
+                target_has_atomic = "64",
+                target_has_atomic = "ptr"
+            ))]
+            agent: None,
+            #[cfg(all(
+                feature = "host-memory",
+                target_has_atomic = "64",
+                target_has_atomic = "ptr"
+            ))]
+            shared_proto: None,
 
+            wait_for_timers: false,
+            waiting_ms: None,
+            terminal_collected: false,
+            reentered: false,
             result: None,
             unwinding: None,
             literal_state: Default::default(),
             integer_work: ruvex_integer::DEFAULT_WORK,
+            native_steps: 0,
+            next_service: None,
         })
     }
     pub fn set_integer_work(&mut self, work: u64) {
@@ -167,7 +234,7 @@ impl<'p> Task<'p> {
         &mut self,
         imports: Option<&'p [DataModule<'p>]>,
     ) -> Result<(), StorageError> {
-        if self.pc != 0 || self.strings.realm().is_some() {
+        if self.reentered || self.pc != 0 || self.strings.realm().is_some() {
             return Err(StorageError::Kind);
         }
         if let Some(entries) = imports {
@@ -217,11 +284,19 @@ impl<'p> Task<'p> {
         self.strings.used()
     }
     /// Additional allocation interval between proactive collections. None
-    /// disables scheduling, while hard-limit retracing is always enabled.
+    /// disables the entry trigger. Hard-limit retracing remains enabled.
     pub fn set_collection_interval(&mut self, interval: Option<core::num::NonZeroU32>) {
         self.strings.set_collection_interval(interval);
     }
-    /// Recycle an overwritten, unaliased flat buffer on a subsequent join.
+    /// Schedule a collection at a safe point after net heap growth in bytes.
+    /// Tasks with at least 1 MiB of heap budget default to one quarter
+    /// of that budget. Smaller tasks start with this trigger disabled.
+    /// Passing None disables it independently of the entry-count trigger.
+    pub fn set_collection_growth(&mut self, bytes: Option<core::num::NonZeroUsize>) {
+        self.strings.set_collection_growth(bytes);
+    }
+    /// Recycle overwritten flat buffers and share immutable text prefixes.
+    /// Already shared strings remain readable after switching this off.
     /// Disable to run against tracing alone with identical register code.
     pub fn set_text_reuse(&mut self, enabled: bool) {
         self.recycle = enabled;
@@ -230,6 +305,49 @@ impl<'p> Task<'p> {
     pub fn reused_text_buffers(&self) -> u64 {
         self.reused
     }
+    /// When enabled, a finite asynchronous wait keeps the task alive at
+    /// the outer return checkpoint until the host advances its clock.
+    pub fn set_wait_for_timers(&mut self, enabled: bool) {
+        self.wait_for_timers = enabled;
+        if !enabled {
+            self.waiting_ms = None;
+        }
+    }
+    /// A paused task with a deadline needs clock input rather than more fuel.
+    /// Infinity indicates that only a peer notification can wake the task.
+    pub fn waiting_ms(&self) -> Option<f64> {
+        self.waiting_ms
+    }
+    /// Advance the host-controlled wait clock between interpreter slices.
+    /// Resolved reactions run on subsequent execution of this task.
+    pub fn advance_waits(&mut self, elapsed: core::time::Duration) -> Result<usize, StorageError> {
+        if self.result.is_some() {
+            return Ok(0);
+        }
+        let count = self.strings.advance_waits(elapsed)?;
+        if self.waiting_ms.is_some() {
+            self.waiting_ms = if count == 0 {
+                self.strings.next_wait_ms()
+            } else {
+                None
+            };
+        }
+        Ok(count)
+    }
+    pub fn pending_waits(&self) -> usize {
+        self.strings.pending_waits()
+    }
+    /// Cache up to one cleared object per 32 KiB of heap limit, at most 256.
+    /// Disabled by default. Passing zero releases all retained buffers.
+    pub fn set_object_reuse(&mut self, slots: usize) -> Result<(), StorageError> {
+        self.strings.set_object_reuse(slots)
+    }
+
+    /// Retained object buffers, separate from live heap charges.
+    pub fn recycled_object_bytes(&self) -> usize {
+        self.strings.recycled_object_bytes()
+    }
+
     pub fn heap_stats(&self) -> HeapStats {
         self.strings.stats()
     }
@@ -237,6 +355,8 @@ impl<'p> Task<'p> {
     /// At a pause the stored PC is the next unpaid word. A terminal
     /// result is a separate root, even after the register file is dead.
     pub fn collect(&mut self) -> Result<HeapStats, StorageError> {
+        // Terminal collection roots the result only, not the entry globals.
+        self.terminal_collected |= self.result.is_some();
         match &self.result {
             Some(Ok(v)) => self.strings.collect(managed_root(v).as_slice()),
             Some(Err(Failure::Uncaught)) => self
@@ -252,8 +372,37 @@ impl<'p> Task<'p> {
         }
     }
 
+    /// Schedule the same verified entry again after normal completion.
+    /// The realm, globals, host capabilities, accumulated statistics and
+    /// remaining resource quotas persist. Use a new task for isolation.
+    /// The caller supplies execution fuel through resume as usual.
+    ///
+    /// Call before terminal collection. A rejected restart leaves the
+    /// previous result available. An entry with cells needs fresh storage
+    /// so closures retained by the realm keep their original bindings.
+    pub fn restart(&mut self) -> Result<(), StorageError> {
+        if !matches!(self.result, Some(Ok(_))) || self.terminal_collected {
+            return Err(StorageError::Kind);
+        }
+        let cells = self.program.functions().first().map_or(0, |f| f.cells);
+        self.calls.restart(cells, &mut self.strings)?;
+        self.frame.slots().fill(Value::Undefined);
+        self.previous = None;
+        self.pc = 0;
+        self.script = 0;
+        self.script_strict = None;
+        self.native_steps = 0;
+        self.next_service = None;
+        self.result = None;
+        self.reentered = true;
+        Ok(())
+    }
+
     #[inline]
     pub fn resume(&mut self, budget: &mut u64) -> Progress<'_> {
+        if self.waiting_ms.is_some() {
+            return Progress::Paused;
+        }
         while self.result.is_none() {
             if let Some(failure) = self.unwinding {
                 if !self.unwind_step(failure, budget) {
@@ -274,6 +423,9 @@ impl<'p> Task<'p> {
                 }
                 Err(e) => Some(Err(e)),
             };
+        }
+        if self.strings.pending_waits() != 0 {
+            self.strings.cancel_waits();
         }
         match self.result.as_ref().expect("terminal result") {
             Ok(Value::Object(_)) => Progress::Object,
@@ -331,7 +483,27 @@ impl<'p> Task<'p> {
                 Err(e) => self.result = Some(Err(e)),
             }
         } else {
-            self.unwind_caller();
+            let failure = if let Failure::Thrown(kind) = failure
+                && self.crosses_realm()
+            {
+                match self.materialize(kind) {
+                    Ok(error) => {
+                        self.calls.thrown = Some(error);
+                        self.unwinding = Some(Failure::Uncaught);
+                        Failure::Uncaught
+                    }
+                    Err(e) => {
+                        self.result = Some(Err(e));
+                        return true;
+                    }
+                }
+            } else {
+                failure
+            };
+            if let Err(e) = self.unwind_caller() {
+                self.result = Some(Err(e));
+                return true;
+            }
             if self.deliver_throw(failure) {
                 self.unwinding = None;
             } else {
@@ -388,6 +560,7 @@ impl<'p> Task<'p> {
     }
 
     fn dispatch(&mut self, budget: &mut u64) -> Result<Option<Slot>, Failure> {
+        let mut rejected = usize::MAX;
         while *budget > 0 {
             let ins = self.program.at(self.pc).expect("verified instruction");
             let dst = usize::from(ins.a);
@@ -397,27 +570,50 @@ impl<'p> Task<'p> {
             self.pc += 1;
             use Op::*;
             match ins.op {
+                Get if *budget >= 3
+                    && matches!(self.frame.slots()[y], Value::String(Key::Literal(_)))
+                    && self.numeric_update(ins).is_some() =>
+                {
+                    self.pc += 3;
+                    *budget -= 3;
+                    continue;
+                }
+                Call if self.scalar_call(ins, budget).is_some() => continue,
+                Call | CallList => {
+                    // Lend only already available steps to a native continuation.
+                    // No unused allowance can survive a pause or exception.
+                    let available = (*budget).min(u64::from(u16::MAX)) as u16;
+                    self.native_steps = available;
+                    let result = self.control(ins);
+                    *budget -= u64::from(available - core::mem::take(&mut self.native_steps));
+                    result?;
+                    continue;
+                }
                 ModuleAwait | GeneratorStart | Yield | YieldResult | ResumeKind | CheckHeritage
                 | Inherit | NewTarget | SuperBase | SuperCall | SuperList | BindThis | EvalCall
-                | StrictEvalCall | EvalList | StrictEvalList | Call | Construct | CallList
-                | ConstructList | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal
-                | MissingGlobal | DeclareName | InitName | LoadName | DeleteName | ScopedLoad
-                | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut | MissingName
-                | ProbeName | StoreName | StoreLoose | Rest | Closure | NamedClosure
-                | GetterClosure | SetterClosure | Receiver | Arguments | RegisterModule
-                | BeginModule | PublishModule | NewNamespace | BindImport | BindExport
-                | SealNamespace | MapArgument | LoadCell | StoreCell | InitCell | FreshCells
-                | NextCells | Enumerate | NextKey => {
+                | StrictEvalCall | EvalList | StrictEvalList | Construct | ConstructList
+                | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal
+                | DeclareName | InitName | LoadName | DeleteName | ScopedLoad | ScopedStore
+                | ScopedDelete | ScopedResolve | ScopedPut | CaptureLoose | ResolveLoose
+                | MissingName | ProbeName | StoreName | PutLoose | StoreLoose | Rest | Closure
+                | NamedClosure | GetterClosure | SetterClosure | Receiver | Arguments
+                | RegisterModule | BeginModule | PublishModule | NewNamespace | BindImport
+                | BindExport | SealNamespace | MapArgument | FreshCells | NextCells | Enumerate
+                | NextKey => {
                     self.control(ins)?;
                     continue;
                 }
+                LoadCell | StoreCell | InitCell => {
+                    self.dispatch_cell(ins)?;
+                    continue;
+                }
                 OpenVars => {
-                    self.strings
-                        .open_variables(self.calls.eval_environment().ok_or(StorageError::Kind)?)?;
+                    self.open_variables(ins.a == 1)?;
                     continue;
                 }
                 BeginScript => {
                     self.script = ins.bc();
+                    self.script_strict = Some(ins.a != 0);
                     continue;
                 }
                 EvalScope | Guard => continue,
@@ -432,6 +628,14 @@ impl<'p> Task<'p> {
                             self.control(ins)?;
                             continue;
                         }
+                        self.strings.clear_kept_objects();
+                        if self.wait_for_timers
+                            && let Some(delay) = self.strings.next_wait_ms()
+                        {
+                            self.waiting_ms = Some(delay);
+                            self.pc -= 1;
+                            return Ok(None);
+                        }
                         return Ok(Some(result));
                     }
                     if self.calls.running_generator().is_some() {
@@ -444,11 +648,7 @@ impl<'p> Task<'p> {
                 Jump | IfFalse | IfTrue => {
                     if ins.op == Jump
                         || (ins.op == IfTrue)
-                            == match self.frame.slots()[dst] {
-                                Value::Boolean(b) => b,
-                                Value::Object(_) => true,
-                                v => view(&v, &self.program, &self.strings).truthy(),
-                            }
+                            == truthy(self.frame.slots()[dst], &self.program, &self.strings)
                     {
                         self.pc = (self.pc as i64 + i64::from(ins.displacement())) as usize;
                     }
@@ -462,13 +662,58 @@ impl<'p> Task<'p> {
                 _ => {}
             }
             let slots = self.frame.slots();
-            if let Some(output) = scalar::evaluate(ins, slots, &self.program, &self.strings) {
-                if self.recycle && self.calls.depth() == 0 {
-                    if let Value::String(Key::Dynamic(old)) = slots[dst] {
+            if let Some(mut output) = scalar::evaluate(ins, slots, &self.program, &self.strings) {
+                let mut target = ins.a;
+                loop {
+                    let index = usize::from(target);
+                    if let Value::String(Key::Dynamic(old)) = slots[index]
+                        && self.recycle
+                        && self.calls.depth() == 0
+                    {
                         self.previous = Some(old);
                     }
+                    slots[index] = output;
+                    // Commit each pure result exactly once. Stop before a
+                    // non-scalar word and keep comparisons for branch fusion.
+                    if *budget == 0 || !matches!(output, Value::Number(_)) {
+                        break;
+                    }
+                    let next = self.program.at(self.pc).expect("verified instruction");
+                    let Some(value) = scalar::evaluate(next, slots, &self.program, &self.strings)
+                    else {
+                        break;
+                    };
+                    target = next.a;
+                    output = value;
+                    *budget -= 1;
+                    self.pc += 1;
                 }
-                slots[dst] = output;
+                // Consume an adjacent test without another dispatch. The
+                // comparison result remains observable at a fuel boundary.
+                if let Value::Boolean(flag) = output
+                    && *budget > 0
+                    && let Some(branch) = self.program.at(self.pc)
+                    && branch.a == target
+                    && matches!(branch.op, IfTrue | IfFalse)
+                {
+                    *budget -= 1;
+                    self.pc += 1;
+                    if (branch.op == IfTrue) == flag {
+                        let end = self.pc;
+                        self.pc = (self.pc as i64 + i64::from(branch.displacement())) as usize;
+                        let start = self.pc;
+                        if end != rejected
+                            && self.pc < end
+                            && *budget >= 128
+                            && end - start <= runs::REGION_LIMIT
+                            && !self.run_block(end, branch, budget)
+                            && !(end - self.pc <= 32 && self.run_indexed(end, branch, budget)?)
+                            && (self.pc != start || !self.run_numeric_region(end, branch, budget))
+                        {
+                            rejected = end;
+                        }
+                    }
+                }
                 continue;
             }
             // Only a slow operation can be waiting for an accessor or
@@ -499,6 +744,20 @@ impl<'p> Task<'p> {
                 {
                     // Set keeps its receiver register and has no result
                     // overwrite. No pending conversion can have this key.
+                    // An adjacent in-place numeric step needs no callback
+                    // or allocation. Leave it pending at a fuel or GC cut.
+                    if *budget != 0
+                        && let Some(step) = self.program.at(self.pc)
+                        && matches!(step.op, Increment | Decrement)
+                        && step.a == step.b
+                        && let Value::Number(n) = slots[usize::from(step.a)]
+                        && !self.strings.collection_due()
+                    {
+                        slots[usize::from(step.a)] =
+                            Value::Number(if step.op == Increment { n + 1. } else { n - 1. });
+                        *budget -= 1;
+                        self.pc += 1;
+                    }
                     continue;
                 }
                 GetIndex if !self.strings.collection_due() => match slots[x] {
@@ -507,7 +766,7 @@ impl<'p> Task<'p> {
                     }
                     _ => None,
                 },
-                Get | GetLiteral if !self.strings.collection_due() => objects::own_literal(
+                Get | GetLiteral if !self.strings.collection_due() => objects::read_direct(
                     &self.strings,
                     &mut self.hints,
                     &self.program,
@@ -529,9 +788,16 @@ impl<'p> Task<'p> {
                     }
                 }
                 slots[dst] = output;
+                if ins.op == NewObject
+                    && let Value::Object(h) = output
+                    && *budget != 0
+                    && self.program.at(self.pc).is_some_and(|d| d.op == Text)
+                {
+                    self.literal_fields(ins, h, budget)?;
+                }
                 continue;
             }
-            self.operate(ins)?;
+            self.operate(ins, budget)?;
         }
         Ok(None)
     }
@@ -681,6 +947,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn conditional_back_edge_resumes_on_the_exact_instruction() {
+        let program = Program::verify(
+            3,
+            vec![
+                Constant.indexed(0, 0),
+                Constant.indexed(1, 1),
+                Increment.abc(0, 0, 0),
+                Less.abc(2, 0, 1),
+                IfTrue.branch(2, -3).unwrap(),
+                Return.abc(0, 0, 0),
+            ],
+            vec![0.0, 3.0],
+        )
+        .unwrap();
+        let pcs = [0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5];
+        for (cut, pc) in pcs.into_iter().enumerate() {
+            let mut task = Task::start(&program, 1024).unwrap();
+            assert_eq!(task.resume(&mut (cut as u64)), Progress::Paused);
+            assert_eq!(task.position(), pc);
+            let mut rest = (pcs.len() - cut) as u64;
+            assert_eq!(task.resume(&mut rest), Progress::Done(Value::Number(3.)));
+            assert_eq!(rest, 0);
+        }
+    }
     #[test]
     fn cycle_at_every_cut() {
         let program = Program::verify(

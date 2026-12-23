@@ -9,6 +9,7 @@ use ruvex_syntax::EnumerationTarget;
 
 #[derive(Clone, Copy)]
 struct Part<'s> {
+    function_limit: usize,
     source: &'s Source<'s>,
     nodes: &'s [Node],
     statements: &'s [Statement],
@@ -18,6 +19,7 @@ struct Part<'s> {
 impl<'s> Part<'s> {
     fn script(source: &'s Source<'s>, body: &'s ruvex_syntax::Script) -> Self {
         Self {
+            function_limit: ruvex_bytecode::MAX_FUNCTION_BYTES,
             source,
             nodes: &body.nodes,
             statements: &body.statements,
@@ -43,18 +45,21 @@ struct Pending<'s> {
 }
 
 pub(super) fn lower<'s>(
-    source: &'s str,
+    source: Source<'s>,
     nodes: &'s [Node],
     statements: &'s [Statement],
     strict: bool,
     functions: &'s [Function],
     enumerates: bool,
+    function_limit: usize,
 ) -> Result<Program, Error> {
     // Enumeration can observe top-level names through an alias of the
     // global receiver, including one passed to a nested function.
     fn observes_global(source: &str, nodes: &[Node], functions: &[Function], root: bool) -> bool {
         nodes.iter().any(|node| match node.form {
             Form::This => root,
+            // A deleted implicit global must disappear from subsequent lookups.
+            Form::Unary("delete", arg) => matches!(nodes[arg].form, Form::Name),
             Form::Name => node.span.in_text(source).is_some_and(|s| {
                 matches!(s, "globalThis" | "Function" | "eval")
                     || (s.contains('\\')
@@ -75,25 +80,87 @@ pub(super) fn lower<'s>(
             .iter()
             .any(|s| matches!(s, Statement::Declare { .. }));
     let enumerates =
-        enumerates || (can_read_names && observes_global(source, nodes, functions, true));
-    let source = Source::new(source, nodes, statements, functions)?;
-    link(
-        &[Part {
-            source: &source,
-            nodes,
-            statements,
-            strict,
-            functions,
-        }],
-        enumerates,
-        VecDeque::new(),
-    )
+        enumerates || (can_read_names && observes_global(source.raw, nodes, functions, true));
+    let parts = [Part {
+        function_limit,
+        source: &source,
+        nodes,
+        statements,
+        strict,
+        functions,
+    }];
+    let result = link(&parts, enumerates, VecDeque::new());
+    // A sloppy assignment can create a global shared by sibling functions.
+    // An inherited global name also needs the object environment so
+    // declarations can shadow it without changing Object.prototype.
+    fn writes(nodes: &[Node], functions: &[Function], span: Span) -> bool {
+        nodes.iter().any(|n| {
+            matches!(n.form,Form::Assign{target,..}
+            | Form::PatternStep(ruvex_syntax::Pattern::WriteName{target,..}) if target==span)
+        }) || functions
+            .iter()
+            .any(|f| writes(&f.body.nodes, &f.body.functions, span))
+    }
+    if !enumerates
+        && let Err(Error::Unsupported(span)) = &result
+        && (span
+            .spelling(&source)
+            .is_some_and(|name| bindings::inherited_name(name) || bindings::realm_global(name))
+            || (!functions.is_empty() && writes(nodes, functions, *span)))
+    {
+        return link(&parts, true, VecDeque::new());
+    }
+    result
 }
 
 /// Preparse an ordered group of independent Scripts. Each keeps its own
 /// source coordinates, directives, declarations and function ancestry.
 /// One immutable verified unit owns all literals for the task's lifetime.
 pub fn compile_scripts(sources: &[&str]) -> Result<Program, Error> {
+    compile_scripts_with_limit(sources, ruvex_syntax::MAX_BYTES)
+}
+
+/// Override the per-script byte budget, capped at 256 KiB per input.
+/// The aggregate 1 MiB and verified program limits still apply.
+pub fn compile_scripts_with_limit(sources: &[&str], limit: usize) -> Result<Program, Error> {
+    script_units(sources, &[], limit, ruvex_bytecode::MAX_FUNCTION_BYTES, &[])
+}
+
+/// Compile shared scripts with explicit permission to retain a whole function
+/// up to the per-script byte limit. The aggregate text budget remains 1 MiB.
+pub fn compile_scripts_with_large_functions(
+    sources: &[&str],
+    limit: usize,
+) -> Result<Program, Error> {
+    script_units(
+        sources,
+        &[],
+        limit,
+        limit.min(ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES),
+        &[],
+    )
+}
+
+pub(super) fn constructor_script(
+    source: &str,
+    originals: &[(usize, usize, u16)],
+) -> Result<Program, Error> {
+    script_units(
+        &[source],
+        &[],
+        ruvex_syntax::MAX_BYTES,
+        ruvex_bytecode::MAX_FUNCTION_BYTES,
+        originals,
+    )
+}
+
+fn script_units(
+    sources: &[&str],
+    deferred: &[modules::Deferred<'_>],
+    limit: usize,
+    function_limit: usize,
+    originals: &[(usize, usize, u16)],
+) -> Result<Program, Error> {
     let fail = Error::Limit(Span { start: 0, end: 0 });
     if sources.is_empty() || sources.len() > 256 {
         return Err(fail);
@@ -105,7 +172,7 @@ pub fn compile_scripts(sources: &[&str]) -> Result<Program, Error> {
         .map_err(|_| Error::Allocation)?;
     for &source in sources {
         left = left.checked_sub(source.len()).ok_or(fail)?;
-        scripts.push(ruvex_syntax::parse_script(source).map_err(Error::Syntax)?);
+        scripts.push(ruvex_syntax::parse_script_with_limit(source, limit).map_err(Error::Syntax)?);
     }
     let mut texts = Vec::new();
     texts
@@ -119,14 +186,19 @@ pub fn compile_scripts(sources: &[&str]) -> Result<Program, Error> {
             &script.functions,
         )?);
     }
+    debug_assert!(originals.is_empty() || texts.len() == 1);
+    texts[0].originals = originals;
     let mut parts = Vec::new();
     parts
         .try_reserve_exact(scripts.len())
         .map_err(|_| Error::Allocation)?;
     for (source, script) in texts.iter().zip(&scripts) {
-        parts.push(Part::script(source, script))
+        parts.push(Part {
+            function_limit,
+            ..Part::script(source, script)
+        })
     }
-    link(&parts, true, VecDeque::new())
+    link_units(&parts, true, VecDeque::new(), &mut 0, &[], deferred, None)
 }
 
 // The intrinsic returns a non-string first argument unchanged. Such calls
@@ -151,10 +223,93 @@ pub(super) fn may_evaluate(nodes: &[Node], mut last: Option<usize>) -> bool {
     false
 }
 
+pub(super) fn nested_script(
+    raw: &str,
+    originals: &[(usize, usize, u16)],
+) -> Result<Program, Error> {
+    let script = ruvex_syntax::parse_script(raw).map_err(Error::Syntax)?;
+    let mut source = Source::new(raw, &script.nodes, &script.statements, &script.functions)?;
+    source.originals = originals;
+    let mut plan = Plan::build(
+        &source,
+        &script.nodes,
+        &script.statements,
+        script.strict,
+        &script.functions,
+        None,
+        (Vec::new(), true, 0, false, false),
+    )?;
+    // Use ordinary global declaration semantics, but enter through a call
+    // frame without changing the outer script's ordinal.
+    plan.nested_script = true;
+    let mut plans = VecDeque::new();
+    plans.try_reserve(1).map_err(|_| Error::Allocation)?;
+    plans.push_back(plan);
+    link(&[Part::script(&source, &script)], true, plans)
+}
+
+// A single literal has neither bindings nor control flow. Emit the same
+// verified two-register unit without creating a scope plan or linker queue.
+fn literal_eval(source: &Source, node: Node, cells: u16) -> Result<Option<Program>, Error> {
+    let span = node.span;
+    let mut strings = Vec::new();
+    let mut numbers = Vec::new();
+    let op = match node.form {
+        Form::Literal => literal_op(source, span)?,
+        Form::String | Form::RegExp => {
+            let raw = span.in_text(source.raw).ok_or(Error::Unsupported(span))?;
+            let (op, units) = if matches!(node.form, Form::String) {
+                (
+                    Op::Text,
+                    ruvex_syntax::string_units_with_limit(raw, raw.len()).map_err(Error::Syntax)?,
+                )
+            } else {
+                (
+                    Op::RegExpLiteral,
+                    text_units(source, span, Op::RegExpLiteral, raw)?,
+                )
+            };
+            strings.try_reserve(1).map_err(|_| Error::Allocation)?;
+            strings.push(units);
+            op
+        }
+        Form::Numeric {
+            radix: 10,
+            bigint: false,
+        } => {
+            let raw = span.in_text(source.raw).ok_or(Error::Unsupported(span))?;
+            let Ok(value) = raw.parse::<f64>() else {
+                return Ok(None);
+            };
+            numbers.try_reserve(1).map_err(|_| Error::Allocation)?;
+            numbers.push(value);
+            Op::Constant
+        }
+        _ => return Ok(None),
+    };
+    let mut words = Vec::new();
+    words.try_reserve_exact(2).map_err(|_| Error::Allocation)?;
+    words.extend([op.abc(0, 0, 0), Op::Return.abc(0, 0, 0)]);
+    // Direct eval links every visible alias, even if no instruction reads it.
+    let mut entries = Vec::new();
+    if cells != 0 {
+        entries.try_reserve(1).map_err(|_| Error::Allocation)?;
+        entries.push(Entry {
+            slots: 2,
+            cells,
+            ..Entry::default()
+        });
+    }
+    Program::verify_unit(2, words, numbers, strings, Vec::new(), entries)
+        .map(Some)
+        .map_err(Error::Invalid)
+}
+
 pub(super) fn global_eval(
     raw: &str,
     strict: bool,
     bindings: Option<&[(alloc::string::String, EvalAccess)]>,
+    originals: &[(usize, usize, u16)],
 ) -> Result<Program, Error> {
     let has = |name: &str| bindings.is_some_and(|items| items.iter().any(|(n, _)| n == name));
     let field = has("[[FieldTarget]]");
@@ -165,6 +320,7 @@ pub(super) fn global_eval(
             field,
             new_target: field || has("new.target"),
             super_property: has("super"),
+            super_call: has("[[DerivedConstructor]]"),
         },
         bindings
             .unwrap_or_default()
@@ -172,7 +328,8 @@ pub(super) fn global_eval(
             .map(|(name, _)| name.as_str()),
     )
     .map_err(Error::Syntax)?;
-    let source = Source::new(raw, &script.nodes, &script.statements, &script.functions)?;
+    let mut source = Source::new(raw, &script.nodes, &script.statements, &script.functions)?;
+    source.originals = originals;
     let mut parent = Vec::new();
     if let Some(bindings) = bindings {
         let span = Span { start: 0, end: 0 };
@@ -208,6 +365,12 @@ pub(super) fn global_eval(
         .ok()
         .filter(|&v| v <= 256)
         .ok_or(Error::Limit(Span { start: 0, end: 0 }))?;
+    if let [Statement::Expression(root)] = script.statements.as_slice()
+        && script.functions.is_empty()
+        && let Some(program) = literal_eval(&source, script.nodes[*root], count)?
+    {
+        return Ok(program);
+    }
     let mut plan = Plan::build(
         &source,
         &script.nodes,
@@ -218,6 +381,7 @@ pub(super) fn global_eval(
         (parent, true, count, false, true),
     )?;
     if let Some(bindings) = bindings {
+        plan.dynamic_chain = true;
         plan.bind_eval_declarations(bindings)?;
         for (i, (_, kind)) in bindings.iter().enumerate() {
             if *kind == EvalAccess::ObjectEnvironment {
@@ -245,7 +409,7 @@ pub(super) fn global_eval(
 }
 
 fn link<'s>(parts: &[Part<'s>], shared: bool, plans: VecDeque<Plan<'s>>) -> Result<Program, Error> {
-    link_units(parts, shared, plans, &mut 0, &[], &[])
+    link_units(parts, shared, plans, &mut 0, &[], &[], None)
 }
 
 fn link_units<'s>(
@@ -255,13 +419,22 @@ fn link_units<'s>(
     current: &mut usize,
     namespaces: &[modules::Namespace<'s>],
     deferred: &'s [modules::Deferred<'s>],
+    siblings: Option<&[modules::ImportSlot<'_>]>,
 ) -> Result<Program, Error> {
+    let verify = if plans
+        .front()
+        .is_some_and(|p| p.outer("[[DerivedConstructor]]").is_some())
+    {
+        Program::verify_derived_eval
+    } else {
+        Program::verify_unit
+    };
     let mut queue = VecDeque::<Pending<'s>>::new();
     let mut bodies = Vec::new();
     let mut spans = Vec::new();
     let mut width = 0;
     let mut entry = Entry {
-        strict: !shared && parts[0].strict,
+        strict: !parts.is_empty() && parts.iter().all(|part| part.strict),
         ..Entry::default()
     };
     let empty = Source::default();
@@ -318,7 +491,7 @@ fn link_units<'s>(
         .map_err(|_| Error::Allocation)?;
     emitter
         .module_init
-        .try_reserve(deferred.len() * 2)
+        .try_reserve(deferred.len() * 6)
         .map_err(|_| Error::Allocation)?;
     for (i, unit) in deferred.iter().enumerate() {
         if let Some(function) = unit.function {
@@ -332,7 +505,24 @@ fn link_units<'s>(
                 outer: Vec::new(),
                 parent: 0,
             });
-            emitter.module_init.push(Op::Closure.indexed(0, slot));
+            if siblings.is_some() {
+                // Static initializers are called directly, never published as imports.
+                continue;
+            }
+            if let Some(next) = unit.successor {
+                entry.slots = entry.slots.max(2);
+                width = width.max(2);
+                let name = emitter.text_word(Span { start: 0, end: 0 }, Op::Text, 1, next)?;
+                emitter.module_init.extend([
+                    Op::NewArray.abc(0, 0, 0),
+                    Op::Closure.indexed(1, slot),
+                    Op::Append.abc(0, 1, 0),
+                    name,
+                    Op::Append.abc(0, 1, 0),
+                ]);
+            } else {
+                emitter.module_init.push(Op::Closure.indexed(0, slot));
+            }
         } else {
             let op = if unit.unsupported {
                 Op::Empty
@@ -346,12 +536,18 @@ fn link_units<'s>(
         emitter.module_init.push(word);
     }
     let mut next = 0;
-    let mut init_pos = None;
+    // A script bundle has no static module declaration phase. Publish
+    // initializer closures before any script can request a module.
+    let mut init_pos = (plans.is_empty() && !deferred.is_empty()).then_some(0);
     let mut flow = ruvex_flow::Pass::default();
     loop {
         let (script, part, function, outer, parent, dynamic_chain, objects) =
             if let Some(&part) = parts.get(next) {
-                if shared && !plans.front().is_some_and(|p| p.evaluation) {
+                if shared
+                    && !plans
+                        .front()
+                        .is_some_and(|p| p.evaluation || p.nested_script)
+                {
                     if next > 0 {
                         // A normal completion proceeds to the next declaration phase.
                         // A thrown completion still exits before that marker.
@@ -361,7 +557,9 @@ fn link_units<'s>(
                         .words
                         .try_reserve(1)
                         .map_err(|_| Error::Allocation)?;
-                    emitter.words.push(Op::BeginScript.indexed(0, next as u16));
+                    emitter
+                        .words
+                        .push(Op::BeginScript.indexed(u8::from(part.strict), next as u16));
                 }
                 next += 1;
                 (
@@ -419,7 +617,7 @@ fn link_units<'s>(
             emitter.plan.objects = objects;
         }
         emitter.plan.reserve_objects(part.statements)?;
-        emitter.plan.dynamic_chain = dynamic_chain || emitter.plan.open_variables;
+        emitter.plan.dynamic_chain |= dynamic_chain || emitter.plan.open_variables;
         let dependencies = if let Some(unit) = lazy {
             unit.dependencies(&mut emitter.plan)?
         } else {
@@ -451,6 +649,15 @@ fn link_units<'s>(
             lazy.map(|u| u.links),
             &dependencies,
         )?;
+        if function.is_none()
+            && emitter.plan.module
+            && let Some(slots) = siblings
+        {
+            let end = emitter.words.len();
+            emitter.launch_siblings(deferred.len(), slots)?;
+            let extra = emitter.words.len() - end;
+            emitter.words[start..].rotate_right(extra);
+        }
         if let Some(unit) = lazy {
             let span = Span { start: 0, end: 0 };
             let mut exports = Vec::new();
@@ -528,10 +735,30 @@ fn link_units<'s>(
                     ruvex_flow::Error::Malformed => part.limit(),
                 })?;
         }
-        let slots = emitter
-            .region
-            .width()
-            .max(if emitter.plan.evaluation { 2 } else { 0 });
+        let slots =
+            emitter
+                .region
+                .width()
+                .max(if emitter.plan.evaluation || emitter.plan.nested_script {
+                    2
+                } else {
+                    0
+                });
+        let slots = if let Some(f) = function
+            && !f.generator
+            && !f.asynchronous
+            && !f.kind.constructor()
+            && !emitter.plan.evaluation
+        {
+            records::replace(
+                &mut emitter.words[start..],
+                &emitter.strings,
+                slots,
+                f.arity() + 2,
+            )
+        } else {
+            slots
+        };
         width = width.max(slots);
         if let Some(f) = function {
             bodies.try_reserve(1).map_err(|_| Error::Allocation)?;
@@ -585,7 +812,7 @@ fn link_units<'s>(
             }
         }
     }
-    let program = Program::verify_unit(
+    let program = verify(
         width,
         emitter.words,
         emitter.pool,
@@ -600,6 +827,7 @@ fn link_units<'s>(
     // A computed key and a class method can overlap even for sibling rows.
     // Copy each source byte once and leave unrelated Script text out.
     spans.sort_unstable();
+    let mut synthetic = Vec::new();
     let mut text = alloc::string::String::new();
     let mut ranges = Vec::new();
     ranges
@@ -614,8 +842,16 @@ fn link_units<'s>(
             parts[index]
         } else {
             let unit = &deferred[index - parts.len()];
-            Part::script(&unit.source, &unit.function.expect("function source").body)
+            Part {
+                function_limit: unit.function_limit,
+                ..Part::script(&unit.source, &unit.function.expect("function source").body)
+            }
         };
+        // The input limit can exceed the portable function-text limit.
+        // Reject oversized source before copying it into the verified unit.
+        if stop.saturating_sub(start) as usize > part.function_limit {
+            return Err(Error::Limit(Span { start, end: stop }));
+        }
         if previous != Some(script) || start > end {
             previous = Some(script);
             end = start;
@@ -627,15 +863,28 @@ fn link_units<'s>(
                 .raw
                 .get(end as usize..stop as usize)
                 .ok_or_else(|| part.limit())?;
+            if tail.len() > ruvex_bytecode::MAX_SOURCE_BYTES.saturating_sub(text.len()) {
+                return Err(Error::Limit(Span { start, end: stop }));
+            }
             text.try_reserve(tail.len())
                 .map_err(|_| Error::Allocation)?;
+            let entries = part.source.originals;
+            let first = entries.partition_point(|&(pos, ..)| pos < end as usize);
+            for &(pos, ..) in &entries[first..] {
+                if pos >= stop as usize {
+                    break;
+                }
+                synthetic.try_reserve(1).map_err(|_| Error::Allocation)?;
+                synthetic.push((text.len() + pos - end as usize) as u32);
+            }
             text.push_str(tail);
             end = stop;
         }
         ranges[usize::from(id)] = (offset, offset + (stop - start));
     }
     program
-        .with_function_text(ruvex_bytecode::FunctionText { text, ranges })
+        .with_large_function_text(ruvex_bytecode::FunctionText { text, ranges })
+        .and_then(|p| p.with_synthetic_offsets(synthetic))
         .map_err(Error::Invalid)
 }
 
@@ -726,6 +975,13 @@ impl Emitter<'_> {
             .name(width + 4, area)
             .ok_or(Error::Limit(area))?;
         self.words.push(Op::Copy.abc(out + 4, tmp, 0));
+        self.words.push(Op::IsNullish.abc(out + 2, out + 4, 0));
+        self.words
+            .push(Op::IfFalse.branch(out + 2, 2).expect("register"));
+        self.words
+            .push(Op::Empty.abc(self.control.cursors as u8, 0, 0));
+        self.words
+            .push(Op::Jump.branch(0, 3).expect("null resource"));
         self.words.push(Op::RegisterResource.abc(out + 2, 0, 0));
         self.words
             .push(if asynchronous { Op::True } else { Op::False }.abc(out + 3, 0, 0));
@@ -800,7 +1056,7 @@ impl Emitter<'_> {
                 .min(ruvex_bytecode::MAX_WORDS)
         };
         let bound = object_bound
-            + links.map_or(0, |l| 9 + 5 * l.requests.len())
+            + links.map_or(0, |l| 9 + 5 * l.requests.len() + 7 * l.attributes.len())
             + 4 * dependencies.len()
             + self
                 .nodes
@@ -829,7 +1085,8 @@ impl Emitter<'_> {
                 .iter()
                 .map(|s| match s {
                     Statement::Case(_) | Statement::EndSwitch => 2,
-                    Statement::Resource(_) | Statement::Release(_) => 10,
+                    Statement::Resource(..) => 10,
+                    Statement::Release(..) => 48,
                     Statement::Finally => 20,
                     Statement::Pattern(ruvex_syntax::Pattern::Array) => 40,
                     Statement::Pattern(_) => 16,
@@ -899,6 +1156,9 @@ impl Emitter<'_> {
             if f.rest || f.parameter_nodes != 0 || !f.patterns.is_empty() {
                 self.unpack_parameters(f, width)?;
             }
+            if self.plan.separate_body_variables {
+                self.words.push(Op::OpenVars.abc(1, 0, 0));
+            }
             self.plan.copy_body_arguments(&mut self.words);
             self.plan.bind_inputs(&mut self.words, out);
             // Keep syntax nodes in source order for binding analysis. Install the
@@ -928,6 +1188,23 @@ impl Emitter<'_> {
                     continue;
                 }
                 self.named_closure(index, out, name)?;
+                // Function instantiation targets the variable environment. A var
+                // initializer instead writes through the nearer catch parameter.
+                if self
+                    .plan
+                    .catch_declaration(name.spelling(self.source).expect("function name"))
+                {
+                    if let Some(cell) = self
+                        .plan
+                        .catch_variable(name.spelling(self.source).expect("function name"))
+                    {
+                        self.words.push(Op::StoreCell.abc(out, 0, cell));
+                    } else {
+                        let store = self.global(name, Op::StoreLoose, out)?;
+                        self.words.push(store);
+                    }
+                    continue;
+                }
                 self.assign_declared(
                     name,
                     out,
@@ -1131,9 +1408,10 @@ impl Emitter<'_> {
                     }
                     if let Some(expr) = tail {
                         let register = self.operand(expr, width + 1)?;
-                        self.control.condition(&mut self.words, register)
+                        self.control.end_post_test(&mut self.words, register)?;
+                    } else {
+                        self.control.end_pre_test(&mut self.words)?;
                     }
-                    self.control.end_loop(&mut self.words)?;
                     completion = function.is_none();
                 }
                 Statement::EndSwitch => self.control.end_selection(&mut self.words)?,
@@ -1164,7 +1442,7 @@ impl Emitter<'_> {
                     let preserve = completion
                         && matches!(stmt, Statement::Try { .. })
                         && index >= 2
-                        && matches!(statements[index - 2], Statement::Resource(_))
+                        && matches!(statements[index - 2], Statement::Resource(..))
                         && matches!(statements[index - 1], Statement::Declare { .. });
                     self.control
                         .boundary(&mut self.words, stmt, out, preserve)?;
@@ -1177,24 +1455,75 @@ impl Emitter<'_> {
                     self.emit(source, depth)?;
                     self.unpack(statements, start..index, depth, area)?;
                 }
-                Statement::Resource(_) => {}
-                Statement::Release(asynchronous) => {
+                Statement::Resource(_, first) => {
+                    if first {
+                        self.words
+                            .push(Op::Empty.abc(self.control.cursors as u8, 0, 0));
+                        self.control.cursors += 1;
+                    }
+                }
+                Statement::Release(asynchronous, offset) => {
                     let saved = self.control.cleanup_register()?;
                     self.control.cursors -= 1;
                     self.region
-                        .name(width + 2, area)
+                        .name(width + if asynchronous { 3 } else { 2 }, area)
                         .ok_or(Error::Limit(area))?;
-                    self.words
-                        .push(Op::Copy.abc(out, self.control.cursors as u8, 0));
+                    let release = self.control.cursors as u8;
+                    let state = offset.map(|n| release - 1 - n as u8);
+                    let last = offset == Some(0);
+                    if last {
+                        self.control.cursors -= 1;
+                    }
+                    self.words.push(Op::IsNullish.abc(out, release, 0));
+                    let invoke = control::marker(&mut self.words);
+                    if asynchronous {
+                        if let Some(state) = state {
+                            self.words
+                                .push(Op::IfTrue.branch(state, 1).expect("pending"));
+                            self.words.push(Op::False.abc(state, 0, 0));
+                        } else {
+                            self.words.push(Op::Empty.abc(out, 0, 0));
+                            control::await_value(&mut self.words, out, out + 1);
+                        }
+                    }
+                    let skip = control::marker(&mut self.words);
+                    control::patch(area, &mut self.words, invoke, Op::IfFalse, out)?;
+                    if !asynchronous && let Some(state) = state {
+                        control::flush_disposal(&mut self.words, state, out);
+                    }
+                    let guard = asynchronous.then(|| control::marker(&mut self.words));
+                    self.words.push(Op::Copy.abc(out, release, 0));
                     self.words.push(Op::Copy.abc(out + 1, saved + 1, 0));
                     self.words.push(Op::Copy.abc(out + 2, saved, 0));
                     self.words.push(Op::Call.abc(out, out, 1));
-                    if asynchronous {
+                    if let Some(guard) = guard {
+                        if let Some(state) = state {
+                            self.words.push(Op::True.abc(state, 0, 0));
+                        }
                         control::await_value(&mut self.words, out, out + 1);
+                        let success = control::marker(&mut self.words);
+                        control::patch(area, &mut self.words, guard, Op::Guard, out + 3)?;
+                        if last {
+                            control::flush_disposal(&mut self.words, state.unwrap(), out);
+                        }
+                        // Combine the pending throw only after the call or
+                        // await has failed. Never await the combined error.
+                        self.words.push(Op::Copy.abc(out, release, 0));
+                        self.words.push(Op::Copy.abc(out + 1, saved + 1, 0));
+                        self.words.push(Op::Copy.abc(out + 2, saved, 0));
+                        self.words.push(Op::Call.abc(out, out, 2));
+                        control::patch(area, &mut self.words, success, Op::Jump, 0)?;
+                    }
+                    control::patch(area, &mut self.words, skip, Op::Jump, 0)?;
+                    if last {
+                        control::flush_disposal(&mut self.words, state.unwrap(), out);
                     }
                 }
                 Statement::Declare { kind, name, init } => {
-                    if matches!(statements.get(index+1),Some(Statement::Enumerate{target:EnumerationTarget::Binding(_,binding),..}) if *binding==name)
+                    // An initialized sloppy var runs once before evaluating
+                    // the enumerable. The loop still assigns each key separately.
+                    if init.is_none()
+                        && matches!(statements.get(index+1),Some(Statement::Enumerate{target:EnumerationTarget::Binding(_,binding),..}) if *binding==name)
                     {
                         continue;
                     }
@@ -1208,7 +1537,7 @@ impl Emitter<'_> {
                             continue;
                         }
                         let tmp = self.initializer(expr, depth, name)?;
-                        if let Some(Statement::Resource(asynchronous)) =
+                        if let Some(Statement::Resource(asynchronous, _)) =
                             index.checked_sub(1).and_then(|i| statements.get(i))
                         {
                             self.register_resource(width, area, out, tmp, *asynchronous)?;

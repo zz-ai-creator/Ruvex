@@ -553,6 +553,23 @@ fn immediate_names_retain_utf16_and_getter_semantics() {
     let program = ruvex_engine::compile_script(&source).unwrap();
     let contains = |op| (0..program.words().len()).any(|i| program.at(i).unwrap().op == op);
     assert!(contains(ruvex_bytecode::Op::GetLiteral));
+    let x = [u16::from(b'x')];
+    assert_eq!(
+        program
+            .strings()
+            .iter()
+            .filter(|s| s.as_slice() == x)
+            .count(),
+        1
+    );
+    check(&source);
+
+    // Use distinct names to force the wide-key fallback even with pooling.
+    let reads = (0..260).map(|i| format!("a.x{i};")).collect::<String>();
+    let source = format!("let a={{x:42}};{reads}a.x");
+    let program = ruvex_engine::compile_script(&source).unwrap();
+    let contains = |op| (0..program.words().len()).any(|i| program.at(i).unwrap().op == op);
+    assert!(contains(ruvex_bytecode::Op::GetLiteral));
     assert!(contains(ruvex_bytecode::Op::Get));
     check(&source);
 }
@@ -582,4 +599,21 @@ fn preserve_the_update_reference_without_recoercing_literal_names() {
     check(
         "let n=0,k={toString(){n++;return 'x'}};try{null[k]++}catch(e){if(e instanceof TypeError)n+=42}n",
     );
+}
+
+#[test]
+fn pooled_names_compare_utf16_units_without_normalization() {
+    let src = r"let a={ab:1,'\ud800':2,'\ud801':39};a['a\u0062']+a['\ud800']+a['\ud801']";
+    let program = ruvex_engine::compile_script(src).unwrap();
+    for key in [&[97u16, 98][..], &[0xd800], &[0xd801]] {
+        assert_eq!(
+            program
+                .strings()
+                .iter()
+                .filter(|s| s.as_slice() == key)
+                .count(),
+            1
+        );
+    }
+    check(src);
 }

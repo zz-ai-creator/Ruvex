@@ -1,0 +1,140 @@
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import limits
+
+
+class Replay(unittest.TestCase):
+    def test_resource_pressure_keeps_profiles_separate(self):
+        def hit(status):
+            return dict(status="limit-" + status, outcome="limit", profile="primary")
+
+        def done(profile, used):
+            return dict(profile=profile, used=used, peak=used // 10, outcome="execution-match")
+
+        rows = [
+            dict(attempts=[hit("fuel"), done("fuel-only", 2_000_000)]),
+            dict(attempts=[hit("fuel"), hit("fuel"), done("long-fuel", 65_000_000)]),
+            dict(attempts=[hit("work"), hit("fuel"), done("fuel-work", 3_000_000)]),
+            dict(attempts=[hit("fuel"), hit("fuel")]),
+        ]
+        for row in rows:
+            row["path"] = "test/built-ins/Array/prototype/sort/sample.js"
+        result = limits.resource_pressure(rows)
+        self.assertEqual(result["observed_limits"], {"limit-fuel": 3, "limit-work -> limit-fuel": 1})
+        fuel = result["fuel_only_matches"]
+        self.assertEqual((fuel["count"], fuel["p50"], fuel["p99"]), (2, 2_000_000, 65_000_000))
+        self.assertEqual(fuel["by_family"], {
+            "built-ins/Array": dict(count=2, total_steps=67_000_000,
+                                    min_steps=2_000_000, peak_bytes=6_500_000)
+        })
+        self.assertEqual(fuel["within_slices"]["2"], 1)
+        self.assertEqual(fuel["within_slices"]["128"], 2)
+        self.assertEqual(limits.resource_pressure([])["fuel_only_matches"], {"count": 0})
+
+    def replay(self, *statuses, case=None, pc=4):
+        results = [dict(status=s, offset=4, first_pc=pc, pauses=1) for s in statuses]
+        with patch.object(limits, "measure", side_effect=results) as measure:
+            attempts = limits.inspect(case or {"phase": "positive"}, b"packet", "host", 0)
+            return [c.args[2] for c in measure.call_args_list], limits.disposition(attempts)
+
+    def test_follow_current_limit(self):
+        self.assertEqual(self.replay("limit-fuel", "normal"),
+                         (["primary", "fuel-only"], "supplemental-match"))
+        self.assertEqual(self.replay("limit-fuel", "limit-fuel", "limit-fuel"),
+                         (["primary", "fuel-only", "long-fuel"], "unresolved"))
+        with self.assertRaises(ValueError):
+            self.replay("limit-fuel", "normal", pc=5)
+
+    def test_source_limits(self):
+        self.assertEqual(self.replay("limit-syntax", "normal")[0], ["primary", "source-only"])
+        self.assertEqual(self.replay("limit-syntax", "limit-compile", "normal")[0],
+                         ["primary", "source-only", "source-functions"])
+
+    def test_conflicting_results(self):
+        self.assertEqual(self.replay("limit-work", "normal", "limit-work", "normal",
+                                     "runtime-TypeError")[1], "unexpected")
+        self.assertEqual(self.replay("runtime-TypeError", case={"phase": "runtime",
+                                                                "error": "TypeError"})[1],
+                         "primary-match")
+
+    def test_invalid_counters(self):
+        for reply in (b"normal 0 0 0 0 1 8388609 0", b"normal 0 1 0 0 1 0 0",
+                      b"normal 0 1 1 0 1 0 0", b"normal 0 0 0 0 1000001 0 0"):
+            with patch.object(limits.subprocess, "run", return_value=SimpleNamespace(
+                    stdout=reply, stderr=b"")), self.assertRaises(ValueError):
+                limits.measure("host", b"", "source-only", float("inf"))
+
+    def test_reconstruct_counters_and_outcomes(self):
+        case = {"phase": "positive"}
+        primary = dict(profile="primary", status="limit-fuel", offset=4, outcome="limit")
+        final = dict(profile="fuel-only", status="normal", offset=10, first_pc=4, pauses=1,
+                     depth=1, used=1000003, peak=4096, collections=1, outcome="execution-match")
+        self.assertEqual(limits.replay_attempts(case, [primary, final]), [primary, final])
+        for invalid in [[], [primary], [primary, final, final],
+                        [primary, dict(final, first_pc=5)], [primary, dict(final, used=42)],
+                        [primary, dict(final, outcome="limit")], [primary, dict(final, pauses=True)]]:
+            with self.assertRaises(ValueError):
+                limits.replay_attempts(case, invalid)
+
+    def test_verified_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host = root / "host"
+            host.write_bytes(b"host")
+            (root / "summary.json").write_text('{"driver":"old"}')
+            (root / "ledger.jsonl").write_bytes(b"history")
+            case = dict(path="test/a.js", phase="positive")
+            pending = {("test/a.js", "strict"): "limit-storage"}
+            statuses = {"limit-storage"}
+            packet = [(case, "strict", b"source")]
+            parts = [root / "p0", root / "p1"]
+            def select(index, baseline, requested, part):
+                return dict(pending) if any(limits.run.partitions(packet, *part)) else {}
+
+            def merge(name, paths):
+                return limits.merge(None, None, root, host, root / name, statuses, paths)
+
+            with patch.object(limits, "cohort", side_effect=select), \
+                    patch.object(limits.run, "linked_sources", return_value=packet), \
+                    patch.object(limits, "measure", return_value=dict(
+                        profile="primary", status="normal", offset=7)):
+                for i, part in enumerate(parts):
+                    limits.audit(None, None, root, host, part, statuses, (i, 2))
+                result = merge("good", parts[::-1])
+                self.assertEqual(result["dispositions"], {"primary-match": 1})
+                self.assertEqual(result["conformance"], "not-evaluated")
+                for paths in (parts[:1], [parts[0], parts[0]], []):
+                    with self.assertRaises(ValueError):
+                        merge("missing", paths)
+                with patch.object(limits.run, "linked_sources", return_value=[(case, "strict", b"other")]):
+                    with self.assertRaises(ValueError):
+                        merge("wrong-packet", parts)
+                host.write_bytes(b"new")
+                with self.assertRaises(ValueError):
+                    merge("wrong-host", parts)
+                host.write_bytes(b"host")
+                (parts[0] / "diagnostics.jsonl").write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    merge("tampered", parts)
+
+    def test_bounded_replay_preserves_order_and_fails_closed(self):
+        entries = [(dict(path=str(i)), "strict", bytes([i])) for i in range(24)]
+        expected = {(c["path"], m): "limit-fuel" for c, m, _ in entries}
+        for jobs in (1, 4, 8):
+            with patch.object(limits, "inspect", side_effect=lambda c, p, h, d: p):
+                pending = expected.copy()
+                result = list(limits.replay_selected(entries, pending, None, 0, jobs))
+                self.assertFalse(pending)
+                self.assertEqual([r[0] for r in result], list(expected))
+                self.assertEqual([r[3] for r in result], [e[2] for e in entries])
+        for jobs in (0, 9):
+            with self.assertRaises(ValueError):
+                list(limits.replay_selected([], {}, None, 0, jobs))
+        with patch.object(limits, "inspect", side_effect=TimeoutError("probe")):
+            with self.assertRaises(TimeoutError):
+                list(limits.replay_selected(entries, expected.copy(), None, 0, 2))

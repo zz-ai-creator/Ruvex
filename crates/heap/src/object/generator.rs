@@ -87,7 +87,7 @@ impl Heap {
         let h = self.object()?;
         let header = self.header_mut(h)?;
         header.identity = Identity::Generator(backing);
-        header.parent = Prototype::Link(prototype);
+        header.set_parent(h, Prototype::Link(prototype))?;
         Ok(h)
     }
     /// The public iterator retains the private activation and FIFO endpoints.
@@ -107,7 +107,7 @@ impl Heap {
         }
         let h = self.object()?;
         let hdr = self.header_mut(h)?;
-        hdr.parent = Prototype::Link(proto);
+        hdr.set_parent(h, Prototype::Link(proto))?;
         hdr.identity = Identity::AsyncGenerator(state);
         Ok(h)
     }

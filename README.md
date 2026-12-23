@@ -115,7 +115,9 @@ ruvex disasm main.rvbc
 ruvex run main.rvbc
 ```
 
-The same language subset and execution budgets apply to both entry points. File I/O belongs to the CLI only. The first format is experimental and does not carry a cross-version compatibility guarantee.
+Use `ruvex compile --large-source input.js -o main.rvbc` to allow up to 256 KiB each for the input file, mapped script and individual function source spans. The default is 64 KiB. UTF-16 input requires a byte-order mark. This option can be combined with `--strip-source`. It does not change stdin, dynamic compilation, execution fuel or heap limits.
+
+The CLI grants 1,000,000 fuel units per execution by default. Prefix a script, stdin invocation or RVBC run with `--fuel N` to set a positive decimal execution budget, for example `ruvex --fuel 10000000 run main.rvbc`. Exhaustion stops execution with exit code 1. Fuel does not measure wall time or change memory and source limits. File I/O belongs to the CLI only. The first format is experimental and does not carry a cross-version compatibility guarantee.
 
 ## Design records
 

@@ -81,7 +81,6 @@ impl Emitter<'_> {
             let done = self.text_word(area, Op::Text, test, "done")?;
             let value = self.text_word(area, Op::Text, test, "value")?;
             self.control.iteration(&mut self.words, out, None, None);
-            self.words.push(Op::Call.abc(key, cursor, 0));
             if asynchronous {
                 control::await_step(
                     &mut self.words,
@@ -92,12 +91,13 @@ impl Emitter<'_> {
                     value,
                     control::SyncClose::Next,
                 );
+            } else {
+                self.words.push(Op::Call.abc(key, cursor, 0));
             }
             self.words.push(Op::RequireObject.abc(key, 0, 0));
             self.words.push(done);
             self.words.push(Op::Get.abc(test, key, test));
-            self.words.push(Op::Not.abc(test, test, 0));
-            self.control.condition(&mut self.words, test);
+            self.control.iterator_done(&mut self.words, test);
             self.words.push(value);
             self.words.push(Op::Get.abc(key, key, test));
             self.control.protect_iterator(&mut self.words, cursor + 2);
@@ -117,7 +117,7 @@ impl Emitter<'_> {
                         self.words.push(Op::FreshCells.abc(0, first, last));
                     }
                 }
-                if let Some(Statement::Resource(a)) = statements.get(index + 1) {
+                if let Some(Statement::Resource(a, _)) = statements.get(index + 1) {
                     self.register_resource(width, area, out, key, *a)?;
                     self.assign_declared(name, out + 4, kind)?;
                 } else if kind == Kind::Var
@@ -149,6 +149,10 @@ impl Emitter<'_> {
                             self.store(node.span, key)?
                         }
                     }
+                    Form::Call { .. } => {
+                        self.emit(place, width + 2)?;
+                        self.words.push(Exception::ReferenceError.raise());
+                    }
                     Form::Property { base, key: field } => {
                         let r = self.reference(base, field, width + 2)?;
                         self.words.push(r.set(key, self.plan.strict));
@@ -169,9 +173,17 @@ impl Emitter<'_> {
             self.words.push(Exception::TypeError.raise());
             return Ok(())
         }
-        for (kind, span, function) in self.plan.declarations(self.source, statements)? {
+        let declarations = self.plan.declarations(self.source, statements)?;
+        let start = self.words.len();
+        self.words
+            .try_reserve(declarations.len() * 2)
+            .map_err(|_| Error::Allocation)?;
+        for (kind, span, function) in declarations {
             let name = span.spelling(self.source).expect("declaration");
-            if !self.plan.shared_binding(name) || self.plan.restricted(name) {
+            if self.plan.catch_variable(name).is_some()
+                || (!self.plan.shared_binding(name) && !self.plan.catch_declaration(name))
+                || self.plan.restricted(name)
+            {
                 continue;
             }
             let tag = match kind {
@@ -182,6 +194,7 @@ impl Emitter<'_> {
                         3
                     }
                 }
+                Kind::Var if function => 5,
                 Kind::Var => 0,
                 Kind::Let => 1,
                 Kind::Const => 2,
@@ -189,7 +202,15 @@ impl Emitter<'_> {
             let instruction = self.global(span, Op::DeclareName, tag)?;
             self.words.push(instruction);
         }
-
+        // Check every declaration before publishing any binding. Reuse
+        // the same key pool and charge a VM step per preflight operation.
+        let end = self.words.len();
+        if end - start > 1 {
+            self.words.extend_from_within(start..end);
+            for word in &mut self.words[start..end] {
+                *word |= Op::DeclareName.abc(0x80, 0, 0);
+            }
+        }
         Ok(())
     }
 }
@@ -206,8 +227,7 @@ impl Emitter<'_> {
         self.words.push(Op::Copy.abc(receiver, input, 0));
         self.words.push(Op::AsyncIteratorKey.abc(test, 0, 0));
         self.words.push(Op::Get.abc(cursor, receiver, test));
-        self.words.push(Op::Null.abc(test, 0, 0));
-        self.words.push(Op::Equal.abc(cursor + 4, cursor, test));
+        self.words.push(Op::IsNullish.abc(cursor + 4, cursor, 0));
         self.words
             .push(Op::IfFalse.branch(cursor + 4, 2).expect("async"));
         self.words.push(Op::IteratorKey.abc(test, 0, 0));

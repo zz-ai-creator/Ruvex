@@ -8,10 +8,9 @@ pub struct Window {
     registers: Vec<Slot>,
 }
 
-/// At most one empty register allocation per task. No live slot or
-/// caller metadata is retained in the spare.
+/// One full and one small empty allocation per task, never live slots.
 #[derive(Default)]
-pub(super) struct Spare(Vec<Slot>);
+pub(super) struct Spare(Vec<Slot>, Vec<Slot>);
 
 impl Spare {
     #[inline]
@@ -37,7 +36,12 @@ impl Spare {
         if size > limit {
             return Err(StorageError::Limit);
         }
-        let mut registers = core::mem::take(&mut self.0);
+        // Keep the wider allocation available for the next nested call.
+        let mut registers = if count <= self.1.capacity() {
+            core::mem::take(&mut self.1)
+        } else {
+            core::mem::take(&mut self.0)
+        };
         registers
             .try_reserve_exact(count)
             .map_err(|_| StorageError::Allocation)?;
@@ -49,11 +53,12 @@ impl Spare {
     #[inline]
     pub fn replace(&mut self, current: &mut Window, next: Window) {
         let mut old = core::mem::replace(current, next);
-        // On nested returns keep the widest allocation. Keeping only the
-        // first would force a fresh growth for a wider outer function.
+        old.registers.clear();
         if old.registers.capacity() > self.0.capacity() {
-            old.registers.clear();
-            self.0 = old.registers;
+            core::mem::swap(&mut self.0, &mut old.registers);
+        }
+        if old.registers.capacity() <= 32 && old.registers.capacity() > self.1.capacity() {
+            self.1 = old.registers;
         }
     }
 }
@@ -130,6 +135,40 @@ mod window_tests {
             assert_eq!(spare.0.capacity(), capacity);
             assert!(spare.0.is_empty());
         }
+    }
+
+    #[test]
+    fn nested_reuse_preserves_both_allocations_and_the_live_limit() {
+        let bytes = size_of::<Slot>();
+        let mut spare = Spare::default();
+        let mut active = Window::allocate(8, 8 * bytes).unwrap();
+        let mut caller = Window::allocate(4, 4 * bytes).unwrap();
+        active.slots().fill(Value::Number(9.));
+        caller.slots().fill(Value::Number(7.));
+        let wide = active.slots().as_ptr();
+        let small = caller.slots().as_ptr();
+        spare.replace(&mut active, caller);
+        spare.replace(&mut active, Window::allocate(1, bytes).unwrap());
+        assert_eq!(spare.take(4, 3 * bytes).unwrap_err(), StorageError::Limit);
+        let mut a = spare.take(4, 4 * bytes).unwrap();
+        let mut b = spare.take(8, 8 * bytes).unwrap();
+        assert_eq!(a.slots().as_ptr(), small);
+        assert_eq!(b.slots().as_ptr(), wide);
+        assert_eq!(a.slots(), [Value::Undefined; 4]);
+        assert_eq!(b.slots(), [Value::Undefined; 8]);
+    }
+
+    #[test]
+    fn extra_storage_is_bounded_for_wide_calls() {
+        let limit = 256 * size_of::<Slot>();
+        let mut spare = Spare::default();
+        let mut current = Window::allocate(64, limit).unwrap();
+        for width in [128, 32, 200, 5] {
+            spare.replace(&mut current, Window::allocate(width, limit).unwrap());
+            assert!(spare.0.is_empty() && spare.1.is_empty());
+            assert!(spare.1.capacity() <= 32);
+        }
+        assert!(spare.0.capacity() >= 200);
     }
 
     #[test]

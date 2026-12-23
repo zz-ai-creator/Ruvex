@@ -1,0 +1,314 @@
+//! Civil date and wall time without zone conversion.
+use super::*;
+use ruvex_calendar::{Civil, PlainDate, PlainDateTime as Stamp, PlainTime as Clock};
+const PENDING: Failure = Failure::Unsupported(Feature::Temporal);
+pub(super) fn make(c: &mut Invocation<'_>, t: Stamp) -> Step {
+    let proto = standard::plain_date_time_prototype(c.heap)?;
+    Ok(Some(Value::Object(
+        c.heap.plain_date_time_object(proto, t)?,
+    )))
+}
+pub(super) fn combine(c: &mut Invocation<'_>, d: PlainDate, arg: Slot) -> Step {
+    let time = if arg == Value::Undefined {
+        Clock::wrapping(0)
+    } else {
+        let Some(t) = clock::input(c, arg, None, false)? else {
+            return Ok(None);
+        };
+        t
+    };
+    make(c, Stamp::new(d, time).ok_or(RANGE)?)
+}
+fn input(
+    c: &mut Invocation<'_>,
+    v: Slot,
+    options: bool,
+    base: Option<Stamp>,
+) -> Result<Option<Stamp>, Failure> {
+    let t = if let Value::Object(h) = v {
+        if let Some(t) = c
+            .heap
+            .plain_date_time(h)?
+            .or(c.heap.zoned_date_time(h)?.map(|z| z.local()))
+        {
+            if base.is_some() {
+                return Err(TYPE);
+            }
+            t
+        } else if let Some(date) = c.heap.plain_date(h)? {
+            if base.is_some() {
+                return Err(TYPE);
+            }
+            Stamp::new(date, Clock::wrapping(0)).ok_or(RANGE)?
+        } else {
+            let time = base.map_or(Clock::wrapping(0), Stamp::time);
+            let Some((d, t)) = plain::bag(
+                c,
+                h,
+                options,
+                base.map(|x| x.date().civil()),
+                Some(time),
+                plain::FieldSet::Date,
+            )?
+            else {
+                return Ok(None);
+            };
+            return Stamp::new(d, t).map(Some).ok_or(RANGE);
+        }
+    } else {
+        if base.is_some() {
+            return Err(TYPE);
+        }
+        let s = c.string_units(v).ok_or(TYPE)?;
+        plain::calendar_support(s)?;
+        Stamp::parse_iso(s).ok_or(RANGE)?
+    };
+    if options && plain::overflow(c)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(t))
+}
+
+fn first(c: &mut Invocation<'_>, arg: Slot) -> Result<Option<Stamp>, Failure> {
+    if let Some(h) = c.output {
+        return c.heap.plain_date_time(h).map_err(Into::into);
+    }
+    let Some(t) = input(c, arg, false, None)? else {
+        return Ok(None);
+    };
+    let Some(Value::Object(h)) = make(c, t)? else {
+        return Err(TYPE);
+    };
+    c.output = Some(h);
+    c.saved = None;
+    c.cursor = 0;
+    c.length = 0;
+    c.phase = 0;
+    Ok(Some(t))
+}
+fn construct(c: &mut Invocation<'_>) -> Step {
+    if !c.construct {
+        return Err(TYPE);
+    }
+    if c.saved.is_none() {
+        scratch::begin(c, c.callee)?
+    }
+    while c.cursor < 9 {
+        let v = c.argument(c.cursor as u32)?;
+        let n = if c.cursor >= 3 && v == Value::Undefined {
+            0.
+        } else {
+            let Some(n) = c.number_step(v)? else {
+                return Ok(None);
+            };
+            if !n.is_finite() {
+                return Err(RANGE);
+            }
+            n
+        };
+        scratch::save(c, c.cursor as u8 + 1, Value::Number(n))?;
+        c.cursor += 1;
+    }
+    let calendar = c.argument(9)?;
+    if calendar != Value::Undefined {
+        let name = c.string_units(calendar).ok_or(TYPE)?;
+        plain::calendar_support(name)?;
+        if !PlainDate::iso_id(name) {
+            return Err(RANGE);
+        }
+    }
+    let mut data = [0i64; 9];
+    for (i, n) in data.iter_mut().enumerate() {
+        let Value::Number(v) = scratch::slot(c, i as u8 + 1)? else {
+            return Err(TYPE);
+        };
+        *n = v as i64;
+    }
+    let [year, m, d, h, min, s, ms, us, ns] = data;
+    let day = PlainDate::new(Civil {
+        year: year.try_into().map_err(|_| RANGE)?,
+        month: m.try_into().map_err(|_| RANGE)?,
+        day: d.try_into().map_err(|_| RANGE)?,
+    })
+    .ok_or(RANGE)?;
+    let time = Clock::new([h, min, s, ms, us, ns]).ok_or(RANGE)?;
+    make(c, Stamp::new(day, time).ok_or(RANGE)?)
+}
+pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step {
+    use Method::*;
+    match method {
+        PlainDateTime => return construct(c),
+        CivilFrom => {
+            let Some(t) = input(c, arg, true, None)? else {
+                return Ok(None);
+            };
+            return make(c, t);
+        }
+        CivilCompare => {
+            let Some(a) = first(c, arg)? else {
+                return Ok(None);
+            };
+            let Some(b) = input(c, c.argument(1)?, false, None)? else {
+                return Ok(None);
+            };
+            return Ok(Some(Value::Number(a.cmp(&b) as i8 as f64)));
+        }
+        _ => {}
+    }
+    let Value::Object(h) = c.receiver else {
+        return Err(TYPE);
+    };
+    let t = c.heap.plain_date_time(h)?.ok_or(TYPE)?;
+    let i = match method {
+        CivilCalendarId => return plain::date_method(c, t.date(), PlainCalendarId, arg),
+        CivilEra => return plain::date_method(c, t.date(), PlainEra, arg),
+        CivilEraYear => return plain::date_method(c, t.date(), PlainEraYear, arg),
+        CivilYear => return plain::date_method(c, t.date(), PlainYear, arg),
+        CivilMonth => return plain::date_method(c, t.date(), PlainMonth, arg),
+        CivilMonthCode => return plain::date_method(c, t.date(), PlainMonthCode, arg),
+        CivilDay => return plain::date_method(c, t.date(), PlainDay, arg),
+        CivilDayOfWeek => return plain::date_method(c, t.date(), PlainDayOfWeek, arg),
+        CivilDayOfYear => return plain::date_method(c, t.date(), PlainDayOfYear, arg),
+        CivilWeekOfYear => return plain::date_method(c, t.date(), PlainWeekOfYear, arg),
+        CivilYearOfWeek => return plain::date_method(c, t.date(), PlainYearOfWeek, arg),
+        CivilDaysInWeek => return plain::date_method(c, t.date(), PlainDaysInWeek, arg),
+        CivilDaysInMonth => return plain::date_method(c, t.date(), PlainDaysInMonth, arg),
+        CivilDaysInYear => return plain::date_method(c, t.date(), PlainDaysInYear, arg),
+        CivilMonthsInYear => return plain::date_method(c, t.date(), PlainMonthsInYear, arg),
+        CivilInLeapYear => return plain::date_method(c, t.date(), PlainInLeapYear, arg),
+        CivilHour => 0,
+        CivilMinute => 1,
+        CivilSecond => 2,
+        CivilMillisecond => 3,
+        CivilMicrosecond => 4,
+        CivilNanosecond => 5,
+
+        CivilUntil | CivilSince => {
+            let Some(other) = first(c, arg)? else {
+                return Ok(None);
+            };
+            if c.saved.is_none() {
+                scratch::begin(c, c.callee)?;
+                scratch::save(c, 1, Value::Undefined)?;
+                for (i, n) in [10., 1., 4., 9.].into_iter().enumerate() {
+                    scratch::save(c, i as u8 + 2, Value::Number(n))?
+                }
+            }
+            let Some([largest, inc, mode, smallest]) = span::difference_options(c)? else {
+                return Ok(None);
+            };
+            let largest = if largest == 10 {
+                smallest.min(3)
+            } else {
+                largest
+            };
+            let result = t
+                .difference(
+                    other,
+                    largest,
+                    smallest,
+                    inc as u32,
+                    MODES[mode].1,
+                    method == CivilSince,
+                )
+                .ok_or(RANGE)?;
+            return span::make(c, result);
+        }
+        CivilAdd | CivilSubtract => {
+            let Some((s, reject)) = plain::shift_options(c, arg)? else {
+                return Ok(None);
+            };
+            return make(c, t.shift(s, method == CivilSubtract, reject).ok_or(RANGE)?);
+        }
+        CivilRound => {
+            let Some((rounded, _)) = round_local(c, t, arg)? else {
+                return Ok(None);
+            };
+            return make(c, rounded);
+        }
+        CivilZone => return zoned::from_local(c, t, arg),
+        CivilWithCalendar => {
+            plain::calendar_like(c, arg)?;
+            return make(c, t);
+        }
+        CivilWithPlainTime => return combine(c, t.date(), arg),
+        CivilToPlainDate => return plain::make(c, t.date()),
+        CivilToPlainTime => return clock::make(c, t.time()),
+        CivilEquals => {
+            return Ok(input(c, arg, false, None)?.map(|other| Value::Boolean(t == other)));
+        }
+        CivilWith => {
+            let Some(result) = input(c, arg, true, Some(t))? else {
+                return Ok(None);
+            };
+            return make(c, result);
+        }
+        CivilValueOf => return Err(TYPE),
+        CivilToJSON | CivilToString | CivilToLocaleString => {
+            if method == CivilToString && arg != Value::Undefined {
+                return stringify_civil(c, t, arg);
+            }
+            return plain::text(c, format_args!("{t}"));
+        }
+        _ => return Err(PENDING),
+    };
+    Ok(Some(Value::Number(t.time().fields()[i] as f64)))
+}
+
+// Calendar conversion can invoke guest code before the shared precision
+// parser. Store its result in the outer continuation across suspensions.
+fn stringify_civil(c: &mut Invocation<'_>, t: Stamp, arg: Slot) -> Step {
+    const OUTER: u8 = 4;
+    let display = if c.phase < OUTER {
+        let Some(index) = plain::option(
+            c,
+            arg,
+            "calendarName",
+            &["auto", "never", "always", "critical"],
+        )?
+        else {
+            return Ok(None);
+        };
+        c.saved = None;
+        c.phase = 0;
+        index as u8
+    } else {
+        let index = c.phase / OUTER - 1;
+        c.phase %= OUTER;
+        index
+    };
+    let annotation = match display {
+        2 => "[u-ca=iso8601]",
+        3 => "[!u-ca=iso8601]",
+        _ => "",
+    };
+    let result = format_options(c, IsoTarget::Civil(t, annotation), arg)?;
+    if result.is_none() {
+        c.phase += (display + 1) * OUTER;
+    }
+    Ok(result)
+}
+
+pub(super) fn round_local(
+    c: &mut Invocation<'_>,
+    t: Stamp,
+    arg: Slot,
+) -> Result<Option<(Stamp, bool)>, Failure> {
+    let Some((unit, inc, mode)) = round_options(c, arg)? else {
+        return Ok(None);
+    };
+    let step = match span::unit(c.string_units(unit).ok_or(TYPE)?)? {
+        3 if inc == 1 => Clock::DAY,
+        n @ 4..=9 => {
+            let limit = Clock::LIMIT[n - 4] as u64;
+            if inc == 0 || inc >= limit || limit % inc != 0 {
+                return Err(RANGE);
+            }
+            Clock::SCALE[n - 4] * inc as i64
+        }
+        _ => return Err(RANGE),
+    };
+    t.round(step, mode)
+        .map(|v| Some((v, step == Clock::DAY)))
+        .ok_or(RANGE)
+}

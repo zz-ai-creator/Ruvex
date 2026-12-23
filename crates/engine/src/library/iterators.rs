@@ -254,8 +254,20 @@ pub(super) fn accessor(c: &mut Invocation<'_>, method: Method, input: Slot) -> S
     if obj == proto {
         return Err(TYPE);
     }
-    if c.protected_global(obj) {
-        return Err(UNKNOWN);
+    if c.phase == 2 {
+        let operation = match c.callback_result()? {
+            Value::Undefined => Method::ProxyField,
+            Value::Object(_) => Method::ProxyStrictSet,
+            _ => return Err(StorageError::Kind.into()),
+        };
+        let f = standard::internal_method(c.heap, operation)?;
+        c.call_three(
+            f,
+            Value::Undefined,
+            [c.receiver, c.saved.ok_or(StorageError::Kind)?, input],
+        );
+        c.phase = 1;
+        return Ok(None);
     }
     let key = if method == Method::SetIteratorConstructor {
         let mut name = c.heap.buffer(11)?;
@@ -268,12 +280,23 @@ pub(super) fn accessor(c: &mut Invocation<'_>, method: Method, input: Slot) -> S
                 .ok_or(StorageError::Kind)?,
         )
     };
+    // A missing own descriptor bypasses inherited setters. Existing properties
+    // require a strict Set, even if a proxy changes its target during lookup.
+    if c.heap.is_proxy(obj)? || c.protected_global(obj) {
+        let name = proxy::key_value(c, key)?;
+        let lookup = standard::internal_method(c.heap, Method::ReflectGetOwnPropertyDescriptor)?;
+        c.saved = Some(name);
+        c.call_two(lookup, Value::Undefined, [c.receiver, name]);
+        c.phase = 2;
+        return Ok(None);
+    }
     let data = match c.heap.observed_key(obj, &key)? {
         None => Data::ordinary(input),
         Some(Data {
-            value: Member::Accessor { set: Some(set), .. },
+            value: Member::Accessor(pair),
             ..
         }) => {
+            let set = pair.set().ok_or(TYPE)?;
             c.call_one(set, c.receiver, input);
             c.phase = 1;
             return Ok(None);

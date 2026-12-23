@@ -3,6 +3,20 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn binary_prototypes_survive_rebinding_and_alternate_targets() {
+    for src in [
+        "let C=DataView,b=new ArrayBuffer(4);DataView=function(){};let B=C.bind(null,b);Object.getPrototypeOf(new B())===C.prototype?42:0",
+        "let C=Uint16Array;Uint16Array=function(){};let b=new ArrayBuffer(8);Object.getPrototypeOf(new C(b))===C.prototype&&Object.getPrototypeOf(new C(1))===C.prototype?42:0",
+        "class D extends DataView{}let x=new D(new ArrayBuffer(42));Object.getPrototypeOf(x)===D.prototype&&x.byteLength",
+        "class U extends Uint8Array{}let x=new U([42]);Object.getPrototypeOf(x)===U.prototype&&x[0]",
+        "function F(){}F.prototype=null;let x=Reflect.construct(Uint8Array,[new ArrayBuffer(42)],F);Object.getPrototypeOf(x)===Uint8Array.prototype&&x.length",
+        "let C=ArrayBuffer;ArrayBuffer=null;Object.getPrototypeOf(new C(42))===C.prototype?42:0",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
 fn storage_identity_and_live_accessors() {
     for s in [
         "let a=new ArrayBuffer(42);a.byteLength===a.maxByteLength&&!a.resizable&&!a.detached&&42",
@@ -70,6 +84,17 @@ fn mixed_width_byte_order_and_wrapping() {
         "let d=new DataView(new ArrayBuffer(12));d.setBigInt64(1,{valueOf(){return '18446744073709551658'}});d.getBigUint64(1)===42n&&42",
     ] {
         check(s)
+    }
+}
+
+#[test]
+fn data_view_bigints_are_snapshots_across_mutation_and_transfer() {
+    for source in [
+        "let d=new DataView(new ArrayBuffer(9));d.setBigUint64(1,18446744073709551615n,true);let x=d.getBigUint64(1,true);d.setBigUint64(1,0n,true);d.getBigInt64(1)===0n&&x+1n===18446744073709551616n&&42",
+        "let d=new DataView(new ArrayBuffer(8));d.setBigInt64(0,-9223372036854775808n);let x=d.getBigInt64(0);d.buffer.transfer();-x===9223372036854775808n&&42",
+        "let d=new DataView(new ArrayBuffer(8));d.setBigUint64(0,4294967296n);let x=d.getBigUint64(0);d.setBigInt64(0,-1n);x+d.getBigInt64(0)===4294967295n&&42",
+    ] {
+        check(source)
     }
 }
 
@@ -255,7 +280,12 @@ fn byte_movement_crosses_multiple_budget_slices() {
 fn bulk_calls_charge_each_additional_chunk() {
     use ruvex_engine::{Progress, Task, Value, compile_script};
 
-    for operation in ["a.copyWithin(0,0)", "a.set(a)", "a.set(new Uint8Array(n))"] {
+    for operation in [
+        "a.fill(42)",
+        "a.copyWithin(0,0)",
+        "a.set(a)",
+        "a.set(new Uint8Array(n))",
+    ] {
         let units = |n| {
             let script = format!("let n={n};let a=new Uint8Array(n);{operation};42");
             let program = compile_script(&script).unwrap();
@@ -265,9 +295,63 @@ fn bulk_calls_charge_each_additional_chunk() {
             500 - fuel
         };
         let first = units(1);
-        for (n, extra) in [(4095, 0), (4096, 0), (4097, 1), (8192, 1), (8193, 2)] {
+        for (n, extra) in [
+            (4095, 0),
+            (4096, 0),
+            (4097, 1),
+            (8192, 1),
+            (8193, 2),
+            (65536, 15),
+            (65537, 16),
+        ] {
             assert_eq!(units(n), first + extra, "{operation} with {n} bytes");
         }
+    }
+}
+
+#[test]
+fn private_batches_match_single_steps_at_every_budget_cut() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    for src in [
+        "let a=new DataView(new ArrayBuffer(9));a.setFloat64(1,42,true);a.getFloat64(1,true)",
+        "let a=new DataView(new ArrayBuffer(1));let r=0;try{a.setUint16(0,2)}catch(e){r=40}a.setInt8(0,2);r+a.getUint8(0)",
+        "let a=new DataView(new ArrayBuffer(2)),n=0;a.setUint16({valueOf(){n++;return 0}},41);a.getUint16(0)+n",
+        "let a=new Uint32Array(16389);a.subarray(1,-1).fill(14);a[0]+a[1]+a[16384]+a[16387]+a[16388]",
+        "let a=new Uint8Array(65540);a[2]=40;a[65536]=2;a.copyWithin(1,0);a[3]+a[65537]",
+        "let a=new Uint8Array(65540);a[2]=40;a[65536]=2;a.copyWithin(0,1);a[1]+a[65535]",
+        "let a=new Uint8Array(65540);a[2]=40;a[65536]=2;a.subarray(1).set(a.subarray(0,-1));a[3]+a[65537]",
+        "let a=new Float64Array(8193),b=new Float64Array(8193);a[0]=40;a[8192]=2;b.set(a);b[0]+b[8192]",
+    ] {
+        let program = compile_script(src).unwrap();
+        let mut reference = Task::start(&program, 1 << 19).unwrap();
+        for cut in 1..=500 {
+            let mut task = Task::start(&program, 1 << 19).unwrap();
+            let mut fuel = cut;
+            let expected = reference.resume(&mut 1);
+            assert_eq!(task.resume(&mut fuel), expected, "{src} at {cut}");
+            assert_eq!(fuel, 0);
+            if expected == Progress::Done(Value::Number(42.)) {
+                break;
+            }
+            assert_eq!(expected, Progress::Paused);
+            assert_eq!(task.position(), reference.position());
+            task.collect().unwrap();
+            assert_eq!(task.resume(&mut 500), Progress::Done(Value::Number(42.)));
+            assert!(cut < 500);
+        }
+    }
+}
+
+#[test]
+fn offset_fill_preserves_patterns_and_neighbors_across_chunks() {
+    for src in [
+        "let a=new Uint16Array(2053);a.subarray(1,2052).fill(0xabcd);a[0]===0&&a[1]===0xabcd&&a[2048]===0xabcd&&a[2049]===0xabcd&&a[2051]===0xabcd&&a[2052]===0?42:0",
+        "let a=new Uint32Array(1029);a.subarray(1).fill(0xabcdef12,1,-1);a[1]===0&&a[2]===0xabcdef12&&a[1026]===0xabcdef12&&a[1027]===0xabcdef12&&a[1028]===0?42:0",
+        "let a=new Float64Array(516);a.subarray(1,515).fill(-0);Object.is(a[0],0)&&Object.is(a[512],-0)&&Object.is(a[513],-0)&&Object.is(a[515],0)?42:0",
+        "let a=new Float32Array(1028);a.subarray(1,1027).fill(NaN);a[0]===0&&Number.isNaN(a[1024])&&Number.isNaN(a[1025])&&a[1027]===0?42:0",
+        "let a=new BigUint64Array(516);let n=0xfedcba9876543210n;a.subarray(1,515).fill(n);a[0]===0n&&a[1]===n&&a[513]===n&&a[514]===n&&a[515]===0n?42:0",
+    ] {
+        check(src);
     }
 }
 
@@ -287,6 +371,60 @@ fn byte_range_fill() {
 }
 
 #[test]
+fn binary_getters_follow_the_resolved_descriptor_and_live_receiver() {
+    for source in [
+        "let a=new Uint16Array(3),n=a.length;Object.defineProperty(a,'length',{configurable:true,get(){return 36}});n+=a.length;delete a.length;n+a.length",
+        "let a=new Uint16Array(3),p=Object.getPrototypeOf(Uint16Array.prototype);let n=a.byteLength;Object.defineProperty(p,'byteLength',{get(){return 36}});n+a.byteLength",
+        "let a=new Uint8Array(42);let p=new Proxy(a,{get(t,k){return Reflect.get(t,k,t)}});p.length",
+        "let a=new Uint8Array(42),n=0;try{new Proxy(a,{}).length}catch(e){if(e instanceof TypeError)n=42}n",
+        "let a=new Uint8Array(42),b=new DataView(a.buffer);let n=0;try{Reflect.get(a,'byteLength',b)}catch(e){if(e instanceof TypeError)n+=21}try{Reflect.get(b,'byteOffset',a)}catch(e){if(e instanceof TypeError)n+=21}n",
+        "let b=new ArrayBuffer(8,{maxByteLength:16}),a=new Uint16Array(b,2,3);b.resize(1);let n=a.length+a.byteLength+a.byteOffset;b.resize(8);n===0&&a.buffer===b&&a.length===3&&a.byteOffset===2?42:0",
+        "let b=new ArrayBuffer(8),a=new Uint16Array(b);b.transfer();b.detached&&a.buffer===b&&a.byteLength===0&&a.length===0?42:0",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn view_getters_revalidate_each_link_and_descriptor() {
+    for source in [
+        "let a=new Uint8Array(2),f=x=>x.length,n=f(a),p=Object.getPrototypeOf(a);Object.setPrototypeOf(a,{length:38});n+=f(a);Object.setPrototypeOf(a,p);n+f(a)",
+        "let a=new Uint8Array(2),n=a.length,p=Object.getPrototypeOf(a);Object.defineProperty(p,'length',{get(){return this===a?40:0}});n+a.length",
+        "let a=new Uint8Array(2),n=a.length;Object.setPrototypeOf(a,new Proxy({},{get(t,k,r){return r===a&&k==='length'?40:0}}));n+a.length",
+        "let a=new Uint8Array(2),p=Object.getPrototypeOf(Uint8Array.prototype),d=Object.getOwnPropertyDescriptor(p,'length');Object.defineProperty(a,'length',{get:new Proxy(d.get,{apply(){return 42}})});a.length",
+        "let a=new Uint8Array(2),p=Object.getPrototypeOf(Uint8Array.prototype),d=Object.getOwnPropertyDescriptor(p,'length');Object.defineProperty(a,'size',d);Object.defineProperty(p,'NaN',d);a.NaN===undefined&&a.size+40",
+        "let a=new Uint8Array(2),p=Object.getPrototypeOf(Uint8Array.prototype),n=a.length;delete p.length;Object.defineProperty(p,'length',{get(){return 40}});n+a.length",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn view_methods_follow_materialization_shadowing_and_replacement() {
+    for source in [
+        "let a=new Uint8Array(2),f=a.fill;f===a.fill&&a.fill(21)[0]+a[1]",
+        "let a=new Uint8Array(2),f=a.fill;a.fill=()=>40;let x=a.fill();delete a.fill;a.fill===f&&x+a.length",
+        "let a=new Uint8Array(2),p=Object.getPrototypeOf(Uint8Array.prototype),f=a.fill;p.fill=()=>42;a.fill()",
+        "let a=new Uint8Array(2),p={n:1};Object.setPrototypeOf(a,p);let n=a.n;p.n=41;n+a.n",
+        "let a=new Uint8Array(2);Object.setPrototypeOf(a,new Proxy({n:0},{get(){return 42}}));a.n",
+        "let a=new Uint8Array(2);Object.setPrototypeOf(a,{NaN:1,n:42});a.NaN===undefined&&a.n",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn view_hints_recheck_names_at_shared_read_and_call_sites() {
+    for source in [
+        "function read(a){return a.n}let a=new Uint8Array(1),b=new Uint8Array(1);Object.setPrototypeOf(a,{x:0,n:20});Object.setPrototypeOf(b,{n:22,x:0});read(a)+read(b)",
+        "function run(a){return a.f()}let a=new Uint8Array(1),p={x:0,f(){return 20}};Object.setPrototypeOf(a,p);let x=run(a);delete p.f;p.g=()=>0;p.f=()=>22;x+run(a)",
+        "function read(a){return a.length}let a=new Uint8Array(20);let x=read(a);Object.defineProperty(a,'length',{get(){return 22}});x+read(a)",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
 fn view_accessors_recheck_bounds_after_resize() {
     for key in ["byteLength", "byteOffset"] {
         for args in ["2", "2,1"] {
@@ -294,5 +432,79 @@ fn view_accessors_recheck_bounds_after_resize() {
                 "let b=new ArrayBuffer(3,{{maxByteLength:4}}),v=new DataView(b,{args});b.resize(1);let ok=false;try{{v.{key}}}catch(e){{ok=e instanceof TypeError}}b.resize(3);ok&&v.byteLength===1&&v.byteOffset===2&&42"
             ));
         }
+    }
+}
+
+#[test]
+fn data_view_rechecks_bounds_after_observable_conversions() {
+    for source in [
+        "let b=new ArrayBuffer(4,{maxByteLength:8}),v=new DataView(b,2);b.resize(2);if(v.byteLength!==0||v.byteOffset!==2)throw 1;try{v.getUint8(0);throw 1}catch(e){if(!(e instanceof RangeError))throw 1}b.resize(8);if(v.byteLength!==6)throw 1;42",
+        "let b=new ArrayBuffer(4,{maxByteLength:8}),v=new DataView(b,2,0);b.resize(1);try{v.byteOffset;throw 1}catch(e){if(!(e instanceof TypeError))throw 1}b.resize(8);if(v.byteLength!==0||v.byteOffset!==2)throw 1;42",
+        "let b=new ArrayBuffer(8),v=new DataView(b);b.transfer();let n=0;try{v.setUint8({valueOf(){n++;return 0}},{valueOf(){n++;return 1}});throw 1}catch(e){if(!(e instanceof TypeError))throw 1}if(n!==2)throw 1;42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16}),v=new DataView(b,4,4);b.resize(1);v.setUint8(0,{valueOf(){b.resize(8);return 42}});if(v.getUint8(0)!==42)throw 1;42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16});let t=new Proxy(function(){},{get(){b.resize(2);return {}}});try{Reflect.construct(DataView,[b,4,1],t);throw 1}catch(e){if(!(e instanceof RangeError))throw e};42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16});let t=new Proxy(function(){},{get(){b.transfer();return {}}});try{Reflect.construct(DataView,[b,4,1],t);throw 1}catch(e){if(!(e instanceof TypeError))throw e};42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16}),v=new DataView(b,2);b.resize(1);if(v.buffer!==b||!ArrayBuffer.isView(v))throw 1;42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16}),v=new DataView(b,2);b.transfer();if(v.buffer!==b||!ArrayBuffer.isView(v))throw 1;42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16}),v=new DataView(b,2);b.resize(1);try{v.getUint8(-1);throw 1}catch(e){if(!(e instanceof RangeError))throw e};42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16}),v=new DataView(b,2);b.resize(1);try{v.getUint8(1e10);throw 1}catch(e){if(!(e instanceof TypeError))throw e};42",
+        "let b=new ArrayBuffer(8,{maxByteLength:16}),v=new DataView(b,2);b.resize(1);let d=Object.getOwnPropertyDescriptor(DataView.prototype,'byteLength');try{d.get.call(v);throw 1}catch(e){if(!(e instanceof TypeError))throw e};42",
+        "let b=new ArrayBuffer(8),v=new DataView(b);b.transfer();try{v.setBigInt64(1,{valueOf(){throw 42}});throw 1}catch(e){if(e!==42)throw e};42",
+        "let b=new ArrayBuffer(4,{maxByteLength:8}),v=new DataView(b,2);b.transfer();try{v.byteLength;throw 1}catch(e){if(!(e instanceof TypeError))throw e}42",
+        "let b=new ArrayBuffer(4,{maxByteLength:8}),v=new DataView(b,2,2);b.transfer();try{v.byteLength;throw 1}catch(e){if(!(e instanceof TypeError))throw e}42",
+        "let b=new ArrayBuffer(4,{maxByteLength:8}),v=new DataView(b,2);b.transfer();try{v.byteOffset;throw 1}catch(e){if(!(e instanceof TypeError))throw e}42",
+        "let b=new ArrayBuffer(4,{maxByteLength:8}),v=new DataView(b,2,2);b.transfer();try{v.byteOffset;throw 1}catch(e){if(!(e instanceof TypeError))throw e}42",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn prevent_extensions_distinguishes_fixed_shared_views_from_tracking_views() {
+    for source in [
+        "let b=new SharedArrayBuffer(8,{maxByteLength:16}),v=new Uint16Array(b,2,3);if(!Reflect.preventExtensions(v)||Object.isExtensible(v))throw 1;b.grow(16);v[2]=42;v.length===3&&v[2]",
+        "let b=new SharedArrayBuffer(4,{maxByteLength:8}),v=new Uint8Array(b,1);if(Reflect.preventExtensions(v)||!Object.isExtensible(v))throw 1;b.grow(8);v.length===7&&42",
+        "let b=new ArrayBuffer(4,{maxByteLength:8}),v=new Uint8Array(b,1,1);if(Reflect.preventExtensions(v))throw 1;try{Object.preventExtensions(v);throw 1}catch(e){if(!(e instanceof TypeError))throw e}Object.isExtensible(v)&&42",
+        "let b=new SharedArrayBuffer(4,{maxByteLength:8}),v=new Uint8Array(b,1,0);Object.freeze(v);b.grow(8);Object.isFrozen(v)&&v.length===0&&42",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn data_view_getters_recover_after_repeated_boundary_crossings() {
+    check(
+        r#"let b=new ArrayBuffer(4,{maxByteLength:5}),v=new DataView(b,1),w=new DataView(b,1,2);let n=0;for(let size of [5,3,2,1,0,3,5]){b.resize(size);for(let d of [v,w]){for(let k of ['byteLength','byteOffset']){let bad=size<(d===v?1:3);try{let x=d[k];if(bad||x!==(k==='byteOffset'?1:d===v?size-1:2))throw 1}catch(e){if(!bad||!(e instanceof TypeError))throw e}n++}}};n===28&&42"#,
+    );
+}
+
+#[test]
+fn detached_data_view_getters_reject_both_length_modes() {
+    check(
+        r#"let b=new ArrayBuffer(4),v=new DataView(b,1),w=new DataView(b,1,2);b.transfer();let n=0;for(let d of [v,w])for(let k of ['byteLength','byteOffset']){try{d[k];throw 1}catch(e){if(e instanceof TypeError)n++}};n===4&&42"#,
+    );
+}
+
+#[test]
+fn super_indexed_writes_distinguish_target_and_receiver() {
+    for src in [
+        "let t=new Uint8Array(1),p={__proto__:t,f(){'use strict';super[1]=v}},n=0,v={valueOf(){n++;return 2}};p.f.call(t);n===1&&42",
+        "let t=new Uint8Array(1),p={__proto__:Object.create(t),f(){'use strict';super[-1]=v}},n=0,v={valueOf(){n++;return 2}};p.f.call(t);n===1&&42",
+        "let t=new Uint8Array(1),p={__proto__:t,f(){'use strict';super[-1]=Symbol()}};p.f();!Object.hasOwn(p,'-1')&&42",
+        "let t=new BigInt64Array(1),p={__proto__:t,f(){super[99]=1}},n=0;try{p.f.call(t)}catch(e){if(e instanceof TypeError)n=42};n",
+        "let t=new Uint8Array(1),p={__proto__:t,f(){super[0]=42}};p.f.call(t);t[0]",
+        "let t=new Uint8Array(1),p={__proto__:t,f(){super[1]=42}};p.f.call(null);42",
+        "let t=new Uint8Array(1),p={f(){'use strict';super[1]=v}},n=0,v={valueOf(){n++;return 2}};try{p.f.call(t)}catch(e){if(e instanceof TypeError)n+=42};n",
+        "let t=new Uint8Array(1),p={f(){super[1]=v}},n=42,v={valueOf(){n++;return 2}};p.f.call(t);n",
+        "let t=new Uint8Array(1),p={__proto__:t,f(){super[-1]=v}},n=0,v={valueOf(){n++;return 2}};p.f.call(t);n===1&&42",
+        "let t=new Uint8Array(1),k='0',valid=k==='0'||k==='01',log='',v={valueOf(){log+='v';return 2}},p={__proto__:t,f(){super[k]=v},g(){return super[k]!==undefined}},q=new Proxy(p,{getOwnPropertyDescriptor(){log+='g'},defineProperty(){log+='d';return true}});p.f();log===\"\"&&Object.hasOwn(p,k)===valid&&42",
+        "let t=new Uint8Array(1),k='1',valid=k==='0'||k==='01',log='',v={valueOf(){log+='v';return 2}},p={__proto__:t,f(){super[k]=v},g(){return super[k]!==undefined}},q=new Proxy(p,{getOwnPropertyDescriptor(){log+='g'},defineProperty(){log+='d';return true}});p.f();log===\"\"&&Object.hasOwn(p,k)===valid&&42",
+        "let t=new Uint8Array(1),k='-0',valid=k==='0'||k==='01',log='',v={valueOf(){log+='v';return 2}},p={__proto__:t,f(){super[k]=v},g(){return super[k]!==undefined}},q=new Proxy(p,{getOwnPropertyDescriptor(){log+='g'},defineProperty(){log+='d';return true}});p.f();log===\"\"&&Object.hasOwn(p,k)===valid&&42",
+        "let t=new Uint8Array(1),k='NaN',valid=k==='0'||k==='01',log='',v={valueOf(){log+='v';return 2}},p={__proto__:t,f(){super[k]=v},g(){return super[k]!==undefined}},q=new Proxy(p,{getOwnPropertyDescriptor(){log+='g'},defineProperty(){log+='d';return true}});p.f();log===\"\"&&Object.hasOwn(p,k)===valid&&42",
+        "let t=new Uint8Array(1),k='01',valid=k==='0'||k==='01',log='',v={valueOf(){log+='v';return 2}},p={__proto__:t,f(){super[k]=v},g(){return super[k]!==undefined}},q=new Proxy(p,{getOwnPropertyDescriptor(){log+='g'},defineProperty(){log+='d';return true}});p.f();log===\"\"&&Object.hasOwn(p,k)===valid&&42",
+        "let b=new ArrayBuffer(1,{maxByteLength:4}),t=new Uint8Array(b),p={__proto__:t,f(){super[1]={valueOf(){b.resize(2);return 42}}}};p.f.call(t);t[1]",
+        "let t=new Uint8Array(1),p={f(){super[0]=42}};p.f.call(t);t[0]",
+    ] {
+        check(src);
     }
 }

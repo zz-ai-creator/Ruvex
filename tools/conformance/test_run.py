@@ -14,10 +14,32 @@ import resume
 
 
 class WireTests(unittest.TestCase):
+    def test_agent_grants_and_blocking_policy(self):
+        case = dict(flags=[], locale=[], scope="edition-review")
+        self.assertEqual(run.packet(case, "sloppy", b"42", [])[0], 0)
+        self.assertEqual(run.packet(case, "strict", b"42", [b"$262.agent.sleep(1)"])[0], run.AGENT)
+        case["flags"] = ["CanBlockIsFalse"]
+        self.assertEqual(run.packet(case, "sloppy", b"42", [])[0], run.AGENT | run.NO_BLOCK)
+        case["flags"] = ["CanBlockIsTrue"]
+        self.assertEqual(run.packet(case, "sloppy", b"42", [])[0], run.AGENT)
+        case["scope"] = "host"
+        self.assertEqual(run.packet(case, "sloppy", b"42", [])[0], run.AGENT | run.HOST)
+
+    def test_fixture_can_link_a_sibling_without_granting_the_directory(self):
+        fixtures = {"dep_FIXTURE.js": b"export {x} from './cycle.js'"}
+        siblings = {"cycle.js": b"import './dep_FIXTURE.js'", "unused.js": b"throw 1"}
+        def packet(body):
+            return struct.pack("<BII", run.MODULE, 0, len(body)) + body
+        files = run.module_siblings(packet(b"import './dep_FIXTURE.js'"), fixtures, siblings)
+        self.assertEqual(files, {**fixtures, "cycle.js": siblings["cycle.js"]})
+        self.assertEqual(run.module_siblings(packet(b"import '../cycle.js'"), fixtures, siblings), fixtures)
+
     def test_graph_and_phase(self):
         payload = run.module_packet(bytes([run.MODULE]), "test/a.js", {"a.js": b"x", "b.js": b"y"})
         self.assertEqual(payload, bytes([run.GRAPH | run.MODULE]) + struct.pack("<II", 1, 6)
                          + b"./a.js" + struct.pack("<I", 6) + b"./b.js" + struct.pack("<I", 1) + b"y")
+        script = run.module_packet(bytes([run.ASYNC]), "test/a.js", {"a.js": b"x", "b.js": b"y"})
+        self.assertEqual(script, bytes([run.GRAPH | run.ASYNC]) + payload[1:])
         case = dict(phase="resolution", error="SyntaxError")
         self.assertEqual(run.classify(case, "resolution-SyntaxError"), "resolution-match")
         self.assertEqual(run.classify(case, "parse-SyntaxError"), "mismatch")
@@ -66,6 +88,19 @@ class WireTests(unittest.TestCase):
         for suffix in [b"0 1 1", b"2 1 1900000", b"8 1 8000000", b"1 1 4000000"]:
             with self.assertRaises(ValueError):
                 resume.unpack(b"normal 72 15 " + suffix, 15)
+
+    def test_long_replay_keeps_the_original_pc_and_work_accounting(self):
+        reply = b"normal 193 753 12 1 12243145 5715952 4"
+        result = resume.unpack(reply, 753, fuel_only=True)
+        self.assertEqual((result["used"], result["peak"], result["collections"]),
+                         (12243145, 5715952, 4))
+        with self.assertRaises(ValueError):
+            resume.unpack(reply, 753)
+        for invalid in [reply.replace(b"753", b"754"), reply.replace(b"12 ", b"64 "),
+                        reply.replace(b"12243145", b"11999999"), reply[:-2],
+                        b"normal 193 753 64 1 64000000 1 0"]:
+            with self.assertRaises(ValueError):
+                resume.unpack(invalid, 753, fuel_only=True)
 
     def test_execution_reference_preserves_script_boundaries_and_bytes(self):
         case = dict(flags=[], locale=[], scope="edition-review")

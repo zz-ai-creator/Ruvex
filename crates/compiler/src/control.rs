@@ -45,7 +45,7 @@ struct Iteration {
     renew: Option<(u8, u8)>,
     switches: usize,
     outer_regions: usize,
-    stop: Option<(usize, u8)>,
+    stop: Option<(usize, u8, Op)>,
     advances: Vec<usize>,
     exits: Vec<usize>,
 }
@@ -84,7 +84,14 @@ pub(super) fn await_step(
     value: u32,
     close: SyncClose,
 ) {
+    let call = Op::Call.abc(
+        out,
+        cursor,
+        u8::from(matches!(close, SyncClose::Delegate { .. })),
+    );
     let direct = marker(words);
+    let reject = marker(words);
+    words.push(call);
     words.push(Op::RequireObject.abc(out, 0, 0));
     words.push(done);
     words.push(Op::Get.abc(tmp, out, tmp));
@@ -95,7 +102,6 @@ pub(super) fn await_step(
     // The private receiver is true for done, false for a non-closing
     // return, or the original iterator for a pending next/throw result.
     if !matches!(close, SyncClose::Return) {
-        words.push(Op::Not.abc(tmp, cursor + 6, 0));
         let skip = marker(words);
         if let SyncClose::Delegate { kind, one, number } = close {
             words.push(one);
@@ -103,16 +109,51 @@ pub(super) fn await_step(
             words.push(Op::IfFalse.branch(tmp, 1).expect("return"));
         }
         words.push(Op::Copy.abc(cursor + 6, cursor + 1, 0));
-        words[skip] = Op::IfFalse
-            .branch(tmp, (words.len() - skip - 1) as i32)
+        words[skip] = Op::IfTrue
+            .branch(cursor + 6, (words.len() - skip - 1) as i32)
             .expect("done");
     }
     words.push(Op::SyncContinuation.abc(cursor + 5, 0, 0));
     words.push(Op::Call.abc(out, cursor + 5, 1));
+    let ready = marker(words);
+    reject_after_await(words, reject, cursor, out, tmp);
     words[direct] = Op::IfFalse
         .branch(cursor + 4, (words.len() - direct - 1) as i32)
         .expect("direct");
+    words.push(call);
+    words[ready] = Op::Jump
+        .branch(0, (words.len() - ready - 1) as i32)
+        .expect("await result");
     await_value(words, out, tmp);
+}
+
+fn reject_after_await(words: &mut Vec<u32>, reject: usize, cursor: u8, out: u8, tmp: u8) {
+    // Abrupt completion inside the sync adapter rejects its promise.
+    // Suspend before propagating the original reason, without assimilating it.
+    words[reject] = Op::Guard
+        .branch(cursor + 5, (words.len() - reject - 1) as i32)
+        .expect("sync rejection");
+    words.push(Op::Empty.abc(out, 0, 0));
+    await_value(words, out, tmp);
+    words.push(Op::Throw.abc(cursor + 5, 0, 0));
+}
+
+/// A sync adapter looks up return and throw inside the promise operation.
+/// The next method, by contrast, is acquired before the adapter exists.
+pub(super) fn async_resume_method(words: &mut Vec<u32>, cursor: u8, key: u8) {
+    let get = Op::Get.abc(cursor, cursor + 1, key);
+    let direct = marker(words);
+    let reject = marker(words);
+    words.push(get);
+    let ready = marker(words);
+    reject_after_await(words, reject, cursor, key, cursor);
+    words[direct] = Op::IfFalse
+        .branch(cursor + 4, (words.len() - direct - 1) as i32)
+        .expect("direct lookup");
+    words.push(get);
+    words[ready] = Op::Jump
+        .branch(0, (words.len() - ready - 1) as i32)
+        .expect("method ready");
 }
 
 pub(super) fn await_value(words: &mut Vec<u32>, value: u8, mode: u8) {
@@ -122,6 +163,18 @@ pub(super) fn await_value(words: &mut Vec<u32>, value: u8, mode: u8) {
     words.push(Op::Throw.abc(value, 0, 0));
 }
 
+// Undefined: no outstanding wait. False: pending. True: an async method was awaited.
+pub(super) fn flush_disposal(words: &mut Vec<u32>, state: u8, out: u8) {
+    words.push(Op::False.abc(out, 0, 0));
+    words.push(Op::StrictEq.abc(out, state, out));
+    let skip = marker(words);
+    words.push(Op::Empty.abc(state, 0, 0));
+    await_value(words, state, out);
+    words[skip] = Op::IfFalse
+        .branch(out, (words.len() - skip - 1) as i32)
+        .expect("bounded wait");
+}
+
 pub(super) fn close_iterator(
     words: &mut Vec<u32>,
     method: u8,
@@ -129,7 +182,13 @@ pub(super) fn close_iterator(
     return_key: u32,
     throwing: bool,
 ) {
-    close_protocol(words, method, out, return_key, throwing, None);
+    close_protocol(words, method, out, return_key, throwing, CloseMode::Sync);
+}
+
+pub(super) enum CloseMode {
+    Sync,
+    AsyncIteration([u32; 2]),
+    MissingAsyncThrow,
 }
 
 pub(super) fn close_protocol(
@@ -138,26 +197,67 @@ pub(super) fn close_protocol(
     out: u8,
     return_key: u32,
     throwing: bool,
-    sync_keys: Option<[u32; 2]>,
+    mode: CloseMode,
 ) {
     let owner = method + 1;
     words.push(return_key);
-    words.push(Op::Get.abc(method, owner, out));
-    words.push(Op::Null.abc(out, 0, 0));
-    words.push(Op::Equal.abc(out, method, out));
-    words.push(Op::IfFalse.branch(out, 1).expect("present"));
+    if matches!(mode, CloseMode::AsyncIteration(_)) {
+        async_resume_method(words, method, out);
+    } else {
+        words.push(Op::Get.abc(method, owner, out));
+    }
+    words.push(Op::IsNullish.abc(out, method, 0));
+    let present = marker(words);
     let skip = marker(words);
-    words.push(Op::Call.abc(out, method, 0));
-    if let Some([done, value]) = sync_keys {
-        await_step(words, method, out, method, done, value, SyncClose::Return);
+    let completed = if let CloseMode::AsyncIteration([done, value]) = mode {
+        // The adapter has a return method even when the sync iterator does
+        // not. Resolve its ordinary iterator result, observing inherited then.
+        let scratch = method + 5;
+        words.push(Op::NewObject.abc(out, 2, 0));
+        words.push(value);
+        words.push(Op::Empty.abc(scratch, 0, 0));
+        words.push(Op::Define.abc(out, method, scratch));
+        words.push(done);
+        words.push(Op::True.abc(scratch, 0, 0));
+        words.push(Op::Define.abc(out, method, scratch));
+        await_value(words, out, method);
+        Some(marker(words))
+    } else {
+        None
+    };
+    words[present] = Op::IfFalse
+        .branch(out, (words.len() - present - 1) as i32)
+        .expect("present");
+    match mode {
+        CloseMode::Sync => words.push(Op::Call.abc(out, method, 0)),
+        CloseMode::AsyncIteration([done, value]) => {
+            await_step(words, method, out, method, done, value, SyncClose::Return);
+        }
+        CloseMode::MissingAsyncThrow => {
+            words.push(Op::Call.abc(out, method, 0));
+            await_value(words, out, method);
+        }
+    }
+    if let Some(at) = completed {
+        words[at] = Op::Jump
+            .branch(0, (words.len() - at - 1) as i32)
+            .expect("closed");
     }
     // An existing throw wins before the result type is examined.
     // Avoid allocating a discarded TypeError at the heap limit.
     if !throwing {
         words.push(Op::RequireObject.abc(out, 0, 0));
     }
-    words[skip] = Op::Jump
-        .branch(0, (words.len() - skip - 1) as i32)
+    let branch = if completed.is_some() {
+        Op::IfFalse
+    } else {
+        Op::Jump
+    };
+    words[skip] = branch
+        .branch(
+            if completed.is_some() { method + 4 } else { 0 },
+            (words.len() - skip - 1) as i32,
+        )
         .expect("absent");
 }
 
@@ -188,11 +288,11 @@ impl Control {
         let mut cleanup = [false; 128];
         for statement in body {
             match *statement {
-                Statement::Resource(_) => {
-                    cursors += 1;
+                Statement::Resource(_, first) => {
+                    cursors += 1 + u16::from(first);
                     max_cursors = max_cursors.max(cursors);
                 }
-                Statement::Release(_) => cursors -= 1,
+                Statement::Release(_, offset) => cursors -= 1 + u16::from(offset == Some(0)),
                 Statement::If(_) => branch_count += 1,
                 Statement::Loop { .. } | Statement::Enumerate { .. } => {
                     if let Statement::Enumerate {
@@ -341,8 +441,75 @@ impl Control {
         })
     }
 
+    // Keep the first test in place, so a zero-trip loop or early return
+    // never pays for an extra jump. Only duplicate short straight-line
+    // tests whose operands are valid at the original loop header.
+    pub fn end_pre_test(&mut self, words: &mut Vec<u32>) -> Result<(), Error> {
+        let state = self.loops.last().expect("loop");
+        if let Some((stop, test, Op::IfFalse)) = state.stop {
+            let code = &words[state.header..stop];
+            if code.len() <= 4
+                && words.len() - state.header <= i16::MAX as usize
+                && code.iter().all(|&word| {
+                    matches!(
+                        ruvex_bytecode::Decoded::decode(word).map(|i| i.op),
+                        Some(
+                            Op::Constant
+                                | Op::Copy
+                                | Op::Not
+                                | Op::Less
+                                | Op::Greater
+                                | Op::AtMost
+                                | Op::AtLeast
+                                | Op::StrictEq
+                                | Op::StrictNe
+                                | Op::LoadCell
+                                | Op::True
+                                | Op::False
+                        )
+                    )
+                })
+            {
+                words
+                    .try_reserve(stop - state.header + 1)
+                    .map_err(|_| Error::Allocation)?;
+                words.extend_from_within(state.header..stop);
+                self.branch_back(words, stop + 1, test)?;
+                return self.exit_loop(words);
+            }
+        }
+        self.end_loop(words)
+    }
+
+    fn branch_back(&self, words: &mut Vec<u32>, header: usize, test: u8) -> Result<(), Error> {
+        let distance =
+            i32::try_from(words.len() + 1 - header).map_err(|_| Error::Limit(self.area))?;
+        if let Some(word) = Op::IfTrue.branch(test, -distance) {
+            words.push(word);
+        } else {
+            words.try_reserve(2).map_err(|_| Error::Allocation)?;
+            words.push(Op::IfFalse.branch(test, 1).expect("skip jump"));
+            words.push(
+                Op::Jump
+                    .branch(0, -distance - 1)
+                    .ok_or(Error::Limit(self.area))?,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn end_post_test(&mut self, words: &mut Vec<u32>, test: u8) -> Result<(), Error> {
+        let header = self.loops.last().expect("loop").header;
+        self.branch_back(words, header, test)?;
+        self.exit_loop(words)
+    }
+
     pub fn condition(&mut self, words: &mut Vec<u32>, test: u8) {
-        self.loops.last_mut().expect("loop").stop = Some((marker(words), test));
+        self.loops.last_mut().expect("loop").stop = Some((marker(words), test, Op::IfFalse));
+    }
+
+    pub fn iterator_done(&mut self, words: &mut Vec<u32>, test: u8) {
+        self.loops.last_mut().expect("loop").stop = Some((marker(words), test, Op::IfTrue));
     }
 
     pub fn advance(&mut self, words: &mut Vec<u32>) -> Result<Option<usize>, Error> {
@@ -373,8 +540,8 @@ impl Control {
 
     fn exit_loop(&mut self, words: &mut [u32]) -> Result<(), Error> {
         let i = self.loops.pop().expect("loop");
-        if let Some((pc, test)) = i.stop {
-            self.patch(words, pc, Op::IfFalse, test)?
+        if let Some((pc, test, branch)) = i.stop {
+            self.patch(words, pc, branch, test)?
         }
         for pc in i.exits {
             self.patch(words, pc, Op::Jump, 0)?
@@ -453,7 +620,14 @@ impl Control {
         let method = c.saved - 2;
         self.patch(words, c.guard, Op::Guard, c.saved)?;
         let ignore = marker(words);
-        close_protocol(words, method, out, return_key, true, sync_keys);
+        close_protocol(
+            words,
+            method,
+            out,
+            return_key,
+            true,
+            sync_keys.map_or(CloseMode::Sync, CloseMode::AsyncIteration),
+        );
         self.patch(words, ignore, Op::Guard, out)?;
         words.push(Op::Throw.abc(c.saved, 0, 0));
 
@@ -461,7 +635,14 @@ impl Control {
             for jump in c.returns {
                 self.patch(words, jump, Op::Jump, 0)?;
             }
-            close_protocol(words, method, out, return_key, false, sync_keys);
+            close_protocol(
+                words,
+                method,
+                out,
+                return_key,
+                false,
+                sync_keys.map_or(CloseMode::Sync, CloseMode::AsyncIteration),
+            );
             self.resume_labels(words, out, c.saved, &c.destinations)?;
             if c.has_return {
                 if c.breaks {

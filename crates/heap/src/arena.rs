@@ -22,30 +22,71 @@ fn identity() -> Result<u32, StorageError> {
 pub struct Handle {
     pub(super) owner: u32,
     pub(super) index: u32,
-    pub(super) generation: u32,
+    pub(super) generation: core::num::NonZeroU32,
 }
+
+// Zero never identifies a published generation. Optional edges fit in
+// one handle without reserving a live generation or narrowing the index.
+const _: () = assert!(size_of::<Option<Handle>>() == size_of::<Handle>());
+
+impl Handle {
+    /// A lossy cache selector. Reuse and collisions are expected, so this
+    /// must never establish identity or replace a generation check.
+    #[inline]
+    pub fn cache_hint(self) -> u16 {
+        self.index as u16
+    }
+}
+
+/// Same-heap edge. Restore the owner only from its enclosing record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LocalHandle {
+    index: u32,
+    generation: core::num::NonZeroU32,
+}
+impl From<Handle> for LocalHandle {
+    fn from(h: Handle) -> Self {
+        Self {
+            index: h.index,
+            generation: h.generation,
+        }
+    }
+}
+impl LocalHandle {
+    pub(super) fn handle(self, owner: u32) -> Handle {
+        Handle {
+            owner,
+            index: self.index,
+            generation: self.generation,
+        }
+    }
+}
+const _: () = assert!(size_of::<Option<LocalHandle>>() == 8);
 
 pub(super) enum Payload {
     Text(Vec<u16>),
+    InlineText([u16; 10], u8),
+    // Append-only backing store and the longest prefix marked in this trace.
+    TextBuffer(Vec<u16>, usize),
+    Prefix(Handle, usize),
     Promise(Vec<super::object::Promise>),
     Job(Vec<super::object::Link>),
+    Registry(Vec<super::object::Registry>),
     Ordered(Vec<super::object::Ordered>),
     Sequence(Vec<super::sequence::Sequence>),
     Suspension(Vec<super::object::Suspension>),
     Sum(Vec<ruvex_value::ExactSum>),
     Bytes(Vec<ruvex_buffer::Block>),
-    View(Vec<super::object::Layout>),
+    View(super::object::Layout),
     Enumeration(Vec<super::object::Enumeration>),
     Integer(Vec<u32>),
     Atom(Vec<u16>),
     Symbol(Option<Handle>),
+    Dense(Vec<super::PropertyValue>),
     Record(Vec<Handle>),
-    // The optional child is a weak hint. The variable table is a strong edge.
-    Environment(
-        Vec<super::environment::Binding>,
-        Option<super::environment::WeakChild>,
-        Option<Handle>,
-    ),
+    // The variable table is a strong edge. The weak child hint lives
+    // in the parent slot of the binding vector.
+    Environment(Vec<super::environment::Binding>, Option<Handle>),
     Shared(Option<super::PropertyValue>),
     Object(super::object::Object),
     Private(Vec<super::private::Slot>),
@@ -56,15 +97,19 @@ impl Payload {
     fn cost(&self) -> Result<usize, StorageError> {
         let payload = match self {
             Self::Text(t) => size_of_val(t.as_slice()),
+            Self::InlineText(_, len) => usize::from(*len) * size_of::<u16>(),
+            Self::TextBuffer(t, _) => t.capacity() * size_of::<u16>(),
+            Self::Prefix(..) => 0,
             Self::Suspension(state) => state[0].bytes(),
             Self::Promise(state) => size_of_val(state.as_slice()),
+            Self::Registry(state) => state[0].bytes(),
             Self::Job(state) => size_of_val(state.as_slice()),
             Self::Ordered(state) => state[0].bytes(),
             Self::Sequence(state) => state[0].bytes()?,
             Self::Bytes(state) => size_of_val(state.as_slice())
                 .checked_add(state[0].reserved())
                 .ok_or(StorageError::Limit)?,
-            Self::View(state) => size_of_val(state.as_slice()),
+            Self::View(_) => 0,
             Self::Sum(state) => size_of_val(state.as_slice()),
             Self::Enumeration(state) => state[0].bytes(),
             Self::Integer(t) => size_of_val(t.as_slice()),
@@ -75,6 +120,7 @@ impl Payload {
             Self::Object(o) => o.bytes(),
             Self::Private(v) => size_of_val(v.as_slice()),
             Self::Environment(values, ..) => size_of_val(values.as_slice()),
+            Self::Dense(values) => size_of_val(values.as_slice()),
             Self::Record(fields) => size_of_val(fields.as_slice()),
             Self::Ephemerons(pairs) => size_of_val(pairs.as_slice()),
         };
@@ -86,9 +132,10 @@ impl Payload {
 
 pub(super) struct Entry {
     pub(super) payload: Option<Payload>,
-    pub(super) generation: u32,
+    pub(super) generation: core::num::NonZeroU32,
     pub(super) roots: u32,
     pub(super) marked: bool,
+    pub(super) kept_next: u32,
     // Gray stack or pending weak successor during tracing, free list when vacant.
     pub(super) link: u32,
 }
@@ -119,22 +166,30 @@ impl HeapStats {
 }
 
 pub struct Heap {
+    pub(super) waiters: Vec<crate::waiters::Waiter>,
     pub(super) jobs: super::object::Queue,
     pub(super) regexp_statics: crate::RegExpStatics,
     pub(super) realm: Option<super::Realm>,
     pub(super) scalar_prototypes: [Option<Handle>; 4],
     pub(super) symbol_constructor: Option<Handle>,
     pub(super) proxy_allocated: bool,
-    random_calls: u64,
+    pub(super) random_calls: u64,
+    pub(super) current_realm: u16,
+    pub(super) parked: [Option<Handle>; 2],
+    pub(super) suspended: Vec<super::realms::RealmState>,
     pub(super) entries: Vec<Entry>,
     pub(super) objects: usize,
+    pub(super) recycled: Vec<super::object::Object>,
     pub(super) atoms: Vec<Handle>,
     pub(super) owner: u32,
     pub(super) free: u32,
+    pub(super) kept: u32,
     pub(super) stats: HeapStats,
     pub(super) limit: usize,
     pub(super) interval: usize,
     pub(super) threshold: usize,
+    pub(super) byte_interval: usize,
+    pub(super) byte_threshold: usize,
     #[cfg(test)]
     pub(super) fail_at: Option<usize>,
 }
@@ -143,6 +198,7 @@ impl Heap {
     #[inline]
     pub fn new(limit: usize) -> Self {
         Self {
+            waiters: Vec::new(),
             jobs: Default::default(),
             entries: Vec::new(),
             realm: None,
@@ -151,14 +207,21 @@ impl Heap {
             symbol_constructor: None,
             proxy_allocated: false,
             random_calls: 0,
+            current_realm: 0,
+            parked: [None; 2],
+            suspended: Vec::new(),
             objects: 0,
+            recycled: Vec::new(),
             atoms: Vec::new(),
             owner: 0,
             free: NONE,
+            kept: NONE,
             stats: HeapStats::default(),
             limit,
             interval: usize::MAX,
             threshold: usize::MAX,
+            byte_interval: usize::MAX,
+            byte_threshold: usize::MAX,
             #[cfg(test)]
             fail_at: None,
         }
@@ -167,9 +230,14 @@ impl Heap {
         self.interval = interval.map_or(usize::MAX, |n| n.get() as usize);
         self.threshold = self.stats.live_entries.saturating_add(self.interval);
     }
+    /// Request a trace after this much net growth in live payload charges.
+    pub fn set_collection_growth(&mut self, bytes: Option<core::num::NonZeroUsize>) {
+        self.byte_interval = bytes.map_or(usize::MAX, core::num::NonZeroUsize::get);
+        self.byte_threshold = self.stats.live_bytes.saturating_add(self.byte_interval);
+    }
     #[inline]
     pub fn collection_due(&self) -> bool {
-        self.stats.live_entries >= self.threshold
+        self.stats.live_entries >= self.threshold || self.stats.live_bytes >= self.byte_threshold
     }
 
     /// Flat magnitudes contain no managed references. The sign is part of
@@ -193,7 +261,10 @@ impl Heap {
             return Err(StorageError::Kind);
         }
         self.random_calls = self.random_calls.wrapping_add(1);
-        Ok((self.owner, self.random_calls))
+        Ok((
+            self.owner ^ u32::from(self.current_realm).wrapping_mul(0x9e37_79b9),
+            self.random_calls,
+        ))
     }
     pub fn used(&self) -> usize {
         self.stats.live_bytes
@@ -291,9 +362,10 @@ impl Heap {
                 .map_err(|_| StorageError::Allocation)?;
             self.entries.push(Entry {
                 payload: None,
-                generation: 1,
+                generation: core::num::NonZeroU32::MIN,
                 roots: 0,
                 marked: false,
+                kept_next: NONE,
                 link: NONE,
             });
             i
@@ -344,4 +416,12 @@ impl Heap {
         self.stats.reclaimed_bytes = self.stats.reclaimed_bytes.saturating_add(bytes as u64);
         Some(payload)
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn view_metadata_fits_the_existing_entry() {
+    assert!(size_of::<super::object::Layout>() <= 32);
+    assert!(size_of::<Payload>() <= 40);
+    assert!(size_of::<Entry>() <= 64);
 }

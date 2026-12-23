@@ -17,8 +17,48 @@ pub enum EnumerationStep {
     Done,
 }
 
+// The inline spelling fits beside the discriminant in a Vec-sized slot.
+// Keep quota accounting identical for both forms, including proxy keys.
+const INLINE: usize = if usize::BITS >= 64 { 7 } else { 3 };
+
+enum Spelling {
+    Index(u32),
+    Inline([u16; INLINE], u8),
+    Owned(Vec<u16>),
+}
+
+impl Spelling {
+    fn snapshot(name: &[u16]) -> Result<Self, StorageError> {
+        if name.len() <= INLINE {
+            let mut units = [0; INLINE];
+            units[..name.len()].copy_from_slice(name);
+            return Ok(Self::Inline(units, name.len() as u8));
+        }
+        let mut units = Vec::new();
+        units.try_reserve_exact(name.len())?;
+        units.extend_from_slice(name);
+        Ok(Self::Owned(units))
+    }
+    fn name(&self) -> FieldName<'_> {
+        match self {
+            Self::Index(i) => FieldName::index(*i),
+            Self::Inline(units, len) => FieldName::borrowed(&units[..usize::from(*len)]),
+            Self::Owned(units) => FieldName::borrowed(units),
+        }
+    }
+    fn matches(&self, name: &[u16]) -> bool {
+        match self {
+            Self::Index(i) => {
+                matches!(name.first(), Some(48..=57)) && ruvex_object::array_index(name) == Some(*i)
+            }
+            Self::Inline(units, len) => &units[..usize::from(*len)] == name,
+            Self::Owned(units) => units == name,
+        }
+    }
+}
+
 struct Name {
-    units: Vec<u16>,
+    spelling: Spelling,
     visited: bool,
 }
 
@@ -94,7 +134,7 @@ impl Heap {
         };
         let head = self.header_mut(object)?;
         head.identity = Identity::Enumeration(data);
-        head.parent = Prototype::Null;
+        head.set_parent(object, Prototype::Null)?;
         Ok(object)
     }
 
@@ -105,6 +145,19 @@ impl Heap {
         &mut rows[0]
     }
 
+    pub fn enumerating_global(&self, object: Handle) -> Result<bool, StorageError> {
+        let Identity::Enumeration(data) = self.header(object)?.identity else {
+            return Err(StorageError::Kind);
+        };
+        let Some(Payload::Enumeration(rows)) = &self.entries[self.check(data)?].payload else {
+            return Err(StorageError::Kind);
+        };
+        match rows[0].owner {
+            Some(h) => Ok(self.header(h)?.has(Header::REALM_GLOBAL)),
+            None => Ok(false),
+        }
+    }
+
     fn proxy_cursor(&self, object: Handle) -> Result<usize, StorageError> {
         let Identity::Enumeration(data) = self.header(object)?.identity else {
             return Err(StorageError::Kind);
@@ -113,7 +166,9 @@ impl Heap {
         let Some(Payload::Enumeration(rows)) = &self.entries[index].payload else {
             return Err(StorageError::Kind);
         };
-        if !self.is_proxy(rows[0].owner.ok_or(StorageError::Kind)?)? {
+        if !self.is_proxy(rows[0].owner.ok_or(StorageError::Kind)?)?
+            && !self.enumerating_global(object)?
+        {
             return Err(StorageError::Kind);
         }
         Ok(index)
@@ -140,7 +195,7 @@ impl Heap {
         let c = self.enumeration_mut(index);
         c.names.try_reserve(1)?;
         c.names.push(Name {
-            units,
+            spelling: Spelling::Owned(units),
             visited: false,
         });
         c.bytes += bytes;
@@ -186,6 +241,23 @@ impl Heap {
     }
 
     pub fn advance_enumeration(&mut self, object: Handle) -> Result<EnumerationStep, StorageError> {
+        self.advance_cursor(object, false)
+    }
+
+    /// The runtime can supply virtual global keys using the same resumable
+    /// snapshot and live descriptor protocol as proxy objects.
+    pub fn advance_with_globals(
+        &mut self,
+        object: Handle,
+    ) -> Result<EnumerationStep, StorageError> {
+        self.advance_cursor(object, true)
+    }
+
+    fn advance_cursor(
+        &mut self,
+        object: Handle,
+        globals: bool,
+    ) -> Result<EnumerationStep, StorageError> {
         use EnumerationStep::{Done, Key, Pending};
         let Identity::Enumeration(data) = self.header(object)?.identity else {
             return Err(StorageError::Kind);
@@ -198,30 +270,45 @@ impl Heap {
         let Some(owner) = state.owner else {
             return Ok(Done);
         };
-        let proxy = self.is_proxy(owner)?;
+        let proxy =
+            self.is_proxy(owner)? || (globals && self.header(owner)?.has(Header::REALM_GLOBAL));
         if state.scanning {
             if proxy {
                 return Ok(EnumerationStep::ProxyNames(owner));
             }
             let at = state.names.len() - state.level;
-            let Some((name, _)) = self.field(owner, at)? else {
-                self.enumeration_mut(index).scanning = false;
-                return Ok(Pending);
+            let head = self.header(owner)?;
+            let numeric =
+                if head.fields.length().is_some() && matches!(head.identity, Identity::Ordinary) {
+                    head.fields.index_at(at)
+                } else {
+                    None
+                };
+            let (units, extra) = if let Some(i) = numeric {
+                let bytes = (i.checked_ilog10().unwrap_or(0) as usize + 1) * size_of::<u16>();
+                let extra = size_of::<Name>() + bytes;
+                if extra > self.available() {
+                    return Err(StorageError::Limit);
+                }
+                (Spelling::Index(i), extra)
+            } else {
+                let Some((name, _)) = self.field(owner, at)? else {
+                    self.enumeration_mut(index).scanning = false;
+                    return Ok(Pending);
+                };
+                let extra = size_of::<Name>()
+                    .checked_add(size_of_val(&*name))
+                    .ok_or(StorageError::Limit)?;
+                if extra > self.available() {
+                    return Err(StorageError::Limit);
+                }
+                (Spelling::snapshot(&name)?, extra)
             };
-            let extra = size_of::<Name>()
-                .checked_add(size_of_val(&*name))
-                .ok_or(StorageError::Limit)?;
-            if extra > self.available() {
-                return Err(StorageError::Limit);
-            }
-            let mut units = Vec::new();
-            units.try_reserve_exact(name.len())?;
-            units.extend_from_slice(&name);
             self.reservation()?;
             let cursor = self.enumeration_mut(index);
             cursor.names.try_reserve(1)?;
             cursor.names.push(Name {
-                units,
+                spelling: units,
                 visited: false,
             });
             cursor.bytes += extra;
@@ -254,11 +341,13 @@ impl Heap {
             return Ok(Done);
         };
 
+        let spelling = name.spelling.name();
+        let key = &*spelling;
         // Resuming a search must not rescan an arbitrarily large prefix.
         let end = state.probe.saturating_add(16).min(state.level);
         if state.names[state.probe..end]
             .iter()
-            .any(|p| p.visited && p.units == name.units)
+            .any(|p| p.visited && p.spelling.matches(key))
         {
             self.enumeration_mut(index).advance(false);
             return Ok(Pending);
@@ -270,14 +359,22 @@ impl Heap {
         // Re-read the descriptor after the previous body. A deleted own key
         // leaves the prototype visible. A non-enumerable one shadows it.
         if proxy {
-            let mut text = self.buffer(name.units.len())?;
-            text.extend_from_slice(&name.units);
+            let text = self.copied_text(key)?;
             return Ok(EnumerationStep::ProxyField(
                 owner,
-                PayloadKey::Dynamic(self.insert(text)?),
+                PayloadKey::Dynamic(text.publish(self)?),
             ));
         }
-        let Some(desc) = self.member(owner, &name.units)? else {
+        let current = match name.spelling {
+            Spelling::Index(i) => self
+                .header(owner)?
+                .fields
+                .indexed(i)
+                .map(|v| self.resolve(*v))
+                .transpose()?,
+            _ => self.member(owner, key)?,
+        };
+        let Some(desc) = current else {
             self.enumeration_mut(index).advance(false);
             return Ok(Pending);
         };
@@ -288,12 +385,11 @@ impl Heap {
         }
         let step = if !desc.attributes.enumerable {
             Pending
-        } else if name.units.is_empty() {
+        } else if key.is_empty() {
             Key(PayloadKey::Empty)
         } else {
-            let mut text = self.buffer(name.units.len())?;
-            text.extend_from_slice(&name.units);
-            Key(PayloadKey::Dynamic(self.insert(text)?))
+            let text = self.copied_text(key)?;
+            Key(PayloadKey::Dynamic(text.publish(self)?))
         };
         // Commit only after a result can be published. Allocation pressure
         // can then retry without skipping an enumerable name.

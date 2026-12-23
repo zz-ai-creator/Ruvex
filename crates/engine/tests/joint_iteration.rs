@@ -556,3 +556,65 @@ fn duplicate_sources_and_errors_are_per_record() {
         "let i=0;let x={next(){return {get value(){throw 2}}},return(){i=0;return {}}};let y={return(){i+=40;return {}}};try{Iterator.zip([x,y]).next()}catch(e){i+e}",
     );
 }
+
+#[test]
+fn joint_iteration_resumes_without_replaying_user_code() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let script = r#"
+        let pulls=0, reads=0, closes=0, methods=0;
+        function source(count,base){
+            let i=0;
+            return {
+                get next(){
+                    methods++;
+                    return function(){
+                        pulls++;
+                        if(i===count)return {done:true};
+                        let v=base+i++;
+                        return {get value(){reads++;return v}};
+                    }
+                },
+                return(){closes++;return {}}
+            }
+        }
+        function run(keyed,longest){
+            const n=4000, a=source(n,10000), b=source(n+3,20000);
+            const mode=longest?'longest':'shortest';
+            const it=keyed
+                ? Iterator.zipKeyed({a,b},{mode,padding:{a:-1}})
+                : Iterator.zip([a,b],{mode,padding:[-1]});
+            const rows=longest?n+3:n;
+            for(let i=0;i<rows;i++){
+                const step=it.next(), row=step.value;
+                if(step.done || (keyed?row.a:row[0])!==(i<n?10000+i:-1)
+                    || (keyed?row.b:row[1])!==20000+i)throw 1;
+            }
+            if(!it.next().done || !it.next().done)throw 2;
+            if(methods!==2 || reads!==n+rows || pulls!==reads+(longest?2:1)
+                || closes!==(longest?0:1))throw 3;
+            methods=reads=pulls=closes=0;
+        }
+        run(false,false);run(false,true);run(true,false);run(true,true);42
+    "#;
+    let program = compile_script(script).unwrap();
+    let run = |slice: u64| {
+        let mut task = Task::with_limits(&program, 1 << 18, 1 << 20).unwrap();
+        let mut work = 0;
+        loop {
+            let mut remaining = slice;
+            let progress = task.resume(&mut remaining);
+            work += slice - remaining;
+            assert!(work <= 16_000_000);
+            if progress != Progress::Paused {
+                assert_eq!(progress, Progress::Done(Value::Number(42.)));
+                return work;
+            }
+            assert_eq!(remaining, 0);
+            task.collect().unwrap();
+        }
+    };
+    let work = run(16_000_000);
+    assert!(work > 1_000_000);
+    assert_eq!(run(1_000_000), work);
+    assert_eq!(run(7919), work);
+}

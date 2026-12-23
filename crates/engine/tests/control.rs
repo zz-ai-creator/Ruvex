@@ -388,3 +388,41 @@ fn void_observes_get_value_then_returns_undefined() {
     }
     assert!(compile_script("void 3 ** 2").is_err());
 }
+
+#[test]
+fn debugger_preserves_empty_completion_and_statement_boundaries() {
+    for source in [
+        "42;debugger;",
+        "let x=42; if(true)debugger;else x=0;x",
+        "debugger\n(42)",
+        "function f(){debugger;return 42} f()",
+        "debugger; 'use strict'; with({n:42}) n",
+        "eval('42;debugger;')",
+    ] {
+        assert_eq!(
+            evaluate_script(source, 5000, SPACE),
+            Ok(Value::Number(42.)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn nullish_checks_preserve_receivers_effects_and_resume_points() {
+    for src in [
+        "let a=null,n=0; a?.[++n]?.(++n);(a??42)+n",
+        "let a={n:42,f(){return this.n}};a?.f?.()",
+        "let a={get x(){throw 1}};let b=null;delete b?.[a.x]?42:0",
+        "let a=0,n=42;a??=--n;n",
+        "function f(undefined){return undefined??0}f(42)",
+        "let n=40;let a=(++n,undefined)??++n;a",
+        "let n=40;null??undefined??(n+=2)??++n;n",
+        "let n=41;let x=void ++n??n;x",
+        "let o={undefined:42};with(o){undefined??0}",
+        "let a={valueOf(){throw 1},[Symbol.toPrimitive](){throw 2}};(a??0)===a&&42",
+        "let it={next(){return {value:42}},return:null,[Symbol.iterator](){return this}};let [x]=it;x",
+        "let n=42;try{let {[--n]:x}=undefined}catch(e){if(!(e instanceof TypeError))throw e}n",
+    ] {
+        every_word(src);
+    }
+}

@@ -149,10 +149,6 @@ fn construct(c: &mut Invocation<'_>, length: Option<u64>) -> Step {
 }
 
 fn ready(c: &mut Invocation<'_>) -> Step {
-    let output = c.output.ok_or(StorageError::Kind)?;
-    if c.protected_global(output) {
-        return Err(UNKNOWN);
-    }
     c.phase = if c.cursor == ITERABLE { OPEN } else { READ };
     Ok(None)
 }

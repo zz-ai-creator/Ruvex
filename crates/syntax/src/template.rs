@@ -66,8 +66,17 @@ impl Parser<'_> {
 /// Decode a delimiter-free fragment. Invalid escapes have no cooked value,
 /// but the raw spelling remains available to a tag.
 pub fn template_units(fragment: &str, raw: bool) -> Result<Option<Vec<u16>>, Error> {
+    template_units_with_limit(fragment, raw, MAX_BYTES)
+}
+
+/// Decode a template fragment within a caller-selected source byte limit.
+pub fn template_units_with_limit(
+    fragment: &str,
+    raw: bool,
+    limit: usize,
+) -> Result<Option<Vec<u16>>, Error> {
     let mut units = Vec::new();
-    if fragment.len() > MAX_BYTES {
+    if fragment.len() > limit.min(MAX_EXTENDED_BYTES) {
         return Err(Error {
             at: 0,
             kind: ErrorKind::Limit,
@@ -81,7 +90,10 @@ pub fn template_units(fragment: &str, raw: bool) -> Result<Option<Vec<u16>>, Err
 }
 
 fn decode(fragment: &str, raw: bool, mut output: Option<&mut Vec<u16>>) -> Result<bool, Error> {
-    let mut p = Parser::new(fragment)?;
+    // The enclosing parser or the public decoder already admitted this span.
+    let mut p = Parser::bounded(fragment, fragment.len())?;
+    // Template escapes never admit legacy decimal or octal forms.
+    p.strict = true;
     while let Some(c) = p.tail().chars().next() {
         p.pos += c.len_utf8();
         let value = match c {

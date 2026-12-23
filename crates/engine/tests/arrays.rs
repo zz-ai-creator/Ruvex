@@ -176,6 +176,12 @@ mod stepped;
 #[test]
 fn direct_elements_and_writes_preserve_observable_lookup() {
     for s in [
+        "let a=[];a[41]=1;!(40 in a)&&a.length",
+        "let a=[];Object.defineProperty(Array.prototype,41,{set(v){this.x=v}});a[41]=42;a.length===0&&a.x",
+        "let a=[];Object.defineProperty(Object.prototype,41,{value:42});a[41]=1;a.length===0&&a[41]",
+        "let a=[];Object.defineProperty(a,'length',{writable:false});a[41]=1;a.length===0&&!(41 in a)&&42",
+        "let a=[];Object.preventExtensions(a);a[41]=1;a.length===0&&!(41 in a)&&42",
+        "let a=[];a[4294967294]=42;a.length===4294967295&&a[4294967294]",
         "let a=[0];a[-0]=42;a[0]",
         "let a=[2];a[4294967295]=40;a.length===1&&a[0]+a[4294967295]",
         "let a=[0,2];a[-1]=21;a[0.5]=19;a[1]+a[-1]+a[0.5]",
@@ -194,5 +200,102 @@ fn direct_elements_and_writes_preserve_observable_lookup() {
         "let k='x';let a={x:0};a[k]={x:42};a.x.x",
     ] {
         stepped::check(s)
+    }
+}
+
+#[test]
+fn bulk_shrink_matches_single_steps_at_every_fuel_boundary() {
+    for source in [
+        "let a=[1,2,3,4,5,6,7,8];a.length=0;a.length+42",
+        "let a=[42,,,3,,4];a[5000]=5;a.length=1;a[0]",
+        "let a=[1,2,3,4];a.tag=42;a.length=0;a.tag",
+        "let a=[0,1,2,3,4,5];Object.defineProperty(a,'1',{configurable:false});a.length=0;a.length===2&&!(2 in a)?42:0",
+        "'use strict';let a=[0,1,2,3,4,5];Object.defineProperty(a,'1',{configurable:false});let n=0;try{a.length=0}catch(e){if(e instanceof TypeError)n=40}n+a.length",
+        "let a=[1,2,3,4,5];let n=0;a.length={valueOf(){n++;return 0}};n+40",
+    ] {
+        let program = compile_script(source).unwrap();
+        let mut reference = Task::start(&program, 1 << 20).unwrap();
+        let mut cost = 0;
+        loop {
+            let mut task = Task::start(&program, 1 << 20).unwrap();
+            let mut fuel = cost;
+            assert_eq!(
+                task.resume(&mut fuel),
+                Progress::Paused,
+                "{source} at {cost}"
+            );
+            assert_eq!(fuel, 0);
+            assert_eq!(task.position(), reference.position());
+            assert_eq!(
+                task.heap_stats(),
+                reference.heap_stats(),
+                "{source} at {cost}"
+            );
+            let mut rest = 1000;
+            assert_eq!(
+                task.resume(&mut rest),
+                Progress::Done(Value::Number(42.)),
+                "{source}"
+            );
+            cost += 1;
+            assert!(cost < 1000);
+            if reference.resume(&mut 1) != Progress::Paused {
+                assert_eq!(reference.resume(&mut 0), Progress::Done(Value::Number(42.)));
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_callbacks_match_every_fuel_cut() {
+    for src in [
+        "[1,2,42].find(x=>x===42)",
+        "[1,42,3].findLast(x=>x>3)",
+        "[1,2,3].findIndex((x,i)=>x+i===5)+40",
+        "[1,2,3].findLastIndex((x,i)=>x+i<4)+41",
+        "[1,2,3].every(x=>x>0)&&42",
+        "![1,2,3].some(x=>x<0)&&42",
+        "[1,2,42].some((x,i,a,extra)=>extra===undefined&&i===2)&&42",
+        "[1,2,42].find((x,i,a)=>a&&x>3)",
+        "[1,2,42].find(function(x){return x===this.n},{n:42})",
+        "[1,2,42].find(function(x){return arguments[1]===2})",
+        "[1,2,42].find(function(...a){return a[1]===2})",
+        "[0,,42].findIndex(x=>x===undefined)+41",
+        "[1,,42].every(x=>x>0)&&42",
+        "let a=[1,2,3];Object.defineProperty(a,2,{get(){return 42}});a.find(x=>x>3)",
+        "let a=[1,42,3];Object.defineProperty(a,2,{get(){throw 0}});a.find(x=>x>3)",
+        "let a=[1,2,3];a.some((x,i)=>{if(i===0)a[1]=42;return x===42})&&42",
+        "[10,20,12].reduce((a,b)=>a+b,0)",
+        "[12,20,10].reduceRight((a,b)=>a+b)",
+        "[10,20,9].reduce((a,b,i)=>a+b+i,0)",
+        "[10,20,12].reduce((a,b)=>b>15?a+b:a+b,0)",
+        "[1,2,,39].reduce((a,b)=>a+b,0)",
+        "let a=[10,20,0];Object.defineProperty(a,2,{get(){return 12}});a.reduce((x,y)=>x+y,0)",
+        "[10,20,12].reduce(function(a){return a+arguments[1]},0)",
+        "[10,20,12].reduce(function(a,...args){return a+args[0]},0)",
+        "let n=0;[10,20,9].reduce((a,b)=>{n++;return a+b},0)+n",
+        "function f(x){if(x>10)return x+1;return x-1} f(40)+f(2)",
+    ] {
+        let p = compile_script(src).unwrap();
+        let mut single = Task::start(&p, 65536).unwrap();
+        for cut in 0..512 {
+            let mut fast = Task::start(&p, 65536).unwrap();
+            let mut fuel = cut;
+            assert_eq!(fast.resume(&mut fuel), Progress::Paused, "{src} at {cut}");
+            assert_eq!(fuel, 0);
+            assert_eq!(fast.position(), single.position(), "{src} at {cut}");
+            assert_eq!(fast.call_depth(), single.call_depth(), "{src} at {cut}");
+            assert_eq!(
+                fast.resume(&mut 2000),
+                Progress::Done(Value::Number(42.)),
+                "{src} at {cut}"
+            );
+            if single.resume(&mut 1) != Progress::Paused {
+                assert_eq!(single.resume(&mut 0), Progress::Done(Value::Number(42.)));
+                break;
+            }
+            assert!(cut < 511);
+        }
     }
 }

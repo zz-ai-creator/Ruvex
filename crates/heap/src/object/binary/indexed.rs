@@ -33,7 +33,7 @@ impl Heap {
 
     pub fn element(&self, h: Handle) -> Result<Option<Element>, StorageError> {
         Ok(match self.memory(h)? {
-            Some(Payload::View(v)) => v[0].indexed,
+            Some(Payload::View(v)) => v.indexed,
             _ => None,
         })
     }
@@ -49,8 +49,8 @@ impl Heap {
     /// the current observable byteOffset zero.
     pub fn indexed_layout(&self, h: Handle) -> Result<Option<(usize, bool)>, StorageError> {
         Ok(match self.memory(h)? {
-            Some(Payload::View(v)) if v[0].indexed.is_some() => {
-                Some((v[0].view.offset(), v[0].view.tracks_length()))
+            Some(Payload::View(v)) if v.indexed.is_some() => {
+                Some((v.view().offset(), v.view().tracks_length()))
             }
             _ => None,
         })
@@ -58,6 +58,19 @@ impl Heap {
 
     pub fn is_indexed(&self, h: Handle) -> Result<bool, StorageError> {
         Ok(self.element(h)?.is_some())
+    }
+
+    /// A fixed view of shared storage cannot lose indices when the
+    /// backing store grows. Resizable non-shared storage can also shrink.
+    pub fn variable_index_set(&self, h: Handle) -> Result<bool, StorageError> {
+        let Some(Payload::View(v)) = self.memory(h)? else {
+            return Ok(false);
+        };
+        if v.indexed.is_none() {
+            return Ok(false);
+        }
+        let block = self.block(v.buffer)?.ok_or(StorageError::Kind)?;
+        Ok(v.view().tracks_length() || (block.resizable() && !block.shared()))
     }
 
     pub fn numeric_key(&self, h: Handle, key: &[u16]) -> Result<NumericKey, StorageError> {
@@ -111,7 +124,7 @@ impl Heap {
         let Some(Payload::View(v)) = self.memory(h)? else {
             return Err(StorageError::Kind);
         };
-        self.read_layout(&v[0], i)
+        self.read_layout(v, i)
     }
 
     // A missing element of an integer-indexed view must not fall through
@@ -123,9 +136,9 @@ impl Heap {
         i: u32,
     ) -> Result<Option<PropertyValue>, StorageError> {
         match self.lookup(id).ok_or(StorageError::InvalidHandle)? {
-            Payload::View(v) if v[0].indexed.is_some() => Ok(Some(
-                self.read_layout(&v[0], i)?.unwrap_or(Value::Undefined),
-            )),
+            Payload::View(v) if v.indexed.is_some() => {
+                Ok(Some(self.read_layout(v, i)?.unwrap_or(Value::Undefined)))
+            }
             _ => Ok(None),
         }
     }
@@ -134,12 +147,43 @@ impl Heap {
     fn read_layout(&self, layout: &Layout, i: u32) -> Result<Option<PropertyValue>, StorageError> {
         let element = layout.indexed.ok_or(StorageError::Kind)?;
         let block = self.block(layout.buffer)?.ok_or(StorageError::Kind)?;
-        let Ok(bytes) = layout.view.read(block, i as usize) else {
+        Ok(layout
+            .view()
+            .read_bits(block, i as usize)
+            .ok()
+            .map(|bits| element.decode(bits)))
+    }
+
+    /// The access is revalidated after all guest conversions. One CAS loop
+    /// performs the update even if a peer changes an adjacent integer.
+    pub fn update_indexed(
+        &mut self,
+        h: Handle,
+        i: u32,
+        op: crate::Update,
+    ) -> Result<Option<PropertyValue>, StorageError> {
+        let Some(Payload::View(v)) = self.memory(h)? else {
+            return Err(StorageError::Kind);
+        };
+        let layout = *v;
+        let kind = layout.indexed.ok_or(StorageError::Kind)?;
+        if matches!(
+            kind,
+            Element::Uint8Clamped | Element::Float16 | Element::Float32 | Element::Float64
+        ) {
+            return Err(StorageError::Kind);
+        }
+        let block = self.block_mut(layout.buffer)?;
+        let Ok(range) = layout.view().range(block) else {
             return Ok(None);
         };
-        let mut bits = [0; 8];
-        bits[..bytes.len()].copy_from_slice(bytes);
-        Ok(Some(element.decode(u64::from_le_bytes(bits))))
+        if i as usize >= range.len() / kind.size() {
+            return Ok(None);
+        }
+        let bits = block
+            .update(range.start + i as usize * kind.size(), kind.width(), op)
+            .map_err(storage)?;
+        Ok(Some(kind.decode(bits)))
     }
 
     pub fn indexed_number(&self, h: Handle, i: u32) -> Result<Option<f64>, StorageError> {
@@ -169,12 +213,12 @@ impl Heap {
         let Some(Payload::View(v)) = self.memory(h)? else {
             return Err(StorageError::Kind);
         };
-        let layout = &v[0];
+        let layout = v;
         let element = layout.indexed.ok_or(StorageError::Kind)?;
         self.write_layout(*layout, element, i, element.bits(value)?)
     }
 
-    /// Try an existing ordinary field or an already numeric view store.
+    /// Try an existing field, a guarded array append or a numeric view store.
     /// The reducer reads immutable BigInt limbs only for a matching view.
     /// Returning false requests the observable conversion or setter path.
     #[inline]
@@ -190,10 +234,15 @@ impl Heap {
         }
         let head = self.header_mut(h)?;
         let Identity::Memory(id) = head.identity else {
+            // An array cannot have an own element at or beyond its length.
+            // Check the prototype chain before attempting to extend it.
+            if head.fields.length().is_some_and(|l| l.value <= i) {
+                return self.append_assignment(h, i, value);
+            }
             return Ok(Self::replace_value(head.fields.writable_index(i), value));
         };
         let layout = match self.lookup(id).ok_or(StorageError::InvalidHandle)? {
-            Payload::View(v) if v[0].indexed.is_some() => v[0],
+            Payload::View(v) if v.indexed.is_some() => *v,
             _ => return self.replace_index(h, i, value),
         };
         let element = layout.indexed.ok_or(StorageError::Kind)?;
@@ -216,7 +265,7 @@ impl Heap {
         bits: u64,
     ) -> Result<bool, StorageError> {
         let bytes = bits.to_le_bytes();
-        let (view, buffer) = (layout.view, layout.buffer);
+        let (view, buffer) = (layout.view(), layout.buffer);
         match view.write(
             self.block_mut(buffer)?,
             i as usize,

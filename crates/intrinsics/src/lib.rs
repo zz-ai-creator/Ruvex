@@ -11,10 +11,12 @@ mod realm;
 pub use ordinary::{append, copy_key, decimal, has_own, is_array, string_index};
 pub use realm::{
     Method, adapter_prototype, async_prototype, binary_constructor, collection_family,
-    collection_iterator, disposable_family, error, expose_symbols, generator_family, install,
-    install_global, instant_prototype, internal_method, iterator_family, iterator_prototype,
-    promise_callback, promise_family, proxy_revoker, regexp_iterator_prototype, scalar_prototype,
-    species_key, weak_family,
+    collection_iterator, disposable_family, duration_prototype, error, error_name, expose_symbols,
+    generator_family, install, install_global, instant_prototype, internal_method, iterator_family,
+    iterator_prototype, month_day_prototype, plain_date_prototype, plain_date_time_prototype,
+    plain_time_prototype, promise_callback, promise_family, proxy_revoker, reference_family,
+    regexp_iterator_prototype, scalar_prototype, species_key, weak_family, year_month_prototype,
+    zoned_date_time_prototype,
 };
 use ruvex_value::Value;
 

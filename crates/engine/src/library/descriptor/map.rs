@@ -44,11 +44,7 @@ pub(crate) fn many(c: &mut Invocation<'_>, target: Slot) -> Step {
     let Value::Object(h) = target else {
         return Err(TYPE);
     };
-    if c.protected_global(h) {
-        return Err(UNKNOWN);
-    }
     let props = match c.argument(1)? {
-        Value::Object(handle) if c.protected_global(handle) => return Err(UNKNOWN),
         Value::Object(handle) => handle,
         Value::Null | Value::Undefined => return Err(TYPE),
         // Boxing a nonempty string exposes index zero, whose primitive
@@ -96,7 +92,12 @@ pub(crate) fn many(c: &mut Invocation<'_>, target: Slot) -> Step {
     if c.phase == KEYS {
         // Own keys include non-enumerable entries, which can become
         // enumerable while a preceding getter is running.
-        if let Some((key, _)) = c.heap.own_key_at(props, c.cursor)? {
+        if c.protected_global(props) {
+            if super::super::reflect::snapshot_global_key(c, props, map, true, true)? {
+                return Ok(None);
+            }
+            c.length = 0;
+        } else if let Some((key, _)) = c.heap.own_key_at(props, c.cursor)? {
             if !c
                 .heap
                 .define_key(map, key, Data::ordinary(Value::Undefined), false)?
@@ -148,6 +149,11 @@ pub(crate) fn many(c: &mut Invocation<'_>, target: Slot) -> Step {
     if c.phase == CHECK {
         let current = match &key {
             PropertyKey::Symbol(id) => c.heap.symbol_member(props, *id)?,
+            PropertyKey::Text(name)
+                if c.protected_global(props) && c.script_property(props, name)?.is_some() =>
+            {
+                Some(Data::ordinary(Member::Value(Value::Undefined)))
+            }
             PropertyKey::Text(name) => c.heap.member(props, name)?,
         };
         if !current.is_some_and(|d| d.attributes.enumerable) {

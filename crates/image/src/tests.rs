@@ -185,7 +185,7 @@ fn linked_scripts_recheck_names_and_definite_assignment() {
             DeclareName.indexed(2, 0),
             True.abc(0, 0, 0),
             InitName.indexed(0, 0),
-            BeginScript.indexed(0, 1),
+            BeginScript.indexed(1, 1),
             LoadName.indexed(0, 0),
             Return.abc(0, 0, 0),
         ],
@@ -198,7 +198,7 @@ fn linked_scripts_recheck_names_and_definite_assignment() {
     assert_eq!(encode(&linked).unwrap(), bytes);
     let mut out = String::new();
     disassemble(&linked, &mut out).unwrap();
-    assert!(out.contains("BeginScript script=1"));
+    assert!(out.contains("BeginScript script=1 strict=true"));
     let mut missing = bytes.clone();
     missing[10] ^= (SCRIPT_NAMES >> 16) as u8;
     seal(&mut missing);
@@ -211,8 +211,9 @@ fn linked_scripts_recheck_names_and_definite_assignment() {
         DeclareName.indexed(4, 0)
     );
     for (pc, word, fault) in [
-        (0, BeginScript.indexed(1, 0), Fault::Register),
-        (1, DeclareName.indexed(5, 0), Fault::Reserved),
+        (0, BeginScript.indexed(2, 0), Fault::Reserved),
+        (1, DeclareName.indexed(6, 0), Fault::Reserved),
+        (1, DeclareName.indexed(0x86, 0), Fault::Reserved),
         (1, DeclareName.indexed(0, 1), Fault::Pool),
         (2, InitName.indexed(0, 0), Fault::Uninitialized),
         (5, ProbeName.indexed(0, 1), Fault::Pool),
@@ -1329,6 +1330,67 @@ fn template_objects_and_conversions_validate_before_dispatch() {
 }
 
 #[test]
+fn isolated_source_units_round_trip_and_validate() {
+    let entry = Function {
+        slots: 2,
+        ..Function::default()
+    };
+    let body = Function { start: 2, ..entry };
+    let program = Program::verify_unit(
+        2,
+        vec![
+            Closure.indexed(0, 1),
+            Return.abc(0, 0, 0),
+            Return.abc(1, 0, 0),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![entry, body],
+    )
+    .unwrap();
+    let bare = encode(&program).unwrap();
+    let text = String::from(r"x=>'\ud800\udfff\ud800'");
+    let len = text.len() as u32;
+    let program = program
+        .with_function_text(FunctionText {
+            text,
+            ranges: vec![(0, 0), (0, len)],
+        })
+        .unwrap()
+        .with_synthetic_offsets(vec![4, 10])
+        .unwrap();
+    let image = encode(&program).unwrap();
+    let loaded = decode(&image).unwrap();
+    assert_eq!(encode(&loaded).unwrap(), image);
+    let expected = "x=>'"
+        .encode_utf16()
+        .chain([0xd800, 0xdfff])
+        .chain(r"\ud800'".encode_utf16());
+    assert!(loaded.function_units(1).unwrap().eq(expected));
+    assert_eq!(encode(&loaded.without_function_text()).unwrap(), bare);
+    for (offset, value) in [
+        (20, 0u32),
+        (20, u32::MAX),
+        (24, 0),
+        (24, u32::MAX),
+        (28, 4),
+        (28, 5),
+        (12, 6),
+        (16, 12),
+    ] {
+        let mut bad = image.clone();
+        let i = bare.len() + offset;
+        bad[i..i + 4].copy_from_slice(&value.to_le_bytes());
+        seal(&mut bad);
+        assert!(matches!(
+            decode(&bad),
+            Err(Error::Layout | Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
 fn source_metadata_is_bounded_even_with_a_valid_checksum() {
     let entry = Function {
         slots: 2,
@@ -1360,6 +1422,40 @@ fn source_metadata_is_bounded_even_with_a_valid_checksum() {
     let bytes = encode(&program).unwrap();
     let offset = bare.len();
     assert_eq!(bytes.len(), offset + 20 + len);
+    for n in [
+        ruvex_bytecode::MAX_FUNCTION_BYTES + 1,
+        ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES,
+    ] {
+        let large = decode(&bare)
+            .unwrap()
+            .with_large_function_text(FunctionText {
+                text: "x".repeat(n),
+                ranges: vec![(0, 0), (0, n as u32)],
+            })
+            .unwrap();
+        let mut image = encode(&large).unwrap();
+        assert_eq!(&image[offset..offset + 4], b"LTXT");
+        let loaded = decode(&image).unwrap();
+        assert_eq!(loaded.function_source(1), large.function_source(1));
+        assert_eq!(encode(&loaded).unwrap(), image);
+        image[offset..offset + 4].copy_from_slice(b"FTXT");
+        seal(&mut image);
+        assert!(decode(&image).is_err());
+    }
+    let mut noncanonical = bytes.clone();
+    noncanonical[offset..offset + 4].copy_from_slice(b"LTXT");
+    seal(&mut noncanonical);
+    assert!(decode(&noncanonical).is_err());
+    let n = ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES + 1;
+    assert!(
+        decode(&bare)
+            .unwrap()
+            .with_large_function_text(FunctionText {
+                text: "x".repeat(n),
+                ranges: vec![(0, 0), (0, n as u32)],
+            })
+            .is_err()
+    );
     let result = decode(&bytes).unwrap();
     assert_eq!(result.function_source(1), Some("x=>/*λ*/x"));
     assert_eq!(encode(&result).unwrap(), bytes);
@@ -1604,5 +1700,135 @@ fn variable_directory_operands_round_trip() {
         vec![1, 0, 3, 120],
     ] {
         assert!(verify(bad).is_err());
+    }
+}
+
+#[test]
+fn direct_result_facts_are_recomputed_on_load() {
+    let root = Function {
+        slots: 2,
+        ..Function::default()
+    };
+    let inner = Function {
+        start: 2,
+        slots: 5,
+        parameters: 2,
+        length: 2,
+        ..root
+    };
+    for result in [2, 4] {
+        let program = Program::verify_unit(
+            5,
+            vec![
+                Closure.indexed(0, 1),
+                Return.abc(0, 0, 0),
+                Plus.abc(4, 2, 3),
+                Return.abc(result, 0, 0),
+            ],
+            vec![],
+            vec![],
+            vec![],
+            vec![root, inner],
+        )
+        .unwrap();
+        let bytes = encode(&program).unwrap();
+        let loaded = decode(&bytes).unwrap();
+        assert!(!loaded.direct_result(0));
+        assert_eq!(loaded.direct_result(1), result == 4);
+        assert_eq!(loaded.direct_result(1), program.direct_result(1));
+        assert_eq!(encode(&loaded).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn object_capacity_is_bounded_and_not_a_register() {
+    for hint in 0..=3 {
+        let p = Program::verify(
+            1,
+            vec![NewObject.abc(0, hint, 0), Return.abc(0, 0, 0)],
+            vec![],
+        )
+        .unwrap();
+        let bytes = encode(&p).unwrap();
+        let restored = decode(&bytes).unwrap();
+        assert_eq!(restored.words(), p.words());
+        assert_eq!(encode(&restored).unwrap(), bytes);
+        let mut listing = String::new();
+        disassemble(&restored, &mut listing).unwrap();
+        assert!(listing.contains(&alloc::format!("NewObject r0, capacity={hint}")));
+        for word in [
+            NewObject.abc(0, 4, 0),
+            NewObject.abc(0, 255, 0),
+            NewObject.abc(0, hint, 1),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[HEADER..HEADER + 4].copy_from_slice(&word.to_le_bytes());
+            seal(&mut invalid);
+            assert_eq!(
+                decode(&invalid).unwrap_err(),
+                Error::Invalid(Invalid {
+                    pc: 0,
+                    fault: Fault::Reserved
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn loose_reference_pair_is_live_and_checked() {
+    let verify = |slots, init, idx| {
+        Program::verify_literals(
+            slots,
+            vec![
+                ResolveLoose.indexed(0, 0),
+                init,
+                PutLoose.indexed(0, idx),
+                Return.abc(0, 0, 0),
+            ],
+            vec![],
+            vec![vec![120]],
+        )
+    };
+    let p = verify(2, True.abc(1, 0, 0), 0).unwrap();
+    let bytes = encode(&p).unwrap();
+    let linked = decode(&bytes).unwrap();
+    assert_eq!(linked.words(), p.words());
+    assert_eq!(
+        verify(1, True.abc(0, 0, 0), 0).unwrap_err().fault,
+        Fault::Register
+    );
+    assert_eq!(
+        verify(2, True.abc(0, 0, 0), 0).unwrap_err().fault,
+        Fault::Uninitialized
+    );
+    assert_eq!(
+        verify(2, True.abc(1, 0, 0), 1).unwrap_err().fault,
+        Fault::Pool
+    );
+}
+
+#[test]
+fn nullish_operand_round_trip_and_validation() {
+    let verify = |word| {
+        Program::verify(
+            2,
+            vec![Null.abc(0, 0, 0), word, Return.abc(1, 0, 0)],
+            vec![],
+        )
+    };
+    let program = verify(IsNullish.abc(1, 0, 0)).unwrap();
+    let restored = decode(&encode(&program).unwrap()).unwrap();
+    assert_eq!(program.words(), restored.words());
+    let mut text = String::new();
+    disassemble(&restored, &mut text).unwrap();
+    assert!(text.contains("IsNullish"));
+    for (word, fault) in [
+        (IsNullish.abc(1, 2, 0), Fault::Register),
+        (IsNullish.abc(2, 0, 0), Fault::Register),
+        (IsNullish.abc(1, 0, 1), Fault::Reserved),
+        (IsNullish.abc(1, 1, 0), Fault::Uninitialized),
+    ] {
+        assert_eq!(verify(word).unwrap_err().fault, fault);
     }
 }

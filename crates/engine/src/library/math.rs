@@ -51,9 +51,15 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, op: Method) -> Step {
     let Some(x) = c.number_step(first)? else {
         return Ok(None);
     };
+    unary(op, x).map(Some).ok_or(UNKNOWN)
+}
+
+// Only operations that consume one Number and finish in the current step.
+pub(super) fn unary(op: Method, x: f64) -> Option<Slot> {
+    use Method::*;
     let n = match op {
-        GlobalFinite => return Ok(Some(Value::Boolean(x.is_finite()))),
-        GlobalNaN => return Ok(Some(Value::Boolean(x.is_nan()))),
+        GlobalFinite => return Some(Value::Boolean(x.is_finite())),
+        GlobalNaN => return Some(Value::Boolean(x.is_nan())),
         Abs => x.abs(),
         Acos => math::acos(x),
         Acosh => math::acosh(x),
@@ -86,9 +92,9 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, op: Method) -> Step {
         Sqrt => math::sqrt(x),
         Sign if x == 0.0 || x.is_nan() => x,
         Sign => 1.0_f64.copysign(x),
-        _ => return Err(UNKNOWN),
+        _ => return None,
     };
-    Ok(Some(Value::Number(n)))
+    Some(Value::Number(n))
 }
 
 fn reduce(c: &mut Invocation<'_>, op: Method) -> Step {
@@ -105,19 +111,27 @@ fn reduce(c: &mut Invocation<'_>, op: Method) -> Step {
         let Some(x) = c.number_step(input)? else {
             return Ok(None);
         };
-        if op == Method::Hypot {
-            let (scale, sum) = math::add_square(acc, f64::from_bits(c.length), x);
-            acc = scale;
-            c.length = sum.to_bits();
-        } else if x.is_nan()
-            || (maximum && x > acc)
-            || (!maximum && x < acc)
-            || (x == 0.0 && acc == 0.0 && x.is_sign_positive() == maximum)
-        {
-            acc = x;
-        }
+        let mut sum_bits = c.length;
+        let mut add = |x: f64| {
+            if op == Method::Hypot {
+                let (scale, sum) = math::add_square(acc, f64::from_bits(sum_bits), x);
+                acc = scale;
+                sum_bits = sum.to_bits();
+            } else if x.is_nan()
+                || (maximum && x > acc)
+                || (!maximum && x < acc)
+                || (x == 0.0 && acc == 0.0 && x.is_sign_positive() == maximum)
+            {
+                acc = x;
+            }
+        };
+        add(x);
         c.cursor += 1;
         c.phase = 0;
+        if c.cursor < c.count as usize {
+            c.consume_numbers(add);
+        }
+        c.length = sum_bits;
         if c.cursor < c.count as usize {
             c.saved = Some(Value::Number(acc));
             return Ok(None);

@@ -81,6 +81,39 @@ fn walk(c: &mut Invocation<'_>, callback: Slot, op: Method, typed: bool) -> Step
             _ => Value::Undefined,
         }));
     }
+    if fold
+        && c.phase == READ
+        && let Value::Object(method) = callback
+        && c.fold_numbers(method, base, op == ArrayReduceRight)
+    {
+        return Ok(None);
+    }
+    if c.phase == READ
+        && matches!(
+            op,
+            ArrayEvery
+                | ArraySome
+                | ArrayFind
+                | ArrayFindLast
+                | ArrayFindIndex
+                | ArrayFindLastIndex
+        )
+        && let Value::Object(method) = callback
+    {
+        let start = c.cursor;
+        let reverse = matches!(op, ArrayFindLast | ArrayFindLastIndex);
+        let stop = op != ArrayEvery;
+        if let Some((i, value)) = c.search_numbers(method, base, reverse, c.argument(1)?, stop) {
+            return Ok(Some(match op {
+                ArrayEvery | ArraySome => Value::Boolean(stop),
+                ArrayFind | ArrayFindLast => value,
+                _ => Value::Number(f64::from(i)),
+            }));
+        }
+        if c.cursor != start {
+            return Ok(None);
+        }
+    }
     let position = if matches!(op, ArrayFindLast | ArrayFindLastIndex | ArrayReduceRight) {
         c.length - 1 - c.cursor as u64
     } else {

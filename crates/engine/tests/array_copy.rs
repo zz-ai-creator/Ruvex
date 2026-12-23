@@ -140,6 +140,14 @@ fn change_by_copy_uses_live_reads_and_dense_results() {
 #[test]
 fn stable_sort_preserves_holes_and_observable_conversions() {
     for src in [
+        "let a=[{x:42},{x:1},{x:2}];a.sort((x,y)=>{a.length=0;return x.x-y.x});a[2].x",
+        "let a=[9,2,4,7,6,5,1,8,3];let b=a.toSorted((x,y)=>x-y);b.join('')==='123456789'&&a[0]===9&&42",
+        "let a=[30,20,31,21,32,22,33];a.sort((x,y)=>(x>=30)-(y>=30));a.join()==='20,21,22,30,31,32,33'&&42",
+        "let a=[3,2,1];a.sort((x,y)=>[x-y,0].sort((a,b)=>b-a)[0]||x-y);a.join()==='1,2,3'&&42",
+        "let a=[42,1];let b=a.toSorted((x,y)=>x-y);a[0]===42&&b[1]",
+        "let a=[42,1,3,2,4];a.sort((x,y)=>x-y);a.join()==='1,2,3,4,42'&&42",
+        "let a=[42,1];a.sort(()=>NaN);a[0]",
+        "let a=[undefined,42];a.sort(()=>{throw 1});a[0]",
         "let n=0;Array.prototype.sort.call({length:1,get 0(){n+=40;return 2},set 0(v){n+=v}});n",
         "let b=new ArrayBuffer(4,{maxByteLength:8});let a=new Uint8Array(b);a.set([42,3,1,2]);Array.prototype.sort.call(a,(x,y)=>{b.resize(8);return x-y});a[3]",
         "let b=new ArrayBuffer(4,{maxByteLength:8});let a=new Uint8Array(b);a.set([50,42,44,43]);Array.prototype.sort.call(a,(x,y)=>{b.resize(2);return x-y});a[0]",
@@ -197,5 +205,74 @@ fn flattening_uses_heap_frames_and_respects_fuel() {
         assert_eq!(task.resume(&mut fuel), Progress::Paused);
         assert_eq!(fuel, 0);
         task.collect().unwrap();
+    }
+}
+
+#[test]
+fn array_layout_transitions_preserve_accessors_prototypes_and_key_order() {
+    for src in [
+        "let a=[40,2,3];delete a[1];let p=Object.create(Array.prototype);p[1]=2;Object.setPrototypeOf(a,p);a.tag=true;a[0]+a[1]",
+        "let a=[1,2,3];Object.defineProperty(a,1,{get(){return 42},configurable:false});a[1000]=4;try{a.length=0}catch(e){}a.length===2&&a[1]",
+        "let a=[0,42];let k=Symbol();a[k]=4;a['01']=1;Reflect.ownKeys(a)[4]===k&&a[1]",
+        "let a=[42];a[999]=2;delete a[999];Object.freeze(a);a[1000]=9;a.length===1000&&a[0]",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn final_length_assignment_observes_write_barriers() {
+    for src in [
+        "let a=[];Object.defineProperty(a,'length',{writable:false});try{a.push();0}catch(e){e instanceof TypeError?42:0}",
+        "let n=0;let a=new Proxy([],{set(t,k,v){if(k==='length')n++;t[k]=v;return true}});a.push(41);a[0]+n",
+        "let n=0;let o={get length(){return 42},set length(v){n=v}};Array.prototype.push.call(o);n",
+        "let a=[];Object.defineProperty(Array.prototype,0,{set(v){}});a.push(42);a.length===1&&!(Object.hasOwn(a,0))?42:0",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn singleton_sort_observes_lookup_writeback_and_deletion() {
+    for source in [
+        "let log='';let a=new Proxy({0:42,length:1},{has(){log+='h';return true},get(t,k){log+=k==='length'?'l':'g';return t[k]},set(){log+='s';return true}});Array.prototype.sort.call(a,()=>{throw 1});if(log!=='lhgs')throw 1;42",
+        "try{Object.freeze([42]).sort();throw 1}catch(e){if(!(e instanceof TypeError))throw e}42",
+        "let a=Object.create({0:42,length:1});Array.prototype.sort.call(a);if(!Object.hasOwn(a,'0'))throw 1;42",
+        "let log='';Array.prototype.sort.call(new Proxy({length:1},{has(){log+='h';return false},deleteProperty(){log+='d';return true}}));if(log!=='hd')throw 1;42",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn sort_stops_on_first_failed_proxy_deletion() {
+    for source in [
+        "let n=0;let p=new Proxy({length:2},{has(){return false},deleteProperty(){n++;return false}});try{Array.prototype.sort.call(p)}catch(e){if(e instanceof TypeError)n+=41};n",
+        "let n=0;let p=new Proxy({length:2},{has(){return false},deleteProperty(){n++;throw 41}});try{Array.prototype.sort.call(p)}catch(e){n+=e};n",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn constructors_can_return_the_global_object() {
+    for source in [
+        "let a=[41];a.constructor={[Symbol.species]:function(){return globalThis}};let r=a.map(x=>x+1);r===globalThis&&r[0]===42&&42",
+        "let a=[41];a.constructor={[Symbol.species]:function(){return globalThis}};let r=a.filter(x=>true);r===globalThis&&r[0]===41&&42",
+        "let a=[41];a.constructor={[Symbol.species]:function(){return globalThis}};let r=a.slice();r===globalThis&&r[0]===41&&42",
+        "let a=[41];a.constructor={[Symbol.species]:function(){return globalThis}};let r=a.concat();r===globalThis&&r[0]===41&&42",
+        "let a=[41];a.constructor={[Symbol.species]:function(){return globalThis}};let r=a.splice(0,1);r===globalThis&&r[0]===41&&42",
+        "let a=[41];a.constructor={[Symbol.species]:function(){return globalThis}};let r=a.flat();r===globalThis&&r[0]===41&&42",
+        "let a=[41];a.constructor={[Symbol.species]:function(){return globalThis}};let r=a.flatMap(x=>[x]);r===globalThis&&r[0]===41&&42",
+        "function C(){return globalThis}let r=Array.of.call(C,42);r===globalThis&&r.length===1&&r[0]",
+        "function C(){return globalThis}let r=Array.from.call(C,{length:1,0:42});r===globalThis&&r.length===1&&r[0]",
+        "function C(){return globalThis}let r=Array.from.call(C,[42]);r===globalThis&&r.length===1&&r[0]",
+        "function C(){return globalThis}let n=0;Object.defineProperty(globalThis,'length',{set(v){n=v+41}});Array.from.call(C,[0]);n",
+        "function C(){return globalThis}let n=0;Object.defineProperty(globalThis,'length',{value:1});try{Array.of.call(C,42)}catch(e){if(e instanceof TypeError)n=globalThis[0]};n",
+        "function C(){return globalThis}let n=0;Object.defineProperty(globalThis,0,{value:4});let i={[Symbol.iterator](){return this},next(){return {value:1}},return(){n++;return {}}};try{Array.from.call(C,i)}catch(e){if(e instanceof TypeError)n+=41};n",
+        "function C(){return globalThis}Object.defineProperty(globalThis,0,{configurable:true,set(){throw 0}});Array.of.call(C,42);Object.getOwnPropertyDescriptor(globalThis,'0').value",
+        "function C(){return globalThis}let n=0;Object.preventExtensions(globalThis);try{Array.of.call(C,42)}catch(e){if(e instanceof TypeError)n=42};n",
+    ] {
+        check(source);
     }
 }

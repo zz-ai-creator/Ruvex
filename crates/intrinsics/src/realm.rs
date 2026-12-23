@@ -34,6 +34,9 @@ methods! {
     Array,
     IsArray,
     ArrayFrom,
+    ArrayFromAsync,
+    ArrayResume,
+    ArrayReject,
     ArrayOf,
     IsError,
     Function, AsyncFunctionCtor, GeneratorFunctionCtor, AsyncGeneratorFunctionCtor,
@@ -47,6 +50,7 @@ methods! {
     ProxyCopy,
     ProxyField,
     ProxyNextKey,
+    GlobalRead, GlobalProbe, GlobalMissing, GlobalWrite, GlobalStrictWrite,
     ProxyStrictSet,
     ProxyStrictDelete,
     ProxyCallable,
@@ -119,6 +123,7 @@ methods! {
     IsSealed,
     PreventExtensions,
     Seal,
+    DefineGetter, DefineSetter, LookupGetter, LookupSetter,
     DefineProperty,
     DefineProperties,
     Error,
@@ -151,7 +156,7 @@ methods! {
     Boolean,
     NumberValue,
     BooleanValue,
-    NumberToString,
+    NumberToString, NumberFixed, NumberPrecision, NumberExponential,
     BooleanToString,
     IsFinite,
     IsNaN,
@@ -164,7 +169,7 @@ methods! {
     StartsWith,
     EndsWith,
     IsWellFormed,
-    ToWellFormed, UpperCase, LowerCase,
+    ToWellFormed, UpperCase, LowerCase, LocaleLower, LocaleUpper, Normalize, LocaleCompare,
     PadStart,
     PadEnd,
     Repeat,
@@ -219,6 +224,8 @@ methods! {
     Sqrt,
     SumPrecise,
     Trunc,
+    AtomicAdd, AtomicSub, AtomicAnd, AtomicOr, AtomicXor, AtomicExchange, AtomicCompareExchange, AtomicLoad, AtomicStore, AtomicIsLockFree, AtomicPause, AtomicNotify, AtomicWait, AtomicWaitAsync,
+    SharedArrayBuffer, SharedLength, SharedMaximum, SharedGrowable, SharedGrow, SharedSlice,
     ArrayBuffer,
     BufferIsView,
     BufferLength,
@@ -282,8 +289,9 @@ methods! {
     SymbolToString,
     SymbolPrimitive,
     AsyncEntry, AsyncNext, AsyncThrow, SyncContinuation, SyncRejected, SyncDone, SyncValue,
-    Eval, AggregateError, PromiseErrorList, PromiseAll, PromiseAny, PromiseAllSettled, PromiseRace, PromiseAllOk, PromiseAnyErr, PromiseSettledOk, PromiseSettledErr,
+    Eval, RunScript, AggregateError, PromiseErrorList, PromiseAll, PromiseAny, PromiseAllSettled, PromiseRace, PromiseAllOk, PromiseAnyErr, PromiseSettledOk, PromiseSettledErr,
     ModuleAwait,ModuleJoin,ImportCall,ImportResolve,PromiseFinally, PromiseFinallyOk, PromiseFinallyErr, PromiseValue, PromiseThrow, PromiseTry, PromiseJob, PromiseThen, PromiseCatch, PromiseCtor, PromiseResolve, PromiseReject, PromiseWithResolvers, PromiseExecutor, PromiseFulfillFn, PromiseRejectFn,
+    RegistryCtor, RegistryRegister, RegistryUnregister, WeakRefCtor, WeakRefDeref,
     WeakMapCtor, WeakMapSet, WeakMapGet, WeakMapDelete, WeakMapHas, WeakMapGetOrInsert, WeakMapGetOrInsertComputed,
     WeakSetCtor, WeakSetAdd, WeakSetDelete, WeakSetHas,
     MapGroupBy, MapGetOrInsert, MapGetOrInsertComputed,
@@ -309,7 +317,15 @@ methods! {
     Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
     RegExpHasIndices, RegExpGlobal, RegExpIgnoreCase, RegExpMultiline, RegExpDotAll, RegExpUnicode, RegExpUnicodeSets, RegExpSticky,
     RegExpText, RegExpSource, RegExpFlags, RegExpTest,
-    Instant, InstantMs, InstantNs, InstantFrom, InstantCompare, InstantEquals, InstantRound, TemporalPending, InstantGetMs, InstantGetNs, InstantString, InstantJSON, InstantValue, DateInstant,
+    Instant, InstantMs, InstantNs, InstantFrom, InstantCompare, InstantEquals, InstantRound, InstantSince, InstantUntil,
+    InstantZone,CivilZone, ZonedDateTime, ZoneCalendarId, ZoneEra, ZoneEraYear, ZoneYear, ZoneMonth, ZoneMonthCode, ZoneDay, ZoneDayOfWeek, ZoneDayOfYear, ZoneWeekOfYear, ZoneYearOfWeek, ZoneDaysInWeek, ZoneDaysInMonth, ZoneDaysInYear, ZoneMonthsInYear, ZoneInLeapYear, ZoneHour, ZoneMinute, ZoneSecond, ZoneMillisecond, ZoneMicrosecond, ZoneNanosecond, ZoneTimeZoneId, ZoneOffset, ZoneOffsetNanoseconds, ZoneEpochMilliseconds, ZoneEpochNanoseconds, ZoneHoursInDay, ZoneToPlainDate, ZoneToPlainTime, ZoneToPlainDateTime, ZoneToInstant, ZoneWithTimeZone, ZoneWithCalendar, ZoneToString, ZoneToJSON, ZoneToLocaleString, ZoneFrom, ZoneCompare, ZoneEquals, ZoneAdd, ZoneSubtract, ZoneWithPlainTime, ZoneUntil, ZoneSince, ZoneRound, ZoneWith, ZoneTransition, ZoneValueOf, ZoneStartOfDay,
+    PlainYearMonth, YmCalendarId, YmEra, YmEraYear, YmYear, YmMonth, YmMonthCode, YmDaysInMonth, YmDaysInYear, YmMonthsInYear, YmInLeapYear, YmFrom, YmWith, YmAdd, YmSubtract, YmUntil, YmSince, YmEquals, YmToString, YmToJSON, YmToLocaleString, YmValueOf, YmToPlainDate, YmCompare,
+    PlainMonthDay, MdCalendarId, MdMonthCode, MdDay, MdFrom, MdWith, MdEquals, MdToString, MdToJSON, MdToLocaleString, MdValueOf, MdToPlainDate,
+    PlainToYearMonth, PlainToMonthDay, PlainZone, PlainCombine, PlainDateTime, CivilCalendarId, CivilEra, CivilEraYear, CivilYear, CivilMonth, CivilMonthCode, CivilDay, CivilDayOfWeek, CivilDayOfYear, CivilWeekOfYear, CivilYearOfWeek, CivilDaysInWeek, CivilDaysInMonth, CivilDaysInYear, CivilMonthsInYear, CivilInLeapYear, CivilHour, CivilMinute, CivilSecond, CivilMillisecond, CivilMicrosecond, CivilNanosecond, CivilFrom, CivilCompare, CivilWithCalendar, CivilWithPlainTime, CivilAdd, CivilSubtract, CivilRound, CivilWith, CivilUntil, CivilSince, CivilEquals, CivilToString, CivilToLocaleString, CivilToJSON, CivilValueOf, CivilToPlainDate, CivilToPlainTime,
+    PlainTime, ClockFrom, ClockCompare, ClockHour, ClockMinute, ClockSecond, ClockMillisecond, ClockMicrosecond, ClockNanosecond, ClockWith, ClockAdd, ClockSubtract, ClockUntil, ClockSince, ClockRound, ClockEquals, ClockToString, ClockToLocaleString, ClockToJSON, ClockValueOf,
+    PlainDate, PlainFrom, PlainCompare, PlainCalendarId, PlainEra, PlainEraYear, PlainYear, PlainMonth, PlainMonthCode, PlainDay, PlainDayOfWeek, PlainDayOfYear, PlainWeekOfYear, PlainYearOfWeek, PlainDaysInWeek, PlainDaysInMonth, PlainDaysInYear, PlainMonthsInYear, PlainInLeapYear, PlainWithCalendar, PlainWith, PlainEquals, PlainAdd, PlainSubtract, PlainUntil, PlainSince, PlainToString, PlainToJSON, PlainToLocaleString, PlainValueOf,
+    Duration, DurationFrom, DurationRound, DurationTotal, DurationWith, DurationAdd, DurationSubtract, DurationCompare, DurationLocale, InstantLocale, DurationNegated, DurationAbs, DurationValue, DurationString, DurationJSON, DurationYears, DurationMonths, DurationWeeks, DurationDays, DurationHours, DurationMinutes, DurationSeconds, DurationMilliseconds, DurationMicroseconds, DurationNanoseconds, DurationSign, DurationBlank,
+     InstantAdd, InstantSubtract, NowInstant, NowZoneId, NowDate, NowTime, NowDateTime, NowZoned, InstantGetMs, InstantGetNs, InstantString, InstantJSON, InstantValue, DateInstant,
     DatePrimitive, DateToJSON, DateLocale, DateLocaleDate, DateLocaleTime, Date,DateNow,DateUTC,DateParse,DateValueOf,DateGetTime,DateGetTimezoneOffset,DateToISOString,DateToString,DateToDateString,DateToTimeString,DateToUTCString,DateSetTime,DateGetFullYear,DateSetFullYear,DateGetUTCFullYear,DateSetUTCFullYear,DateGetMonth,DateSetMonth,DateGetUTCMonth,DateSetUTCMonth,DateGetDate,DateSetDate,DateGetUTCDate,DateSetUTCDate,DateGetHours,DateSetHours,DateGetUTCHours,DateSetUTCHours,DateGetMinutes,DateSetMinutes,DateGetUTCMinutes,DateSetUTCMinutes,DateGetSeconds,DateSetSeconds,DateGetUTCSeconds,DateSetUTCSeconds,DateGetMilliseconds,DateSetMilliseconds,DateGetUTCMilliseconds,DateSetUTCMilliseconds,DateGetDay,DateGetUTCDay,
     RegExp,
     RegExpInput, RegExpSetInput, RegExpLastMatch, RegExpLastParen, RegExpLeft, RegExpRight, RegExpCapture,
@@ -321,7 +337,9 @@ methods! {
     EncodeUri, EncodeComponent, DecodeUri, DecodeComponent, Escape, Unescape,
     ErrorDisplay,
     SuppressedError,
-    Unavailable,
+    HtmlAnchor, HtmlBig, HtmlBlink, HtmlBold, HtmlFontcolor, HtmlFontsize, HtmlFixed, HtmlItalics, HtmlLink, HtmlSmall, HtmlStrike, HtmlSub, HtmlSup,
+    DateGetYear, DateSetYear,
+    RegExpCompile,
 }
 
 mod binary;
@@ -329,7 +347,11 @@ pub use binary::binary_constructor;
 mod globals;
 mod temporal;
 pub use globals::install_global;
-pub use temporal::instant_prototype;
+pub use temporal::{
+    duration_prototype, instant_prototype, month_day_prototype, plain_date_prototype,
+    plain_date_time_prototype, plain_time_prototype, year_month_prototype,
+    zoned_date_time_prototype,
+};
 mod scalar;
 mod symbols;
 mod tables;
@@ -337,7 +359,7 @@ pub use scalar::scalar_prototype;
 pub use symbols::{
     adapter_prototype, async_prototype, collection_family, collection_iterator, disposable_family,
     expose_symbols, generator_family, iterator_family, iterator_prototype, promise_callback,
-    promise_family, regexp_iterator_prototype, species_key, weak_family,
+    promise_family, reference_family, regexp_iterator_prototype, species_key, weak_family,
 };
 
 const METHOD: Attributes = Attributes {
@@ -464,6 +486,13 @@ const ERRORS: [(&str, Method); 9] = [
     ("SuppressedError", Method::SuppressedError),
 ];
 
+pub fn error_name(kind: Method) -> Option<&'static str> {
+    ERRORS
+        .iter()
+        .find(|(_, k)| *k == kind)
+        .map(|(name, _)| *name)
+}
+
 /// Error construction uses the original prototype even when a global was overwritten.
 pub fn error(
     heap: &mut Heap,
@@ -472,11 +501,7 @@ pub fn error(
 ) -> Result<Handle, StorageError> {
     install(heap)?;
     let registry = heap.realm().ok_or(StorageError::Kind)?.registry;
-    let name = ERRORS
-        .iter()
-        .find(|(_, k)| *k == kind)
-        .ok_or(StorageError::Kind)?
-        .0;
+    let name = error_name(kind).ok_or(StorageError::Kind)?;
     let Value::Object(proto) = heap
         .own(registry, &text(name)?)?
         .ok_or(StorageError::Kind)?
@@ -555,7 +580,7 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
     let regexp = heap.object()?;
     heap.set_prototype(regexp, Prototype::Link(object))?;
     put(heap, registry, "RegExp", Value::Object(regexp), METHOD)?;
-    declare(heap, regexp, "compile", 2, Method::Unavailable)?;
+    declare(heap, regexp, "compile", 2, Method::RegExpCompile)?;
     declare(heap, regexp, "toString", 0, Method::RegExpText)?;
     for (name, display, op) in [
         ("hasIndices", "get hasIndices", Method::RegExpHasIndices),
@@ -591,32 +616,20 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
             },
             method,
         )?;
-        let proto = heap.object()?;
+        let display = if base.is_none() {
+            NonZeroU16::new(Method::ErrorDisplay as u16)
+        } else {
+            None
+        };
+        let proto = heap.error_prototype(ctor, display)?;
         if let Some((parent, constructor)) = base {
             heap.set_prototype(proto, Prototype::Link(parent))?;
             heap.set_prototype(ctor, Prototype::Link(constructor))?;
         } else {
             heap.set_prototype(proto, Prototype::Link(object))?;
             declare(heap, ctor, "isError", 1, Method::IsError)?;
-            declare(heap, proto, "toString", 0, Method::ErrorDisplay)?;
             base = Some((proto, ctor));
         }
-        let label = heap.insert(text(name)?)?;
-        put(
-            heap,
-            proto,
-            "name",
-            Value::String(PayloadKey::Dynamic(label)),
-            METHOD,
-        )?;
-        put(
-            heap,
-            proto,
-            "message",
-            Value::String(PayloadKey::Empty),
-            METHOD,
-        )?;
-        put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
         put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
         put(heap, registry, name, Value::Object(proto), FIXED)?;
     }
@@ -648,6 +661,74 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_realms_keep_intrinsics_across_collection() {
+        let mut heap = Heap::new(4 << 20);
+        let early = heap.object().unwrap();
+        install(&mut heap).unwrap();
+        let main = heap.realm().unwrap();
+        let a = heap.create_realm(install).unwrap();
+        let b = heap.create_realm(install).unwrap();
+        assert_ne!(main.object, a.object);
+        assert_ne!(b.function, a.function);
+        assert_eq!(heap.realm().unwrap().bindings, main.bindings);
+        let symbol = text("Symbol").unwrap();
+        let iterator = text("iterator").unwrap();
+        install_global(&mut heap, &symbol).unwrap();
+        let shared = heap.well_known(&iterator).unwrap().unwrap();
+        let previous = heap.enter_realm_of(a.object).unwrap();
+        let array = heap.array().unwrap();
+        install_global(&mut heap, &symbol).unwrap();
+        assert_eq!(heap.well_known(&iterator).unwrap(), Some(shared));
+        assert_eq!(heap.prototype(early).unwrap(), Prototype::Link(main.object));
+        let scalar = scalar_prototype(&mut heap, ruvex_heap::Scalar::Number(0.)).unwrap();
+        heap.enter_realm_of(b.object).unwrap();
+        heap.collect(&[early, array]).unwrap();
+        assert_eq!(heap.prototype(array).unwrap(), Prototype::Link(a.array));
+        assert!(
+            !heap
+                .set_prototype(a.object, Prototype::Link(b.object))
+                .unwrap()
+        );
+        let data = heap
+            .observed_member(a.array, &text("push").unwrap())
+            .unwrap()
+            .unwrap();
+        let ruvex_heap::Member::Value(Value::Object(push)) = data.value else {
+            panic!()
+        };
+        assert_eq!(heap.prototype(push).unwrap(), Prototype::Link(a.function));
+        assert_eq!(heap.realm().unwrap().object, b.object);
+        assert_ne!(
+            scalar_prototype(&mut heap, ruvex_heap::Scalar::Number(0.)).unwrap(),
+            scalar
+        );
+        heap.enter_realm_of(a.object).unwrap();
+        assert_eq!(
+            scalar_prototype(&mut heap, ruvex_heap::Scalar::Number(0.)).unwrap(),
+            scalar
+        );
+        heap.enter_realm_of(previous).unwrap();
+        assert_eq!(heap.realm().unwrap().object, main.object);
+    }
+
+    #[test]
+    fn failed_realm_creation_restores_context() {
+        let mut heap = Heap::new(1 << 20);
+        install(&mut heap).unwrap();
+        let root = heap.realm().unwrap().bindings;
+        assert!(matches!(
+            heap.create_realm(|h| {
+                h.object()?;
+                Err(StorageError::Limit)
+            }),
+            Err(StorageError::Limit)
+        ));
+        assert_eq!(heap.realm().unwrap().bindings, root);
+        heap.collect(&[]).unwrap();
+        assert!(heap.create_realm(install).is_ok());
+    }
+
     #[test]
     fn method_ids_are_dense_and_checked() {
         for (i, &method) in Method::ALL.iter().enumerate() {

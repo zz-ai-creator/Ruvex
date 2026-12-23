@@ -106,6 +106,20 @@ pub(in crate::library) fn collection(c: &mut Invocation<'_>, op: Method, input: 
                 return Ok(None);
             }
         }
+        if op == ProxyCopy
+            && let Value::Object(h) = input
+            && c.protected_global(h)
+            && let Some(name) = c.string_units(k)
+        {
+            if reflect::global_visibility(c, h, name)? == Some(true) {
+                let f = standard::internal_method(c.heap, ReflectGet)?;
+                c.call_two(f, Value::Undefined, [input, k]);
+                c.phase = VALUE;
+            } else {
+                c.cursor += 1;
+            }
+            return Ok(None);
+        }
         if op != Seal {
             let f = standard::internal_method(c.heap, ReflectGetOwnPropertyDescriptor)?;
             c.call_two(f, Value::Undefined, [input, k]);

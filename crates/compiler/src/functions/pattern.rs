@@ -1,8 +1,27 @@
 //! Emit binding patterns into the same physical register file as expressions.
 //! Each nested source stays in a temporary until all its keys have run.
 use super::*;
+use crate::objects::SavedWrite;
 use control::{close_iterator, marker};
 use ruvex_syntax::Pattern;
+
+#[derive(Clone, Copy)]
+enum Reference {
+    Direct,
+    Property { write: u32, width: u16 },
+    Member(Option<SavedWrite>),
+    Saved(SavedWrite),
+}
+
+impl Reference {
+    fn width(self) -> u16 {
+        match self {
+            Self::Property { width, .. } => width,
+            Self::Direct => 0,
+            _ => 2,
+        }
+    }
+}
 
 enum Tape<'a> {
     Declarations(&'a [Statement]),
@@ -159,16 +178,45 @@ impl Emitter<'_> {
             _ => None,
         }
     }
-    fn prepare_reference(&mut self, steps: &Steps<'_>, depth: u16) -> Result<bool, Error> {
+    fn prepare_reference(&mut self, steps: &Steps<'_>, depth: u16) -> Result<Reference, Error> {
         if let Statement::Pattern(Pattern::WriteProperty { base, key }) = steps.get(steps.at + 1) {
-            self.emit(base, depth + 1)?;
-            self.emit(key, depth + 2)?;
-            return Ok(true);
+            let target = self.reference(base, key, depth + 1)?;
+            return Ok(Reference::Property {
+                write: target.set(depth as u8, self.plan.strict),
+                width: target.width,
+            });
         }
-        if let Some(name) = self.object_target(steps) {
-            return Ok(self.object_lookup(name, depth)?.is_some());
+        if let Some(name) = self.object_target(steps)
+            && let Some(place) = self.object_lookup(name, depth)?
+        {
+            let fallback = if matches!(
+                steps.get(steps.at + 1),
+                Statement::Pattern(Pattern::WriteName { .. })
+            ) {
+                self.with_fallback(name, place, false)?
+            } else {
+                None
+            };
+            return Ok(Reference::Member(fallback));
         }
-        Ok(false)
+        if let Statement::Pattern(Pattern::WriteName { target, .. }) = steps.get(steps.at + 1) {
+            let access = self
+                .plan
+                .resolve(target.spelling(self.source).expect("name"), target)?;
+            if matches!(access, Access::Global | Access::ScriptName)
+                || matches!(access, Access::Cell(cell) if self.plan.scoped_access(cell))
+            {
+                let slot = self.scope_reg(depth + 1, target)?;
+                if let Some((resolve, write)) = self.save_write(target, slot, false, access)? {
+                    if matches!(write, SavedWrite::Pair(_)) {
+                        self.scope_reg(depth + 2, target)?;
+                    }
+                    self.words.push(resolve);
+                    return Ok(Reference::Saved(write));
+                }
+            }
+        }
+        Ok(Reference::Direct)
     }
 
     fn pattern(&mut self, steps: &mut Steps<'_>, depth: u16) -> Result<(), Error> {
@@ -185,8 +233,9 @@ impl Emitter<'_> {
         &mut self,
         steps: &mut Steps<'_>,
         depth: u16,
-        saved: bool,
+        reference: Reference,
     ) -> Result<(), Error> {
+        let saved = !matches!(reference, Reference::Direct);
         let Pattern::Target(default) = steps.step() else {
             unreachable!("binding target")
         };
@@ -194,7 +243,11 @@ impl Emitter<'_> {
         steps.advance(&mut self.plan, steps.at);
         let value = depth as u8;
         if let Some(expr) = default {
-            let temp = if saved { depth + 3 } else { depth };
+            let temp = if saved {
+                depth + 1 + reference.width()
+            } else {
+                depth
+            };
             let test = self
                 .region
                 .name(temp + u16::from(!saved), steps.area)
@@ -230,22 +283,21 @@ impl Emitter<'_> {
             }
             Statement::Pattern(Pattern::WriteName { target, .. }) => {
                 steps.next();
-                if saved {
-                    self.object_write(target, value, (value + 1, value + 2))
-                } else {
-                    self.store(target, value)
+                match reference {
+                    Reference::Member(fallback) => {
+                        self.write_reference(target, value, (value + 1, value + 2), fallback)
+                    }
+                    Reference::Saved(write) => self.commit_write(target, value + 1, value, write),
+                    Reference::Direct => self.store(target, value),
+                    Reference::Property { .. } => unreachable!("name target"),
                 }
             }
-            Statement::Pattern(Pattern::WriteProperty { key, .. }) => {
+            Statement::Pattern(Pattern::WriteProperty { .. }) => {
                 steps.next();
-                let op = if matches!(self.nodes[key].form, Form::Private) {
-                    Op::PrivateSet
-                } else if self.plan.strict {
-                    Op::StrictSet
-                } else {
-                    Op::Set
+                let Reference::Property { write, .. } = reference else {
+                    unreachable!("property target")
                 };
-                self.words.push(op.abc(value + 1, value + 2, value));
+                self.words.push(write);
                 Ok(())
             }
             _ => self.pattern(steps, depth),
@@ -265,8 +317,7 @@ impl Emitter<'_> {
             .ok_or(Error::Limit(steps.area))?
             .register;
         // RequireObjectCoercible precedes even the first computed key.
-        self.words.push(Op::Null.abc(tmp, 0, 0));
-        self.words.push(Op::Equal.abc(tmp, source, tmp));
+        self.words.push(Op::IsNullish.abc(tmp, source, 0));
         self.words
             .push(Op::IfFalse.branch(tmp, 1).expect("non-nullish"));
         self.words.push(Exception::TypeError.raise());
@@ -286,7 +337,7 @@ impl Emitter<'_> {
             self.words.push(Op::NewObject.abc(tmp, 0, 0));
         }
         loop {
-            let mut saved = false;
+            let mut saved = Reference::Direct;
             match steps.step() {
                 Pattern::End => break,
                 Pattern::Property(key) => {
@@ -295,7 +346,9 @@ impl Emitter<'_> {
                         || self.object_target(steps).is_some()
                         || matches!(
                             steps.get(steps.at + 1),
-                            Statement::Pattern(Pattern::WriteProperty { .. })
+                            Statement::Pattern(
+                                Pattern::WriteProperty { .. } | Pattern::WriteName { .. }
+                            )
                         );
                     if !explicit_key
                         && let Some(word) = self.literal_read(self.nodes[key], field, source)?
@@ -388,7 +441,7 @@ impl Emitter<'_> {
                 continue;
             }
             self.words.push(Op::GetIndex.abc(value, source, index));
-            self.binding_target(steps, depth + 1, false)?;
+            self.binding_target(steps, depth + 1, Reference::Direct)?;
         }
         let done = marker(&mut self.words);
         steps.patch(&mut self.words, miss, Op::IfFalse, value)?;
@@ -432,10 +485,14 @@ impl Emitter<'_> {
             }
             // The exception register is free on the ordinary path. Keep
             // the undefined fallback or rest array intact when done is true.
-            let member = !skip && self.prepare_reference(steps, depth + 4)?;
-            let result = if member {
+            let member = if skip {
+                Reference::Direct
+            } else {
+                self.prepare_reference(steps, depth + 4)?
+            };
+            let result = if !matches!(member, Reference::Direct) {
                 self.region
-                    .name(depth + 7, area)
+                    .name(depth + 5 + member.width(), area)
                     .ok_or(Error::Limit(area))?
                     .register
             } else {
@@ -454,7 +511,6 @@ impl Emitter<'_> {
             self.words.push(Op::RequireObject.abc(result, 0, 0));
             self.words.push(done);
             self.words.push(Op::Get.abc(test, result, test));
-            self.words.push(Op::Not.abc(test, test, 0));
             let finish = marker(&mut self.words);
             if !skip {
                 self.words.push(field);
@@ -468,7 +524,7 @@ impl Emitter<'_> {
                 self.words
                     .push(Op::Jump.branch(0, -back).ok_or(Error::Limit(area))?);
             }
-            steps.patch(&mut self.words, finish, Op::IfFalse, test)?;
+            steps.patch(&mut self.words, finish, Op::IfTrue, test)?;
             steps.patch(&mut self.words, exhausted, Op::IfFalse, active)?;
             if !skip {
                 self.binding_target(steps, depth + 4, member)?;

@@ -1,0 +1,316 @@
+"""Recheck a pinned resource-limited cohort without rewriting acceptance data."""
+import argparse
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+from time import perf_counter
+
+import compare
+import run
+
+
+def cohort(index, baseline, statuses, part):
+    number, total = part
+    if not 0 <= number < total or run.digest(index) != run.INDEX_DIGEST:
+        raise ValueError("invalid partition or inventory")
+    outcomes, details = compare.load(baseline)
+    pending = {}
+    with index.open(encoding="utf8") as data:
+        for case in map(json.loads, data):
+            selected = any(run.partitions([(case,)], number, total))
+            for mode in case["modes"]:
+                key = case["path"], mode
+                status = details.pop(key, None)
+                if status not in run.STATUS or run.classify(case, status) != outcomes.get(key):
+                    raise ValueError("invalid historical record")
+                if selected and case["scope"] == "edition-review" and status in statuses:
+                    pending[key] = status
+    if details:
+        raise ValueError("unexpected historical records")
+    return pending
+
+
+def profiles(status):
+    if status == "limit-fuel":
+        return ("fuel-only", "long-fuel")
+    if status == "limit-syntax":
+        return ("source-only", "source-functions")
+    if status == "limit-work":
+        return ("lookup-only", "work-only", "fuel-lookup", "fuel-work")
+    return ()
+
+
+def measure(host, packet, profile, deadline):
+    remaining = deadline - perf_counter()
+    if remaining <= 0:
+        raise TimeoutError("cohort deadline")
+    command = [host] if profile == "primary" else [host, "--" + profile]
+    proc = subprocess.run(command, input=packet, capture_output=True, check=True,
+                          timeout=min(remaining, 15))
+    fields = proc.stdout.decode("ascii").split()
+    if proc.stderr:
+        raise ValueError("unexpected host diagnostics")
+    return unpack(profile, fields)
+
+
+def unpack(profile, fields):
+    size = 2 if profile == "primary" else 8
+    if (len(fields) != size or fields[0] not in run.STATUS
+            or not all(x.isdecimal() for x in fields[1:])):
+        raise ValueError("invalid host result")
+    result = dict(profile=profile, status=fields[0], offset=int(fields[1]))
+    if size == 8:
+        pc, pauses, depth, used, peak, collections = map(int, fields[2:])
+        cap = 255 if profile == "long-fuel" else 63 if profile.startswith("fuel-") else 0
+        if (peak > 8 << 20 or pauses > cap or not pauses * 1_000_000 <= used <= (pauses + 1) * 1_000_000
+                or not pauses and (pc or depth)):
+            raise ValueError("inconsistent diagnostic counters")
+        result.update(first_pc=pc, pauses=pauses, depth=depth, used=used,
+                      peak=peak, collections=collections)
+    return result
+
+
+def inspect(case, packet, host, deadline, *, reader=None):
+    reader = reader or measure
+    primary = reader(host, packet, "primary", deadline)
+    attempts = [primary]
+    for profile in profiles(primary["status"]):
+        if profile == "long-fuel" and attempts[-1]["status"] != "limit-fuel":
+            break
+        if profile == "source-functions" and attempts[-1]["status"] != "limit-compile":
+            break
+        result = reader(host, packet, profile, deadline)
+        if primary["status"] == "limit-fuel" and (
+                not result["pauses"] or result["first_pc"] != primary["offset"]):
+            raise ValueError("first suspension changed")
+        attempts.append(result)
+    for result in attempts:
+        result["outcome"] = run.classify(case, result["status"])
+    return attempts
+
+
+def disposition(attempts):
+    matches = {"execution-match", "parse-match", "resolution-match"}
+    if any(a["outcome"] not in matches and a["outcome"] != "limit" for a in attempts):
+        return "unexpected"
+    if attempts[0]["outcome"] in matches:
+        return "primary-match"
+    if any(a["outcome"] in matches for a in attempts[1:]):
+        return "supplemental-match"
+    return "unresolved"
+
+
+def replay_selected(entries, pending, host, deadline, jobs):
+    """Bound outstanding packets and preserve archive order for correctness runs."""
+    if not 1 <= jobs <= 8:
+        raise ValueError("expected 1 to 8 workers")
+    queue = deque()
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for case, mode, packet in entries:
+            key = case["path"], mode
+            if key not in pending:
+                continue
+            historical = pending.pop(key)
+            if len(queue) >= 2 * jobs:
+                metadata, future = queue.popleft()
+                yield (*metadata, future.result())
+            metadata = (key, historical, sha256(packet).hexdigest())
+            queue.append((metadata, pool.submit(inspect, case, packet, host, deadline)))
+        for metadata, future in queue:
+            yield (*metadata, future.result())
+
+
+def audit(archive, index, baseline, host, output, statuses, part, *, jobs=1):
+    deadline = perf_counter() + 255
+    run.check_output(output)
+    driver = run.digest(host)
+    original = run.digest(baseline / "ledger.jsonl")
+    summary = baseline / "summary.json"
+    fingerprint = run.digest(summary)
+    historical_driver = json.loads(summary.read_bytes())["driver"]
+    pending = cohort(index, baseline, statuses, part)
+    total = len(pending)
+    output.mkdir(parents=True, exist_ok=False)
+    ledger = output / "diagnostics.jsonl"
+    counts = Counter()
+    transitions, supplemental = Counter(), Counter()
+    with ledger.open("x", encoding="utf8", newline="\n") as log:
+        entries = run.linked_sources(archive, index)
+        for key, historical, digest, attempts in replay_selected(entries, pending, host, deadline, jobs):
+            transitions[historical + " -> " + attempts[0]["status"]] += 1
+            for result in attempts[1:]:
+                supplemental[result["profile"] + " -> " + result["outcome"]] += 1
+            category = disposition(attempts)
+            counts[category] += 1
+            row = dict(disposition=category, path=key[0], mode=key[1], historical=historical,
+                       packet=digest, attempts=attempts)
+            print(json.dumps(row, sort_keys=True), file=log)
+    if pending or fingerprint != run.digest(summary) or driver != run.digest(host) or original != run.digest(baseline / "ledger.jsonl"):
+        raise ValueError("incomplete replay or changed inputs")
+    report = dict(pin=run.PIN, index=run.INDEX_DIGEST, baseline=original, driver=driver,
+                  dispositions=counts, historical_driver=historical_driver, summary=fingerprint,
+                  runner=run.digest(Path(__file__)), packet_runner=run.digest(Path(run.__file__)),
+                  partition=part, jobs=jobs, statuses=sorted(statuses), total=total, primary=transitions,
+                  supplemental=supplemental, ledger=run.digest(ledger), conformance="not-evaluated")
+    (output / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+    return report
+
+
+def replay_attempts(case, attempts):
+    """Rebuild the exact attempt sequence using the original counter checks."""
+    if not isinstance(attempts, list):
+        raise ValueError("missing diagnostic attempts")
+    entries = iter(attempts)
+
+    def read(host, packet, profile, deadline):
+        row = next(entries, None)
+        fields = ["status", "offset"]
+        if profile != "primary":
+            fields.extend(("first_pc", "pauses", "depth", "used", "peak", "collections"))
+        if not isinstance(row, dict) or any(k not in row for k in fields):
+            raise ValueError("incomplete diagnostic attempt")
+        if any(type(row[k]) is not int for k in fields[1:]):
+            raise ValueError("invalid counter type")
+        return unpack(profile, [str(row[k]) for k in fields])
+
+    expected = inspect(case, None, None, None, reader=read)
+    if expected != attempts:
+        raise ValueError("diagnostic sequence mismatch")
+    return expected
+
+
+def resource_pressure(rows):
+    """Count each mode once. Never pool fuel with changed work or source limits."""
+    chains = Counter()
+    samples = []
+    families = {}
+    for row in rows:
+        attempts = row["attempts"]
+        chains[" -> ".join(dict.fromkeys(
+            a["status"] for a in attempts if a["outcome"] == "limit"
+        )) or "none"] += 1
+        if attempts[0]["status"] != "limit-fuel":
+            continue
+        for a in attempts[1:]:
+            if a["profile"] in ("fuel-only", "long-fuel") and a["outcome"] == "execution-match":
+                samples.append(a["used"])
+                # Keep language and built-in families separate. Count a resumed
+                # run once, including the first slice in its cumulative fuel.
+                family = "/".join(row["path"].split("/")[1:3])
+                group = families.setdefault(family, dict(count=0, total_steps=0,
+                                                         min_steps=a["used"], peak_bytes=0))
+                group["count"] += 1
+                group["total_steps"] += a["used"]
+                group["min_steps"] = min(group["min_steps"], a["used"])
+                group["peak_bytes"] = max(group["peak_bytes"], a["peak"])
+                break
+    samples.sort()
+    fuel = {"count": len(samples)}
+    if samples:
+        fuel["by_family"] = families
+        for percent in (50, 95, 99, 100):
+            fuel[f"p{percent}"] = samples[(len(samples) * percent - 1) // 100]
+        fuel["within_slices"] = {
+            str(n): sum(value <= n * 1_000_000 for value in samples)
+            for n in (2, 4, 8, 16, 32, 64, 128, 256)
+        }
+    return dict(observed_limits=chains, fuel_only_matches=fuel)
+
+
+def totals(rows):
+    counts, primary, supplemental = Counter(), Counter(), Counter()
+    for row in rows:
+        attempts = row["attempts"]
+        counts[row["disposition"]] += 1
+        primary[row["historical"] + " -> " + attempts[0]["status"]] += 1
+        for attempt in attempts[1:]:
+            supplemental[attempt["profile"] + " -> " + attempt["outcome"]] += 1
+    return dict(total=sum(counts.values()), dispositions=counts, primary=primary,
+                supplemental=supplemental)
+
+
+def merge(archive, index, baseline, host, output, statuses, folders):
+    """Join diagnostic shards in inventory order. Never modify primary results."""
+    run.check_output(output)
+    if not folders:
+        raise ValueError("missing partitions")
+    summary = baseline / "summary.json"
+    identity = dict(pin=run.PIN, index=run.INDEX_DIGEST, driver=run.digest(host),
+                    baseline=run.digest(baseline / "ledger.jsonl"), summary=run.digest(summary),
+                    historical_driver=json.loads(summary.read_bytes())["driver"],
+                    packet_runner=run.digest(Path(run.__file__)), runner=run.digest(Path(__file__)),
+                    statuses=sorted(statuses), conformance="not-evaluated")
+    pending = cohort(index, baseline, statuses, (0, 1))
+    count = len(folders)
+    reports = {}
+    rows = {}
+    for folder in folders:
+        report = json.loads((folder / "diagnostics.json").read_bytes())
+        number, total = report["partition"]
+        if (type(number) is not int or type(total) is not int or total != count
+                or not 0 <= number < count or number in reports):
+            raise ValueError("duplicate or incomplete partitions")
+        ledger = (folder / "diagnostics.jsonl").read_bytes()
+        if (report["ledger"] != sha256(ledger).hexdigest()
+                or any(report.get(k) != v for k, v in identity.items())):
+            raise ValueError("different diagnostic inputs or ledger")
+        group = []
+        for row in map(json.loads, ledger.splitlines()):
+            key = row["path"], row["mode"]
+            if (key in rows or key not in pending or row["historical"] != pending[key]
+                    or not any(run.partitions([(row,)], number, total))):
+                raise ValueError("unexpected diagnostic record")
+            rows[key] = row
+            group.append(row)
+        if any(report[k] != v for k, v in totals(group).items()):
+            raise ValueError("incorrect partition counts")
+        reports[number] = report["ledger"]
+    if rows.keys() != pending.keys():
+        raise ValueError("missing diagnostic records")
+    ordered = []
+    for case, mode, packet in run.linked_sources(archive, index):
+        row = rows.pop((case["path"], mode), None)
+        if row is None:
+            continue
+        attempts = replay_attempts(case, row["attempts"])
+        if (row["packet"] != sha256(packet).hexdigest()
+                or disposition(attempts) != row["disposition"]):
+            raise ValueError("changed packet or disposition")
+        ordered.append(row)
+    if (rows or run.digest(host) != identity["driver"] or run.digest(summary) != identity["summary"]
+            or run.digest(baseline / "ledger.jsonl") != identity["baseline"]):
+        raise ValueError("incomplete replay or changed inputs")
+    output.mkdir(parents=True, exist_ok=False)
+    ledger = output / "diagnostics.jsonl"
+    with ledger.open("x", encoding="utf8", newline="\n") as log:
+        for row in ordered:
+            print(json.dumps(row, sort_keys=True), file=log)
+    report = dict(identity, **totals(ordered), **resource_pressure(ordered),
+                  inputs=[reports[i] for i in range(count)],
+                  ledger=run.digest(ledger))
+    (output / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("archive", "index", "baseline", "host", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--status", action="append", choices=sorted(run.LIMITS))
+    parser.add_argument("--jobs", type=int, choices=range(1, 9), default=1)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--merge", type=Path, nargs="+")
+    mode.add_argument("--partition", nargs=2, type=int, default=(0, 1))
+    args = parser.parse_args()
+    operation = merge if args.merge else audit
+    report = operation(args.archive, args.index, args.baseline, args.host.resolve(), args.output,
+                       set(args.status or run.LIMITS), args.merge or args.partition,
+                       **({} if args.merge else {"jobs": args.jobs}))
+    print(json.dumps(report["primary"]))
+    print(json.dumps(report["supplemental"]))
+    print(json.dumps(report["dispositions"]))
+    if report["dispositions"].get("unexpected"):
+        raise SystemExit(1)

@@ -10,10 +10,19 @@ pub enum PropertyKey {
 }
 impl From<Symbol> for Handle {
     fn from(Symbol([owner, index, generation]): Symbol) -> Self {
-        Self {
-            owner,
-            index,
-            generation,
+        // External symbol words can be malformed. Route a zero generation
+        // to the reserved index, never to a live first-generation handle.
+        match core::num::NonZeroU32::new(generation) {
+            Some(generation) => Self {
+                owner,
+                index,
+                generation,
+            },
+            None => Self {
+                owner,
+                index: crate::arena::NONE,
+                generation: core::num::NonZeroU32::MIN,
+            },
         }
     }
 }
@@ -23,7 +32,7 @@ impl Heap {
             self.get(h).ok_or(StorageError::InvalidHandle)?;
         }
         let h = self.publish(Payload::Symbol(description), false)?;
-        Ok(Symbol([h.owner, h.index, h.generation]))
+        Ok(Symbol([h.owner, h.index, h.generation.get()]))
     }
     pub fn symbol_description(&self, id: Symbol) -> Result<Option<Handle>, StorageError> {
         match self.lookup(id.into()) {
@@ -48,7 +57,9 @@ impl Heap {
         }
     }
     fn argument_iterator(&self, h: Handle) -> Result<Option<(Symbol, Data<Member>)>, StorageError> {
-        if !self.header(h)?.implicit_iterator || self.symbol_constructor.is_none() {
+        if !self.header(h)?.has(super::Header::IMPLICIT_ITERATOR)
+            || self.symbol_constructor.is_none()
+        {
             return Ok(None);
         }
         let Some(r) = self.realm() else {
@@ -78,11 +89,11 @@ impl Heap {
     }
     pub(super) fn prepare_arguments(&mut self, h: Handle) -> Result<(), StorageError> {
         if let Some((id, d)) = self.argument_iterator(h)? {
-            self.header_mut(h)?.implicit_iterator = false;
+            self.header_mut(h)?.flags &= !super::Header::IMPLICIT_ITERATOR;
             match self.install_symbol(h, id, d, false) {
                 Ok(true) => {}
                 err => {
-                    self.header_mut(h)?.implicit_iterator = true;
+                    self.header_mut(h)?.flags |= super::Header::IMPLICIT_ITERATOR;
                     return Err(err.err().unwrap_or(StorageError::Kind));
                 }
             }
@@ -127,7 +138,7 @@ impl Heap {
         let head = self.header(h)?;
         let fields = &head.fields;
         let names = fields.string_count();
-        if names == fields.physical_count() && !head.implicit_iterator {
+        if names == fields.physical_count() && !head.has(super::Header::IMPLICIT_ITERATOR) {
             return Ok(None);
         }
         let virtuals = match head.identity {
@@ -209,7 +220,8 @@ impl Heap {
                 self.validate_member(v)?;
                 false
             }
-            Member::Accessor { get, set } if !d.attributes.writable => {
+            Member::Accessor(pair) if !d.attributes.writable => {
+                let (get, set) = pair.methods();
                 for f in [get, set].into_iter().flatten() {
                     if !self.is_callable(f)? {
                         return Err(StorageError::Kind);
@@ -222,8 +234,8 @@ impl Heap {
         let prev = self.header(h)?.fields.symbol(id.0);
         if let Some(old) = prev.filter(|p| !p.attributes.configurable) {
             match (old.value, d.value) {
-                (Member::Accessor { .. }, _) => return Ok(*old == d),
-                (_, Member::Accessor { .. }) => return Ok(false),
+                (Member::Accessor(_), _) => return Ok(*old == d),
+                (_, Member::Accessor(_)) => return Ok(false),
                 _ => {}
             }
         }
@@ -317,16 +329,21 @@ mod tests {
     fn keys_reject_wrong_arenas_and_non_symbol_entries() {
         let mut h = Heap::new(8192);
         let o = h.object().unwrap();
+        let Symbol([owner, index, _]) = h.new_symbol(None).unwrap();
+        assert_eq!(
+            h.symbol_description(Symbol([owner, index, 0])),
+            Err(StorageError::InvalidHandle)
+        );
         let foreign = Heap::new(8192).new_symbol(None).unwrap();
         assert_eq!(
             h.symbol_member(o, foreign),
             Err(StorageError::InvalidHandle)
         );
-        let invalid = Symbol([o.owner, o.index, o.generation]);
+        let invalid = Symbol([o.owner, o.index, o.generation.get()]);
         assert_eq!(h.symbol_member(o, invalid), Err(StorageError::Kind));
         let atom = h.publish(Payload::Atom(alloc::vec![1]), true).unwrap();
         let handle = h.publish(Payload::Symbol(Some(atom)), true).unwrap();
-        let invalid = Symbol([handle.owner, handle.index, handle.generation]);
+        let invalid = Symbol([handle.owner, handle.index, handle.generation.get()]);
         assert_eq!(h.symbol_description(invalid), Err(StorageError::Kind));
     }
 }

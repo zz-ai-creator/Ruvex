@@ -49,8 +49,27 @@ def groups(paths):
     for path in paths:
         name = Path(path).stem
         crate = path.split("/")[1]
-        if crate == "calendar" or name in ("date", "instant", "temporal"):
-            selected.update(("built-ins/Date/", "built-ins/Temporal/Instant/"))
+        if crate in ("syntax", "compiler") and name in ("lib", "script", "pattern", "enumeration", "functions"):
+            selected.update(("language/expressions/assignmenttargettype/", "language/expressions/assignment/",
+                             "language/expressions/compound-assignment/", "language/statements/for-in/",
+                             "language/statements/for-of/", "language/statements/for-await-of/"))
+        if name in ("realm", "realms", "memory", "host_memory", "calls", "functions", "services", "heritage", "symbols", "collect", "library", "object"):
+            selected.add("@createRealm")
+        if crate == "buffer" or "binary" in Path(path).parts or name in ("binary", "elements", "host_memory", "atomic", "waiters", "shared"):
+            selected.update(("built-ins/Atomics/", "built-ins/SharedArrayBuffer/", "built-ins/ArrayBuffer/",
+                             "built-ins/DataView/", "built-ins/TypedArray/"))
+        if name in ("weak", "collect", "memory", "host_memory", "promise", "arena", "keyed_collections"):
+            selected.update(("built-ins/WeakRef/", "built-ins/FinalizationRegistry/",
+                             "built-ins/WeakMap/", "built-ins/WeakSet/", "built-ins/Promise/"))
+        if name in ("wrappers", "scalar"):
+            selected.add("built-ins/Number/")
+        if name in ("bindings", "names", "scripts", "enumeration", "memory", "dynamic", "functions", "services", "host_memory"):
+            selected.update(("language/eval-code/", "built-ins/eval/", "language/statements/variable/",
+                             "language/statements/function/"))
+            selected.update(("language/global-code/", "language/identifier-resolution/",
+                             "language/statements/let/", "language/statements/const/"))
+        if crate == "calendar" or name in ("date", "instant", "temporal", "span", "duration", "plain", "clock", "civil", "zoned", "partial"):
+            selected.update(("built-ins/Date/", "built-ins/Temporal/"))
         elif crate == "regexp" or "regexp" in name:
             selected.add("built-ins/RegExp/prototype/")
         elif crate == "integer" or "bigint" in name:

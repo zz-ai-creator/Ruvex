@@ -2,19 +2,16 @@
 use super::*;
 use ruvex_heap::{Attributes, Symbol};
 
-pub(crate) fn lookup_symbol(
-    heap: &Heap,
-    global: Option<Handle>,
-    mut h: Handle,
-    key: Symbol,
-) -> Result<Found, Failure> {
+// Symbol keys live on the receiver itself, including the global object.
+// Only string keys can be backed by a separate binding table.
+pub(crate) fn lookup_symbol(heap: &Heap, mut h: Handle, key: Symbol) -> Result<Found, Failure> {
     loop {
-        if Some(h) == global {
-            return Err(PROTOTYPE);
-        }
         if let Some(d) = heap.symbol_member(h, key)? {
             return Ok(match d.value {
-                Member::Accessor { get, set } => Found::Accessor { get, set },
+                Member::Accessor(pair) => Found::Accessor {
+                    get: pair.get(),
+                    set: pair.set(),
+                },
                 Member::Value(value) => Found::Data(
                     h,
                     Data {
@@ -53,9 +50,6 @@ impl Access<'_> {
     ) -> Result<Slot, Failure> {
         if matches!(op, Op::Delete | Op::StrictDelete) {
             let ok = if let Value::Object(h) = base {
-                if self.global == Some(h) {
-                    return Err(PROTOTYPE);
-                }
                 self.heap.delete_symbol(h, key)?
             } else {
                 true
@@ -69,7 +63,7 @@ impl Access<'_> {
             return Err(TYPE);
         }
         let h = self.symbol_base(base)?;
-        let d = lookup_symbol(self.heap, self.global, h, key)?;
+        let d = lookup_symbol(self.heap, h, key)?;
         if op == Op::Has {
             return Ok(Value::Boolean(!matches!(d, Found::Absent)));
         }
@@ -95,9 +89,6 @@ impl Access<'_> {
         value: Slot,
     ) -> Result<Slot, Failure> {
         let h = self.symbol_base(base)?;
-        if self.global == Some(h) {
-            return Err(PROTOTYPE);
-        }
         let mut attrs = Attributes::ORDINARY;
         attrs.enumerable = !matches!(op, Op::ClassMethod | Op::ClassGetter | Op::ClassSetter);
         let member = match op {
@@ -106,7 +97,7 @@ impl Access<'_> {
                     return Err(TYPE);
                 };
                 let (mut get, mut set) = match self.heap.symbol_member(h, key)?.map(|d| d.value) {
-                    Some(Member::Accessor { get, set }) => (get, set),
+                    Some(Member::Accessor(pair)) => pair.methods(),
                     _ => (None, None),
                 };
                 if matches!(op, Op::Getter | Op::ClassGetter) {
@@ -115,11 +106,11 @@ impl Access<'_> {
                     set = Some(method)
                 }
                 attrs.writable = false;
-                Member::Accessor { get, set }
+                Member::accessor(get, set)?
             }
             Op::Define | Op::ClassMethod => Member::Value(value),
             _ => {
-                match lookup_symbol(self.heap, self.global, h, key)? {
+                match lookup_symbol(self.heap, h, key)? {
                     Found::Accessor { set, .. } => {
                         if let Some(method) = set {
                             *self.invoke = Some(Invoke {

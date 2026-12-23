@@ -52,7 +52,7 @@ pub(in crate::library) fn next_key(c: &mut Invocation<'_>, input: Slot) -> Step 
             )?;
             c.phase = 0;
         }
-        _ => match c.heap.advance_enumeration(cursor)? {
+        _ => match c.heap.advance_with_globals(cursor)? {
             Pending => (),
             Done => return Ok(Some(Value::Undefined)),
             Key(k) => return Ok(Some(Value::String(k))),
@@ -60,6 +60,15 @@ pub(in crate::library) fn next_key(c: &mut Invocation<'_>, input: Slot) -> Step 
                 let f = standard::internal_method(c.heap, OwnNames)?;
                 c.call_one(f, Value::Undefined, Value::Object(p));
                 c.phase = 1;
+            }
+            ProxyField(p, k) if c.protected_global(p) => {
+                let value = Value::String(k);
+                let name = c.string_units(value).ok_or(StorageError::Kind)?;
+                let visible = reflect::global_visibility(c, p, name)?;
+                c.heap.enumerate_proxy_field(cursor, visible.is_some())?;
+                if visible == Some(true) {
+                    return Ok(Some(value));
+                }
             }
             ProxyField(p, k) => {
                 let f = standard::internal_method(c.heap, ReflectGetOwnPropertyDescriptor)?;
@@ -160,14 +169,12 @@ pub(super) fn resume(
             c.cursor += 1;
             return Ok(None);
         }
-        if c.heap.is_proxy(target)? {
+        // Virtual global keys also require a complete own-key snapshot.
+        if c.heap.is_proxy(target)? || c.protected_global(target) {
             let f = standard::internal_method(c.heap, ReflectIsExtensible)?;
             c.call_one(f, Value::Undefined, Value::Object(target));
             c.phase = KEYS_EXTENSIBLE;
             return Ok(None);
-        }
-        if c.protected_global(target) {
-            return Err(UNKNOWN);
         }
         standard::expose_symbols(c.heap, target)?;
         c.phase = AUDIT;

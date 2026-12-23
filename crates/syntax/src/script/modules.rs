@@ -21,7 +21,7 @@ pub struct ImportAttribute {
 }
 #[derive(Debug, Default)]
 pub struct ModuleLinks {
-    quoted_names: Vec<(Span, alloc::string::String)>,
+    decoded_names: Vec<(Span, alloc::string::String)>,
     pub attributes: Vec<ImportAttribute>,
     pub requests: Vec<Vec<u16>>,
     pub imports: Vec<ImportBinding>,
@@ -33,17 +33,22 @@ impl ModuleLinks {
     /// Resolve the spelling of a module name without normalizing Unicode.
     pub fn name<'a>(&'a self, source: &'a str, span: Span) -> Option<&'a str> {
         match self
-            .quoted_names
+            .decoded_names
             .binary_search_by_key(&span.start, |(s, _)| s.start)
         {
-            Ok(i) if self.quoted_names[i].0 == span => Some(&self.quoted_names[i].1),
+            Ok(i) if self.decoded_names[i].0 == span => Some(&self.decoded_names[i].1),
             _ => span.in_text(source),
         }
     }
 }
 
 pub fn parse_module(source: &str) -> Result<(Script, ModuleLinks), Error> {
-    let mut p = Parser::new(source)?;
+    parse_module_with_limit(source, MAX_BYTES)
+}
+
+/// Parse a module under the same source ceiling as a script.
+pub fn parse_module_with_limit(source: &str, limit: usize) -> Result<(Script, ModuleLinks), Error> {
+    let mut p = Parser::bounded(source, limit)?;
     p.strict = true;
     p.await_reserved = true;
     p.async_body = true;
@@ -224,6 +229,9 @@ pub fn parse_module(source: &str) -> Result<(Script, ModuleLinks), Error> {
                     Statement::Declare { name, .. } | Statement::Function { name, .. } => {
                         p.add_export(&mut links, name, name)?
                     }
+                    // Destructuring emits one Declare per bound identifier.
+                    // Its traversal and initializer steps add no export names.
+                    Statement::Pattern(_) | Statement::Unpack { .. } => {}
                     _ => return Err(p.error(ErrorKind::Expected)),
                 }
             }
@@ -269,10 +277,10 @@ impl Parser<'_> {
             end: self.pos as u32,
         };
         links
-            .quoted_names
+            .decoded_names
             .try_reserve(1)
             .map_err(|_| self.error(ErrorKind::Allocation))?;
-        links.quoted_names.push((span, name));
+        links.decoded_names.push((span, name));
         self.skip()?;
         Ok(span)
     }
@@ -280,9 +288,6 @@ impl Parser<'_> {
         self.skip()?;
         let start = self.pos;
         let raw = identifier_prefix(self.tail()).ok_or_else(|| self.error(ErrorKind::Expected))?;
-        if raw.contains('\\') {
-            return Err(self.error(ErrorKind::Expected));
-        }
         if binding {
             self.identifier(false)?;
         } else {
@@ -295,12 +300,35 @@ impl Parser<'_> {
         self.skip()?;
         Ok(span)
     }
+    fn remember_identifier(&self, links: &mut ModuleLinks, span: Span) -> Result<(), Error> {
+        let Some(raw) = span.in_text(self.s) else {
+            return Ok(());
+        };
+        if raw.starts_with(['\'', '"']) || !raw.contains('\\') {
+            return Ok(());
+        }
+        // An alias can be quoted and recorded before its local name.
+        if let Err(i) = links
+            .decoded_names
+            .binary_search_by_key(&span.start, |(s, _)| s.start)
+        {
+            let name = identifier_value(raw)?.into_owned();
+            links
+                .decoded_names
+                .try_reserve(1)
+                .map_err(|_| self.error(ErrorKind::Allocation))?;
+            links.decoded_names.insert(i, (span, name));
+        }
+        Ok(())
+    }
     fn add_export(
         &self,
         links: &mut ModuleLinks,
         local: Span,
         exported: Span,
     ) -> Result<(), Error> {
+        self.remember_identifier(links, local)?;
+        self.remember_identifier(links, exported)?;
         if links.exports.len() >= 1024 {
             return Err(self.error(ErrorKind::Limit));
         }
@@ -485,6 +513,8 @@ impl Parser<'_> {
         imported: Span,
         local: Span,
     ) -> Result<(), Error> {
+        self.remember_identifier(links, local)?;
+        self.remember_identifier(links, imported)?;
         if links.imports.len() >= 256 {
             return Err(self.error(ErrorKind::Limit));
         }
@@ -513,9 +543,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn class_initializers_keep_the_enclosing_parse_goal() {
+        for source in [
+            "async () => class { x = await };",
+            "class C{static x=await}",
+            "class C{x=()=>await}",
+            "class C{static {function f(await){}}}",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+            assert!(crate::parse_script(source).is_ok(), "{source}");
+        }
+        for source in [
+            "class C{x=import.meta}",
+            "class C{static x=import.meta}",
+            "class C{static {this.m=import.meta}}",
+            "class C{x=()=>import.meta}",
+        ] {
+            assert!(parse_module(source).is_ok(), "{source}");
+            assert!(crate::parse_script(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn module_items_reject_script_comments_and_escaped_alias_keywords() {
         for source in [
             "<!-- comment",
+            "function f(){<!-- comment\n}",
+            "function f(){/*\n*/--> comment\n}",
             "/*\\n*/-->",
             "?",
             r"import {a \\u0061s b} from 'm'",
@@ -558,6 +612,7 @@ mod tests {
         ] {
             assert!(parse_module(s).is_ok(), "{s}");
         }
+        assert!(parse_module("for(using of = null;;) break;").is_ok());
         assert!(parse_module("for(using of []){}").is_ok());
         assert!(
             matches!(parse_module("for(await x of []){}"),Err(e) if e.kind==ErrorKind::InvalidBinding)

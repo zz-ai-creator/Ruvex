@@ -257,12 +257,16 @@ class ObjectGateTests(unittest.TestCase):
 
 
 class PortableTests(unittest.TestCase):
-    def test_utf8_source_roundtrip(self):
+    def test_source_encoding_roundtrip(self):
         import portable
 
         for name, (source, _) in portable.CASES.items():
             with self.subTest(case=name):
-                self.assertEqual(source.encode("utf8").decode("utf8"), source)
+                if isinstance(source, bytes):
+                    self.assertIn(name, ("function-units-le", "function-units-be"))
+                    self.assertEqual(source.decode("utf-16", "surrogatepass"), portable.UNIT_SCRIPT)
+                else:
+                    self.assertEqual(source.encode("utf8").decode("utf8"), source)
 
 
 class MatrixTests(unittest.TestCase):

@@ -124,3 +124,102 @@ fn write_facts_include_every_operand_and_list_predecessor() {
         check(src)
     }
 }
+
+#[test]
+fn numeric_runs_preserve_every_fuel_boundary() {
+    for src in [
+        "function f(a,b){return a*b}let g=f;g(7,6)",
+        "function f(x){return x+1}let g=f;g(g(40))",
+        "function f(x){return x}let g=f;g({v:42}).v",
+        "function f(x,y){return y}let g=f;g(42)===undefined?42:0",
+        "function f(a){return a*2}let g=f;let n=0;let v=g({valueOf(){n++;return 21}});n===1?v:0",
+        "function make(a){return b=>a+b}let g=make(40);g(2)",
+        "function f(x){return x*2+1n}let g=f;let n=0;try{g(1)}catch(e){n++}n===1?42:0",
+        "let x=5;x=(x+2)*6; x===42?x:0",
+        "let x=0;while(x<6)x++;x*7",
+        "let x=6;let f=(a,b)=>a*b; f(x,7)",
+        "let n=0;let o={valueOf(){n++;return 6}};let x=(3+4)*o;n===1?x:0",
+        "let x=40;try{x=(x+1)+1n}catch(e){x+=2}x",
+        "let a='x';let b=a+a; b=6*7;b",
+    ] {
+        let p = compile_script(src).unwrap();
+        let mut reference = Task::start(&p, 65536).unwrap();
+        for spent in 1..=512 {
+            let step = reference.resume(&mut 1);
+            let mut candidate = Task::start(&p, 65536).unwrap();
+            let mut fuel = spent;
+            assert_eq!(candidate.resume(&mut fuel), step, "{src} at {spent}");
+            assert_eq!(fuel, 0);
+            if step != Progress::Paused {
+                assert_eq!(step, Progress::Done(Value::Number(42.)), "{src}");
+                break;
+            }
+            assert_eq!(
+                candidate.position(),
+                reference.position(),
+                "{src} at {spent}"
+            );
+            assert_eq!(
+                candidate.call_depth(),
+                reference.call_depth(),
+                "{src} at {spent}"
+            );
+            assert_eq!(
+                candidate.frame_bytes(),
+                reference.frame_bytes(),
+                "{src} at {spent}"
+            );
+            candidate.collect().unwrap();
+            assert_eq!(
+                candidate.resume(&mut 4096),
+                Progress::Done(Value::Number(42.)),
+                "{src} at {spent}"
+            );
+            assert!(spent < 512);
+        }
+    }
+}
+
+#[test]
+fn guest_window_must_fit_even_when_fully_funded() {
+    let p = compile_script("function f(a,b){return a*b}let g=f;g(7,6)").unwrap();
+    assert!(
+        p.words()
+            .iter()
+            .enumerate()
+            .any(|(pc, _)| p.at(pc).unwrap().op == Op::Call)
+    );
+    let mut task = Task::start(&p, 65536).unwrap();
+    let mut peak = task.frame_bytes();
+    for _ in 0..128 {
+        if task.resume(&mut 1) != Progress::Paused {
+            break;
+        }
+        peak = peak.max(task.frame_bytes());
+    }
+    assert!(peak > task.frame_bytes());
+    let mut short = Task::start(&p, peak - 1).unwrap();
+    assert_eq!(
+        short.resume(&mut 4096),
+        Progress::Failed(ruvex_heap::StorageError::Limit)
+    );
+    let mut exact = Task::start(&p, peak).unwrap();
+    assert_eq!(exact.resume(&mut 4096), Progress::Done(Value::Number(42.)));
+}
+
+#[test]
+fn compound_references_keep_the_original_receiver_and_completion() {
+    for src in [
+        "function f(){let p={x:40};let q=p;p.x+=(p={x:2}).x;return q.x}f()",
+        "function f(){let p={x:40};let q=p;p[(p={x:2},'x')]+=p.x;return q.x}f()",
+        "function f(){let p={get x(){p={};return 40},set x(v){this.y=v}};let q=p;p.x+=2;return q.y}f()",
+        "function f(){let p={x:42};p.x||=0;p.x??=1;p.x&&=42;return p.x}f()",
+        "function f(){let p={x:1};return (p.x+=20)+(p.x||=10)}f()",
+        "function f(){let n=0;let p={get x(){n++;return 40},set x(v){n+=v}};p.x+=1;return n}f()",
+        "class A{get x(){return 40}set x(v){this.y=v}}class B extends A{f(){super.x+=2;return this.y}}new B().f()",
+        "class A{#x=40;f(){this.#x+=2;return this.#x}}new A().f()",
+        "let p={x:40};p.x+=2",
+    ] {
+        check(src);
+    }
+}

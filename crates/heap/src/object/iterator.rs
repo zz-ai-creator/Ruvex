@@ -54,7 +54,7 @@ impl Heap {
         self.header(proto)?;
         let h = self.object()?;
         let header = self.header_mut(h)?;
-        header.parent = Prototype::Link(proto);
+        header.set_parent(h, Prototype::Link(proto))?;
         header.identity = Identity::RegExpIterator(record);
         Ok(h)
     }
@@ -83,7 +83,7 @@ impl Heap {
         self.header(proto)?;
         let h = self.object()?;
         let header = self.header_mut(h)?;
-        header.parent = Prototype::Link(proto);
+        header.set_parent(h, Prototype::Link(proto))?;
         header.identity = Identity::Iterating(owner.index, owner.generation, pack(kind, 0));
         Ok(h)
     }

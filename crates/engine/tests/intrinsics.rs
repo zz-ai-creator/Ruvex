@@ -238,3 +238,112 @@ fn object_integrity_and_argument_aliases() {
         check(src)
     }
 }
+
+// ECMA-262 edition 17, clauses 19–28. Each row names an owner expression
+// and own properties. A suffix /n gives the callable length, @ denotes
+// a well-known symbol, and get= or set= selects one accessor. A colon
+// denotes the length of a global constructor or factory function.
+#[test]
+fn standard_own_properties_and_callable_metadata() {
+    for row in include_str!("support/es2026-properties.txt").lines() {
+        let (owner, fields) = row.split_once(" | ").unwrap();
+        for field in fields.split_ascii_whitespace() {
+            if let Some((key, length)) = field.split_once(':') {
+                let parent = match key {
+                    "AggregateError" | "EvalError" | "RangeError" | "ReferenceError"
+                    | "SyntaxError" | "TypeError" | "URIError" => "Error",
+                    k if k.ends_with("Array") && k != "Array" => {
+                        "Object.getPrototypeOf(Uint8Array)"
+                    }
+                    _ => "Function.prototype",
+                };
+                let js = format!(
+                    r#"
+                    let k='{key}',d=Object.getOwnPropertyDescriptor(globalThis,k),f=d.value;
+                    if(d.enumerable||!d.configurable||!d.writable||f.name!==k||f.length!=={length})throw 1;
+                    if(Object.getPrototypeOf(f)!=={parent})throw 2;
+                    let p=Object.getOwnPropertyDescriptor(f,'prototype');
+                    if(k==='Proxy'?p!==undefined:(!p||p.enumerable||p.writable||p.configurable||p.value.constructor!==f))throw 3;
+                    42
+                "#
+                );
+                assert_eq!(
+                    evaluate_script(&js, 20_000, 1 << 19),
+                    Ok(Value::Number(42.)),
+                    "{field}"
+                );
+                continue;
+            }
+            let (key, arity) = field
+                .split_once('/')
+                .map_or((field, None), |(k, n)| (k, Some(n)));
+            let (kind, key) = key.split_once('=').unwrap_or(("value", key));
+            let (property, name) = match key.strip_prefix('@') {
+                Some(sym) => (format!("Symbol.{sym}"), format!("[Symbol.{sym}]")),
+                None => (format!("'{key}'"), key.to_owned()),
+            };
+            let mut js = format!(
+                "let o={owner},k={property},d=Object.getOwnPropertyDescriptor(o,k);if(!d||d.enumerable)throw 1;"
+            );
+            if let Some(n) = arity {
+                let name = match (owner, key, kind) {
+                    ("Map.prototype", "@iterator", _) => "entries".to_owned(),
+                    ("Set.prototype", "keys" | "@iterator", _)
+                    | (
+                        "Array.prototype" | "Object.getPrototypeOf(Uint8Array).prototype",
+                        "@iterator",
+                        _,
+                    ) => "values".to_owned(),
+                    (_, _, "value") => name,
+                    _ => format!("{kind} {name}"),
+                };
+                js.push_str(&format!("let f=d.{kind};if(typeof f!=='function'||f.name!=='{name}'||f.length!=={n})throw 2;"));
+                js.push_str("for(let p of ['name','length']){let a=Object.getOwnPropertyDescriptor(f,p);if(!a||a.writable||a.enumerable||!a.configurable)throw 3;}");
+                js.push_str("if(Object.getPrototypeOf(f)!==Function.prototype||Object.hasOwn(f,'prototype'))throw 4;");
+                js.push_str("let rejected=false;try{Reflect.construct(Object,[],f)}catch(e){rejected=e instanceof TypeError}if(!rejected)throw 5;");
+            }
+            if kind == "value" && arity.is_some() {
+                let frozen = format!(
+                    "let o={owner},k={property};Object.freeze(o);let f=o[k],d=Object.getOwnPropertyDescriptor(o,k);typeof f==='function'&&f===d.value&&!d.configurable&&!d.writable&&42"
+                );
+                assert_eq!(
+                    evaluate_script(&frozen, 20_000, 1 << 19),
+                    Ok(Value::Number(42.)),
+                    "freeze {owner} {field}"
+                );
+            }
+            js.push_str("42");
+            assert_eq!(
+                evaluate_script(&js, 20_000, 1 << 19),
+                Ok(Value::Number(42.)),
+                "{owner} {field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn builtin_aliases_retain_identity_after_replacement() {
+    for (a, b) in [
+        ("Number.parseFloat", "globalThis.parseFloat"),
+        ("Number.parseInt", "globalThis.parseInt"),
+        (
+            "Object.getPrototypeOf(Uint8Array).prototype.toString",
+            "Array.prototype.toString",
+        ),
+        ("Map.prototype.entries", "Map.prototype[Symbol.iterator]"),
+        ("Set.prototype.keys", "Set.prototype.values"),
+        ("Set.prototype[Symbol.iterator]", "Set.prototype.values"),
+        ("Array.prototype[Symbol.iterator]", "Array.prototype.values"),
+        (
+            "Object.getPrototypeOf(Uint8Array).prototype[Symbol.iterator]",
+            "Object.getPrototypeOf(Uint8Array).prototype.values",
+        ),
+    ] {
+        for (first, second) in [(a, b), (b, a)] {
+            check(&format!(
+                "let old={first};{first}=null;old==={second}&&{first}===null&&42"
+            ));
+        }
+    }
+}

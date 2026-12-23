@@ -3,6 +3,8 @@ pub(super) mod set;
 use Error::{Invalid, Limit, Unsupported};
 
 struct Builder<'a> {
+    mode: u8,
+    expansion: usize,
     s: &'a str,
     p: Pattern,
     named_refs: Vec<(usize, alloc::string::String)>,
@@ -64,7 +66,12 @@ impl Pattern {
         } else {
             (0, false)
         };
+        let mode = (u8::from(flags.contains('i')) * IGNORE_CASE)
+            | (u8::from(flags.contains('m')) * MULTILINE)
+            | (u8::from(flags.contains('s')) * DOT_ALL);
         let mut b = Builder {
+            expansion: 0,
+            mode,
             legacy_captures,
             named_escapes,
             s: source,
@@ -74,12 +81,12 @@ impl Pattern {
             p: Self {
                 code: Vec::new(),
                 members: Vec::new(),
-                multiline: flags.contains('m'),
-                dot_all: flags.contains('s'),
+                singles: Vec::new(),
+                flags: mode,
+                modes: Vec::new(),
                 unicode: flags.contains(['u', 'v']),
                 unicode_sets: flags.contains('v'),
                 steps: Vec::new(),
-                ignore_case: flags.contains('i'),
                 sticky: flags.contains('y'),
                 captures: 0,
                 targets: Vec::new(),
@@ -170,6 +177,7 @@ enum Group {
 }
 
 struct Frame {
+    mode: u8,
     group: Group,
     scope: usize,
     branch: usize,
@@ -186,8 +194,43 @@ impl Builder<'_> {
         if at >= 131072 {
             return Err(Limit);
         }
+        if self.mode != self.p.flags {
+            let modes = &mut self.p.modes;
+            modes
+                .try_reserve(at + 1 - modes.len())
+                .map_err(|_| Error::Allocation)?;
+            modes.resize(at, self.p.flags);
+            modes.push(self.mode);
+        }
         push(&mut self.p.code, op)?;
         Ok(at)
+    }
+    fn modifiers(&mut self) -> Result<()> {
+        let mut seen = 0;
+        let mut minus = false;
+
+        loop {
+            let flag = match self.read()? {
+                'i' => IGNORE_CASE,
+                'm' => MULTILINE,
+                's' => DOT_ALL,
+                '-' if !minus => {
+                    minus = true;
+                    continue;
+                }
+                ':' if seen != 0 => return Ok(()),
+                _ => return Err(Invalid),
+            };
+            if seen & flag != 0 {
+                return Err(Invalid);
+            }
+            seen |= flag;
+            if minus {
+                self.mode &= !flag;
+            } else {
+                self.mode |= flag;
+            }
+        }
     }
     fn take(&mut self, c: char) -> bool {
         if let Some(rest) = self.s.strip_prefix(c) {
@@ -210,6 +253,7 @@ impl Builder<'_> {
             None
         };
         Ok(Frame {
+            mode: self.mode,
             group,
             scope: branch,
             branch,
@@ -250,6 +294,7 @@ impl Builder<'_> {
                     continue;
                 }
                 let frame = frames.pop().ok_or(Invalid)?;
+                self.mode = frame.mode;
                 self.p.code[frame.branch] = Op::Jump(frame.branch + 1);
                 let end = self.p.code.len();
                 for i in frame.ends {
@@ -297,7 +342,8 @@ impl Builder<'_> {
                 }
                 self.emit(Op::Jump(0))?;
                 self.emit(Op::Jump(0))?;
-                let child = if ["?=", "?!", "?<=", "?<!"]
+                let parent_mode = self.mode;
+                let mut child = if ["?=", "?!", "?<=", "?<!"]
                     .iter()
                     .any(|s| self.s.starts_with(s))
                 {
@@ -330,12 +376,14 @@ impl Builder<'_> {
                         push(&mut self.p.names, (first + 1, name))?;
                         true
                     } else {
-                        return Err(Unsupported);
+                        self.modifiers()?;
+                        false
                     };
                     self.p.captures += usize::from(capture);
 
                     self.frame(Group::Capture { first, capture }, backward)?
                 };
+                child.mode = parent_mode;
                 push(&mut frames, child)?;
                 continue;
             } else {
@@ -355,6 +403,7 @@ impl Builder<'_> {
         }
     }
     fn term(&mut self, backward: bool) -> Result<()> {
+        let original = self.s;
         let c = self.read()?;
         let assert = match c {
             '^' => Some(Op::Start),
@@ -401,7 +450,19 @@ impl Builder<'_> {
                 let pc = self.emit(Op::Reference(0, 0))?;
                 push(&mut self.named_refs, (pc, key))?;
             }
-            '[' if self.p.unicode_sets => self.set_class()?,
+            '[' if self.p.unicode_sets => self.set_class(backward)?,
+            '\\' if self.p.unicode_sets
+                && self
+                    .s
+                    .strip_prefix("p{")
+                    .and_then(|s| s.split_once('}'))
+                    .is_some_and(|(name, _)| {
+                        name == "RGI_Emoji" || emoji::GROUPS.iter().any(|&(p, _)| p == name)
+                    }) =>
+            {
+                self.s = original;
+                self.standalone_strings(backward)?;
+            }
             '[' => self.class()?,
             '.' => {
                 self.emit(Op::Consume(Predicate(Test::Dot, false)))?;
@@ -410,7 +471,7 @@ impl Builder<'_> {
             '{' if bounds(self.s)?.is_some() => return Err(Invalid),
             '{' | '}' | ']' if self.p.unicode => return Err(Invalid),
             _ => {
-                if !self.p.unicode && c.len_utf16() == 2 {
+                if let Some(c) = self.legacy_pair(c)? {
                     let mut pair = [0; 2];
                     c.encode_utf16(&mut pair);
                     if backward {
@@ -522,21 +583,6 @@ impl Builder<'_> {
             None => ("", spec),
             _ => return Err(Invalid),
         };
-        if self.p.unicode_sets
-            && !negative
-            && matches!(
-                spec,
-                "Basic_Emoji"
-                    | "Emoji_Keycap_Sequence"
-                    | "RGI_Emoji"
-                    | "RGI_Emoji_Flag_Sequence"
-                    | "RGI_Emoji_Modifier_Sequence"
-                    | "RGI_Emoji_Tag_Sequence"
-                    | "RGI_Emoji_ZWJ_Sequence"
-            )
-        {
-            return Err(Unsupported);
-        }
         let index = sets::NAMES
             .binary_search_by(|(s, ..)| s.bytes().cmp(prefix.bytes().chain(name.bytes())))
             .map_err(|_| Invalid)?;
@@ -578,6 +624,7 @@ impl Builder<'_> {
                     '0' if !self.s.starts_with(|c: char| c.is_ascii_digit()) => 0,
                     'x' | 'u' => self.hex_escape(e)?,
                     _ if "^$\\.*+?()[]{}|/".contains(e) || class && e == '-' => e as u32,
+                    _ if self.p.unicode_sets && class && "!#%&,:;<=>@`~".contains(e) => e as u32,
                     '0'..='7' if !self.p.unicode => {
                         let mut n = e as u32 - 48;
                         for _ in 0..if n < 4 { 2 } else { 1 } {
@@ -598,7 +645,8 @@ impl Builder<'_> {
                         }
                     }
                     'k' if self.named_escapes => return Err(Invalid),
-                    _ if !self.p.unicode && e.len_utf16() == 1 => e as u32,
+                    _ if self.p.unicode => return Err(Invalid),
+                    _ if e.len_utf16() == 1 => e as u32,
                     _ => return Err(Unsupported),
                 };
                 return Ok(single(cp));
@@ -606,17 +654,48 @@ impl Builder<'_> {
         };
         Ok(Predicate(test, e.is_ascii_uppercase()))
     }
+    fn legacy_pair(&mut self, c: char) -> Result<Option<char>> {
+        if self.p.unicode {
+            return Ok(None);
+        }
+        if c == '\\' && self.s.starts_with(|next: char| next.len_utf16() == 2) {
+            return self.read().map(Some);
+        }
+        Ok((c.len_utf16() == 2).then_some(c))
+    }
+
+    fn class_atom(&mut self, pending: &mut Option<u16>) -> Result<Predicate> {
+        if let Some(unit) = pending.take() {
+            return Ok(single(unit.into()));
+        }
+        let first = self.read()?;
+        if let Some(c) = self.legacy_pair(first)? {
+            let mut pair = [0; 2];
+            c.encode_utf16(&mut pair);
+            *pending = Some(pair[1]);
+            return Ok(single(pair[0].into()));
+        }
+        self.predicate(first, true)
+    }
+
     fn class(&mut self) -> Result<()> {
         let negative = self.take('^');
         let start = self.p.members.len();
-        while !self.take(']') {
-            let first = self.read()?;
-            let mut test = self.predicate(first, true)?;
-            if !self.s.starts_with("-]") && self.take('-') {
-                let last = self.read()?;
-                let other = self.predicate(last, true)?;
+        // In legacy mode only one code unit participates in a range endpoint.
+        let mut pending = None;
+        while pending.is_some() || !self.take(']') {
+            let mut test = self.class_atom(&mut pending)?;
+            if pending.is_none() && !self.s.starts_with("-]") && self.take('-') {
+                let other = self.class_atom(&mut pending)?;
                 let (Test::Range(a, _), Test::Range(b, _)) = (test.0, other.0) else {
-                    return Err(Unsupported);
+                    if self.p.unicode {
+                        return Err(Invalid);
+                    }
+                    // Legacy classes treat a hyphen next to a class escape literally.
+                    push(&mut self.p.members, test)?;
+                    push(&mut self.p.members, single(b'-' as u32))?;
+                    push(&mut self.p.members, other)?;
+                    continue;
                 };
                 if a > b {
                     return Err(Invalid);
@@ -625,7 +704,13 @@ impl Builder<'_> {
             }
             push(&mut self.p.members, test)?;
         }
-        self.emit(Op::Class(start, self.p.members.len(), negative))?;
+        // Only plain disjoint intervals admit a numeric lookup. Scoped
+        // case folding is checked at execution, where the mode is known.
+        let members = &self.p.members[start..];
+        let ordered = members.len() >= 16 && members.windows(2).all(|pair| {
+            matches!(pair, [Predicate(Test::Range(_, a), false), Predicate(Test::Range(b, _), false)] if a < b)
+        });
+        self.emit(Op::Class(start, self.p.members.len(), negative, ordered))?;
         Ok(())
     }
 }

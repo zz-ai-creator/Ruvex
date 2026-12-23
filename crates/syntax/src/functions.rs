@@ -131,6 +131,9 @@ impl Parser<'_> {
             if generator {
                 self.skip()?;
             }
+            if kind == FunctionKind::Declaration && self.tail().starts_with('(') {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
             if kind == FunctionKind::Declaration || !self.tail().starts_with('(') {
                 let outer = self.yield_reserved;
                 if kind == FunctionKind::Expression {
@@ -148,9 +151,9 @@ impl Parser<'_> {
         let arrow = kind == FunctionKind::Arrow;
         let list = self.take("(");
         if !list && !arrow {
-            return Err(self.error(ErrorKind::Expected));
+            return Err(self.error(ErrorKind::InvalidToken));
         }
-        let mut child = Parser::new(self.s)?;
+        let mut child = Parser::bounded(self.s, self.s.len())?;
         child.module = self.module;
         child.level = self.level + 1;
         child.nesting = nesting;

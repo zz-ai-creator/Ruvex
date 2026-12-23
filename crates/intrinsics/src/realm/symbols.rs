@@ -136,10 +136,14 @@ fn identity(heap: &mut Heap, registry: Handle, name: &str) -> Result<Symbol, Sto
         };
         return Ok(s);
     }
-    let mut label = heap.buffer(key.len())?;
-    label.extend_from_slice(&key);
-    let id = heap.insert(label)?;
-    let sym = heap.new_symbol(Some(id))?;
+    let sym = if let Some(shared) = heap.agent_registry().filter(|&h| h != registry) {
+        identity(heap, shared, name)?
+    } else {
+        let mut label = heap.buffer(key.len())?;
+        label.extend_from_slice(&key);
+        let id = heap.insert(label)?;
+        heap.new_symbol(Some(id))?
+    };
     heap.define_initial(
         registry,
         key,
@@ -194,7 +198,7 @@ pub(super) fn getter(
         owner,
         key,
         Data {
-            value: Member::Accessor { get, set: None },
+            value: Member::accessor(get, None)?,
             attributes: INFO,
         },
         false,
@@ -641,10 +645,7 @@ pub fn iterator_family(heap: &mut Heap) -> Result<(Handle, Handle), StorageError
     let k = identity(heap, registry, "toStringTag")?;
     let get = callable(heap, "get [Symbol.toStringTag]", 0, Method::IteratorTag)?;
     let set = callable(heap, "set [Symbol.toStringTag]", 1, Method::SetIteratorTag)?;
-    let tag = Member::Accessor {
-        get: Some(get),
-        set: Some(set),
-    };
+    let tag = Member::accessor(Some(get), Some(set))?;
     if !heap.define_symbol(
         base,
         k,
@@ -694,6 +695,54 @@ pub fn adapter_prototype(heap: &mut Heap, helper: bool) -> Result<Handle, Storag
 pub fn collection_family(heap: &mut Heap, map: bool) -> Result<(Handle, Handle), StorageError> {
     keyed_family(heap, map, false)
 }
+pub fn reference_family(
+    heap: &mut Heap,
+    finalizer: bool,
+) -> Result<(Handle, Handle), StorageError> {
+    let registry = heap.realm().ok_or(StorageError::Kind)?.registry;
+    let name = if finalizer {
+        "FinalizationRegistry"
+    } else {
+        "WeakRef"
+    };
+    if let Some(Data {
+        value: Value::Object(ctor),
+        ..
+    }) = heap.own(registry, &text(name)?)?
+    {
+        let Value::Object(proto) = heap
+            .own(ctor, &text("prototype")?)?
+            .ok_or(StorageError::Kind)?
+            .value
+        else {
+            return Err(StorageError::Kind);
+        };
+        return Ok((ctor, proto));
+    }
+    let ctor = callable(
+        heap,
+        name,
+        1,
+        if finalizer {
+            Method::RegistryCtor
+        } else {
+            Method::WeakRefCtor
+        },
+    )?;
+    let proto = heap.object()?;
+    put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
+    put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
+    tag(heap, registry, proto, name)?;
+    if finalizer {
+        declare(heap, proto, "register", 2, Method::RegistryRegister)?;
+        declare(heap, proto, "unregister", 1, Method::RegistryUnregister)?;
+    } else {
+        declare(heap, proto, "deref", 0, Method::WeakRefDeref)?;
+    }
+    put(heap, registry, name, Value::Object(ctor), FIXED)?;
+    Ok((ctor, proto))
+}
+
 pub fn weak_family(heap: &mut Heap, map: bool) -> Result<(Handle, Handle), StorageError> {
     keyed_family(heap, map, true)
 }
@@ -897,6 +946,8 @@ pub fn promise_callback(
         | Method::GenerateErr
         | Method::GenerateReturnOk
         | Method::GenerateReturnErr
+        | Method::ArrayResume
+        | Method::ArrayReject
         | Method::AsyncNext
         | Method::AsyncThrow => 1,
         Method::PromiseExecutor => 2,

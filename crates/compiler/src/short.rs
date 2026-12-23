@@ -1,5 +1,5 @@
 //! Branch directly over unevaluated operands. Never coerce a value to a
-//! primitive for a nullish test. The engine has no HTMLDDA host exotic.
+//! primitive for a nullish test. Host objects can be loosely equal to null.
 use super::*;
 
 pub(super) struct Skip {
@@ -19,8 +19,7 @@ impl Emitter<'_> {
             .name(free, span)
             .ok_or(Error::Limit(span))?
             .register;
-        self.words.push(Op::Null.abc(test, 0, 0));
-        self.words.push(Op::Equal.abc(test, value, test));
+        self.words.push(Op::IsNullish.abc(test, value, 0));
         Ok(test)
     }
 
@@ -156,8 +155,7 @@ impl Emitter<'_> {
                 unreachable!()
             };
             if optional {
-                self.words.push(Op::Null.abc(test, 0, 0));
-                self.words.push(Op::NotEqual.abc(test, dst, test));
+                self.words.push(Op::IsNullish.abc(test, dst, 0));
                 // Reuse the consumed part of the scratch list for patches.
                 exits -= 1;
                 self.reverse[exits] = control::marker(&mut self.words);
@@ -212,7 +210,7 @@ impl Emitter<'_> {
         }
         let done = control::marker(&mut self.words);
         for &pc in &self.reverse[exits..end] {
-            control::patch(span, &mut self.words, pc, Op::IfFalse, test)?;
+            control::patch(span, &mut self.words, pc, Op::IfTrue, test)?;
         }
         self.reverse.truncate(begin);
         let missing = if usage == ResultUse::Delete {

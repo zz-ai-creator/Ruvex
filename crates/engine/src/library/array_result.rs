@@ -11,6 +11,8 @@ pub(super) fn allocate(c: &mut Invocation<'_>, length: u64) -> Result<Handle, Fa
     Ok(array)
 }
 
+/// Numeric names cannot alias global identifier bindings. Use the ordinary
+/// own property checks even on global objects returned by a constructor.
 /// Define an own writable data property. An integer-indexed destination
 /// can suspend to convert an object. Check the index before that conversion
 /// and let the element store observe a later buffer resize or detach.
@@ -94,6 +96,14 @@ pub(super) fn species(
             };
             match field {
                 None | Some(Value::Undefined) => allocate(c, size)?,
+                Some(Value::Object(h))
+                    if c.heap.has_realms()
+                        && matches!(c.heap.call_target(h)?,ruvex_heap::CallTarget::Native(id) if Method::resolve(id)==Some(Method::Array))
+                        && c.heap.realm_of(h)?.map(|r| r.bindings)
+                            != c.heap.realm().map(|r| r.bindings) =>
+                {
+                    allocate(c, size)?
+                }
                 Some(ctor @ Value::Object(_)) => {
                     scratch::save(c, 0, ctor)?;
                     c.phase = SPECIES;
@@ -128,8 +138,5 @@ pub(super) fn species(
         }
         _ => return Err(StorageError::Kind.into()),
     };
-    if c.protected_global(output) {
-        return Err(UNKNOWN);
-    }
     Ok(Some(output))
 }

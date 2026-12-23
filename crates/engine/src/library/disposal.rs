@@ -108,7 +108,13 @@ pub(super) fn step(c: &mut Invocation<'_>, op: Method, first: Slot) -> Step {
         StackUse => {
             if matches!(first, Value::Undefined | Value::Null) {
                 if asynchronous {
-                    // Even an empty resource contributes an await boundary.
+                    // Adjacent empty registrations set the same pending await.
+                    // A real callback always starts a new run.
+                    if let Value::Object(record) = head
+                        && c.heap.direct_index(record, 1)?.is_none()
+                    {
+                        return Ok(Some(first));
+                    }
                     let record = c.heap.array()?;
                     standard::append(c.heap, record, head)?;
                     update(c, h, key, Value::Object(record))?;
@@ -390,6 +396,52 @@ pub(super) fn register(c: &mut Invocation<'_>, first: Slot) -> Step {
 }
 
 pub(super) fn release(c: &mut Invocation<'_>, first: Slot, asynchronous: bool) -> Step {
+    if asynchronous {
+        // Lexical disposal has a single await in the enclosing function.
+        // Its error edge calls back with the original and new completions.
+        if c.count == 2 {
+            let error = c.argument(1)?;
+            if matches!(c.receiver, Value::Boolean(true)) {
+                c.saved = Some(first);
+            }
+            suppress(c, error)?;
+            return Err(c.rethrow(c.saved.ok_or(UNKNOWN)?));
+        }
+        if c.phase == 0 {
+            let env = c.heap.captured_record(c.callee)?;
+            let Some(Value::Object(record)) = c.heap.cell(env, 0, 0)? else {
+                return Ok(Some(Value::Undefined));
+            };
+            let get = |i| c.heap.direct_index(record, i)?.ok_or(StorageError::Kind);
+            let Value::Object(method) = get(1)? else {
+                return Err(UNKNOWN);
+            };
+            let receiver = get(2)?;
+            let fallback = get(3)? == Value::Undefined;
+            c.call_zero(method, receiver);
+            if fallback {
+                c.catch_callback();
+            }
+            c.phase = if fallback { 2 } else { 1 };
+            return Ok(None);
+        }
+        if c.phase == 1 {
+            return Ok(Some(c.callback_result()?));
+        }
+        // A synchronous fallback discards its return value and turns
+        // a synchronous throw into a rejected promise.
+        if let Some(thrown) = c.callback_throw() {
+            let error = match thrown {
+                Ok(v) => v,
+                Err(k) => Value::Object((LIBRARY.error)(c.heap, k)?),
+            };
+            let (_, proto) = standard::promise_family(c.heap)?;
+            let rejected = c.heap.promise(proto)?;
+            c.heap.settle(rejected, Rejected(error))?;
+            return Ok(Some(Value::Object(rejected)));
+        }
+        return Ok(Some(Value::Undefined));
+    }
     if c.phase == 0 {
         let env = c.heap.captured_record(c.callee)?;
         if let Some(Value::Object(r)) = c.heap.cell(env, 0, 0)? {
@@ -398,10 +450,6 @@ pub(super) fn release(c: &mut Invocation<'_>, first: Slot, asynchronous: bool) -
         // Only a pending throw is combined with a disposal failure.
         if matches!(c.receiver, Value::Boolean(true)) {
             c.saved = Some(first);
-        }
-        if asynchronous {
-            let (_, proto) = standard::promise_family(c.heap)?;
-            c.prototype = Some(c.heap.promise(proto)?);
         }
         c.phase = 1;
     }

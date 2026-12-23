@@ -49,7 +49,9 @@ impl Parser<'_> {
             let initial = (self.pos, self.newline_at);
             self.pos += 3;
             self.skip()?;
-            if self.tail().starts_with([':', ',', '}', '(', '=', ';']) {
+            if self.tail().starts_with([':', ',', '}', '(', '=', ';'])
+                || (class && self.newline_at == Some(self.pos) && self.tail().starts_with('*'))
+            {
                 (self.pos, self.newline_at) = initial;
             } else {
                 accessor = Some(if getter {
@@ -61,7 +63,10 @@ impl Parser<'_> {
         }
         let at = self.pos as u32;
         let mut setter = false;
-        let key = if class && self.tail().starts_with('#') {
+        let key = if self.tail().starts_with('#') {
+            if !class {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
             self.private_identifier()?
         } else if self.take("[") {
             kind = FieldKind::Computed;
@@ -73,9 +78,7 @@ impl Parser<'_> {
         } else if self.tail().starts_with(['\'', '"']) {
             self.quoted(None)?;
             let literal = &self.s[at as usize..self.pos];
-            setter = string_units(literal)?
-                .into_iter()
-                .eq("__proto__".encode_utf16());
+            setter = quoted_key_matches(literal, "__proto__")?;
             self.push(at, Form::String)?
         } else if self
             .tail()
@@ -92,8 +95,8 @@ impl Parser<'_> {
             let form = self.numeric_token()?;
             self.push(at, form)?
         } else {
-            let name = script::identifier_prefix(self.tail())
-                .ok_or_else(|| self.error(ErrorKind::Expected))?;
+            let name =
+                script::identifier_prefix(self.tail()).ok_or_else(|| self.primary_error())?;
             setter = identifier::matches(name, "__proto__");
             self.pos += name.len();
             self.push(at, Form::Key)?
@@ -194,12 +197,17 @@ impl Parser<'_> {
                 // is never the special colon form of a prototype setter.
                 let saved = self.pos;
                 self.pos = at as usize;
-                self.identifier(false)?;
+                // Shorthand reads an IdentifierReference, not a binding.
+                if !matches!(self.identifier(true)?, Form::Name) {
+                    return Err(self.error(ErrorKind::InvalidBinding));
+                }
                 let id = self.push(at, Form::Name)?;
                 self.pos = saved;
                 id
             } else {
-                return Err(self.error(ErrorKind::Expected));
+                // Assignment patterns and arrow parameters have their own
+                // parser. A shorthand initializer cannot survive as a literal.
+                return Err(self.error(ErrorKind::InvalidToken));
             };
             last = Some(self.push(
                 at,

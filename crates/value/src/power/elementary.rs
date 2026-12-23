@@ -82,6 +82,27 @@ pub fn sinh(x: f64) -> f64 {
     if a < 1e-16 {
         return x;
     }
+    if a <= 1. {
+        // Evaluate x + x^3/3! + ... + x^17/17! directly. The omitted
+        // tail is below 8.25e-18 * |x|, and the leading x rounds only
+        // once, avoiding the accumulated rounding of the expm1 identity.
+        const COEFFICIENTS: [f64; 8] = [
+            1. / 355687428096000.,
+            1. / 1307674368000.,
+            1. / 6227020800.,
+            1. / 39916800.,
+            1. / 362880.,
+            1. / 5040.,
+            1. / 120.,
+            1. / 6.,
+        ];
+        let square = x * x;
+        let mut p = COEFFICIENTS[0];
+        for &coefficient in &COEFFICIENTS[1..] {
+            p = coefficient + square * p;
+        }
+        return x + (x * square) * p;
+    }
     if a > 20. {
         return half_exp(a).copysign(x);
     }
@@ -164,6 +185,33 @@ mod tests {
             let n = f64::from_bits(i << 52);
             compare(n.next_up());
             compare(n.next_down());
+        }
+    }
+
+    #[test]
+    fn sinh_small_arguments_and_transition() {
+        // Reference values rounded after evaluating (exp(x) - exp(-x))/2
+        // at 86 decimal digits with exact binary64 inputs.
+        for (x, expected) in [
+            (
+                f64::from_bits(0x3eef_b29f_fffa_d0fd),
+                f64::from_bits(0x3eef_b2a0_0000_0000),
+            ),
+            (0.32548412470044963, 0.3312616033297767),
+            (0.19117651763442656, 0.19234318216436297),
+            (0.001953125, 0.0019531262417636698),
+            (0.5, 0.5210953054937474),
+            (0.75, 0.82231673193583),
+            (1.0_f64.next_down(), 1.1752011936438014),
+            (1., 1.1752011936438014),
+            (1.0_f64.next_up(), 1.1752011936438018),
+        ] {
+            let y = sinh(x);
+            assert!(y.to_bits().abs_diff(expected.to_bits()) <= 1, "{x}: {y}");
+            assert_eq!(sinh(-x).to_bits(), (-y).to_bits());
+        }
+        for x in [-0., 0., f64::from_bits(1), -f64::from_bits(1)] {
+            assert_eq!(sinh(x).to_bits(), x.to_bits());
         }
     }
 

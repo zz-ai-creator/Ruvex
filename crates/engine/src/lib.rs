@@ -1,14 +1,30 @@
 //! Small embedding entry. The register limit accounts for payload bytes only.
 #![no_std]
+pub use ruvex_bytecode::Program;
 pub use ruvex_compiler::{
-    ModuleError, ModuleSource, compile, compile_module_bundle, compile_module_scripts,
-    compile_modules, compile_script, compile_scripts,
+    DynamicError, ModuleError, ModuleLimits, ModuleSource, compile, compile_module_bundle,
+    compile_module_scripts, compile_modules, compile_script, compile_script_bundle,
+    compile_script_utf16, compile_script_utf16_with_large_functions,
+    compile_script_with_large_functions, compile_script_with_limit, compile_scripts,
+    compile_scripts_with_large_functions, compile_scripts_with_limit,
 };
 extern crate alloc;
 use alloc::vec::Vec;
 pub use ruvex_value::Value;
 mod library;
 pub use library::Task;
+#[cfg(all(
+    feature = "host-memory",
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+))]
+pub use ruvex_heap::SharedBlock;
+#[cfg(all(
+    feature = "host-memory",
+    target_has_atomic = "64",
+    target_has_atomic = "ptr"
+))]
+pub use ruvex_vm::memory::AgentHost;
 #[cfg(feature = "host-memory")]
 pub use ruvex_vm::memory::{MemoryNamespace, MemoryOperation};
 pub use ruvex_vm::{DataModule, Exception, ExportValue, Feature, Progress, format_integer};
@@ -64,6 +80,19 @@ pub fn execute(
 
 /// Execute with an optional host clock returning milliseconds since the Unix epoch.
 pub fn execute_with_clock(
+    program: &ruvex_bytecode::Program,
+    fuel: u64,
+    frame_bytes: usize,
+    clock: Option<fn() -> i64>,
+) -> Result<Value, Error> {
+    if let Some(result) = ruvex_vm::try_execute_scalar(program, fuel, frame_bytes) {
+        return owned(result);
+    }
+    execute_task(program, fuel, frame_bytes, clock)
+}
+
+#[inline(never)]
+fn execute_task(
     program: &ruvex_bytecode::Program,
     mut fuel: u64,
     frame_bytes: usize,

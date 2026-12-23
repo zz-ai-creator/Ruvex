@@ -48,7 +48,7 @@ impl Task<'_> {
             && width <= slots.len()
         {
             self.frame.transfer(at, count, width);
-            self.enter_tail(function.index, body.start, None);
+            self.enter_tail(function.index, body.start, None)?;
             return Ok(());
         }
         self.transfer_inputs(ins, function, body, read_actuals)
@@ -134,12 +134,18 @@ impl Task<'_> {
         }
         self.calls.saved = saved + extra * size_of::<Slot>();
         caller.transferred = inputs;
-        self.enter_tail(function.index, body.start, environment);
+        self.enter_tail(function.index, body.start, environment)?;
         Ok(())
     }
 
-    fn enter_tail(&mut self, function: u16, start: u32, environment: Option<Handle>) {
+    fn enter_tail(
+        &mut self,
+        function: u16,
+        start: u32,
+        environment: Option<Handle>,
+    ) -> Result<(), Failure> {
         self.calls.active = Context {
+            realm: None,
             receiver: self.frame.slots()[1],
             new_target: None,
             environment,
@@ -148,7 +154,14 @@ impl Task<'_> {
             building: None,
             pending_callbacks: 0,
         };
+        if self.strings.has_realms() {
+            let Value::Object(callee) = self.frame.slots()[0] else {
+                return Err(StorageError::Kind.into());
+            };
+            self.activate_guest(Some(callee))?;
+        }
         self.pc = start as usize;
         self.previous = None;
+        Ok(())
     }
 }

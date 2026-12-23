@@ -229,11 +229,11 @@ fn own(
     c: &mut Invocation<'_>,
     target: Handle,
 ) -> Result<Option<Data<ruvex_heap::Member>>, Failure> {
-    if c.heap.is_proxy(target)? || c.protected_global(target) {
+    if c.heap.is_proxy(target)? {
         return Err(UNKNOWN);
     }
     let name = key(c, c.saved.ok_or(StorageError::Kind)?)?;
-    Ok(c.heap.observed_key(target, &name)?)
+    super::reflect::observed(c, target, &name)
 }
 
 const LOOKUP: u8 = 1;
@@ -401,9 +401,6 @@ fn short_circuit(c: &Invocation<'_>, op: Method, result: Slot) -> Option<Slot> {
 fn validate(c: &mut Invocation<'_>, t: Handle, op: Method, result: Slot) -> Result<Slot, Failure> {
     use ruvex_heap::{Member, Prototype};
     let yes = c.truthy(result);
-    if c.protected_global(t) {
-        return Err(UNKNOWN);
-    }
     let extensible = c.heap.extensible(t)?;
     match op {
         ReflectGet | ReflectSet => {
@@ -419,12 +416,16 @@ fn validate(c: &mut Invocation<'_>, t: Handle, op: Method, result: Slot) -> Resu
                     Member::Value(v) if !d.attributes.writable && !c.same(v, input) => {
                         return Err(TYPE);
                     }
-                    Member::Accessor { get: None, .. }
-                        if op == ReflectGet && !matches!(input, Value::Undefined) =>
+                    Member::Accessor(pair)
+                        if pair.get().is_none()
+                            && op == ReflectGet
+                            && !matches!(input, Value::Undefined) =>
                     {
                         return Err(TYPE);
                     }
-                    Member::Accessor { set: None, .. } if op == ReflectSet => return Err(TYPE),
+                    Member::Accessor(pair) if pair.set().is_none() && op == ReflectSet => {
+                        return Err(TYPE);
+                    }
                     _ => (),
                 }
             }
@@ -467,4 +468,67 @@ fn validate(c: &mut Invocation<'_>, t: Handle, op: Method, result: Slot) -> Resu
         _ => (),
     }
     Ok(Value::Boolean(yes))
+}
+
+// Global environment resolution must observe HasProperty before reading a
+// value. A trap may change the chain, so restart at the original global.
+pub(super) fn global_reference(c: &mut Invocation<'_>, op: Method, global: Slot) -> Step {
+    let name = c.argument(1)?;
+    let write = matches!(op, GlobalWrite | GlobalStrictWrite);
+    // An unresolvable non-strict reference sets the global directly.
+    if c.phase == 0 && op == GlobalWrite && c.argument(3)? == Value::Boolean(true) {
+        let f = standard::internal_method(c.heap, ReflectSet)?;
+        c.call_three(f, Value::Undefined, [global, name, c.argument(2)?]);
+        c.phase = 3;
+        return Ok(None);
+    }
+    match c.phase {
+        0 => {
+            let f = standard::internal_method(c.heap, ReflectHas)?;
+            c.call_two(f, Value::Undefined, [global, name]);
+            c.phase = 1;
+        }
+        1 | 2 => {
+            let found = c.callback_result()?;
+            let present = c.truthy(found);
+            if op == GlobalMissing {
+                return Ok(Some(Value::Boolean(!present)));
+            }
+            if present && c.phase == 1 && !write {
+                let f = standard::internal_method(c.heap, ReflectHas)?;
+                c.call_two(f, Value::Undefined, [global, name]);
+                c.phase = 2;
+                return Ok(None);
+            }
+            if !present && c.phase == 2 && !write {
+                if c.argument(2)? == Value::Boolean(true) {
+                    return Err(Failure::Thrown(Exception::ReferenceError));
+                }
+                return Ok(Some(Value::Undefined));
+            }
+            if !present {
+                match op {
+                    GlobalProbe => return Ok(Some(Value::Undefined)),
+                    GlobalWrite => {}
+                    _ => return Err(Failure::Thrown(Exception::ReferenceError)),
+                }
+            }
+            if write {
+                let f = standard::internal_method(c.heap, ReflectSet)?;
+                c.call_three(f, Value::Undefined, [global, name, c.argument(2)?]);
+            } else {
+                let f = standard::internal_method(c.heap, ReflectGet)?;
+                c.call_two(f, Value::Undefined, [global, name]);
+            }
+            c.phase = 3;
+        }
+        _ => {
+            let result = c.callback_result()?;
+            if op == GlobalStrictWrite && !c.truthy(result) {
+                return Err(TYPE);
+            }
+            return Ok(Some(if write { c.argument(2)? } else { result }));
+        }
+    }
+    Ok(None)
 }

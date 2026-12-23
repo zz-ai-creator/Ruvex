@@ -11,12 +11,65 @@ pub(super) fn evaluate(
     program: &crate::Code<'_>,
     heap: &ruvex_heap::Heap,
 ) -> Option<Slot> {
+    evaluate_inner(ins, slots, |id| program.constant(id), Some((program, heap)))
+}
+
+/// A bounded speculative register window for one-shot execution. Only pure
+/// instructions may retire here. A miss leaves all host and guest state intact.
+#[inline]
+pub fn try_execute_scalar(
+    program: &ruvex_bytecode::Program,
+    fuel: u64,
+    frame_bytes: usize,
+) -> Option<ruvex_value::View<'_>> {
+    const WIDTH: usize = 16;
+    let count = program.words().len();
+    if count > 32 || count as u64 > fuel {
+        return None;
+    }
+    let entry = program.entry();
+    let width = usize::from(entry.slots);
+    if entry.start != 0
+        || entry.cells != 0
+        || width > WIDTH
+        || width * size_of::<Slot>() > frame_bytes
+    {
+        return None;
+    }
+    let mut slots = [Value::Undefined; WIDTH];
+    for pc in 0..count {
+        let ins = program.at(pc)?;
+        let dst = usize::from(ins.a);
+        match ins.op {
+            Op::Return => {
+                return Some(match slots[dst] {
+                    Value::Number(n) => Value::Number(n),
+                    Value::Boolean(b) => Value::Boolean(b),
+                    Value::Null => Value::Null,
+                    Value::Undefined => Value::Undefined,
+                    _ => return None,
+                });
+            }
+            Op::BeginScript | Op::Guard | Op::EvalScope => continue,
+            _ => slots[dst] = evaluate_inner(ins, &slots, |id| program.constant(id), None)?,
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn evaluate_inner(
+    ins: Decoded,
+    slots: &[Slot],
+    constant: impl FnOnce(u16) -> Option<f64>,
+    state: Option<(&crate::Code<'_>, &ruvex_heap::Heap)>,
+) -> Option<Slot> {
     use Op::*;
     use Value::{Boolean, Number};
     let x = usize::from(ins.b);
     let y = usize::from(ins.c);
     Some(match ins.op {
-        Constant => Number(program.constant(ins.bc()).expect("verified constant")),
+        Constant => Number(constant(ins.bc()).expect("verified constant")),
         Text => Value::String(Key::Literal(ins.bc())),
         BigInt => Value::BigInt {
             negative: false,
@@ -27,9 +80,10 @@ pub(super) fn evaluate(
         True => Boolean(true),
         False => Boolean(false),
         Copy => slots[x],
+        IsNullish => Value::Boolean(matches!(slots[x], Value::Null | Value::Undefined)),
         // Updates are allocation points for integer operands. A requested
         // trace still runs at the original word, even for a number.
-        Increment | Decrement if !heap.collection_due() => {
+        Increment | Decrement if state.is_none_or(|(_, heap)| !heap.collection_due()) => {
             let Number(a) = slots[x] else { return None };
             Number(if ins.op == Increment {
                 a + 1.0
@@ -41,7 +95,7 @@ pub(super) fn evaluate(
             let Number(a) = slots[x] else { return None };
             Number(if ins.op == Negate { -a } else { a })
         }
-        BitNot if !heap.collection_due() => {
+        BitNot if state.is_none_or(|(_, heap)| !heap.collection_due()) => {
             let Number(a) = slots[x] else { return None };
             Number(f64::from(!super::integer::unsigned(a) as i32))
         }
@@ -54,23 +108,108 @@ pub(super) fn evaluate(
         Plus | Minus | Times | Quotient | Rem | StrictEq | StrictNe | Equal | NotEqual | Less
         | AtMost | Greater | AtLeast => {
             let (Number(a), Number(b)) = (slots[x], slots[y]) else {
+                // Both operands have already been converted. Empty text
+                // cannot change the other immutable UTF-16 sequence.
+                if ins.op == Plus
+                    && let (Value::String(left), Value::String(right)) = (slots[x], slots[y])
+                    && let Some((program, heap)) = state
+                    && !heap.collection_due()
+                {
+                    if super::text::string(left, program, heap).is_empty() {
+                        return Some(slots[y]);
+                    }
+                    if super::text::string(right, program, heap).is_empty() {
+                        return Some(slots[x]);
+                    }
+                }
                 return None;
             };
             match ins.op {
-                Plus => Number(a + b),
-                Minus => Number(a - b),
-                Times => Number(a * b),
-                Quotient => Number(a / b),
-                Rem => Number(a % b),
-                StrictEq | Equal => Boolean(a == b),
-                StrictNe | NotEqual => Boolean(a != b),
-                Less => Boolean(a < b),
-                AtMost => Boolean(a <= b),
-                Greater => Boolean(a > b),
-                AtLeast => Boolean(a >= b),
-                _ => unreachable!(),
+                Plus | Minus | Times | Quotient | Rem => Number(arithmetic(ins.op, a, b)),
+                _ => Boolean(compare_numbers(ins.op, a, b)?),
             }
         }
         _ => return None,
     })
+}
+
+#[inline]
+pub(super) fn compare_numbers(op: Op, a: f64, b: f64) -> Option<bool> {
+    use Op::*;
+    Some(match op {
+        StrictEq | Equal => a == b,
+        StrictNe | NotEqual => a != b,
+        Less => a < b,
+        AtMost => a <= b,
+        Greater => a > b,
+        AtLeast => a >= b,
+        _ => return None,
+    })
+}
+
+#[inline(always)]
+pub(super) fn arithmetic(op: Op, x: f64, y: f64) -> f64 {
+    use Op::*;
+    match op {
+        Plus => x + y,
+        Minus => x - y,
+        Times => x * y,
+        Quotient => x / y,
+        Rem => super::integer::remainder(x, y),
+        _ => unreachable!(),
+    }
+}
+
+// Only numeric arguments and a validated leading cell read are known.
+// Any other input must resume ordinary dispatch.
+#[inline(never)]
+pub(super) fn pair(
+    program: &crate::Code<'_>,
+    pc: usize,
+    a: f64,
+    b: f64,
+    index: Option<u32>,
+    capture: Option<(Decoded, f64)>,
+    fuel: u16,
+) -> Option<(f64, u16)> {
+    use Op::*;
+    let mut known = 0b1100u16;
+    let mut values = [0.; 16];
+    values[2] = a;
+    values[3] = b;
+    if let Some(i) = index {
+        values[4] = f64::from(i);
+        known |= 1 << 4;
+    }
+    if let Some((load, n)) = capture {
+        let dst = usize::from(load.a);
+        values[dst] = n;
+        known |= 1 << dst;
+    }
+    for offset in 0..fuel.min(32) {
+        let ins = program.at(pc + usize::from(offset))?;
+        let dst = usize::from(ins.a);
+        let get = |reg: u8| (known & (1 << reg) != 0).then_some(values[usize::from(reg)]);
+        let result = match ins.op {
+            Return => return Some((get(ins.a)?, offset + 1)),
+            LoadCell => {
+                let (load, n) = capture?;
+                if ins.bc() != load.bc() {
+                    return None;
+                }
+                n
+            }
+            Constant => program.constant(ins.bc())?,
+            Copy | Positive | ToNumeric => get(ins.b)?,
+            Negate => -get(ins.b)?,
+            Plus | Minus | Times | Quotient | Rem => arithmetic(ins.op, get(ins.b)?, get(ins.c)?),
+            BitOr | BitXor | BitAnd | ShiftLeft | ShiftRight | LogicalRight => {
+                super::integer::bitwise(ins.op, get(ins.b)?, get(ins.c)?)
+            }
+            _ => return None,
+        };
+        values[dst] = result;
+        known |= 1 << dst;
+    }
+    None
 }

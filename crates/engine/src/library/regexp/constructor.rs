@@ -9,6 +9,19 @@ fn prototype(c: &mut Invocation<'_>) -> Result<bool, Failure> {
         };
         if let Some(Value::Object(p)) = proto {
             c.prototype = Some(p)
+        } else if c.heap.has_realms() || c.heap.has_proxies() {
+            c.prototype = Some(in_target_realm(c, |heap| {
+                let key = b"RegExp".map(u16::from);
+                standard::install_global(heap, &key)?;
+                let Value::Object(proto) = heap
+                    .own(heap.realm().ok_or(StorageError::Kind)?.registry, &key)?
+                    .ok_or(StorageError::Kind)?
+                    .value
+                else {
+                    return Err(StorageError::Kind);
+                };
+                Ok(proto)
+            })?);
         }
         c.length = 1;
     }
@@ -70,6 +83,10 @@ pub(in crate::library) fn create(c: &mut Invocation<'_>, pattern: Slot) -> Step 
         }
         if let Some(key) = internal {
             if default {
+                // GetPrototypeFromConstructor may run a getter that recompiles the input.
+                let Value::String(key) = *c.saved.get_or_insert(Value::String(key)) else {
+                    return Err(UNKNOWN);
+                };
                 if !prototype(c)? {
                     return Ok(None);
                 }
@@ -136,6 +153,53 @@ pub(in crate::library) fn create(c: &mut Invocation<'_>, pattern: Slot) -> Step 
     build(c, src, f)
 }
 pub(super) fn build(c: &mut Invocation<'_>, src: Slot, f: Slot) -> Step {
+    let raw = compile_pattern(c, src, f)?;
+    object(c, raw)
+}
+
+pub(in crate::library) fn recompile(c: &mut Invocation<'_>, pattern: Slot) -> Step {
+    let Value::Object(target) = c.receiver else {
+        return Err(TYPE);
+    };
+    if !c.heap.can_recompile(target, c.callee)? {
+        return Err(TYPE);
+    }
+    let flags = c.argument(1)?;
+    if let Value::Object(other) = pattern
+        && c.heap.regexp_source(other)?.is_some()
+    {
+        if !matches!(flags, Value::Undefined) {
+            return Err(TYPE);
+        }
+        c.heap.copy_regexp_pattern(target, other)?;
+    } else {
+        let body = if let Some(body) = c.saved {
+            body
+        } else {
+            let Some(body) = as_text(c, pattern)? else {
+                return Ok(None);
+            };
+            c.saved = Some(body);
+            c.phase = 0;
+            body
+        };
+        let Some(flags) = as_text(c, flags)? else {
+            return Ok(None);
+        };
+        let raw = compile_pattern(c, body, flags)?;
+        c.heap.replace_regexp_pattern(target, raw)?;
+    }
+    // The internal slots change before Set(lastIndex, +0, true) can throw.
+    if !c
+        .heap
+        .replace_data(target, &b"lastIndex".map(u16::from), Value::Number(0.0))?
+    {
+        return Err(TYPE);
+    }
+    Ok(Some(c.receiver))
+}
+
+fn compile_pattern(c: &mut Invocation<'_>, src: Slot, f: Slot) -> Result<Handle, Failure> {
     let raw = c.with_string_work(src, f, |s, flags, work| {
         if flags.len() > 8
             || flags
@@ -169,6 +233,9 @@ pub(super) fn build(c: &mut Invocation<'_>, src: Slot, f: Slot) -> Step {
                 }
             }
             if matches!(ch, 10 | 13 | 0x2028 | 0x2029) {
+                if escaped && flags.iter().any(|&flag| matches!(flag, 117 | 118)) {
+                    return Err(Failure::Thrown(Exception::SyntaxError));
+                }
                 if !escaped {
                     buf.push(92)
                 }
@@ -194,14 +261,16 @@ pub(super) fn build(c: &mut Invocation<'_>, src: Slot, f: Slot) -> Step {
         Compiled::new(0, &buf)?;
         Ok(buf)
     })?;
-    let id = c.heap.insert(raw)?;
-    object(c, id)
+    Ok(c.heap.insert(raw)?)
 }
 
 fn object(c: &mut Invocation<'_>, raw: Handle) -> Step {
     let mut key = c.heap.buffer(9)?;
     key.extend("lastIndex".encode_utf16());
     let h = c.heap.regexp_dynamic(raw, key)?;
+    if c.alternate_target.is_some_and(|t| t != c.callee) {
+        c.heap.mark_derived_regexp(h)?;
+    }
     if c.alternate_target.is_some()
         && let Some(p) = c.prototype
         && !c.heap.set_prototype(h, ruvex_heap::Prototype::Link(p))?

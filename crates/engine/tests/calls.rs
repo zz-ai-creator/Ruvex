@@ -48,6 +48,10 @@ fn suspended_getter_setter_and_spread_do_not_replay() {
         "function f(x){let a='ab'+'cd';return x?f(x-1)+a.length:2}f(10)",
         "let f; {let n=41; f=()=>++n} f()",
         "let a=42; let f=()=>{let b=0;return a+b};f()",
+        "(function(){function g(m){return x=>m*x}let a=g(3),b=g(4);a(1);b(1);return a(6)+b(6)})()",
+        "(function(){let m=1;let f=x=>m*x;f(7);m=6;return f(7)})()",
+        "(function(){let n=40;let f=()=>++n;f();return f()})()",
+        "(function(){let n=21;let f=()=>n;f();n={valueOf(){return 42}};return +f()})()",
         "let k=0;let a={f(v){return this.x+v},x:40};a[(++k)&&'f'](k++)+1",
     ] {
         let p = compile_script(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
@@ -65,7 +69,7 @@ fn suspended_getter_setter_and_spread_do_not_replay() {
                 continue;
             }
             assert_eq!(r, Progress::Done(Value::Number(42.)), "{s}");
-            assert_eq!(t.collect().unwrap().live_entries, 0);
+            assert_eq!(t.collect().unwrap().live_entries, 0, "{s}");
             break;
         }
     }
@@ -130,4 +134,72 @@ fn deep_source_and_argument_windows_are_bounded() {
     assert!(matches!(execute(&invalid), Err(Error::Compile(_))));
     let many = format!("function f(x){{return x}}f({}42)", "0,".repeat(256));
     assert!(matches!(execute(&many), Err(Error::Compile(_))));
+}
+
+#[path = "support/stepped.rs"]
+mod stepped;
+
+#[test]
+fn captured_callbacks_recheck_cells_and_initialization() {
+    stepped::check(
+        "(function(){let n=3;let f=(a,b)=>a+b*n;let v=[1,2,3,1];v.reduce(f,0);n=6;return v.reduce(f,0)})()",
+    );
+    stepped::check(
+        "(function(){let n=40;let f=x=>x?n:m;f(true);try{f(false)}catch(e){return e instanceof ReferenceError&&42}let m=0})()",
+    );
+    fn retained(src: &str) -> usize {
+        let p = compile_script(src).unwrap();
+        let mut task = Task::start(&p, 1 << 18).unwrap();
+        assert_eq!(task.resume(&mut 20_000), Progress::Done(Value::Number(42.)));
+        task.collect().unwrap().live_entries
+    }
+    assert_eq!(
+        retained(
+            "(function(){let n=3;let f=(a,b)=>a+b*n;let v=[1,2,3,1];v.reduce(f,0);n=6;return v.reduce(f,0)})()"
+        ),
+        retained("(function(){let v=[1,2,3,1];return v.reduce((a,b)=>a+b*6,0)})()")
+    );
+}
+
+#[test]
+fn closure_stores_commit_once_at_every_fuel_cut() {
+    for src in [
+        "(function(){let n=38;function inc(){return n++}inc();inc();let x=inc();return x+n-39})()",
+        "(function(){let n=0;function add(x){return n+=x}add(10);add(11);return add(21)})()",
+        "(function(){let n=0,m=0;function f(){n++;return m+=n}f();f();f();return n*12+m})()",
+        "(function(){let n=0;function f(x){return x?n+=2:n+=3}f(true);f(false);return f(true)*6})()",
+        "(function(){let n=2,f=(a,b)=>a+b*n,v=[1,1,1,1,1];v.reduce(f,0);Object.defineProperty(v,1,{get(){n=10;return 1}});return v.reduce(f,0)})()",
+        "(function(){let n=0,f=(a,b)=>n+=b;[10,11,21].reduce(f,0);return n})()",
+    ] {
+        let p = compile_script(src).unwrap();
+        let mut task = Task::start(&p, 1 << 18).unwrap();
+        let mut remaining = 20000;
+        let expected = Progress::Done(Value::Number(42.));
+        assert_eq!(task.resume(&mut remaining), expected, "{src}");
+        let cost = 20000 - remaining;
+        for cut in 0..cost {
+            let mut t = Task::start(&p, 1 << 18).unwrap();
+            let mut first = cut;
+            assert_eq!(t.resume(&mut first), Progress::Paused, "{src} at {cut}");
+            assert_eq!(first, 0);
+            let mut rest = cost - cut;
+            assert_eq!(t.resume(&mut rest), expected, "{src} at {cut}");
+            assert_eq!(rest, 0);
+        }
+        stepped::check(src);
+    }
+}
+
+#[test]
+fn borrowed_arguments_never_expose_caller_temporaries() {
+    for src in [
+        "(function(f){return f(41,1)})(function(x,y){return x+y})",
+        "(function(f){return f(42,99)})(function(x){return x})",
+        "(function(f){return f(7)===undefined?42:0})(function(x,y){return y})",
+        "(function(f){let n=f(1);return n!==n?42:0})(function(x,y){return x+y})",
+        "(function(f){let x=41;return f(x)+x-41})(function(x){return ++x})",
+        "(function(f){let n=0;let x={valueOf(){n++;return 40}};return f(x,1)+n})(function(x,y){return x+y})",
+    ] {
+        stepped::check(src);
+    }
 }

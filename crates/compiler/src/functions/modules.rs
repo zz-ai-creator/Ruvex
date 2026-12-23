@@ -1,6 +1,7 @@
 //! Static module graph. Link names to shared activation cells before emitting
 //! any evaluation code. Dependency order is independent of table order.
 use super::*;
+mod json;
 use bindings::Cell;
 use ruvex_syntax::ModuleLinks;
 
@@ -35,7 +36,62 @@ fn allocation(_: alloc::collections::TryReserveError) -> ModuleError {
     ModuleError::Compile(Error::Allocation)
 }
 
+/// Per-unit UTF-8 budgets. The graph-wide 1 MiB and 256-unit caps still apply.
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleLimits {
+    source: usize,
+    function: usize,
+}
+
+impl Default for ModuleLimits {
+    fn default() -> Self {
+        Self::new(ruvex_syntax::MAX_BYTES, ruvex_bytecode::MAX_FUNCTION_BYTES)
+    }
+}
+impl ModuleLimits {
+    /// Both bounds are capped at 256 KiB. Function text cannot exceed its source.
+    pub fn new(source: usize, function: usize) -> Self {
+        let source = source.min(ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES);
+        Self {
+            source,
+            function: function.min(source),
+        }
+    }
+
+    /// Resolve the static graph, parsing only reachable JavaScript modules.
+    pub fn compile(
+        self,
+        prelude: &[&str],
+        input: &[ModuleSource<'_>],
+        entry: &str,
+    ) -> Result<Program> {
+        json::prepare(self.source, input, |input| {
+            compile_graph(prelude, input, entry, false, None, self)
+        })
+    }
+
+    /// Include candidates for dynamic import from the supplied table.
+    pub fn bundle(
+        self,
+        prelude: &[&str],
+        input: &[ModuleSource<'_>],
+        entry: &str,
+    ) -> Result<Program> {
+        json::prepare(self.source, input, |input| {
+            compile_graph(prelude, input, entry, true, None, self)
+        })
+    }
+
+    /// Compile script roots with an explicit dynamic import table.
+    pub fn script_bundle(self, scripts: &[&str], input: &[ModuleSource<'_>]) -> Result<Program> {
+        json::prepare(self.source, input, |input| {
+            script_bundle(scripts, input, self)
+        })
+    }
+}
+
 struct Graph<'a> {
+    limits: ModuleLimits,
     input: &'a [ModuleSource<'a>],
     units: Vec<Option<(ruvex_syntax::Script, ModuleLinks)>>,
     edges: Vec<Vec<usize>>,
@@ -50,16 +106,21 @@ impl Graph<'_> {
         if depth >= 64 {
             return Err(ModuleError::Limit);
         }
-        let (body, links) = ruvex_syntax::parse_module(self.input[id].source).map_err(|error| {
-            if depth == 0 {
-                ModuleError::Compile(Error::Syntax(error))
-            } else {
-                ModuleError::DependencySyntax(error)
-            }
-        })?;
-        if !links.attributes.is_empty() {
-            return Err(ModuleError::UnsupportedAttributes);
+        if self.input[id].specifier.ends_with(".json") && self.input[id].source.is_empty() {
+            return Err(ModuleError::DependencySyntax(ruvex_syntax::Error {
+                at: 0,
+                kind: ruvex_syntax::ErrorKind::InvalidToken,
+            }));
         }
+        let (body, links) =
+            ruvex_syntax::parse_module_with_limit(self.input[id].source, self.limits.source)
+                .map_err(|error| {
+                    if depth == 0 {
+                        ModuleError::Compile(Error::Syntax(error))
+                    } else {
+                        ModuleError::DependencySyntax(error)
+                    }
+                })?;
         self.edges[id]
             .try_reserve(links.requests.len())
             .map_err(allocation)?;
@@ -107,6 +168,8 @@ fn imports_dynamically(body: &ruvex_syntax::Script) -> bool {
 }
 
 pub(super) struct Deferred<'s> {
+    pub function_limit: usize,
+    pub successor: Option<&'s str>,
     pub name: &'s str,
     pub source: Source<'s>,
     pub function: Option<&'s Function>,
@@ -187,6 +250,57 @@ impl<'s> Deferred<'s> {
 }
 
 impl Emitter<'_> {
+    // Launch each independent dependency before draining promise jobs.
+    // The join retains namespace identity and BindImport aliases the live cells.
+    pub(super) fn launch_siblings(
+        &mut self,
+        count: usize,
+        imports: &[ImportSlot<'_>],
+    ) -> Result<(), Error> {
+        let span = Span { start: 0, end: 0 };
+        let width = self.plan.width();
+        let first = self
+            .region
+            .name(width, span)
+            .ok_or(Error::Limit(span))?
+            .register;
+        self.region
+            .name(width + 3, span)
+            .ok_or(Error::Limit(span))?;
+        let group = first + 3;
+        self.words
+            .try_reserve(count * 4 + 6 + imports.len() * 3)
+            .map_err(|_| Error::Allocation)?;
+        self.words.push(Op::NewArray.abc(group, 0, 0));
+        for i in 1..=count {
+            self.words.extend([
+                Op::Closure.indexed(first, i as u16),
+                Op::Empty.abc(first + 1, 0, 0),
+                Op::Call.abc(first, first, 0),
+                Op::Append.abc(group, first, 0),
+            ]);
+        }
+        self.words.extend([
+            Op::ModuleJoin.abc(first, 0, 0),
+            Op::Empty.abc(first + 1, 0, 0),
+            Op::Copy.abc(first + 2, group, 0),
+            Op::Call.abc(group, first, 1),
+            Op::ModuleAwait.abc(group, 0, 0),
+        ]);
+        for item in imports {
+            self.words
+                .push(Op::GetIndex.abc(first, group, item.request as u8));
+            if let Some(key) = item.name {
+                let text = self.text_word(span, Op::Text, first + 1, key)?;
+                self.words
+                    .extend([text, Op::BindImport.abc(first, first + 1, item.slot)]);
+            } else {
+                self.words.push(Op::InitCell.abc(first, 0, item.slot));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn await_dependencies(
         &mut self,
         links: &ModuleLinks,
@@ -210,7 +324,10 @@ impl Emitter<'_> {
         let group = if links.requests.len() > 1 {
             let reg = self
                 .region
-                .name(width + 3, span)
+                .name(
+                    width + if links.attributes.is_empty() { 3 } else { 7 },
+                    span,
+                )
                 .ok_or(Error::Limit(span))?
                 .register;
             self.words.push(Op::NewArray.abc(reg, 0, 0));
@@ -230,8 +347,32 @@ impl Emitter<'_> {
                 Op::ImportFunction.abc(dst, 0, 0),
                 Op::Empty.abc(dst + 1, 0, 0),
                 Op::Text.indexed(arg, index),
-                Op::Call.abc(dst, dst, 1),
             ]);
+            // Preserve the validated type when a deferred initializer imports data.
+            let json = name.ends_with(&b".json".map(u16::from));
+            if json {
+                self.region
+                    .name(width + 6, span)
+                    .ok_or(Error::Limit(span))?;
+                let option = arg + 1;
+                let attrs = arg + 2;
+                let key = arg + 3;
+                let value = arg + 4;
+                let ty = self.text_word(span, Op::Text, key, "type")?;
+                let format = self.text_word(span, Op::Text, value, "json")?;
+                let with = self.text_word(span, Op::Text, key, "with")?;
+                self.words.extend([
+                    Op::NewObject.abc(option, 0, 0),
+                    Op::NewObject.abc(attrs, 0, 0),
+                    ty,
+                    format,
+                    Op::Define.abc(attrs, key, value),
+                    with,
+                    Op::Define.abc(option, key, attrs),
+                ]);
+            }
+            self.words
+                .push(Op::Call.abc(dst, dst, if json { 2 } else { 1 }));
             if let Some(reg) = group {
                 self.words.push(Op::Append.abc(reg, dst, 0));
             }
@@ -279,7 +420,80 @@ struct Candidate<'a> {
     links: ModuleLinks,
 }
 
-fn candidate<'a>(input: &ModuleSource<'a>, table: &[ModuleSource<'a>]) -> Result<Candidate<'a>> {
+// Resolve re-exports through the module's own export names. The target
+// can be renamed or indirect, so reusing the requested spelling as a local
+// binding would be incorrect. Link validation has already rejected cycles
+// without a concrete binding.
+fn collapse_self_exports(
+    input: &ModuleSource<'_>,
+    links: &mut ModuleLinks,
+    stars: &mut [Star],
+) -> Result<()> {
+    let mut work = 1usize << 20;
+    for req in (0..links.requests.len()).rev() {
+        if !links.requests[req]
+            .iter()
+            .copied()
+            .eq(input.specifier.encode_utf16())
+        {
+            continue;
+        }
+        for i in 0..links.exports.len() {
+            if links.exports[i].request != Some(req) {
+                continue;
+            }
+            let mut local = links.exports[i].local;
+            for _ in 0..links.exports.len() {
+                work = work
+                    .checked_sub(links.exports.len())
+                    .ok_or(ModuleError::Limit)?;
+                let name = links
+                    .name(input.source, local)
+                    .ok_or(ModuleError::MissingExport)?;
+                let Some(target) = links
+                    .exports
+                    .iter()
+                    .find(|e| links.name(input.source, e.exported) == Some(name))
+                else {
+                    break;
+                };
+                local = target.local;
+                if target.request != Some(req) {
+                    links.exports[i].request = target.request;
+                    links.exports[i].local = local;
+                    break;
+                }
+            }
+        }
+        if links.imports.iter().any(|i| i.request == req)
+            || links.exports.iter().any(|e| e.request == Some(req))
+            || stars.iter().any(|(r, _)| *r == req)
+        {
+            continue;
+        }
+        links.requests.remove(req);
+        links.stars.retain(|r| *r != req);
+        for r in links
+            .imports
+            .iter_mut()
+            .map(|i| &mut i.request)
+            .chain(links.exports.iter_mut().filter_map(|e| e.request.as_mut()))
+            .chain(links.stars.iter_mut())
+            .chain(stars.iter_mut().map(|(r, _)| r))
+        {
+            if *r > req {
+                *r -= 1
+            }
+        }
+    }
+    Ok(())
+}
+
+fn candidate<'a>(
+    input: &ModuleSource<'a>,
+    table: &[ModuleSource<'a>],
+    limits: ModuleLimits,
+) -> Result<Candidate<'a>> {
     let invalid = || Candidate {
         stars: Vec::new(),
         raw: input.source,
@@ -288,7 +502,10 @@ fn candidate<'a>(input: &ModuleSource<'a>, table: &[ModuleSource<'a>]) -> Result
         unsupported: false,
         links: ModuleLinks::default(),
     };
-    let (body, links) = match ruvex_syntax::parse_module(input.source) {
+    if input.specifier.ends_with(".json") && input.source.is_empty() {
+        return Ok(invalid());
+    }
+    let (body, links) = match ruvex_syntax::parse_module_with_limit(input.source, limits.source) {
         Ok(pair) => pair,
         Err(e)
             if matches!(
@@ -311,7 +528,7 @@ fn candidate<'a>(input: &ModuleSource<'a>, table: &[ModuleSource<'a>]) -> Result
         }
         Err(e) => return Err(ModuleError::Compile(Error::Syntax(e))),
     };
-    if !links.attributes.is_empty() {
+    if !json::supported(&links) {
         return Ok(Candidate {
             unsupported: true,
             ..invalid()
@@ -321,7 +538,7 @@ fn candidate<'a>(input: &ModuleSource<'a>, table: &[ModuleSource<'a>]) -> Result
     // nested bodies. A sibling with an unsupported operation must not
     // disable the whole bundle. Resource and verifier failures propagate.
     let mut stars = Vec::new();
-    match compile_graph(&[], table, input.specifier, false, Some(&mut stars)) {
+    match compile_graph(&[], table, input.specifier, false, Some(&mut stars), limits) {
         Ok(_) => {}
         Err(ModuleError::Compile(Error::Syntax(e)))
             if matches!(
@@ -353,7 +570,18 @@ fn candidate<'a>(input: &ModuleSource<'a>, table: &[ModuleSource<'a>]) -> Result
         }
         Err(e) => return Err(e),
     }
-    Ok(Candidate {
+    let mut links = links;
+    collapse_self_exports(input, &mut links, &mut stars)?;
+    Ok(initializer(input, body, links, stars))
+}
+
+fn initializer<'a>(
+    input: &ModuleSource<'a>,
+    body: ruvex_syntax::Script,
+    links: ModuleLinks,
+    stars: Vec<Star>,
+) -> Candidate<'a> {
+    Candidate {
         stars,
         raw: input.source,
         name: input.specifier,
@@ -373,7 +601,7 @@ fn candidate<'a>(input: &ModuleSource<'a>, table: &[ModuleSource<'a>]) -> Result
             body,
         }),
         links,
-    })
+    }
 }
 
 pub(super) struct Namespace<'s> {
@@ -514,7 +742,7 @@ pub fn compile_module_scripts(
     input: &[ModuleSource<'_>],
     entry: &str,
 ) -> Result<Program> {
-    compile_graph(prelude, input, entry, false, None)
+    ModuleLimits::default().compile(prelude, input, entry)
 }
 
 /// Include independent, non-static sources for on-demand evaluation.
@@ -524,7 +752,7 @@ pub fn compile_module_bundle(
     input: &[ModuleSource<'_>],
     entry: &str,
 ) -> Result<Program> {
-    compile_graph(prelude, input, entry, true, None)
+    ModuleLimits::default().bundle(prelude, input, entry)
 }
 
 fn compile_graph(
@@ -533,6 +761,7 @@ fn compile_graph(
     entry: &str,
     bundle: bool,
     collect_stars: Option<&mut Vec<Star>>,
+    limits: ModuleLimits,
 ) -> Result<Program> {
     let n = input.len();
     if n > 256 || prelude.len() > 256 - n {
@@ -556,6 +785,7 @@ fn compile_graph(
         .position(|x| x.specifier == entry)
         .ok_or(ModuleError::MissingModule)?;
     let mut graph = Graph {
+        limits,
         input,
         units: Vec::new(),
         edges: Vec::new(),
@@ -580,7 +810,8 @@ fn compile_graph(
     parts.try_reserve(count).map_err(allocation)?;
     plans.try_reserve(count).map_err(allocation)?;
     for &src in prelude {
-        scripts.push(ruvex_syntax::parse_script(src).map_err(Error::Syntax)?)
+        scripts
+            .push(ruvex_syntax::parse_script_with_limit(src, limits.source).map_err(Error::Syntax)?)
     }
     let ordered = prelude
         .iter()
@@ -624,7 +855,10 @@ fn compile_graph(
         )
         .map_err(|e| unit_error(e, module && i + 1 < count))?;
         base = plan.cells;
-        parts.push(Part::script(text, body));
+        parts.push(Part {
+            function_limit: limits.function,
+            ..Part::script(text, body)
+        });
         plans.push_back(plan);
     }
     let mut setup = VecDeque::new();
@@ -675,6 +909,11 @@ fn compile_graph(
         fuel: 1 << 22,
     };
     for (id, m) in records.iter().enumerate() {
+        // Resolve dependencies in postorder before validating their importer.
+        // No unsupported request can reach evaluation.
+        if !json::supported(m.links) {
+            return Err(ModuleError::UnsupportedAttributes);
+        }
         let mut outer = Vec::new();
         outer
             .try_reserve(m.links.imports.len())
@@ -754,6 +993,76 @@ fn compile_graph(
             namespaces.push(ns);
         }
     }
+    // A flat graph has no dependency between siblings. DFS order also
+    // deduplicates repeated requests. Keep cyclic graphs on the cell linker.
+    let leaves = &graph.order[..graph.order.len() - 1];
+    if !dynamic
+        && leaves.len() > 1
+        && !graph.edges[root].contains(&root)
+        && leaves.iter().all(|&id| graph.edges[id].is_empty())
+        && leaves[..leaves.len() - 1].iter().any(|&id| {
+            let body = &graph.units[id].as_ref().expect("visited").0;
+            body.nodes
+                .iter()
+                .any(|n| matches!(n.form, Form::Unary("await", _)))
+                || body.statements.iter().any(|s| {
+                    matches!(
+                        s,
+                        Statement::Enumerate {
+                            asynchronous: true,
+                            ..
+                        }
+                    )
+                })
+        })
+        && records[..leaves.len()]
+            .iter()
+            .all(|m| m.links.exports.iter().all(|e| m.text(e.exported) != "then"))
+    {
+        let mut units = Vec::new();
+        units.try_reserve(leaves.len()).map_err(allocation)?;
+        for &id in leaves {
+            // These leaves have already passed static resolution. Reparse
+            // into owned bodies without recursively compiling the graph.
+            let (body, links) =
+                ruvex_syntax::parse_module_with_limit(input[id].source, limits.source)
+                    .map_err(ModuleError::DependencySyntax)?;
+            units.push(initializer(&input[id], body, links, Vec::new()));
+        }
+        {
+            let deferred = defer_candidates(&mut units, limits)?;
+            let mut main = plans.pop_back().expect("entry plan");
+            let outer = aliases.pop().expect("entry imports");
+            let mut slots = Vec::new();
+            slots.try_reserve(outer.len()).map_err(allocation)?;
+            let mut seen = [false; 256];
+            let m = records.last().expect("entry");
+            for (item, (_, cell)) in m.links.imports.iter().zip(&outer) {
+                if !core::mem::replace(&mut seen[cell.index as usize], true) {
+                    slots.push(ImportSlot {
+                        request: positions[m.edges[item.request]],
+                        name: (item.imported.in_text(m.raw) != Some("*"))
+                            .then(|| m.text(item.imported)),
+                        slot: cell.index,
+                    });
+                }
+            }
+            main.import_cells(outer);
+            setup.push_back(main);
+            parts.drain(prelude.len()..count - 1);
+            let mut current = 0;
+            return link_units(
+                &parts,
+                true,
+                setup,
+                &mut current,
+                &[],
+                &deferred,
+                Some(&slots),
+            )
+            .map_err(ModuleError::Compile);
+        }
+    }
     for (mut plan, outer) in plans.into_iter().zip(aliases) {
         plan.import_cells(outer);
         setup.push_back(plan);
@@ -765,13 +1074,66 @@ fn compile_graph(
         for (i, item) in input.iter().enumerate() {
             if graph.units[i].is_none() {
                 candidates.try_reserve(1).map_err(allocation)?;
-                candidates.push(candidate(item, input)?);
+                candidates.push(candidate(item, input, limits)?);
             }
         }
     }
+    let deferred = defer_candidates(&mut candidates, limits)?;
+    let mut current = 0;
+    link_units(
+        &parts,
+        true,
+        setup,
+        &mut current,
+        &namespaces,
+        &deferred,
+        None,
+    )
+    .map_err(|e| unit_error(e, current >= prelude.len() && current + 1 < count))
+}
+
+fn defer_candidates<'a>(
+    candidates: &'a mut [Candidate<'a>],
+    limits: ModuleLimits,
+) -> Result<Vec<Deferred<'a>>> {
     let mut deferred = Vec::new();
     deferred.try_reserve(candidates.len()).map_err(allocation)?;
-    for unit in &candidates {
+    // A closed ring of side-effect-only imports needs no binding exchange.
+    // Retain its edges as metadata so the first request selects the DFS root.
+    let mut next = Vec::new();
+    next.try_reserve(candidates.len()).map_err(allocation)?;
+    for u in candidates.iter() {
+        let l = &u.links;
+        let target = if u.body.is_some()
+            && l.requests.len() == 1
+            && l.exports.is_empty()
+            && l.imports.is_empty()
+            && l.stars.is_empty()
+        {
+            candidates
+                .iter()
+                .position(|v| l.requests[0].iter().copied().eq(v.name.encode_utf16()))
+        } else {
+            None
+        };
+        next.push(target);
+    }
+    let mut names = Vec::new();
+    names.try_reserve(candidates.len()).map_err(allocation)?;
+    names.extend(candidates.iter().map(|u| u.name));
+    for (index, unit) in candidates.iter_mut().enumerate() {
+        let mut edge = next[index];
+        let mut successor = None;
+        for _ in 0..next.len() {
+            let Some(i) = edge else { break };
+            if i == index {
+                unit.links.requests.clear();
+                successor = next[index].map(|j| names[j]);
+                break;
+            }
+            edge = next[i];
+        }
+
         let source = if let Some(f) = &unit.body {
             Source::new(
                 unit.raw,
@@ -783,6 +1145,8 @@ fn compile_graph(
             Source::default()
         };
         deferred.push(Deferred {
+            function_limit: limits.function,
+            successor,
             name: unit.name,
             source,
             function: unit.body.as_ref(),
@@ -791,7 +1155,46 @@ fn compile_graph(
             stars: &unit.stars,
         });
     }
-    let mut current = 0;
-    link_units(&parts, true, setup, &mut current, &namespaces, &deferred)
-        .map_err(|e| unit_error(e, current >= prelude.len() && current + 1 < count))
+    Ok(deferred)
+}
+
+/// Link ordinary scripts with an explicit set of on-demand source modules.
+/// The scripts retain their own strictness and global declaration semantics.
+/// Import requests resolve only against registered names and host grants.
+pub fn compile_script_bundle(scripts: &[&str], input: &[ModuleSource<'_>]) -> Result<Program> {
+    ModuleLimits::default().script_bundle(scripts, input)
+}
+fn script_bundle(
+    scripts: &[&str],
+    input: &[ModuleSource<'_>],
+    limits: ModuleLimits,
+) -> Result<Program> {
+    if scripts.is_empty() || scripts.len() > 256 || input.len() > 256 - scripts.len() {
+        return Err(ModuleError::Limit);
+    }
+    let mut left = 1usize << 20;
+    for src in scripts {
+        left = left.checked_sub(src.len()).ok_or(ModuleError::Limit)?;
+    }
+    for (i, m) in input.iter().enumerate() {
+        if m.specifier.len() > 1024 || input[..i].iter().any(|x| x.specifier == m.specifier) {
+            return Err(ModuleError::Limit);
+        }
+        left = left.checked_sub(m.source.len()).ok_or(ModuleError::Limit)?;
+    }
+    let mut candidates = Vec::new();
+    candidates
+        .try_reserve_exact(input.len())
+        .map_err(allocation)?;
+    for unit in input {
+        candidates.push(candidate(unit, input, limits)?);
+    }
+    let deferred = defer_candidates(&mut candidates, limits)?;
+    Ok(script_units(
+        scripts,
+        &deferred,
+        limits.source,
+        limits.function,
+        &[],
+    )?)
 }

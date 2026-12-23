@@ -368,6 +368,19 @@ fn method_receivers_and_home_objects() {
 }
 
 #[test]
+fn destructuring_super_references() {
+    for source in [
+        "class A{set x(v){this.v=v}}class B extends A{m(){[super.x]=[42]}}let b=new B();b.m();b.v",
+        "let o={__proto__:{set x(v){this.v=v}},m(){({x:super['x']=42}={})}};o.m();o.v",
+        "let k=Symbol();let o={__proto__:{set [k](v){this.v=v[1]}},m(){[...super[k]]=[0,42]}};o.m();o.v",
+        "let o={__proto__:{set x(v){this.v=v}},m(){[super['x']=(Object.setPrototypeOf(this,{}),42)]=[]}};o.m();o.v",
+        "let s=0;let o={m(){[super[(s=4,'x')]]={*[Symbol.iterator](){yield s*10+2}}}};o.m();o.x",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
 fn super_keys_and_descriptor_effects() {
     for source in [
         "let x=41;class A{}class B extends A{constructor(){try{super[++x]}catch(e){if(e instanceof ReferenceError)x++}super()}}new B();x",
@@ -650,4 +663,79 @@ fn many_keys_in_sibling_classes_use_distinct_environments() {
         "class A{{{fields} static f(o){{return #k131 in o}}}}class B{{{fields} static f(o){{return #k131 in o}}}}let a=new A();A.f(a)&&!B.f(a)?42:0"
     );
     check(&src);
+}
+
+#[test]
+fn implicit_global_writes_share_state_only_when_reached() {
+    check("function put(){answer=42} function read(){return answer} put(); read()");
+    check(
+        "try{while((function(){throw 1})()) unseen=2}catch(e){} typeof unseen==='undefined'?42:0",
+    );
+    check("function put(){'use strict';missing=1} let v=0;try{put()}catch(e){v=42}v");
+}
+
+#[test]
+fn global_declarations_shadow_inherited_methods() {
+    check("var toString=String.prototype.toString;toString.call('42')==='42'&&42");
+    check("var valueOf=42; function read(){return valueOf} read()");
+    check("var hasOwnProperty;typeof hasOwnProperty==='undefined'&&42");
+}
+
+#[test]
+fn constructor_regexp_code_units() {
+    for source in [
+        r#"Function("return /[\\uD83D\uDC38]/u")().test("🐸")===false&&42"#,
+        r#"Function("a=/[\uD83D\\uDC38]/u","return a")().test("🐸")===false&&42"#,
+        r#"Function("return /\uD83D/")().source.length===1&&42"#,
+        r#"(function*(){}).constructor("yield /[\\uD83D\uDC38]/u")().next().value.test("🐸")===false&&42"#,
+        r#"globalThis.n=0;(async function(){}).constructor("x=(globalThis.n=/\uD83D/.source.length)","")();globalThis.n+41"#,
+        r#"Function("p='é'","a=/\uD83D/","return a.source.length + /\uDC38/.source.length + 40")()"#,
+        r#"Function("a=1","b=/\uD800/","return ()=>b.source.length+41")()()"#,
+        r#"globalThis.n=0;(async function*(){}).constructor("x=(globalThis.n=/\uD83D/.source.length)","")();globalThis.n+41"#,
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn dynamic_raw_template_code_units() {
+    for source in [
+        r#"eval("String.raw`\uD800`")==="\uD800"&&42"#,
+        r#"Function("return String.raw`\uDFFF`")()==="\uDFFF"&&42"#,
+        r#"eval("String.raw`é\uD800${2}\uDC00`")==="é\uD8002\uDC00"&&42"#,
+        r#"eval("String.raw`a\r\n\uD800\rb`")==="a\n\uD800\nb"&&42"#,
+        r#"eval("String.raw`\\uD800\uDC00`")==="\\uD800\uDC00"&&42"#,
+        r#"eval("String.raw`\\\uD800`")==="\\\uD800"&&42"#,
+        r#"eval("((s)=>s[0]===undefined&&s.raw[0]==='\\\\xZ\uD800')`\\xZ\uD800`")&&42"#,
+        r#"Function("a=String.raw`\uD800`","return a+String.raw`\uDFFF`")()==="\uD800\uDFFF"&&42"#,
+        r#"eval("String.raw`\uD800`").length+41"#,
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn dynamic_template_site_indices() {
+    for source in [
+        r#"eval("String.raw`hello`")==="hello"&&42"#,
+        r#"Function("return String.raw`abc${3}def`")()==="abc3def"&&42"#,
+        r#"eval("((s)=>s.raw[0]+s[1])`ab${3}cd`")==="abcd"&&42"#,
+        r#"let f=Function("return ((t)=>t)`xyz`");let g=Function("return ((t)=>t)`xyz`");f()===f()&&f()!==g()&&f()[0]==="xyz"&&42"#,
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn retained_dynamic_source_units() {
+    for source in [
+        r#"Function("return '\uD800'").toString().includes("\uD800")&&42"#,
+        r#"eval("(x=> '\uDC00')").toString()==="x=> '\uDC00'"&&42"#,
+        r#"eval("function f(){/*\uD800*/return '\\uD800'}; f").toString()==="function f(){/*\uD800*/return '\\uD800'}"&&42"#,
+        r#"Function("x='\uD800'","return ()=>/*\uDFFF*/x")().toString()==="()=>/*\uDFFF*/x"&&42"#,
+        r#"eval("(()=> 'é\\\uD800')").toString()==="()=> 'é\\\uD800'"&&42"#,
+        r#"eval("(()=>{let a='\uD800';return ()=>a})")().toString()==="()=>a"&&42"#,
+    ] {
+        check(source);
+    }
 }

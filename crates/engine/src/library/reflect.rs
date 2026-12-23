@@ -5,10 +5,130 @@ use alloc::vec::Vec;
 pub(super) use operations::operation;
 use ruvex_heap::{Attributes, Data, Handle, LENGTH, Member, PayloadKey};
 
-fn checked(c: &Invocation<'_>, target: Slot) -> Result<(), Failure> {
+// Collect one key per step. The ordinary snapshot supplies index ordering
+// and deduplication without invoking getters or exposing lexical bindings.
+pub(super) fn global_keys(c: &mut Invocation<'_>, global: Handle, hidden: bool) -> Step {
+    let Some(snapshot) = c.prototype else {
+        let h = c.heap.object()?;
+        c.heap.set_prototype(h, ruvex_heap::Prototype::Null)?;
+        c.prototype = Some(h);
+        return Ok(None);
+    };
+    let Some(out) = c.output else {
+        if !snapshot_global_key(c, global, snapshot, hidden, false)? {
+            c.output = Some(c.heap.array()?);
+            c.cursor = 0;
+        }
+        return Ok(None);
+    };
+    if !standard::copy_key(c.heap, Value::Object(snapshot), None, c.cursor, out, true)? {
+        return Ok(Some(Value::Object(out)));
+    }
+    c.cursor += 1;
+    Ok(None)
+}
+
+// Query only visibility during copying and for-in. Hidden lazy globals must
+// shadow inherited names without allocating constructors or calling getters.
+pub(super) fn global_visibility(
+    c: &Invocation<'_>,
+    global: Handle,
+    name: &[u16],
+) -> Result<Option<bool>, Failure> {
+    if let Some(d) = c.heap.member(global, name)? {
+        return Ok(Some(d.attributes.enumerable));
+    }
+    if c.script_property(global, name)?.is_some() {
+        return Ok(Some(true));
+    }
+    if ruvex_compiler::REALM_NAMES
+        .iter()
+        .any(|s| s.len() == name.len() && s.encode_utf16().eq(name.iter().copied()))
+        && !c.realm_name_deleted(global, name)?
+    {
+        return Ok(Some(false));
+    }
+    Ok(None)
+}
+
+pub(super) fn snapshot_global_key(
+    c: &mut Invocation<'_>,
+    global: Handle,
+    snapshot: Handle,
+    hidden: bool,
+    symbols: bool,
+) -> Result<bool, Failure> {
+    let key = match c.length {
+        0 if c.cursor < ruvex_compiler::REALM_NAMES.len() => {
+            let intrinsic = ruvex_compiler::REALM_NAMES[c.cursor];
+            // A reconfigured intrinsic retains its original position until
+            // deletion. Inspect its attributes without invoking a getter.
+            const MAX_NAME: usize = {
+                let names = ruvex_compiler::REALM_NAMES;
+                let (mut i, mut max) = (0, 0);
+                while i < names.len() {
+                    assert!(names[i].is_ascii());
+                    if names[i].len() > max {
+                        max = names[i].len();
+                    }
+                    i += 1;
+                }
+                max
+            };
+            let mut units = [0u16; MAX_NAME];
+            let name = units.get_mut(..intrinsic.len()).ok_or(StorageError::Kind)?;
+            for (unit, byte) in name.iter_mut().zip(intrinsic.bytes()) {
+                *unit = byte.into();
+            }
+            if (hidden
+                || c.heap
+                    .member(global, name)?
+                    .is_some_and(|d| d.attributes.enumerable))
+                && !c.realm_name_deleted(global, name)?
+            {
+                let mut key = Vec::new();
+                key.try_reserve_exact(name.len())
+                    .map_err(|_| StorageError::Allocation)?;
+                key.extend_from_slice(name);
+                Some(PropertyKey::Text(key))
+            } else {
+                None
+            }
+        }
+        0 => {
+            c.length = 1;
+            c.cursor = 0;
+            return Ok(true);
+        }
+        1 => {
+            if c.copy_script_key(global, snapshot, c.cursor)? {
+                c.cursor += 1;
+            } else {
+                c.length = 2;
+                c.cursor = 0;
+            }
+            return Ok(true);
+        }
+        _ => {
+            let Some((key, data)) = c.heap.own_key_at(global, c.cursor)? else {
+                return Ok(false);
+            };
+            ((hidden || data.attributes.enumerable)
+                && (symbols || matches!(key, PropertyKey::Text(_))))
+            .then_some(key)
+        }
+    };
+    if let Some(key) = key {
+        c.heap
+            .define_key(snapshot, key, Data::ordinary(Value::Undefined), false)?;
+    }
+    c.cursor += 1;
+    Ok(true)
+}
+
+fn checked(target: Slot) -> Result<(), Failure> {
     match target {
         Value::Undefined | Value::Null => Err(TYPE),
-        Value::Object(h) if c.protected_global(h) => Err(UNKNOWN),
         _ => Ok(()),
     }
 }
@@ -20,12 +140,15 @@ pub(super) fn test(c: &mut Invocation<'_>, key: Slot, method: Method) -> Step {
     };
     if let (Value::Object(h), PropertyKey::Text(name)) = (c.receiver, &key)
         && c.protected_global(h)
+        && c.heap.member(h, name)?.is_none()
     {
-        return Ok(Some(Value::Boolean(c.global_own(name)?.is_some_and(|d| {
-            method == Method::HasOwnProperty || d.attributes.enumerable
-        }))));
+        return Ok(Some(Value::Boolean(c.global_own(h, name)?.is_some_and(
+            |d| method == Method::HasOwnProperty || d.attributes.enumerable,
+        ))));
     }
-    checked(c, c.receiver)?;
+    if matches!(c.receiver, Value::Undefined | Value::Null) {
+        return Err(TYPE);
+    }
     let yes = match (c.receiver, key) {
         (Value::Object(h), PropertyKey::Symbol(id)) => c
             .heap
@@ -95,7 +218,8 @@ fn record(c: &mut Invocation<'_>, d: Data<Member>) -> Result<Slot, Failure> {
             add("value", value)?;
             add("writable", Value::Boolean(attr.writable))?;
         }
-        Member::Accessor { get, set } => {
+        Member::Accessor(pair) => {
+            let (get, set) = pair.methods();
             add("get", get.map_or(Value::Undefined, Value::Object))?;
             add("set", set.map_or(Value::Undefined, Value::Object))?;
         }
@@ -108,13 +232,18 @@ fn record(c: &mut Invocation<'_>, d: Data<Member>) -> Result<Slot, Failure> {
     Ok(Value::Object(out))
 }
 
-pub(super) fn reflect(c: &mut Invocation<'_>, mut d: Data<Member>) -> Result<Slot, Failure> {
+pub(super) fn reflect(
+    c: &mut Invocation<'_>,
+    target: Slot,
+    mut d: Data<Member>,
+) -> Result<Slot, Failure> {
     if d.value == Member::Restricted {
-        let method = Some(c.heap.realm().ok_or(UNKNOWN)?.thrower);
-        d.value = Member::Accessor {
-            get: method,
-            set: method,
+        let realm = match target {
+            Value::Object(h) => c.heap.realm_of(h)?,
+            _ => c.heap.realm(),
         };
+        let method = Some(realm.ok_or(UNKNOWN)?.thrower);
+        d.value = Member::accessor(method, method)?;
     }
     record(c, d)
 }
@@ -127,17 +256,7 @@ pub(super) fn one(c: &mut Invocation<'_>, target: Slot) -> Step {
         return Ok(None);
     };
     let field = if let Value::Object(h) = target {
-        if c.protected_global(h) {
-            let PropertyKey::Text(name) = &key else {
-                return Err(UNKNOWN);
-            };
-            c.global_own(name)?.map(|d| Data {
-                value: Member::Value(d.value),
-                attributes: d.attributes,
-            })
-        } else {
-            c.heap.observed_key(h, &key)?
-        }
+        observed(c, h, &key)?
     } else if let PropertyKey::Text(name) = key {
         text_field(c, target, &name)?
     } else {
@@ -145,12 +264,33 @@ pub(super) fn one(c: &mut Invocation<'_>, target: Slot) -> Step {
     };
     Ok(Some(match field {
         None => Value::Undefined,
-        Some(d) => reflect(c, d)?,
+        Some(d) => reflect(c, target, d)?,
     }))
 }
 
+/// Observe virtual and physical own descriptors after any guest side effects.
+pub(super) fn observed(
+    c: &mut Invocation<'_>,
+    h: Handle,
+    key: &PropertyKey,
+) -> Result<Option<Data<Member>>, Failure> {
+    if c.protected_global(h)
+        && let PropertyKey::Text(name) = key
+        && c.heap.member(h, name)?.is_none()
+    {
+        return Ok(c.global_own(h, name)?.map(|d| Data {
+            value: Member::Value(d.value),
+            attributes: d.attributes,
+        }));
+    }
+    Ok(c.heap.observed_key(h, key)?)
+}
+
 pub(super) fn all(c: &mut Invocation<'_>, target: Slot) -> Step {
-    checked(c, target)?;
+    checked(target)?;
+    if matches!(target,Value::Object(h) if c.protected_global(h)) {
+        return super::proxy::collection(c, Method::Descriptors, target);
+    }
     let Some(out) = c.output else {
         if let Value::Object(h) = target {
             standard::expose_symbols(c.heap, h)?;
@@ -184,7 +324,7 @@ pub(super) fn all(c: &mut Invocation<'_>, target: Slot) -> Step {
         let d = text_field(c, target, &key)?.ok_or(StorageError::Kind)?;
         (PropertyKey::Text(key), d)
     };
-    let value = reflect(c, d)?;
+    let value = reflect(c, target, d)?;
     if !c.heap.define_key(out, key, Data::ordinary(value), false)? {
         return Err(StorageError::Kind.into());
     }
@@ -226,8 +366,9 @@ pub(super) fn prototype(c: &mut Invocation<'_>, first: Slot, method: Method) -> 
             } else {
                 first
             };
-            checked(c, target)?;
+            // Prototype reads do not enumerate or mutate virtual global bindings.
             Ok(Some(match target {
+                Value::Null | Value::Undefined => return Err(TYPE),
                 Value::Object(h) => match c.heap.prototype(h)? {
                     Prototype::Null => Value::Null,
                     Prototype::Link(parent) => Value::Object(parent),
@@ -240,7 +381,6 @@ pub(super) fn prototype(c: &mut Invocation<'_>, first: Slot, method: Method) -> 
                         ruvex_heap::Scalar::from_value(target).ok_or(StorageError::Kind)?,
                     )?)
                 }
-                _ => return Err(UNKNOWN),
             }))
         }
         Method::SetParent | Method::SetPrototypeOf => {
@@ -250,7 +390,7 @@ pub(super) fn prototype(c: &mut Invocation<'_>, first: Slot, method: Method) -> 
             } else {
                 (first, c.argument(1)?)
             };
-            checked(c, target)?;
+            checked(target)?;
             if legacy && !matches!(proto, Value::Null | Value::Object(_)) {
                 return Ok(Some(Value::Undefined));
             }
@@ -266,7 +406,9 @@ pub(super) fn prototype(c: &mut Invocation<'_>, first: Slot, method: Method) -> 
             let Value::Object(mut h) = first else {
                 return Ok(Some(Value::Boolean(false)));
             };
-            checked(c, c.receiver)?;
+            if matches!(c.receiver, Value::Null | Value::Undefined) {
+                return Err(TYPE);
+            }
             while let Prototype::Link(next) = c.heap.prototype(h)? {
                 if c.receiver == Value::Object(next) {
                     return Ok(Some(Value::Boolean(true)));
@@ -291,9 +433,11 @@ fn inherited_tag(c: &Invocation<'_>, mut h: Handle) -> Result<Option<&'static st
         }
         if let Some(kind) = c.heap.namespace_kind(h)? {
             return Ok(Some(match kind {
+                Namespace::Atomics => "[object Atomics]",
                 Namespace::Math => "[object Math]",
                 Namespace::Reflect => "[object Reflect]",
                 Namespace::Json => "[object JSON]",
+                Namespace::SharedArrayBuffer => "[object SharedArrayBuffer]",
                 Namespace::ArrayBuffer => "[object ArrayBuffer]",
                 Namespace::DataView => "[object DataView]",
                 Namespace::TypedArray if c.heap.is_indexed(receiver)? => {
@@ -321,8 +465,23 @@ pub(super) fn tag(c: &mut Invocation<'_>) -> Step {
         c.phase = 1;
     }
     let observable = c.heap.well_known(&b"toStringTag".map(u16::from))?;
+    // Some intrinsic prototypes acquire their tag before the global
+    // Symbol constructor is materialized. Reuse the realm's private key.
+    let tag_key = if observable.is_none()
+        && let Some(realm) = c.heap.realm()
+        && let Some(Data {
+            value: Value::Symbol(key),
+            ..
+        }) = c
+            .heap
+            .own(realm.registry, &b"Symbol.toStringTag".map(u16::from))?
+    {
+        Some(key)
+    } else {
+        observable
+    };
     if !matches!(c.receiver, Value::Null | Value::Undefined)
-        && let Some(key) = observable
+        && let Some(key) = tag_key
     {
         let base = array_text::receiver(c)?;
         let Some(tag) = c.symbol_field(base, Value::Object(base), key)? else {

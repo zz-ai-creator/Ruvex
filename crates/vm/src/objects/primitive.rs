@@ -75,6 +75,15 @@ impl Access<'_> {
     ) -> Result<Option<Slot>, Failure> {
         self.coerce_primitive(receiver, state, Hint::Number)
     }
+    fn conversion_get(&mut self, object: Slot, key: Slot) -> Result<(), Failure> {
+        let method = (self.library.ok_or(PROTOTYPE)?.reflect)(self.heap, Op::Get)?;
+        *self.invoke = Some(Invoke {
+            method,
+            argument: Argument::Visit(Value::Undefined, [object, key, object]),
+        });
+        Ok(())
+    }
+
     pub(crate) fn coerce_primitive(
         &mut self,
         receiver: Handle,
@@ -99,7 +108,12 @@ impl Access<'_> {
                 Phase::SpecialGetter => state.value.take().ok_or(StorageError::Kind)?,
                 _ => {
                     if let Some(k) = self.heap.well_known(&b"toPrimitive".map(u16::from))? {
-                        match lookup_symbol(self.heap, self.global, receiver, k)? {
+                        if self.proxy_lookup(receiver, &[], Some(k))? {
+                            conversion.phase = Phase::SpecialGetter;
+                            self.conversion_get(object, Value::Symbol(k))?;
+                            return Ok(None);
+                        }
+                        match lookup_symbol(self.heap, receiver, k)? {
                             Found::Data(_, d) => d.value,
                             Found::Accessor {
                                 get: Some(method), ..
@@ -151,7 +165,35 @@ impl Access<'_> {
             let candidate = match conversion.phase {
                 Phase::Lookup => {
                     let k = super::super::calls::word(if string { "toString" } else { "valueOf" })?;
-                    match lookup(self.heap, self.global, receiver, &k)? {
+                    if self.proxy_lookup(receiver, &k, None)? {
+                        conversion.phase = Phase::Getter;
+                        let key = Value::String(Key::Dynamic(self.heap.insert(k)?));
+                        self.conversion_get(object, key)?;
+                        return Ok(None);
+                    }
+                    // Script variables may shadow inherited conversion methods.
+                    // Keep accessor dispatch on the ordinary continuation path.
+                    let found = if (self.global == Some(receiver)
+                        || self.heap.is_realm_global(receiver)?)
+                        && let Some((owner, d)) = super::super::names::global_data(
+                            self.heap,
+                            self.library,
+                            self.names,
+                            receiver,
+                            &k,
+                        )? {
+                        Found::Data(owner, d)
+                    } else {
+                        lookup(
+                            self.heap,
+                            self.library,
+                            self.names,
+                            self.global.filter(|&g| g != receiver),
+                            receiver,
+                            &k,
+                        )?
+                    };
+                    match found {
                         Found::Data(_, d) => d.value,
                         Found::Restricted => return Err(TYPE),
                         Found::Accessor {

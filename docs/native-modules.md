@@ -12,6 +12,15 @@ The host supplies all sources and resolves paths before compilation. The engine
 performs no file or network access. `compile_module_scripts` also accepts a
 sequence of ordinary scripts to execute before the graph.
 
+Use `ModuleLimits::new(source_bytes, function_bytes)` to select separate
+per-unit and retained function or class text budgets. Both default to 64 KiB
+and are capped at 256 KiB. The function limit cannot exceed the source limit.
+Call `compile` for a static graph, `bundle` for a module entry with dynamic
+imports, or `script_bundle` for script entries with dynamic imports. The same
+limits apply when dependencies are parsed again. JSON input and its generated
+module must each fit the source budget. The 256-unit and 1 MiB combined
+source limits still apply, including setup scripts.
+
 The linker walks reachable dependencies, binds named imports to live cells,
 resolves named and star re-exports, and instantiates functions before evaluating
 module bodies. Quoted export names may be empty or contain punctuation.
@@ -62,6 +71,8 @@ same namespace. A definite syntax failure in an independent source is
 reported at import time. An unsupported unit does not grant access to a
 same-named host resource.
 
+Use `compile_script_bundle(scripts, sources)` for script entries. Scripts retain script semantics and share a task-local table of deferred modules. A named self-re-export aliases its local binding without waiting on its own evaluation.
+
 Deferred modules can import other bundled sources by exact specifier.
 Side-effect, default, named and namespace imports start their requests in
 declaration order before waiting. A private join preserves request order
@@ -74,8 +85,13 @@ The static resolver determines which star exports name a single binding.
 Two paths to the same cell preserve the name. Conflicting bindings are
 omitted, local exports take precedence, and default is never implicit.
 
-The deferred path uses the import promise protocol. Callable `then` exports
-and cyclic dependencies still need dedicated evaluation semantics. The
+The deferred path uses the import promise protocol. A closed cycle where
+each member has one side-effect dependency and no exports runs in depth-first
+postorder from the first requested member. Concurrent imports share the
+cycle outcome and retain distinct module namespaces. A failure rejects
+every member with the same reason, including previously evaluated members.
+Cycles with binding exchanges or multiple dependencies and callable `then`
+exports still need dedicated evaluation semantics. The
 eager root graph continues to evaluate serially. Nonempty attributes remain
 unsupported.
 Budget, storage and verification
@@ -155,7 +171,9 @@ Registration requires resumable host calls and rooted handles. Asynchronous expo
 
 ## Task-scoped memory operations
 
-The optional `host-memory` feature of `ruvex-engine` adds two synchronous operations with no system dependencies. An embedder uses [linked Scripts](scripts.md) and passes an immutable `MemoryNamespace` to `Task::with_memory`. Each task has its own permission set, names, identities and storage limits. Building the feature alone grants nothing. The regular CLI and `Task::start` have no memory namespace.
+The optional `host-memory` feature of `ruvex-engine` adds synchronous operations with no system dependencies. An embedder uses [linked Scripts](scripts.md) and passes an immutable `MemoryNamespace` to `Task::with_memory`. Each task has its own permission set, names, identities and storage limits. Building the feature alone grants nothing. The regular CLI and `Task::start` have no memory namespace.
+
+An explicit `MemoryOperation::HtmlDda` export supplies a callable object for testing legacy web semantics. It is falsy, compares loosely equal to null and undefined, and reports `"undefined"` under `typeof`. Optional chaining and nullish coalescing still treat it as an object. Calling it with no arguments or an empty string returns null. Other calls return undefined. The export provides no DOM access.
 
 ```rust
 use ruvex_engine::{compile_scripts, MemoryNamespace, MemoryOperation, Progress, Task, Value};
@@ -177,8 +195,22 @@ assert_eq!(task.resume(&mut 1000), Progress::Done(Value::Number(0.0)));
 
 Registration accepts an ASCII identifier-shaped namespace and at most 64 distinct nonempty export names. Each name is limited to 128 UTF-8 bytes. Choose a free identifier because the compiler can resolve reserved words and intrinsics before shared name lookup. The first unbound Script access builds a null-prototype object under the heap limit. No partially initialized namespace is published. A guest declaration can shadow the name. Overwriting the binding does not revoke an already obtained callable.
 
+- `GlobalObject` exports a reference to the global object. `CreateRealm` creates another set of intrinsics in the same agent heap and returns a namespace with the configured export names. Grant both to inspect the new global object. Well-known symbols and the symbol registry are shared. Each realm retains its own intrinsic roots, scalar prototypes, regular expression state and random stream. Realm records consume the task heap budget and are retained until task disposal.
+- Cross-realm support is experimental. Guest calls switch global and lexical environments and restore the caller on return or throw. Child scripts and indirect eval use their own globals. Cross-realm asynchronous jobs, exotic descriptors and host interactions still need broader verification. Do not use realms for security isolation. Use separate tasks for unrelated scripts.
+- `RunScript` accepts a source string. It compiles a separate Script under the task's compilation and execution limits. Global declarations survive the call. Caller locals are not captured. The outer Script ordinal is preserved. Grant this only to guests permitted to introduce new source.
 - `DetachArrayBuffer` accepts an unshared ArrayBuffer. The current buffers have an undefined detach key. An invalid receiver argument or mismatched key throws a guest TypeError. Repeated detachment is harmless. The first call releases the byte charge, keeps the object and its ordinary properties and invalidates all views.
 - `Collect` traces the active instruction inputs and suspended callers, callback state and pending conversions. It completes synchronously in one paid call. Neither operation bounds elapsed time inside the instruction. Grant collection only where the host accepts repeated full traces.
 - An omitted export is an absent property. `Unavailable` explicitly reserves an accessor that reports `Feature::HostBinding` on read. A guest catch cannot turn that unsupported operation into a successful run.
 
 Run `cargo host-memory` for the feature tests. The [test host](../tools/README.md#memory-hook-conformance) also checks a single decoded program with no grant, detachment alone and both grants. The file carries no operation IDs or permissions. This API supplies no I/O, arbitrary native callbacks, scheduling or general module registry.
+
+### Agent host
+
+On targets with pointer and 64-bit atomics, the optional host-memory feature provides `AgentHost` and `Task::set_agent_host`. The embedder owns the scheduler, worker lifetimes and communication limits. Installing the scheduler does not grant script access to worker creation, messages or clocks. Declare each allowed operation in the task's memory namespace. Worker programs need their own grants.
+
+- `StartAgent` accepts UTF-16 source. `Broadcast` sends a shared buffer and a signed 32-bit identifier. `Receive` creates a wrapper in the receiving realm and returns an object with `buffer` and `id`.
+- `Report` and `ReadReport` exchange copied UTF-16 strings. A missing report yields null. `Leave` signals the worker's departure.
+- `MonotonicNow` and `Sleep` use milliseconds. The host must bound sleep, blocking receives and synchronous waits, including cancellation during shutdown. A synchronous wait polls its ticket between host sleep calls. Host work is outside interpreter fuel accounting.
+- [Asynchronous waits](arrays.md#binary-storage) settle in the originating heap. Poll that task's deadlines and pending notifications even while other agents are running.
+
+The engine creates no threads on its own. Serialized programs carry no grants, shared handles or operating system resources.

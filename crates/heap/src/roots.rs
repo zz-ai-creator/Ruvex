@@ -175,7 +175,13 @@ impl Heap {
         self.root_index(value)?;
         if matches!(
             self.entries[k].payload,
-            Some(Payload::Atom(_) | Payload::Text(_) | Payload::Integer(_))
+            Some(
+                Payload::Atom(_)
+                    | Payload::Text(_)
+                    | Payload::InlineText(..)
+                    | Payload::Prefix(..)
+                    | Payload::Integer(_)
+            )
         ) {
             return Err(StorageError::Kind);
         }

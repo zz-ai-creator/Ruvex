@@ -3,6 +3,7 @@
 use super::*;
 mod asynchronous;
 mod combine;
+mod from_async;
 mod generator;
 mod imports;
 use Method::*;
@@ -33,6 +34,7 @@ fn record(c: &Invocation<'_>) -> Result<Handle, Failure> {
 }
 pub(super) fn step(c: &mut Invocation<'_>, op: Method, first: Slot) -> Step {
     match op {
+        ArrayFromAsync | ArrayResume | ArrayReject => from_async::step(c, op, first),
         ModuleAwait => asynchronous::module_await(c, first),
         ModuleJoin => combine::join_modules(c, first),
         ImportCall | ImportResolve => imports::step(c, op, first),
@@ -86,7 +88,7 @@ fn construct(c: &mut Invocation<'_>, executor: Slot) -> Step {
         };
         let proto = match proto {
             Some(Value::Object(p)) => p,
-            _ => standard::promise_family(c.heap)?.1,
+            _ => in_target_realm(c, standard::promise_family)?.1,
         };
         let p = c.heap.promise(proto)?;
         let (yes, no) = resolvers(c, p)?;
@@ -331,6 +333,16 @@ fn job(c: &mut Invocation<'_>) -> Step {
     use ruvex_heap::Job;
     let done = Ok(Some(Value::Undefined));
     match c.heap.front_job().ok_or(UNKNOWN)? {
+        Job::Cleanup => {
+            if c.phase == 0
+                && let Some((callback, held)) = c.heap.cleanup_callback()?
+            {
+                c.phase = 1;
+                c.call_one(callback, Value::Undefined, held);
+                return Ok(None);
+            }
+            done
+        }
         Job::Thenable {
             promise,
             receiver,

@@ -9,24 +9,26 @@ pub(super) fn source_text(c: &mut Invocation<'_>) -> Step {
     let Value::Object(target) = c.receiver else {
         return Err(TYPE);
     };
-    let source = match c.heap.call_target(target)? {
-        CallTarget::Absent => return Err(TYPE),
-        CallTarget::Guest(f) => c.function_source(f.index),
-        CallTarget::Bound(_) | CallTarget::Native(_) => None,
-    };
-    let units = if let Some(text) = source {
-        let mut output = c.heap.buffer(text.encode_utf16().count())?;
-        output.extend(text.encode_utf16());
-        output
-    } else {
-        let label = c.heap.initial_name(target)?;
-        let head = "function ";
-        let tail = "() { [native code] }";
-        let mut output = c.heap.buffer(head.len() + label.len() + tail.len())?;
-        output.extend(head.encode_utf16());
-        output.extend_from_slice(label);
-        output.extend(tail.encode_utf16());
-        output
+    let units = {
+        let source = match c.heap.call_target(target)? {
+            CallTarget::Absent => return Err(TYPE),
+            CallTarget::Guest(f) => c.function_units(f.index),
+            CallTarget::Bound(_) | CallTarget::Native(_) => None,
+        };
+        if let Some(text) = source {
+            let mut output = c.heap.buffer(text.clone().count())?;
+            output.extend(text);
+            output
+        } else {
+            let label = c.heap.initial_name(target)?;
+            let head = "function ";
+            let tail = "() { [native code] }";
+            let mut output = c.heap.buffer(head.len() + label.len() + tail.len())?;
+            output.extend(head.encode_utf16());
+            output.extend_from_slice(label);
+            output.extend(tail.encode_utf16());
+            output
+        }
     };
     Ok(Some(Value::String(PayloadKey::Dynamic(
         c.heap.insert(units)?,
@@ -117,11 +119,43 @@ fn list_call(
         c.length = (number as u64).min((1u64 << 53) - 1);
         c.saved = None;
         if c.length != 0 {
-            c.output = Some(c.heap.array()?);
+            // Only native operations with no user conversions on numeric
+            // input may retain the original list. Bound the worst-case
+            // materialization when a late accessor invalidates the probe.
+            if new_target.is_none()
+                && c.length <= 16 * 1024
+                && let Value::Object(h) = source
+                && !c.protected_global(h)
+                && let ruvex_heap::CallTarget::Native(id) = c.heap.call_target(target)?
+                && matches!(
+                    Method::resolve(id),
+                    Some(
+                        Method::FromCharCode
+                            | Method::FromCodePoint
+                            | Method::Max
+                            | Method::Min
+                            | Method::Hypot
+                    )
+                )
+                && c.heap
+                    .length(h)?
+                    .is_some_and(|length| u64::from(length.value) == c.length)
+                && c.heap.index_count(h)? as u64 == c.length
+            {
+                c.output = Some(h);
+            } else {
+                c.output = Some(c.heap.array()?);
+            }
             return Ok(None);
         }
     }
     if (c.cursor as u64) < c.length {
+        if let Value::Object(h) = source
+            && c.output == Some(h)
+            && c.scan_numeric_arguments(h)?
+        {
+            return Ok(None);
+        }
         if c.cursor >= u32::MAX as usize {
             return Err(StorageError::Limit.into());
         }
@@ -130,6 +164,7 @@ fn list_call(
         };
         standard::append(c.heap, c.output.ok_or(StorageError::Kind)?, value)?;
         c.cursor += 1;
+        c.extend_argument_list(source)?;
     } else if let Some(h) = new_target {
         c.construct_list(target, h, c.output)?;
     } else {
@@ -138,8 +173,71 @@ fn list_call(
     Ok(None)
 }
 
-/// Built-ins with a different new.target use the intrinsic prototype of
-/// the active constructor when the supplied prototype is not an object.
+fn fallback(heap: &mut ruvex_heap::Heap, op: Method) -> Result<ruvex_heap::Handle, StorageError> {
+    use Method::*;
+    use ruvex_heap::Scalar;
+    let realm = heap.realm().ok_or(StorageError::Kind)?;
+    Ok(match op {
+        Array => realm.array,
+        Object => realm.object,
+        String => realm.string,
+        Boolean => standard::scalar_prototype(heap, Scalar::Boolean(false))?,
+        Number => standard::scalar_prototype(heap, Scalar::Number(0.))?,
+        Iterator => standard::iterator_family(heap)?.1,
+        AsyncDisposableStack | DisposableStack => {
+            standard::disposable_family(heap, op == AsyncDisposableStack)?.1
+        }
+        Instant => standard::instant_prototype(heap)?,
+        Duration => standard::duration_prototype(heap)?,
+        PlainYearMonth => standard::year_month_prototype(heap)?,
+        PlainMonthDay => standard::month_day_prototype(heap)?,
+        PlainDateTime => standard::plain_date_time_prototype(heap)?,
+        ZonedDateTime => standard::zoned_date_time_prototype(heap)?,
+        PlainDate => standard::plain_date_prototype(heap)?,
+        PlainTime => standard::plain_time_prototype(heap)?,
+        Date => {
+            standard::install_global(heap, &b"Date".map(u16::from))?;
+            let Value::Object(proto) = heap
+                .own(realm.registry, &b"Date.prototype".map(u16::from))?
+                .ok_or(StorageError::Kind)?
+                .value
+            else {
+                return Err(StorageError::Kind);
+            };
+            proto
+        }
+        _ => {
+            let error = standard::error(heap, op, None)?;
+            let ruvex_heap::Prototype::Link(proto) = heap.prototype(error)? else {
+                return Err(StorageError::Kind);
+            };
+            proto
+        }
+    })
+}
+
+// Resolve immediately after Get: later argument conversions can revoke
+// the proxy, and a suspended constructor must not repeat the lookup.
+fn constructor_parent(
+    c: &mut Invocation<'_>,
+    op: Method,
+    proto: Option<Slot>,
+) -> Result<Slot, Failure> {
+    if let Some(p @ Value::Object(_)) = proto {
+        return Ok(p);
+    }
+    if c.heap.has_realms() || op == Method::Iterator {
+        return Ok(Value::Object(in_target_realm(c, |heap| {
+            fallback(heap, op)
+        })?));
+    }
+    if c.heap.has_proxies() {
+        c.function_target(c.alternate_target.ok_or(UNKNOWN)?)?;
+    }
+    Ok(Value::Undefined)
+}
+
+/// A non-object prototype falls back to the new target's realm.
 /// Keep a pending result rooted while an inherited getter executes.
 pub(super) fn alternate(
     c: &mut Invocation<'_>,
@@ -157,14 +255,15 @@ pub(super) fn alternate(
                 let Some(p) = c.property_field(target, &b"prototype".map(u16::from))? else {
                     return Ok(None);
                 };
-                c.saved = Some(p.unwrap_or(Value::Undefined));
+                c.saved = Some(constructor_parent(c, op, p)?);
             }
             let Some(v) = invoke(c, op, first)? else {
                 return Ok(None);
             };
             (v, c.saved)
         }
-        Boolean | Number | String | Date | Instant => {
+        Boolean | Number | String | Date | Instant | Duration | PlainYearMonth | PlainMonthDay
+        | ZonedDateTime | PlainDateTime | PlainTime | PlainDate => {
             if c.phase != PROTOTYPE {
                 let Some(v) = invoke(c, op, first)? else {
                     return Ok(None);
@@ -175,7 +274,10 @@ pub(super) fn alternate(
             let Some(proto) = c.property_field(target, &b"prototype".map(u16::from))? else {
                 return Ok(None);
             };
-            (c.saved.ok_or(StorageError::Kind)?, proto)
+            (
+                c.saved.ok_or(StorageError::Kind)?,
+                Some(constructor_parent(c, op, proto)?),
+            )
         }
         _ => return invoke(c, op, first),
     };
@@ -184,7 +286,6 @@ pub(super) fn alternate(
     };
     let parent = match proto {
         Some(Value::Object(p)) => p,
-        _ if op == Iterator => standard::iterator_family(c.heap)?.1,
         _ => return Ok(Some(value)),
     };
     if !c
@@ -237,12 +338,47 @@ pub(super) fn bind(c: &mut Invocation<'_>, receiver: Slot) -> Step {
         c.cursor += 1;
         return Ok(None);
     }
+    // The wrapper is private until all observable reads finish. Proxy
+    // internal methods may suspend, throw, or mutate later properties.
+    const PROTOTYPE: u8 = 3;
+    const OWN_LENGTH: u8 = 4;
     if c.phase == 0 {
         c.saved = None;
+        if c.heap.is_proxy(target)? {
+            let f = standard::internal_method(c.heap, Method::ReflectGetPrototypeOf)?;
+            c.call_one(f, Value::Undefined, c.receiver);
+            c.phase = PROTOTYPE;
+            return Ok(None);
+        }
         c.phase = if c.heap.member(target, LENGTH)?.is_some() {
             1
         } else {
             2
+        };
+    }
+    if c.phase == PROTOTYPE {
+        use ruvex_heap::Prototype;
+        let parent = match c.callback_result()? {
+            Value::Object(h) => Prototype::Link(h),
+            Value::Null => Prototype::Null,
+            _ => return Err(TYPE),
+        };
+        if !c.heap.set_prototype(wrapper, parent)? {
+            return Err(TYPE);
+        }
+        let f = standard::internal_method(c.heap, Method::ReflectGetOwnPropertyDescriptor)?;
+        let mut units = c.heap.buffer(LENGTH.len())?;
+        units.extend_from_slice(LENGTH);
+        let key = Value::String(PayloadKey::Dynamic(c.heap.insert(units)?));
+        c.call_two(f, Value::Undefined, [c.receiver, key]);
+        c.phase = OWN_LENGTH;
+        return Ok(None);
+    }
+    if c.phase == OWN_LENGTH {
+        c.phase = if matches!(c.callback_result()?, Value::Undefined) {
+            2
+        } else {
+            1
         };
     }
     if c.phase == 1 {
@@ -271,8 +407,7 @@ pub(super) fn bind(c: &mut Invocation<'_>, receiver: Slot) -> Step {
 // Arguments can call guest code. Keep the converted values in a traced list
 // until every conversion has completed, before reporting a grammar error.
 pub(super) fn dynamic(c: &mut Invocation<'_>, method: Method) -> Step {
-    use alloc::string::String;
-    use ruvex_compiler::DynamicError;
+    use ruvex_compiler::EvalSource;
     if c.cursor < c.count as usize {
         let Some(s) = c.string_step(c.argument(c.cursor as u32)?)? else {
             return Ok(None);
@@ -289,7 +424,22 @@ pub(super) fn dynamic(c: &mut Invocation<'_>, method: Method) -> Step {
         let Some(p) = c.descriptor_field(c.alternate_target.ok_or(UNKNOWN)?, "prototype")? else {
             return Ok(None);
         };
-        if let Some(Value::Object(parent)) = p {
+        let parent = match p {
+            Some(Value::Object(parent)) => Some(parent),
+            _ if c.heap.has_realms() || c.heap.has_proxies() => {
+                Some(in_target_realm(c, |heap| match method {
+                    Method::Function => Ok(heap.realm().ok_or(StorageError::Kind)?.function),
+                    Method::AsyncFunctionCtor => standard::async_prototype(heap),
+                    _ => Ok(standard::generator_family(
+                        heap,
+                        method == Method::AsyncGeneratorFunctionCtor,
+                    )?
+                    .0),
+                })?)
+            }
+            _ => None,
+        };
+        if let Some(parent) = parent {
             c.heap
                 .set_prototype(fun, ruvex_heap::Prototype::Link(parent))?;
         }
@@ -298,12 +448,24 @@ pub(super) fn dynamic(c: &mut Invocation<'_>, method: Method) -> Step {
     if c.compilation_budget() == 0 {
         return Err(StorageError::Limit.into());
     }
-    let mut parameters = String::new();
-    let mut body = String::new();
+    let mut parameters = EvalSource::default();
+    let mut body = EvalSource::default();
     let mut size = 0usize;
     for i in 0..c.count {
         let last = i + 1 == c.count;
-        let out = if last { &mut body } else { &mut parameters };
+        let limit = c
+            .compilation_budget()
+            .min(ruvex_bytecode::MAX_FUNCTION_BYTES);
+        let (out, available) = if last {
+            (
+                &mut body,
+                limit
+                    .checked_sub(parameters.text().len())
+                    .ok_or(StorageError::Limit)?,
+            )
+        } else {
+            (&mut parameters, limit)
+        };
         let s = c
             .heap
             .load_index(c.output.ok_or(UNKNOWN)?, i)?
@@ -315,16 +477,14 @@ pub(super) fn dynamic(c: &mut Invocation<'_>, method: Method) -> Step {
         if size > ruvex_bytecode::MAX_FUNCTION_BYTES || size > c.compilation_budget() {
             return Err(StorageError::Limit.into());
         }
-        out.try_reserve(3 * units.len() + 1)
-            .map_err(|_| StorageError::Allocation)?;
-        if !last && i != 0 {
-            out.push(',');
-        }
-        for ch in char::decode_utf16(units.iter().copied()) {
-            out.push(ch.map_err(|_| UNKNOWN)?);
-        }
+        out.append_with_limit(units, !last && i != 0, available)
+            .map_err(source_error)?;
     }
-    c.charge_compilation(3 * size as u64 + 1)?;
+    let expanded = body.text().len() + parameters.text().len();
+    if expanded > ruvex_bytecode::MAX_FUNCTION_BYTES || expanded > c.compilation_budget() {
+        return Err(StorageError::Limit.into());
+    }
+    c.charge_compilation((3 * size).max(expanded) as u64 + 1)?;
     use ruvex_compiler::DynamicKind;
     let kind = match method {
         Method::Function => DynamicKind::Ordinary,
@@ -333,13 +493,9 @@ pub(super) fn dynamic(c: &mut Invocation<'_>, method: Method) -> Step {
         Method::AsyncGeneratorFunctionCtor => DynamicKind::AsyncGenerator,
         _ => return Err(UNKNOWN),
     };
-    let program =
-        ruvex_compiler::compile_function(kind, &parameters, &body).map_err(|e| match e {
-            DynamicError::Syntax => Failure::Thrown(Exception::SyntaxError),
-            DynamicError::Unsupported => UNKNOWN,
-            DynamicError::Limit => StorageError::Limit.into(),
-            DynamicError::Allocation => StorageError::Allocation.into(),
-        })?;
+    let program = parameters
+        .compile_constructor(kind, body)
+        .map_err(source_error)?;
     let result = c.dynamic_function(program)?;
     if c.alternate_target.is_none() {
         return Ok(Some(result));
@@ -354,10 +510,12 @@ pub(super) fn dynamic(c: &mut Invocation<'_>, method: Method) -> Step {
     Ok(None)
 }
 
-pub(super) fn evaluate(c: &mut Invocation<'_>, input: Slot) -> Step {
-    use ruvex_compiler::DynamicError;
-    let direct = c.direct_eval();
+pub(super) fn evaluate(c: &mut Invocation<'_>, input: Slot, script: bool) -> Step {
+    let direct = !script && c.direct_eval();
     let mut strict = c.strict_global_eval();
+    if direct && c.reuse_eval(input)? {
+        return Ok(None);
+    }
     let mut names = alloc::vec::Vec::new();
     let mut aliases = alloc::vec::Vec::new();
     if direct {
@@ -378,10 +536,6 @@ pub(super) fn evaluate(c: &mut Invocation<'_>, input: Slot) -> Step {
             if len == 0 || names.len() >= 256 {
                 return Err(UNKNOWN);
             }
-            if *kind != 87 && *depth != 0 && c.eval_shadowed(*depth, &tail[..len])? {
-                rest = &tail[len + 1..];
-                continue;
-            }
             let mut name = alloc::string::String::new();
             name.try_reserve(len * 3)
                 .map_err(|_| StorageError::Allocation)?;
@@ -394,6 +548,7 @@ pub(super) fn evaluate(c: &mut Invocation<'_>, input: Slot) -> Step {
                 67 => EvalAccess::Constant,
                 77 => EvalAccess::Mutable,
                 76 => EvalAccess::Lexical,
+                72 => EvalAccess::CatchParameter,
                 75 => EvalAccess::LexicalConstant,
                 86 => EvalAccess::Variable,
                 73 => EvalAccess::FunctionName,
@@ -418,26 +573,43 @@ pub(super) fn evaluate(c: &mut Invocation<'_>, input: Slot) -> Step {
             rest = &tail[len + 1..];
         }
     }
+
     let units = c.string_units(input).ok_or(UNKNOWN)?;
     let n = units.len();
     if n > ruvex_bytecode::MAX_FUNCTION_BYTES || n >= c.compilation_budget() {
         return Err(StorageError::Limit.into());
     }
-    let mut source = alloc::string::String::new();
-    source
-        .try_reserve(n * 3)
-        .map_err(|_| StorageError::Allocation)?;
-    for ch in char::decode_utf16(units.iter().copied()) {
-        source.push(ch.map_err(|_| UNKNOWN)?);
+    let mut encoded = ruvex_compiler::EvalSource::default();
+    // The length check above guarantees one unit for the compilation charge.
+    encoded
+        .append_with_limit(units, false, c.compilation_budget() - 1)
+        .map_err(source_error)?;
+    let source = encoded.text();
+    c.charge_compilation(source.len() as u64 + 1)?;
+    // Empty eval has no declarations, code or environment to retain. Keep
+    // the same input and work checks, including the dynamic-code grant.
+    if !script && ruvex_compiler::is_trivia_only(source) {
+        return Ok(Some(Value::Undefined));
     }
-    c.charge_compilation(n as u64 + 1)?;
-    let program = ruvex_compiler::compile_eval(&source, strict, direct.then_some(names.as_slice()))
-        .map_err(|e| match e {
-            DynamicError::Syntax => Failure::Thrown(Exception::SyntaxError),
-            DynamicError::Unsupported => UNKNOWN,
-            DynamicError::Limit => StorageError::Limit.into(),
-            DynamicError::Allocation => StorageError::Allocation.into(),
-        })?;
-    c.execute_eval(program, &aliases)?;
+    let program = if script {
+        encoded.compile_script()
+    } else {
+        encoded.compile(strict, direct.then_some(names.as_slice()))
+    }
+    .map_err(source_error)?;
+    if !script && let Some(value) = c.detached_eval_literal(&program)? {
+        return Ok(Some(value));
+    }
+    c.execute_eval(program, aliases, direct.then_some((input, source.len())))?;
     Ok(None)
+}
+
+fn source_error(error: ruvex_compiler::DynamicError) -> Failure {
+    use ruvex_compiler::DynamicError;
+    match error {
+        DynamicError::Syntax => Failure::Thrown(Exception::SyntaxError),
+        DynamicError::Unsupported => UNKNOWN,
+        DynamicError::Limit => StorageError::Limit.into(),
+        DynamicError::Allocation => StorageError::Allocation.into(),
+    }
 }

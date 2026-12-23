@@ -5,6 +5,7 @@ use Method::*;
 use ruvex_heap::{Handle, Heap};
 
 mod access;
+pub(super) mod atomic;
 pub(super) mod codec;
 mod factory;
 mod indexed;
@@ -38,6 +39,73 @@ fn attached(heap: &Heap, h: Handle) -> Result<usize, Failure> {
     Ok(b.byte_length())
 }
 
+pub(super) fn is_getter(method: Method) -> bool {
+    matches!(
+        method,
+        SharedLength
+            | SharedMaximum
+            | SharedGrowable
+            | BufferLength
+            | BufferMaximum
+            | BufferResizable
+            | BufferDetached
+            | TypedBuffer
+            | TypedByteLength
+            | TypedLength
+            | TypedOffset
+            | ViewBuffer
+            | ViewLength
+            | ViewOffset
+    )
+}
+
+pub(super) fn property(heap: &Heap, receiver: Slot, method: Method) -> Result<Slot, Failure> {
+    let h = object(receiver)?;
+    if matches!(
+        method,
+        SharedLength
+            | SharedMaximum
+            | SharedGrowable
+            | BufferLength
+            | BufferMaximum
+            | BufferResizable
+            | BufferDetached
+    ) {
+        let b = heap.block(h)?.ok_or(TYPE)?;
+        if b.shared() != matches!(method, SharedLength | SharedMaximum | SharedGrowable) {
+            return Err(TYPE);
+        }
+        return Ok(match method {
+            BufferLength | SharedLength => Value::Number(b.byte_length() as f64),
+            BufferMaximum | SharedMaximum => Value::Number(b.max_byte_length() as f64),
+            BufferResizable | SharedGrowable => Value::Boolean(b.resizable()),
+            BufferDetached => Value::Boolean(b.detached()),
+            _ => unreachable!(),
+        });
+    }
+    let kind = heap.element(h)?;
+    if kind.is_none() != matches!(method, ViewLength | ViewOffset | ViewBuffer) {
+        return Err(TYPE);
+    }
+    if matches!(method, ViewBuffer | TypedBuffer) {
+        return Ok(Value::Object(heap.view_buffer(h)?.ok_or(TYPE)?));
+    }
+    if kind.is_none() && heap.view_buffer(h)?.is_none() {
+        return Err(TYPE);
+    }
+    let range = match heap.view_range(h)? {
+        Some(range) => range,
+        None if kind.is_some() => 0..0,
+        None => return Err(TYPE),
+    };
+    let n = match method {
+        TypedOffset | ViewOffset => range.start,
+        TypedLength => range.len() >> kind.ok_or(TYPE)?.size().trailing_zeros(),
+        _ => range.len(),
+    };
+    Ok(Value::Number(n as f64))
+}
+
 pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
     if let Some(kind) = method.element() {
         if !c.construct {
@@ -45,11 +113,11 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
         }
         return indexed::construct(c, first, kind);
     }
-    if matches!(method, ArrayBuffer | DataView) && !c.construct {
+    if matches!(method, ArrayBuffer | SharedArrayBuffer | DataView) && !c.construct {
         return Err(TYPE);
     }
     match method {
-        ArrayBuffer => create(c, first),
+        ArrayBuffer | SharedArrayBuffer => create(c, first, method),
         TypedArray => Err(TYPE),
         TypedForEach => visit::typed(c, first, ArrayForEach),
         TypedEvery => visit::typed(c, first, ArrayEvery),
@@ -104,64 +172,52 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
         TypedSet => movement::set(c, first),
         TypedCopyWithin | TypedFill => movement::range(c, first, method == TypedFill),
         TypedIndexOf | TypedLastIndexOf => indexed::search(c, first, method == TypedLastIndexOf),
-        TypedBuffer | TypedByteLength | TypedLength | TypedOffset => {
-            let h = object(c.receiver)?;
-            let kind = c.heap.element(h)?.ok_or(TYPE)?;
-            if method == TypedBuffer {
-                return Ok(Some(Value::Object(c.heap.view_buffer(h)?.ok_or(TYPE)?)));
-            }
-            let range = c.heap.view_range(h)?.unwrap_or(0..0);
-            Ok(Some(Value::Number(if method == TypedOffset {
-                range.start
-            } else if method == TypedLength {
-                range.len() / kind.size()
-            } else {
-                range.len()
-            } as f64)))
-        }
+        m if is_getter(m) => property(c.heap, c.receiver, m).map(Some),
         DataView => view(c, object(first)?),
         BufferIsView => Ok(Some(Value::Boolean(
             matches!(first,Value::Object(h) if c.heap.view_buffer(h)?.is_some()),
         ))),
-        BufferSlice => slice(c, object(c.receiver)?, first),
-        BufferLength | BufferMaximum | BufferResizable | BufferDetached | BufferResize
-        | BufferTransfer | BufferTransferFixed => {
+        BufferSlice | SharedSlice => slice(c, object(c.receiver)?, first, method == SharedSlice),
+        BufferResize | BufferTransfer | BufferTransferFixed | SharedGrow => {
             let h = object(c.receiver)?;
             let b = c.heap.block(h)?.ok_or(TYPE)?;
-            let result = match method {
-                BufferLength => Value::Number(b.byte_length() as f64),
-                BufferMaximum => Value::Number(b.max_byte_length() as f64),
-                BufferResizable => Value::Boolean(b.resizable()),
-                BufferDetached => Value::Boolean(b.detached()),
-                _ => {
-                    let resize = method == BufferResize;
-                    if resize && !b.resizable() {
-                        return Err(TYPE);
-                    }
-                    let length = if !resize && matches!(first, Value::Undefined) {
-                        b.byte_length() as u64
-                    } else {
-                        let Some(n) = index(c, first)? else {
-                            return Ok(None);
-                        };
-                        n
+            if b.shared() != (method == SharedGrow) {
+                return Err(TYPE);
+            }
+            let result = {
+                let resize = matches!(method, BufferResize | SharedGrow);
+                if resize && !b.resizable() {
+                    return Err(TYPE);
+                }
+                let length = if !resize && matches!(first, Value::Undefined) {
+                    b.byte_length() as u64
+                } else {
+                    let Some(n) = index(c, first)? else {
+                        return Ok(None);
                     };
-                    attached(c.heap, h)?;
-                    let b = c.heap.block(h)?.ok_or(TYPE)?;
-                    let fixed = method == BufferTransferFixed;
-                    let len = size(length)?;
-                    if len > c.heap.byte_block_limit()
-                        || (!fixed && b.resizable() && len > b.max_byte_length())
-                    {
+                    n
+                };
+                attached(c.heap, h)?;
+                let b = c.heap.block(h)?.ok_or(TYPE)?;
+                let fixed = method == BufferTransferFixed;
+                let len = size(length)?;
+                if len > c.heap.byte_block_limit()
+                    || (!fixed && b.resizable() && len > b.max_byte_length())
+                {
+                    return Err(RANGE);
+                }
+                if method == SharedGrow {
+                    if len < b.byte_length() {
                         return Err(RANGE);
                     }
-                    if resize {
-                        c.heap.resize_buffer(h, len)?;
-                        Value::Undefined
-                    } else {
-                        let (_, proto) = standard::binary_constructor(c.heap, ArrayBuffer)?;
-                        Value::Object(c.heap.transfer_buffer(h, proto, len, fixed)?)
-                    }
+                    c.heap.grow_buffer(h, len)?;
+                    Value::Undefined
+                } else if resize {
+                    c.heap.resize_buffer(h, len)?;
+                    Value::Undefined
+                } else {
+                    let (_, proto) = standard::binary_constructor(c.heap, ArrayBuffer)?;
+                    Value::Object(c.heap.transfer_buffer(h, proto, len, fixed)?)
                 }
             };
             Ok(Some(result))
@@ -172,35 +228,34 @@ pub(super) fn call(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step 
                 return Err(TYPE);
             }
             let b = c.heap.view_buffer(h)?.ok_or(TYPE)?;
-            match method {
-                ViewBuffer => Ok(Some(Value::Object(b))),
-                ViewLength | ViewOffset => {
-                    let range = c.heap.view_range(h)?.ok_or(TYPE)?;
-                    Ok(Some(Value::Number(if method == ViewOffset {
-                        range.start
-                    } else {
-                        range.len()
-                    } as f64)))
-                }
-                _ => access::call(c, first, method, h, b),
-            }
+            access::call(c, first, method, h, b)
         }
     }
 }
 
 fn prototype(c: &mut Invocation<'_>, method: Method) -> Result<Option<Handle>, Failure> {
-    if let Some(target) = c.alternate_target {
-        let Some(parent) = c.property_field(target, &b"prototype".map(u16::from))? else {
-            return Ok(None);
+    // The active intrinsic has a fixed own prototype. Only a distinct
+    // newTarget needs observable lookup and a realm-specific fallback.
+    let key = &b"prototype".map(u16::from);
+    let Some(target) = c.alternate_target else {
+        let descriptor = c.heap.own(c.callee, key)?.ok_or(TYPE)?;
+        let Value::Object(parent) = descriptor.value else {
+            return Err(TYPE);
         };
-        if let Some(Value::Object(h)) = parent {
-            return Ok(Some(h));
-        }
+        return Ok(Some(parent));
+    };
+    let Some(parent) = c.property_field(target, key)? else {
+        return Ok(None);
+    };
+    if let Some(Value::Object(h)) = parent {
+        return Ok(Some(h));
     }
-    Ok(Some(standard::binary_constructor(c.heap, method)?.1))
+    Ok(Some(
+        in_target_realm(c, |heap| standard::binary_constructor(heap, method))?.1,
+    ))
 }
 
-fn create(c: &mut Invocation<'_>, first: Slot) -> Step {
+fn create(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
     if c.cursor == 0 {
         let Some(n) = index(c, first)? else {
             return Ok(None);
@@ -236,7 +291,7 @@ fn create(c: &mut Invocation<'_>, first: Slot) -> Step {
         c.saved = maximum.map(|n| Value::Number(n as f64));
         c.cursor = 3;
     }
-    let Some(proto) = prototype(c, ArrayBuffer)? else {
+    let Some(proto) = prototype(c, method)? else {
         return Ok(None);
     };
     let maximum = match c.saved {
@@ -248,9 +303,11 @@ fn create(c: &mut Invocation<'_>, first: Slot) -> Step {
     if maximum.unwrap_or(len) > c.heap.byte_block_limit() {
         return Err(RANGE);
     }
-    Ok(Some(Value::Object(
-        c.heap.byte_buffer(proto, len, maximum)?,
-    )))
+    Ok(Some(Value::Object(if method == SharedArrayBuffer {
+        c.heap.shared_buffer(proto, len, maximum)?
+    } else {
+        c.heap.byte_buffer(proto, len, maximum)?
+    })))
 }
 
 fn view(c: &mut Invocation<'_>, buffer: Handle) -> Step {
@@ -314,7 +371,10 @@ fn relative(x: f64, len: usize) -> usize {
     }
 }
 
-fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot) -> Step {
+fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot, shared: bool) -> Step {
+    if c.heap.block(h)?.ok_or(TYPE)?.shared() != shared {
+        return Err(TYPE);
+    }
     // Capture length before converting either boundary.
     if c.cursor == 0 {
         c.length = attached(c.heap, h)? as u64;
@@ -349,7 +409,14 @@ fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot) -> Step {
         c.cursor = 3;
         return Ok(None);
     }
-    let (original, proto) = standard::binary_constructor(c.heap, ArrayBuffer)?;
+    let (original, proto) = standard::binary_constructor(
+        c.heap,
+        if shared {
+            SharedArrayBuffer
+        } else {
+            ArrayBuffer
+        },
+    )?;
     let len = c.length as usize;
     if c.cursor == 3 {
         let Some(ctor) = c.descriptor_field(h, "constructor")? else {
@@ -386,10 +453,16 @@ fn slice(c: &mut Invocation<'_>, h: Handle, first: Slot) -> Step {
     }
     let dst = if c.cursor == 6 {
         let dst = object(c.callback_result()?)?;
-        if dst == h || attached(c.heap, dst)? < len {
+        if dst == h
+            || c.heap.same_buffer_storage(h, dst)?
+            || c.heap.block(dst)?.ok_or(TYPE)?.shared() != shared
+            || attached(c.heap, dst)? < len
+        {
             return Err(TYPE);
         }
         dst
+    } else if shared {
+        c.heap.shared_buffer(proto, len, None)?
     } else {
         c.heap.byte_buffer(proto, len, None)?
     };

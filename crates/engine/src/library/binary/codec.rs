@@ -80,8 +80,28 @@ pub(in crate::library) fn call(c: &mut Invocation<'_>, first: Slot, method: Meth
         let r = c.heap.view_range(h)?.ok_or(TYPE)?;
         let b = c.heap.view_buffer(h)?.ok_or(TYPE)?;
         if encode {
-            let data = c.heap.block(b)?.ok_or(TYPE)?.bytes().map_err(|_| TYPE)?;
-            let text = octets::encode(&data[r], hex, url, omit, c.heap.available())?;
+            let block = c.heap.block(b)?.ok_or(TYPE)?;
+            let mut snapshot = alloc::vec::Vec::new();
+            let data = if block.external() {
+                if r.len() > c.heap.available() {
+                    return Err(StorageError::Limit.into());
+                }
+                snapshot
+                    .try_reserve_exact(r.len())
+                    .map_err(StorageError::from)?;
+                snapshot.resize(r.len(), 0);
+                block.read_into(r.start, &mut snapshot).map_err(|_| TYPE)?;
+                &snapshot[..]
+            } else {
+                &block.bytes().map_err(|_| TYPE)?[r]
+            };
+            let text = octets::encode(
+                data,
+                hex,
+                url,
+                omit,
+                c.heap.available().saturating_sub(snapshot.capacity()),
+            )?;
             return Ok(Some(Value::String(PayloadKey::Dynamic(
                 c.heap.insert(text)?,
             ))));
@@ -100,7 +120,7 @@ pub(in crate::library) fn call(c: &mut Invocation<'_>, first: Slot, method: Meth
     };
     if let Some((b, r)) = view {
         let n = decoded.bytes.len();
-        c.heap.buffer_bytes_mut(b)?[r][..n].copy_from_slice(&decoded.bytes);
+        c.heap.write_buffer(b, r.start, &decoded.bytes[..n])?;
         if decoded.invalid {
             return Err(SYNTAX);
         }

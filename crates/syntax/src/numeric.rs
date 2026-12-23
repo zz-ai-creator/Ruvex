@@ -40,8 +40,27 @@ impl Parser<'_> {
                     .get(self.pos)
                     .is_some_and(u8::is_ascii_digit)
                 {
-                    // Legacy leading zero forms require edition and strictness handling.
-                    return Err(self.error(ErrorKind::Expected));
+                    if self.strict {
+                        return Err(self.error(ErrorKind::InvalidToken));
+                    }
+                    // Annex B leading-zero integers never admit separators
+                    // or a BigInt suffix. A digit 8 or 9 selects decimal.
+                    let mut octal = true;
+                    while let Some(&d @ b'0'..=b'9') = self.s.as_bytes().get(self.pos) {
+                        octal &= d < b'8';
+                        self.pos += 1;
+                    }
+                    if self.tail().starts_with(['_', 'n'])
+                        || (octal && super::identifier::follows_number(self.tail()))
+                    {
+                        return Err(self.error(ErrorKind::InvalidToken));
+                    }
+                    if octal {
+                        return Ok(Form::Numeric {
+                            radix: 8,
+                            bigint: false,
+                        });
+                    }
                 }
             } else if !fraction_only {
                 self.digits(10)?;

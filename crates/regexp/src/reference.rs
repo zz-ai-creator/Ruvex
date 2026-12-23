@@ -77,6 +77,7 @@ impl Pattern {
                 let State { pc, pos, guard } = next;
                 next.pc += 1;
                 let backward = assertions.last().is_some_and(|frame| frame.backward);
+                let scoped = self.scoped(pc);
                 let pass = if pc == guard {
                     false
                 } else {
@@ -253,7 +254,7 @@ impl Pattern {
                                     let lo = if backward { pos - n } else { pos };
                                     next.pos = if backward { lo } else { lo + n };
                                     next.guard = UNSET;
-                                    self.same_text(&text[range], &text[lo..lo + n])
+                                    scoped.same_text(&text[range], &text[lo..lo + n])
                                         && !(self.unicode
                                             && next.pos > 0
                                             && self
@@ -264,11 +265,11 @@ impl Pattern {
                                 true
                             }
                         }
-                        Op::Start => pos == 0 || self.multiline && line(text[pos - 1].into()),
-                        Op::End => pos == text.len() || self.multiline && line(text[pos].into()),
+                        Op::Start => pos == 0 || scoped.multiline && line(text[pos - 1].into()),
+                        Op::End => pos == text.len() || scoped.multiline && line(text[pos].into()),
                         Op::Boundary(inv) => {
-                            ((pos > 0 && self.is_word(text[pos - 1].into()))
-                                != (pos < text.len() && self.is_word(text[pos].into())))
+                            ((pos > 0 && scoped.is_word(text[pos - 1].into()))
+                                != (pos < text.len() && scoped.is_word(text[pos].into())))
                                 != inv
                         }
                         Op::Consume(_) | Op::Class(..) | Op::Set(..) => {
@@ -286,20 +287,12 @@ impl Pattern {
                                 next.pos = if backward { pos - n } else { pos + n };
                                 next.guard = UNSET;
                                 match self.code[pc] {
-                                    Op::Consume(test) => test.matches(c, self),
+                                    Op::Consume(test) => test.matches(c, &scoped),
                                     Op::Set(lo, hi, inv) => {
-                                        self.set_member(lo, hi, c, fuel)? != inv
+                                        scoped.set_member(lo, hi, c, fuel)? != inv
                                     }
-                                    Op::Class(lo, hi, inv) => {
-                                        let mut found = false;
-                                        for test in &self.members[lo..hi] {
-                                            spend(fuel)?;
-                                            if test.matches(c, self) {
-                                                found = true;
-                                                break;
-                                            }
-                                        }
-                                        found != inv
+                                    Op::Class(lo, hi, inv, ordered) => {
+                                        scoped.class_member(lo, hi, ordered, c, fuel)? != inv
                                     }
                                     _ => unreachable!(),
                                 }

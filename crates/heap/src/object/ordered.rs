@@ -187,7 +187,7 @@ impl Heap {
         let h = self.object()?;
         let header = self.header_mut(h)?;
         header.identity = Identity::Collection(id);
-        header.parent = Prototype::Link(proto);
+        header.set_parent(h, Prototype::Link(proto))?;
         Ok(h)
     }
     fn ordered_id(&self, h: Handle) -> Result<usize, StorageError> {

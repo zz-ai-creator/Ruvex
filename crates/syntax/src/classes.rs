@@ -23,9 +23,12 @@ impl<'a> Initializer<'a> {
         if outer.nesting + depth + 1 >= MAX_DEPTH {
             return Err(outer.error(ErrorKind::Limit));
         }
-        let mut parser = Parser::new(outer.s)?;
+        let mut parser = Parser::bounded(outer.s, outer.s.len())?;
         parser.level = outer.level + 1;
         parser.nesting = outer.nesting + depth + 1;
+        // Initializers start a new function context but keep the source
+        // goal for import.meta and reserved identifier checks.
+        parser.module = outer.module;
         parser.strict = true;
         parser.super_property = true;
         parser.new_target = true;
@@ -150,6 +153,12 @@ impl<'a> Parser<'a> {
         let first = self.functions.len();
         let heritage = if script::identifier_prefix(self.tail()) == Some("extends") {
             self.pos += 7;
+            self.skip()?;
+            // ClassHeritage admits a parenthesized arrow expression but
+            // never an unparenthesized arrow head.
+            if self.arrow_head(script::identifier_prefix(&self.s[self.pos..]))? {
+                return Err(self.error(ErrorKind::InvalidToken));
+            }
             Some(
                 u16::try_from(self.expr(14, depth + 1)?)
                     .map_err(|_| self.error(ErrorKind::Limit))?,
@@ -158,7 +167,11 @@ impl<'a> Parser<'a> {
             None
         };
         if !self.take("{") {
-            return Err(self.error(ErrorKind::Expected));
+            return Err(self.error(if self.tail().starts_with("=>") {
+                ErrorKind::InvalidToken
+            } else {
+                ErrorKind::Expected
+            }));
         }
         let mut declarations = PrivateDeclarations::new(self)?;
         let mut constructor = None;
@@ -221,7 +234,7 @@ impl<'a> Parser<'a> {
                 Ok(kind != FieldKind::Computed
                     && match self.nodes[key].form {
                         Form::Key => identifier::matches(literal, word),
-                        Form::String => string_units(literal)?.into_iter().eq(word.encode_utf16()),
+                        Form::String => quoted_key_matches(literal, word)?,
                         _ => false,
                     })
             };
@@ -288,7 +301,7 @@ impl<'a> Parser<'a> {
                     && !self.tail().starts_with('}')
                     && self.newline_at != Some(self.pos)
                 {
-                    return Err(self.error(ErrorKind::Expected));
+                    return Err(self.error(ErrorKind::InvalidToken));
                 }
                 continue;
             }
@@ -465,6 +478,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn class_field_boundaries_and_private_tokens() {
+        for src in [
+            r"class C{#x;m(){let {#x:x}=this}}",
+            r"class C{*m(){yield ? 1:2}}",
+            r"class C{# x}",
+            r"class C{f(){this.# x}}",
+            r"class C{a b}",
+            r"class C{g\u0065t x(){}}",
+            r"class C extends () => {} {}",
+            r"class C{\u0023x}",
+        ] {
+            assert_eq!(
+                parse_script(src).unwrap_err().kind,
+                ErrorKind::InvalidToken,
+                "{src}"
+            );
+        }
+        for src in [
+            "class C{get\n *m(){}}",
+            "class C{static set\n *m(v){}}",
+            "class C extends (()=>{}) {}",
+            "class C{#x; f(){return this.#x}}",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+    }
     #[test]
     fn class_early_errors_and_contextual_names() {
         for source in [

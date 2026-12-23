@@ -85,7 +85,11 @@ fn errors_and_unavailable_features_do_not_alias() {
     );
     assert_eq!(
         run("({}).__defineGetter__('x', function(){})"),
-        Err(Error::Unsupported(Feature::ObjectPrototype))
+        Ok(Value::Undefined)
+    );
+    assert_eq!(
+        run("({}).__defineGetter__('x', undefined)"),
+        Err(Error::Thrown(Exception::TypeError))
     );
     assert_eq!(run("~({})"), Ok(Number(-1.)));
     assert_eq!(

@@ -19,9 +19,17 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
     }
     if key == b"Date".map(u16::from) {
         let ctor = callable(heap, "Date", 7, Method::Date)?;
+        let registry = heap.realm().ok_or(StorageError::Kind)?.registry;
         let proto = heap.object()?;
         put(heap, ctor, "prototype", Value::Object(proto), FIXED)?;
         put(heap, proto, "constructor", Value::Object(ctor), METHOD)?;
+        put(
+            heap,
+            registry,
+            "Date.prototype",
+            Value::Object(proto),
+            FIXED,
+        )?;
         symbols::date_primitive(heap, proto)?;
         declare(heap, proto, "toTemporalInstant", 0, Method::DateInstant)?;
         declare(heap, proto, "toJSON", 1, Method::DateToJSON)?;
@@ -44,7 +52,10 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
         declare(heap, proto, "toString", 0, Method::DateToString)?;
         declare(heap, proto, "toDateString", 0, Method::DateToDateString)?;
         declare(heap, proto, "toTimeString", 0, Method::DateToTimeString)?;
-        declare(heap, proto, "toUTCString", 0, Method::DateToUTCString)?;
+        let utc = function(heap, proto, "toUTCString", 0, Method::DateToUTCString)?;
+        put(heap, proto, "toGMTString", Value::Object(utc), METHOD)?;
+        declare(heap, proto, "getYear", 0, Method::DateGetYear)?;
+        declare(heap, proto, "setYear", 1, Method::DateSetYear)?;
         declare(heap, proto, "setTime", 1, Method::DateSetTime)?;
         declare(heap, proto, "getFullYear", 0, Method::DateGetFullYear)?;
         declare(heap, proto, "setFullYear", 3, Method::DateSetFullYear)?;
@@ -139,7 +150,23 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
             ["$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"]
                 .map(|n| (n, Method::RegExpCapture)),
         ) {
-            let get = callable(heap, &alloc::format!("get {name}"), 0, op)?;
+            // Punctuation aliases need a computed PropertyName in native
+            // source. Keep the exposed getter name and descriptor unchanged.
+            let label = alloc::format!("get {name}");
+            let get = if matches!(name, "$&" | "$+" | "$`" | "$'") {
+                let get = callable(heap, &alloc::format!("get [{name:?}]"), 0, op)?;
+                let id = heap.insert(text(&label)?)?;
+                put(
+                    heap,
+                    get,
+                    "name",
+                    Value::String(PayloadKey::Dynamic(id)),
+                    INFO,
+                )?;
+                get
+            } else {
+                callable(heap, &label, 0, op)?
+            };
             let set = if op == Method::RegExpInput {
                 Some(callable(
                     heap,
@@ -171,6 +198,33 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
             "Reflect",
         )?;
         put(heap, bindings, "Reflect", Value::Object(reflect), METHOD)?;
+    } else if key == b"Atomics".map(u16::from) {
+        let atomics = heap.namespace(Namespace::Atomics)?;
+        for (name, arity, method) in [
+            ("add", 3, Method::AtomicAdd),
+            ("sub", 3, Method::AtomicSub),
+            ("and", 3, Method::AtomicAnd),
+            ("or", 3, Method::AtomicOr),
+            ("xor", 3, Method::AtomicXor),
+            ("exchange", 3, Method::AtomicExchange),
+            ("compareExchange", 4, Method::AtomicCompareExchange),
+            ("load", 2, Method::AtomicLoad),
+            ("store", 3, Method::AtomicStore),
+            ("isLockFree", 1, Method::AtomicIsLockFree),
+            ("pause", 0, Method::AtomicPause),
+            ("notify", 3, Method::AtomicNotify),
+            ("wait", 4, Method::AtomicWait),
+            ("waitAsync", 4, Method::AtomicWaitAsync),
+        ] {
+            declare(heap, atomics, name, arity, method)?;
+        }
+        symbols::tag(
+            heap,
+            heap.realm().ok_or(StorageError::Kind)?.registry,
+            atomics,
+            "Atomics",
+        )?;
+        put(heap, bindings, "Atomics", Value::Object(atomics), METHOD)?;
     } else if key == b"Math".map(u16::from) {
         let math = heap.namespace(Namespace::Math)?;
         for (name, value) in [
@@ -241,6 +295,15 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
     {
         let (ctor, _) = binary_constructor(heap, Method::for_element(*kind))?;
         put(heap, bindings, kind.name(), Value::Object(ctor), METHOD)?;
+    } else if key == b"SharedArrayBuffer".map(u16::from) {
+        let (ctor, _) = binary_constructor(heap, Method::SharedArrayBuffer)?;
+        put(
+            heap,
+            bindings,
+            "SharedArrayBuffer",
+            Value::Object(ctor),
+            METHOD,
+        )?;
     } else if key == b"ArrayBuffer".map(u16::from) || key == b"DataView".map(u16::from) {
         let (name, method) = if key == b"ArrayBuffer".map(u16::from) {
             ("ArrayBuffer", Method::ArrayBuffer)
@@ -252,6 +315,21 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
     } else if key == b"Promise".map(u16::from) {
         let (ctor, _) = promise_family(heap)?;
         put(heap, bindings, "Promise", Value::Object(ctor), METHOD)?;
+    } else if key == b"WeakRef".map(u16::from) || key == b"FinalizationRegistry".map(u16::from) {
+        symbols::install_family(heap)?;
+        let finalizer = key == b"FinalizationRegistry".map(u16::from);
+        let (ctor, _) = symbols::reference_family(heap, finalizer)?;
+        put(
+            heap,
+            bindings,
+            if finalizer {
+                "FinalizationRegistry"
+            } else {
+                "WeakRef"
+            },
+            Value::Object(ctor),
+            METHOD,
+        )?;
     } else if key == b"WeakMap".map(u16::from) || key == b"WeakSet".map(u16::from) {
         let map = key == b"WeakMap".map(u16::from);
         let (ctor, _) = weak_family(heap, map)?;

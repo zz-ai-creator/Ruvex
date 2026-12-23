@@ -1,7 +1,7 @@
 //! Ordinary own-property operations. Enumeration inspects descriptors only.
 //! No guest getter can run between two steps of an ordinary enumeration.
 use alloc::vec::Vec;
-use ruvex_heap::{Data, Handle, Heap, LENGTH, PayloadKey, PropertyValue, StorageError};
+use ruvex_heap::{Handle, Heap, LENGTH, PayloadKey, PropertyValue, StorageError};
 use ruvex_value::Value;
 
 pub fn decimal(mut n: usize) -> Result<Vec<u16>, StorageError> {
@@ -19,12 +19,7 @@ pub fn decimal(mut n: usize) -> Result<Vec<u16>, StorageError> {
     Ok(key)
 }
 pub fn append(heap: &mut Heap, out: Handle, value: PropertyValue) -> Result<(), StorageError> {
-    let n = heap.length(out)?.ok_or(StorageError::Kind)?.value;
-    if n == u32::MAX
-        || !heap.define(out, decimal(n as usize)?, Data::ordinary(value), |_, _| {
-            false
-        })?
-    {
+    if !heap.append_element(out, value)? {
         return Err(StorageError::Kind);
     }
     Ok(())
@@ -84,9 +79,7 @@ pub fn copy_key(
 ) -> Result<bool, StorageError> {
     let text = if let Value::Object(h) = target {
         if include_hidden && let Some(name) = heap.namespace_key(h, cursor)? {
-            let mut key = heap.buffer(name.len())?;
-            key.extend_from_slice(name);
-            let id = heap.insert(key)?;
+            let id = heap.copied_text(name)?.publish(heap)?;
             append(heap, out, Value::String(PayloadKey::Dynamic(id)))?;
             return Ok(true);
         }
@@ -96,19 +89,21 @@ pub fn copy_key(
         if !include_hidden && !d.attributes.enumerable {
             return Ok(true);
         }
-        let mut key = heap.buffer(name.len())?;
-        key.extend_from_slice(&name);
-        key
+        heap.copied_text(&name)?
     } else if cursor < string_length.unwrap_or(0) {
-        decimal(cursor)?
+        if let Ok(i) = u32::try_from(cursor) {
+            heap.copied_text(&ruvex_heap::FieldName::index(i))?
+        } else {
+            let id = heap.insert(decimal(cursor)?)?;
+            append(heap, out, Value::String(PayloadKey::Dynamic(id)))?;
+            return Ok(true);
+        }
     } else if include_hidden && string_length == Some(cursor) {
-        let mut key = heap.buffer(LENGTH.len())?;
-        key.extend_from_slice(LENGTH);
-        key
+        heap.copied_text(LENGTH)?
     } else {
         return Ok(false);
     };
-    let key = heap.insert(text)?;
+    let key = text.publish(heap)?;
     append(heap, out, Value::String(PayloadKey::Dynamic(key)))?;
     Ok(true)
 }

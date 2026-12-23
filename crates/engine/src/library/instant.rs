@@ -4,6 +4,33 @@ use ruvex_calendar::Instant as Time;
 use ruvex_heap::PayloadKey;
 const RANGE: Failure = Failure::Thrown(Exception::RangeError);
 
+pub(super) fn now(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step {
+    use Method::*;
+    if method == NowZoneId {
+        return plain::text(c, format_args!("UTC"));
+    }
+    let zone = if method == NowInstant || matches!(arg, Value::Undefined) {
+        None
+    } else {
+        zoned::zone(c, arg)?
+    };
+    let read = c
+        .wall_clock
+        .ok_or(Failure::Unsupported(Feature::HostBinding))?;
+    let instant = Time::from_milliseconds(read()).ok_or(RANGE)?;
+    if method == NowInstant {
+        return create(c, instant);
+    }
+    let z = ruvex_calendar::ZonedDateTime::new(instant, zone).ok_or(RANGE)?;
+    match method {
+        NowDate => plain::make(c, z.local().date()),
+        NowTime => clock::make(c, z.local().time()),
+        NowDateTime => civil::make(c, z.local()),
+        NowZoned => zoned::make(c, z),
+        _ => unreachable!(),
+    }
+}
+
 fn create(c: &mut Invocation<'_>, time: Time) -> Step {
     let proto = standard::instant_prototype(c.heap)?;
     Ok(Some(Value::Object(c.heap.instant_object(proto, time)?)))
@@ -38,7 +65,11 @@ fn as_bigint(c: &mut Invocation<'_>, t: Time) -> Step {
 fn convert(c: &mut Invocation<'_>, arg: Slot) -> Result<Option<Time>, Failure> {
     let text = match arg {
         Value::Object(h) => {
-            if let Some(t) = c.heap.instant_value(h)? {
+            if let Some(t) = c
+                .heap
+                .instant_value(h)?
+                .or(c.heap.zoned_date_time(h)?.map(|z| z.instant()))
+            {
                 return Ok(Some(t));
             }
             let Some(v) = c.primitive_step(arg, true)? else {
@@ -56,27 +87,10 @@ pub(super) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step 
     match method {
         Instant if !c.construct => return Err(TYPE),
         Instant | InstantNs => {
-            let Some(p) = c.primitive_step(arg, false)? else {
+            let Some(t) = epoch(c, arg)? else {
                 return Ok(None);
             };
-            if matches!(p, Value::Number(_)) {
-                return Err(TYPE);
-            }
-            let Some(v) = c.bigint_step(p, None)? else {
-                return Ok(None);
-            };
-            let (negative, words) = c.bigint_parts(&v).ok_or(TYPE)?;
-            if words.len() > 3 {
-                return Err(RANGE);
-            }
-            let n = words
-                .iter()
-                .rev()
-                .fold(0i128, |n, w| (n << 32) | i128::from(*w));
-            return create(
-                c,
-                Time::from_nanoseconds(if negative { -n } else { n }).ok_or(RANGE)?,
-            );
+            return create(c, t);
         }
         InstantMs => {
             let Some(v) = c.number_step(arg)? else {
@@ -125,25 +139,23 @@ pub(super) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step 
             };
             Ok(Some(Value::Boolean(t == other)))
         }
-        InstantRound => round(c, t, arg),
-        InstantValue => Err(TYPE),
-        InstantString | InstantJSON => {
-            if method == InstantString && !matches!(arg, Value::Undefined) {
-                return Err(if matches!(arg, Value::Object(_)) {
-                    UNKNOWN
-                } else {
-                    TYPE
-                });
-            }
-            use core::fmt::Write;
-            let mut s = alloc::string::String::new();
-            s.try_reserve_exact(40)
-                .map_err(|_| StorageError::Allocation)?;
-            write!(s, "{t}").map_err(|_| StorageError::Kind)?;
-            let mut u = c.heap.buffer(s.len())?;
-            u.extend(s.encode_utf16());
-            Ok(Some(Value::String(PayloadKey::Dynamic(c.heap.insert(u)?))))
+        InstantAdd | InstantSubtract => {
+            let Some(duration) = duration(c, arg)? else {
+                return Ok(None);
+            };
+            let ns = duration.time_ns().ok_or(RANGE)?;
+            create(
+                c,
+                t.checked_add(if method == InstantSubtract { -ns } else { ns })
+                    .ok_or(RANGE)?,
+            )
         }
+        InstantSince | InstantUntil => span::difference(c, t, arg, method == InstantSince),
+        InstantRound => round(c, t, arg),
+        InstantZone => zoned::from_instant(c, t, arg),
+        InstantValue => Err(TYPE),
+        InstantString => stringify(c, t, arg),
+        InstantLocale | InstantJSON => render(c, t, None, None),
         _ => Err(UNKNOWN),
     }
 }
@@ -178,21 +190,30 @@ fn rounded(
     }
     create(c, t.round(step, mode).ok_or(RANGE)?)
 }
+use ruvex_calendar::Rounding::*;
+const MODES: [(&str, ruvex_calendar::Rounding); 9] = [
+    ("halfExpand", HalfExpand),
+    ("ceil", Ceil),
+    ("floor", Floor),
+    ("expand", Expand),
+    ("trunc", Trunc),
+    ("halfCeil", HalfCeil),
+    ("halfFloor", HalfFloor),
+    ("halfTrunc", HalfTrunc),
+    ("halfEven", HalfEven),
+];
 fn round(c: &mut Invocation<'_>, t: Time, arg: Slot) -> Step {
-    use ruvex_calendar::Rounding::*;
-    const MODES: [(&str, ruvex_calendar::Rounding); 9] = [
-        ("halfExpand", HalfExpand),
-        ("ceil", Ceil),
-        ("floor", Floor),
-        ("expand", Expand),
-        ("trunc", Trunc),
-        ("halfCeil", HalfCeil),
-        ("halfFloor", HalfFloor),
-        ("halfTrunc", HalfTrunc),
-        ("halfEven", HalfEven),
-    ];
+    let Some((unit, inc, mode)) = round_options(c, arg)? else {
+        return Ok(None);
+    };
+    rounded(c, t, unit, inc, mode)
+}
+fn round_options(
+    c: &mut Invocation<'_>,
+    arg: Slot,
+) -> Result<Option<(Slot, u64, ruvex_calendar::Rounding)>, Failure> {
     if matches!(arg, Value::String(_)) {
-        return rounded(c, t, arg, 1, HalfExpand);
+        return Ok(Some((arg, 1, HalfExpand)));
     }
     let Value::Object(options) = arg else {
         return Err(TYPE);
@@ -248,10 +269,349 @@ fn round(c: &mut Invocation<'_>, t: Time, arg: Slot) -> Step {
                 let Some(s) = c.string_step(v)? else {
                     return Ok(None);
                 };
-                return rounded(c, t, s, c.length, MODES[c.cursor].1);
+                return Ok(Some((s, c.length, MODES[c.cursor].1)));
             }
         }
         c.saved = None;
         c.phase += 1;
     }
+}
+
+fn render(c: &mut Invocation<'_>, t: Time, precision: Option<i8>, offset: Option<i16>) -> Step {
+    let mut text = alloc::string::String::new();
+    text.try_reserve_exact(40)
+        .map_err(|_| StorageError::Allocation)?;
+    t.write_iso(&mut text, precision, offset)
+        .map_err(|_| StorageError::Kind)?;
+    let mut units = c.heap.buffer(text.len())?;
+    units.extend(text.encode_utf16());
+    Ok(Some(Value::String(PayloadKey::Dynamic(
+        c.heap.insert(units)?,
+    ))))
+}
+
+fn offset_minutes(text: &[u16]) -> Result<i16, Failure> {
+    let text = if let Some(zone) = ruvex_calendar::iso_zone(text) {
+        if matches!(zone, [90] | [122]) {
+            return Ok(0);
+        }
+        zone
+    } else {
+        text
+    };
+    if ["UTC", "Etc/UTC", "Etc/GMT", "GMT"].iter().any(|name| {
+        name.len() == text.len()
+            && name
+                .bytes()
+                .zip(text)
+                .all(|(b, &v)| v < 128 && b.eq_ignore_ascii_case(&(v as u8)))
+    }) {
+        return Ok(0);
+    }
+    let sign = match text.first() {
+        Some(43) => 1,
+        Some(45) => -1,
+        _ => return Err(RANGE),
+    };
+    let pair = |a: u16, b: u16| -> Result<i16, Failure> {
+        if !(48..=57).contains(&a) || !(48..=57).contains(&b) {
+            return Err(RANGE);
+        }
+        Ok(((a - 48) * 10 + b - 48) as i16)
+    };
+    let (h, m) = match text {
+        [_, a, b] => (pair(*a, *b)?, 0),
+        [_, a, b, d, e] | [_, a, b, 58, d, e] => (pair(*a, *b)?, pair(*d, *e)?),
+        _ => return Err(RANGE),
+    };
+    if h >= 24 || m >= 60 {
+        return Err(RANGE);
+    }
+    Ok(sign * (h * 60 + m))
+}
+
+// The option getter and its conversion may each suspend. Keep the getter
+// result rooted until conversion commits, and defer unit validation.
+fn stringify(c: &mut Invocation<'_>, t: Time, arg: Slot) -> Step {
+    format_options(c, IsoTarget::Point(t), arg)
+}
+enum IsoTarget<'a> {
+    Civil(ruvex_calendar::PlainDateTime, &'static str),
+    Point(Time),
+    Clock(ruvex_calendar::PlainTime),
+    Span(&'a ruvex_calendar::duration::Duration),
+}
+fn format_options(c: &mut Invocation<'_>, target: IsoTarget<'_>, arg: Slot) -> Step {
+    if arg == Value::Undefined {
+        return match target {
+            IsoTarget::Civil(t, annotation) => plain::text(c, format_args!("{t}{annotation}")),
+            IsoTarget::Clock(t) => plain::text(c, format_args!("{t}")),
+            IsoTarget::Point(t) => render(c, t, None, None),
+            IsoTarget::Span(d) => span::format(c, *d, None, Trunc),
+        };
+    }
+    let Value::Object(options) = arg else {
+        return Err(TYPE);
+    };
+    const FIELDS: [&str; 4] = [
+        "fractionalSecondDigits",
+        "roundingMode",
+        "smallestUnit",
+        "timeZone",
+    ];
+    const AUTO: u64 = 10;
+    const MINUTE: u64 = 11;
+    const INVALID: u64 = 12;
+    loop {
+        if c.phase == 3 && matches!(target, IsoTarget::Clock(_) | IsoTarget::Civil(..)) {
+            let step = match c.length {
+                AUTO => 1,
+                MINUTE => 60_000_000_000,
+                0..=9 => 10i64.pow(9 - c.length as u32),
+                _ => return Err(RANGE),
+            };
+            let mode = MODES[c.cursor].1;
+            let (date, time, annotation) = match target {
+                IsoTarget::Clock(t) => {
+                    let rounded = Time::from_nanoseconds(t.nanos().into())
+                        .and_then(|v| v.round(step as u64, mode))
+                        .ok_or(RANGE)?;
+                    (
+                        None,
+                        ruvex_calendar::PlainTime::wrapping(rounded.nanoseconds()),
+                        "",
+                    )
+                }
+                IsoTarget::Civil(t, annotation) => {
+                    let rounded = t.round(step, mode).ok_or(RANGE)?;
+                    (Some(rounded.date()), rounded.time(), annotation)
+                }
+                _ => return Err(TYPE),
+            };
+            let display = ClockDisplay {
+                time,
+                precision: match c.length {
+                    AUTO => None,
+                    MINUTE => Some(-1),
+                    n => Some(n as i8),
+                },
+            };
+            return if let Some(d) = date {
+                plain::text(c, format_args!("{d}T{display}{annotation}"))
+            } else {
+                plain::text(c, format_args!("{display}"))
+            };
+        }
+        if c.phase == 3
+            && let IsoTarget::Span(d) = target
+        {
+            let precision = match c.length {
+                AUTO => None,
+                0..=9 => Some(c.length as usize),
+                _ => return Err(RANGE),
+            };
+            return span::format(c, *d, precision, MODES[c.cursor].1);
+        }
+        if c.saved.is_none() {
+            let Some(field) = c.descriptor_field(options, FIELDS[c.phase as usize])? else {
+                return Ok(None);
+            };
+            c.saved = Some(field.unwrap_or(Value::Undefined));
+        }
+        let v = c.saved.ok_or(StorageError::Kind)?;
+        match c.phase {
+            0 => {
+                c.length = match v {
+                    Value::Undefined => AUTO,
+                    Value::Number(n) if (0.0..10.0).contains(&n) => n as u64,
+                    Value::Number(_) => return Err(RANGE),
+                    _ => {
+                        let Some(s) = c.string_step(v)? else {
+                            return Ok(None);
+                        };
+                        if !matches_text(c.string_units(s).ok_or(TYPE)?, "auto") {
+                            return Err(RANGE);
+                        }
+                        AUTO
+                    }
+                };
+            }
+            1 => {
+                let mode = if v == Value::Undefined {
+                    Trunc
+                } else {
+                    let Some(s) = c.string_step(v)? else {
+                        return Ok(None);
+                    };
+                    let text = c.string_units(s).ok_or(TYPE)?;
+                    MODES
+                        .iter()
+                        .find(|(name, _)| matches_text(text, name))
+                        .ok_or(RANGE)?
+                        .1
+                };
+                c.cursor = MODES
+                    .iter()
+                    .position(|&(_, m)| m == mode)
+                    .ok_or(StorageError::Kind)?;
+            }
+            2 if v != Value::Undefined => {
+                let Some(s) = c.string_step(v)? else {
+                    return Ok(None);
+                };
+                let unit = c.string_units(s).ok_or(TYPE)?;
+                c.length = precision_for_unit(unit);
+            }
+            2 => {}
+            _ => {
+                let offset = if v == Value::Undefined {
+                    None
+                } else {
+                    Some(offset_minutes(c.string_units(v).ok_or(TYPE)?)?)
+                };
+                let (precision, step) = match c.length {
+                    INVALID => return Err(RANGE),
+                    AUTO => (None, 1),
+                    MINUTE => (Some(-1), 60_000_000_000),
+                    n => (Some(n as i8), 10u64.pow(9 - n as u32)),
+                };
+                let IsoTarget::Point(t) = target else {
+                    return Err(TYPE);
+                };
+                let rounded = t.round(step, MODES[c.cursor].1).ok_or(RANGE)?;
+                return render(c, rounded, precision, offset);
+            }
+        }
+        c.phase += 1;
+        c.saved = None;
+    }
+}
+
+pub(super) mod civil;
+pub(super) mod clock;
+pub(super) mod partial;
+pub(super) mod plain;
+pub(super) mod span;
+fn duration(
+    c: &mut Invocation<'_>,
+    arg: Slot,
+) -> Result<Option<ruvex_calendar::duration::Duration>, Failure> {
+    use ruvex_calendar::duration::Duration;
+    let Value::Object(h) = arg else {
+        return Ok(Some(
+            Duration::parse(c.string_units(arg).ok_or(TYPE)?).ok_or(RANGE)?,
+        ));
+    };
+    if let Some(d) = span::read(c, h)? {
+        return Ok(Some(d));
+    }
+    bag(c, h, [0; 10])
+}
+fn bag(
+    c: &mut Invocation<'_>,
+    h: ruvex_heap::Handle,
+    mut fields: [i128; 10],
+) -> Result<Option<ruvex_calendar::duration::Duration>, Failure> {
+    use ruvex_calendar::duration::{Duration, UNITS};
+    // Read named properties in observable alphabetical order. Persist both
+    // the getter result and converted fields across guest calls.
+    const ORDER: [usize; 10] = [3, 4, 8, 7, 5, 1, 9, 6, 2, 0];
+    if c.saved.is_none() {
+        scratch::begin(c, h)?;
+    }
+    while c.cursor < ORDER.len() {
+        let index = ORDER[c.cursor];
+        if c.phase == 0 {
+            let Some(v) = c.descriptor_field(h, UNITS[index])? else {
+                return Ok(None);
+            };
+            scratch::save(c, 1, v.unwrap_or(Value::Undefined))?;
+            c.phase = 1;
+        }
+        let v = scratch::slot(c, 1)?;
+        let n = if v == Value::Undefined {
+            fields[index] as f64
+        } else {
+            let Some(n) = c.number_step(v)? else {
+                return Ok(None);
+            };
+            if n as i128 as f64 != n {
+                return Err(RANGE);
+            }
+            c.length = 1;
+            n
+        };
+        scratch::save(c, c.cursor as u8 + 2, Value::Number(n))?;
+        c.cursor += 1;
+        c.phase = 0;
+    }
+    if c.length == 0 {
+        return Err(TYPE);
+    }
+    for (pos, &index) in ORDER.iter().enumerate() {
+        let Value::Number(n) = scratch::slot(c, pos as u8 + 2)? else {
+            return Err(StorageError::Kind.into());
+        };
+        fields[index] = n as i128;
+    }
+    Ok(Some(Duration::new(fields).ok_or(RANGE)?))
+}
+
+struct ClockDisplay {
+    time: ruvex_calendar::PlainTime,
+    precision: Option<i8>,
+}
+impl core::fmt::Display for ClockDisplay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [h, m, s, ..] = self.time.fields();
+        match self.precision {
+            None => self.time.fmt(f),
+            Some(-1) => write!(f, "{h:02}:{m:02}"),
+            Some(0) => write!(f, "{h:02}:{m:02}:{s:02}"),
+            Some(n) => {
+                let width = n as usize;
+                let frac = self.time.nanos() % 1_000_000_000 / 10i64.pow(9 - n as u32);
+                write!(f, "{h:02}:{m:02}:{s:02}.{frac:0width$}")
+            }
+        }
+    }
+}
+
+pub(super) mod zoned;
+fn epoch(c: &mut Invocation<'_>, arg: Slot) -> Result<Option<Time>, Failure> {
+    let Some(p) = c.primitive_step(arg, false)? else {
+        return Ok(None);
+    };
+    if matches!(p, Value::Number(_)) {
+        return Err(TYPE);
+    }
+    let Some(v) = c.bigint_step(p, None)? else {
+        return Ok(None);
+    };
+    let (negative, words) = c.bigint_parts(&v).ok_or(TYPE)?;
+    if words.len() > 3 {
+        return Err(RANGE);
+    }
+    let n = words
+        .iter()
+        .rev()
+        .fold(0i128, |n, w| (n << 32) | i128::from(*w));
+    Ok(Some(
+        Time::from_nanoseconds(if negative { -n } else { n }).ok_or(RANGE)?,
+    ))
+}
+
+// 0..9 are fractional digits, 10 is automatic, 11 minutes, 12 invalid.
+fn precision_for_unit(unit: &[u16]) -> u64 {
+    let unit = unit.strip_suffix(&[115]).unwrap_or(unit);
+    [
+        ("minute", 11),
+        ("second", 0),
+        ("millisecond", 3),
+        ("microsecond", 6),
+        ("nanosecond", 9),
+    ]
+    .into_iter()
+    .find(|(name, _)| matches_text(unit, name))
+    .map_or(12, |(_, d)| d)
 }

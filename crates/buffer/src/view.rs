@@ -14,12 +14,37 @@ pub enum Width {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct View {
-    offset: usize,
-    fixed_bytes: Option<usize>,
+    bounds: Bounds,
     width: Width,
 }
 
+/// Validated byte bounds for owners which already store the element kind.
+/// Zero-length fixed views must remain distinct from tracking views.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Bounds {
+    offset: usize,
+    fixed: Option<core::num::NonZeroUsize>,
+}
+
+impl Bounds {
+    #[inline]
+    pub fn view(self, width: Width) -> Result<View, Error> {
+        let mask = width as usize - 1;
+        if self.offset & mask != 0 || self.fixed.is_some_and(|n| (n.get() - 1) & mask != 0) {
+            return Err(Error::Misaligned);
+        }
+        Ok(View {
+            bounds: self,
+            width,
+        })
+    }
+}
+
 impl View {
+    pub fn bounds(self) -> Bounds {
+        self.bounds
+    }
+
     /// Omitted length tracks a resizable block. An explicit element count,
     /// including zero, always creates a fixed view.
     pub fn new(
@@ -29,34 +54,36 @@ impl View {
         width: Width,
     ) -> Result<Self, Error> {
         let size = width as usize;
-        if offset % size != 0 {
+        if offset & (size - 1) != 0 {
             return Err(Error::Misaligned);
         }
         let remaining = block
-            .bytes()?
-            .len()
+            .attached_len()?
             .checked_sub(offset)
             .ok_or(Error::OutOfBounds)?;
         let fixed_bytes = match count {
-            Some(n) if n > remaining / size => return Err(Error::OutOfBounds),
+            Some(n) if n > remaining >> size.trailing_zeros() => return Err(Error::OutOfBounds),
             Some(n) => Some(n * size),
             None if block.resizable() => None,
-            None if remaining % size != 0 => return Err(Error::Misaligned),
+            None if remaining & (size - 1) != 0 => return Err(Error::Misaligned),
             None => Some(remaining),
         };
         Ok(Self {
-            offset,
-            fixed_bytes,
+            bounds: Bounds {
+                offset,
+                // Attached byte slices cannot exceed isize::MAX.
+                fixed: fixed_bytes.map(|n| core::num::NonZeroUsize::new(n + 1).unwrap()),
+            },
             width,
         })
     }
 
     pub fn tracks_length(self) -> bool {
-        self.fixed_bytes.is_none()
+        self.bounds.fixed.is_none()
     }
 
     pub fn offset(self) -> usize {
-        self.offset
+        self.bounds.offset
     }
 
     pub fn width(self) -> Width {
@@ -66,32 +93,44 @@ impl View {
     /// Recompute bounds after any operation that may run guest code.
     /// Empty views at the current end remain valid. An invalid fixed
     /// view can become valid again after regrowth.
+    #[inline]
     pub fn range(self, block: &Block) -> Result<Range<usize>, Error> {
         let remaining = block
-            .bytes()?
-            .len()
-            .checked_sub(self.offset)
+            .attached_len()?
+            .checked_sub(self.bounds.offset)
             .ok_or(Error::OutOfBounds)?;
         let len = self
-            .fixed_bytes
-            .unwrap_or_else(|| remaining - remaining % self.width as usize);
+            .bounds
+            .fixed
+            .map(|n| n.get() - 1)
+            .unwrap_or_else(|| remaining & !(self.width as usize - 1));
         if len > remaining {
             return Err(Error::OutOfBounds);
         }
-        Ok(self.offset..self.offset + len)
+        Ok(self.bounds.offset..self.bounds.offset + len)
     }
 
+    #[inline]
     pub fn count(self, block: &Block) -> Result<usize, Error> {
-        Ok(self.range(block)?.len() / self.width as usize)
+        Ok(self.range(block)?.len() >> (self.width as usize).trailing_zeros())
     }
 
+    #[inline]
     fn element(self, block: &Block, index: usize) -> Result<Range<usize>, Error> {
         if index >= self.count(block)? {
             return Err(Error::OutOfBounds);
         }
         let size = self.width as usize;
-        let start = self.offset + index * size;
+        let start = self.bounds.offset + index * size;
         Ok(start..start + size)
+    }
+
+    #[inline]
+    pub fn read_bits(self, block: &Block, index: usize) -> Result<u64, Error> {
+        let range = self.element(block, index)?;
+        let mut bytes = [0; 8];
+        block.read_into(range.start, &mut bytes[..range.len()])?;
+        Ok(u64::from_le_bytes(bytes))
     }
 
     pub fn read(self, block: &Block, index: usize) -> Result<&[u8], Error> {
@@ -99,12 +138,12 @@ impl View {
         Ok(&block.bytes()?[range])
     }
 
+    #[inline]
     pub fn write(self, block: &mut Block, index: usize, value: &[u8]) -> Result<(), Error> {
         let range = self.element(block, index)?;
         if range.len() != value.len() {
             return Err(Error::OutOfBounds);
         }
-        block.bytes_mut()?[range].copy_from_slice(value);
-        Ok(())
+        block.write_at(range.start, value)
     }
 }

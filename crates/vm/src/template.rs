@@ -25,7 +25,7 @@ pub(super) fn step(
         (Some(cooked), Some(Value::Object(raw))) => (cooked, raw),
         _ => return Err(StorageError::Kind.into()),
     };
-    let table = program.text(site).ok_or(StorageError::Kind)?;
+    let (table, base) = program.template_table(site).ok_or(StorageError::Kind)?;
     let index = state.cursor;
     let fixed = Attributes {
         configurable: false,
@@ -33,8 +33,9 @@ pub(super) fn step(
         enumerable: true,
     };
     if index < table.len() / 2 {
-        let spelling = table[index * 2];
-        let text = table[index * 2 + 1];
+        // The verifier requires both local IDs to precede the site.
+        let spelling = base + table[index * 2];
+        let text = base + table[index * 2 + 1];
         let value = if text == spelling {
             Value::Undefined
         } else {

@@ -3,17 +3,21 @@
 extern crate alloc;
 use alloc::vec::Vec;
 mod bindings;
+pub use bindings::{REALM_NAMES, realm_global};
+pub use ruvex_syntax::is_trivia_only;
 mod classes;
 mod control;
 mod dynamic;
 mod functions;
 pub use dynamic::{
-    DynamicError, DynamicKind, EvalAccess, compile_eval, compile_function, compile_global_eval,
-    compile_indirect_eval,
+    DynamicError, DynamicKind, EvalAccess, EvalSource, compile_eval, compile_function,
+    compile_global_eval, compile_indirect_eval, compile_nested_script, compile_script_utf16,
+    compile_script_utf16_with_large_functions,
 };
 mod generator;
 mod leaf;
 mod objects;
+mod records;
 mod short;
 mod template;
 use short::logical;
@@ -21,9 +25,10 @@ mod spelling;
 use bindings::{Access, Plan};
 use functions::lower;
 pub use functions::{
-    compile_scripts,
+    compile_scripts, compile_scripts_with_large_functions, compile_scripts_with_limit,
     modules::{
-        ModuleError, ModuleSource, compile_module_bundle, compile_module_scripts, compile_modules,
+        ModuleError, ModuleLimits, ModuleSource, compile_module_bundle, compile_module_scripts,
+        compile_modules, compile_script_bundle,
     },
 };
 use ruvex_bytecode::{Exception, Invalid, Op, Program};
@@ -44,27 +49,63 @@ pub enum Error {
 
 pub fn compile(source: &str) -> Result<Program, Error> {
     let tree = ruvex_syntax::parse(source).map_err(Error::Syntax)?;
+    let statements = [Statement::Expression(tree.root)];
     lower(
-        source,
+        Source::new(source, &tree.nodes, &statements, &tree.functions)?,
         &tree.nodes,
-        &[Statement::Expression(tree.root)],
+        &statements,
         false,
         &tree.functions,
         tree.enumerates,
+        ruvex_bytecode::MAX_FUNCTION_BYTES,
     )
 }
 
 /// Compile all supported script statements before executing any of them.
 #[inline]
 pub fn compile_script(source: &str) -> Result<Program, Error> {
-    let script = ruvex_syntax::parse_script(source).map_err(Error::Syntax)?;
-    lower(
+    compile_script_with_limit(source, ruvex_syntax::MAX_BYTES)
+}
+
+/// Compile one script with a caller-selected source byte limit up to 256 KiB.
+pub fn compile_script_with_limit(source: &str, limit: usize) -> Result<Program, Error> {
+    compile_script_bounded(source, limit, ruvex_bytecode::MAX_FUNCTION_BYTES)
+}
+
+/// Opt into function spellings up to the script limit, capped at 256 KiB.
+pub fn compile_script_with_large_functions(source: &str, limit: usize) -> Result<Program, Error> {
+    compile_script_bounded(
         source,
+        limit,
+        limit.min(ruvex_bytecode::MAX_LARGE_FUNCTION_BYTES),
+    )
+}
+
+fn compile_script_bounded(
+    source: &str,
+    limit: usize,
+    function_limit: usize,
+) -> Result<Program, Error> {
+    compile_mapped(source, limit, function_limit, &[])
+}
+
+fn compile_mapped(
+    source: &str,
+    limit: usize,
+    function_limit: usize,
+    originals: &[(usize, usize, u16)],
+) -> Result<Program, Error> {
+    let script = ruvex_syntax::parse_script_with_limit(source, limit).map_err(Error::Syntax)?;
+    let mut spelling = Source::new(source, &script.nodes, &script.statements, &script.functions)?;
+    spelling.originals = originals;
+    lower(
+        spelling,
         &script.nodes,
         &script.statements,
         script.strict,
         &script.functions,
         script.enumerates,
+        function_limit,
     )
 }
 
@@ -87,6 +128,46 @@ struct Emitter<'a> {
     integers: Vec<Vec<u32>>,
     work: u64,
 }
+fn text_units(source: &Source, span: Span, op: Op, name: &str) -> Result<Vec<u16>, Error> {
+    encode_text(source, span, name, op == Op::RegExpLiteral)
+}
+
+fn encode_text(source: &Source, span: Span, name: &str, restore: bool) -> Result<Vec<u16>, Error> {
+    let mut units = Vec::new();
+    units
+        .try_reserve_exact(name.len())
+        .map_err(|_| Error::Allocation)?;
+    if restore && !source.originals.is_empty() {
+        let mut from = span.start as usize;
+        let entries = source.originals;
+        let first = entries.partition_point(|&(start, ..)| start < from);
+        for &(start, end, code) in &entries[first..] {
+            if start >= span.end as usize {
+                break;
+            }
+            units.extend(
+                source
+                    .raw
+                    .get(from..start)
+                    .ok_or(Error::Unsupported(span))?
+                    .encode_utf16(),
+            );
+            units.push(code);
+            from = end;
+        }
+        units.extend(
+            source
+                .raw
+                .get(from..span.end as usize)
+                .ok_or(Error::Unsupported(span))?
+                .encode_utf16(),
+        );
+    } else {
+        units.extend(name.encode_utf16());
+    }
+    Ok(units)
+}
+
 fn literal_op(source: &Source, span: Span) -> Result<Op, Error> {
     Ok(
         match span.spelling(source).ok_or(Error::Unsupported(span))? {
@@ -144,11 +225,28 @@ impl Emitter<'_> {
         self.pool.push(n);
         Ok(Op::Constant.indexed(dst, index))
     }
+    // Bound work independently of the pool size. A hit on an identifier
+    // needs neither a UTF-16 allocation nor a persistent hash table.
+    fn recent_text(&self, units: impl Iterator<Item = u16> + Clone) -> Option<u16> {
+        let len = units.clone().count();
+        self.strings
+            .iter()
+            .enumerate()
+            .rev()
+            .take(16)
+            .find(|(_, s)| s.len() == len && s.iter().copied().eq(units.clone()))
+            .and_then(|(i, _)| u16::try_from(i).ok())
+    }
+
     fn literal_text(&mut self, node: Node) -> Result<u16, Error> {
         let span = node.span;
-        let index = u16::try_from(self.strings.len()).map_err(|_| Error::Limit(span))?;
         let text = span.spelling(self.source).ok_or(Error::Unsupported(span))?;
         let units = if matches!(node.form, Form::Key) {
+            if text.len() <= 32
+                && let Some(id) = self.recent_text(text.encode_utf16())
+            {
+                return Ok(id);
+            }
             let mut units = Vec::new();
             units
                 .try_reserve_exact(text.len())
@@ -156,8 +254,16 @@ impl Emitter<'_> {
             units.extend(text.encode_utf16());
             units
         } else {
-            ruvex_syntax::string_units(text).map_err(Error::Syntax)?
+            let units =
+                ruvex_syntax::string_units_with_limit(text, text.len()).map_err(Error::Syntax)?;
+            if units.len() <= 32
+                && let Some(id) = self.recent_text(units.iter().copied())
+            {
+                return Ok(id);
+            }
+            units
         };
+        let index = u16::try_from(self.strings.len()).map_err(|_| Error::Limit(span))?;
         self.strings.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.strings.push(units);
         Ok(index)
@@ -187,11 +293,7 @@ impl Emitter<'_> {
     }
     fn text_word(&mut self, span: Span, op: Op, register: u8, name: &str) -> Result<u32, Error> {
         let index = u16::try_from(self.strings.len()).map_err(|_| Error::Limit(span))?;
-        let mut units = Vec::new();
-        units
-            .try_reserve_exact(name.len())
-            .map_err(|_| Error::Allocation)?;
-        units.extend(name.encode_utf16());
+        let units = text_units(self.source, span, op, name)?;
         self.strings.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.strings.push(units);
         Ok(op.indexed(register, index))
@@ -203,7 +305,7 @@ impl Emitter<'_> {
             .map_err(|_| Error::Allocation)?;
         text.push(char::from(cell.depth));
         text.push(char::from(cell.index));
-        text.push(char::from(if cell.identity && !self.plan.strict {
+        text.push(char::from(if cell.identity {
             2u8
         } else {
             u8::from(cell.constant)
@@ -214,7 +316,7 @@ impl Emitter<'_> {
     fn load(&mut self, span: Span, dst: u8) -> Result<u32, Error> {
         let name = span.spelling(self.source).expect("name");
         Ok(match self.plan.resolve(name, span)? {
-            Access::Cell(c) if self.plan.dynamic_chain && c.depth != 0 => {
+            Access::Cell(c) if self.plan.scoped_access(c) => {
                 self.scoped(span, Op::ScopedLoad, dst, c)?
             }
             Access::Cell(c) => Op::LoadCell.abc(dst, c.depth, c.index),
@@ -240,7 +342,7 @@ impl Emitter<'_> {
     fn store(&mut self, span: Span, src: u8) -> Result<(), Error> {
         let name = span.spelling(self.source).expect("name");
         let word = match self.plan.resolve(name, span)? {
-            Access::Cell(c) if self.plan.dynamic_chain && c.depth != 0 => {
+            Access::Cell(c) if self.plan.scoped_access(c) => {
                 self.scoped(span, Op::ScopedStore, src, c)?
             }
             Access::Cell(c) if c.identity && !self.plan.strict => return Ok(()),
@@ -297,10 +399,33 @@ impl Emitter<'_> {
         self.emit(index, depth)
     }
 
-    // Calls can reach captures and globals. They cannot reach an uncaptured
-    // register unless evaluating the expression itself writes the binding.
+    // A direct update writes only its resolved local. Conversion callbacks
+    // can reach cells and globals, but cannot mutate an uncaptured register.
+    fn snapshot_needed(&self, first: usize, later: usize) -> Result<bool, Error> {
+        if !self.nodes[later].writes_binding {
+            return Ok(false);
+        }
+        let Form::Update { place, .. } = self.nodes[later].form else {
+            return Ok(true);
+        };
+        let left = self.nodes[first];
+        let target = self.nodes[place];
+        if !self.objects.is_empty() || !matches!((left.form, target.form), (Form::Name, Form::Name))
+        {
+            return Ok(true);
+        }
+        let resolve = |span: Span| {
+            self.plan
+                .resolve(span.spelling(self.source).expect("name"), span)
+        };
+        Ok(!matches!(
+            (resolve(left.span)?, resolve(target.span)?),
+            (Access::Local(a) | Access::Constant(a), Access::Local(b)) if a != b
+        ))
+    }
+
     fn before(&mut self, first: usize, second: usize, depth: u16) -> Result<u8, Error> {
-        if self.nodes[second].writes_binding {
+        if self.snapshot_needed(first, second)? {
             self.emit(first, depth)
         } else {
             self.operand(first, depth)
@@ -362,7 +487,96 @@ impl Emitter<'_> {
         Ok(true)
     }
 
+    // Ordinary stores read all three registers and preserve the receiver.
+    // Snapshot any operand whose binding a later expression might change.
+    // Super, private and compound references use their own lowering.
+    fn simple_store(&mut self, place: usize, rhs: usize, depth: u16) -> Result<Option<u8>, Error> {
+        let Form::Property { base, key } = self.nodes[place].form else {
+            return Ok(None);
+        };
+        if matches!(self.nodes[base].form, Form::Super)
+            || matches!(self.nodes[key].form, Form::Private)
+        {
+            return Ok(None);
+        }
+        let object = if self.snapshot_needed(base, key)? || self.snapshot_needed(base, rhs)? {
+            self.emit(base, depth)?
+        } else {
+            self.operand(base, depth)?
+        };
+        let name = self.before(key, rhs, depth + 1)?;
+        let value = self.operand(rhs, depth + 2)?;
+        let op = if self.plan.strict {
+            Op::StrictSet
+        } else {
+            Op::Set
+        };
+        self.words.push(op.abc(object, name, value));
+        Ok(Some(value))
+    }
+
+    // Keep the result in its existing register. Only an expression that
+    // consumes the assignment value needs to move it to the requested slot.
+    fn store_value(&mut self, index: usize, depth: u16) -> Result<u8, Error> {
+        let span = self.nodes[index].span;
+        let Form::Store {
+            place,
+            rhs,
+            compound,
+        } = self.nodes[index].form
+        else {
+            unreachable!()
+        };
+        let Form::Property { base, key } = self.nodes[place].form else {
+            unreachable!()
+        };
+        if compound.is_none() {
+            if let Some(value) = self.simple_store(place, rhs, depth)? {
+                return Ok(value);
+            }
+        }
+        // Preserve the evaluated receiver and key across RHS effects.
+        let r = if !self.nodes[rhs].writes_binding
+            && matches!(self.nodes[key].form, Form::String | Form::Key)
+            && !matches!(self.nodes[base].form, Form::Super)
+        {
+            classes::Reference::ordinary(self.operand(base, depth)?, self.emit(key, depth + 1)?)
+        } else {
+            self.reference(base, key, depth)?
+        };
+        let scratch = depth + r.width;
+        let value = if let Some(token) = compound {
+            self.prepare_update_key(self.nodes[key].form, r.key, r.base);
+            let tmp = self
+                .region
+                .name(scratch, span)
+                .ok_or(Error::Limit(span))?
+                .register;
+            self.words.push(r.get(tmp));
+            if logical(token) {
+                let branch = self.guard(token, tmp, scratch + 1, span)?;
+                self.emit(rhs, scratch)?;
+                self.words.push(r.set(tmp, self.plan.strict));
+                self.complete(branch, span)?;
+                return Ok(tmp);
+            }
+            let rhs = self.emit(rhs, scratch + 1)?;
+            self.words.push(binary_op(token, span)?.abc(tmp, tmp, rhs));
+            tmp
+        } else {
+            self.emit(rhs, scratch)?
+        };
+        self.words.push(r.set(value, self.plan.strict));
+        Ok(value)
+    }
+
     fn discard(&mut self, index: usize, depth: u16) -> Result<(), Error> {
+        if let Form::Store { place, .. } = self.nodes[index].form
+            && matches!(self.nodes[place].form, Form::Property { .. })
+        {
+            self.store_value(index, depth)?;
+            return Ok(());
+        }
         if let Form::Assign {
             target,
             compound: Some(op),
@@ -493,7 +707,13 @@ impl Emitter<'_> {
                     self.reverse.push(i);
                     last = previous;
                 }
-                self.words.push(Op::NewObject.abc(dst, 0, 0));
+                // Count syntax entries only. Computed and duplicate keys may
+                // change the final size, so this never proves key presence.
+                let capacity = match self.reverse.len() - base {
+                    n @ 1..=3 => n as u8,
+                    _ => 0,
+                };
+                self.words.push(Op::NewObject.abc(dst, capacity, 0));
                 while self.reverse.len() > base {
                     let i = self.reverse.pop().expect("property");
                     if let Form::Spread { value, .. } = self.nodes[i].form {
@@ -570,6 +790,13 @@ impl Emitter<'_> {
             Form::Field { .. } | Form::Spread { .. } => {
                 unreachable!("field compiled with its literal")
             }
+            Form::Store { place, .. } | Form::Update { place, .. }
+                if matches!(self.nodes[place].form, Form::Call { .. }) =>
+            {
+                self.emit(place, depth)?;
+                self.words.push(Exception::ReferenceError.raise());
+                return Ok(dst);
+            }
             Form::Update {
                 place,
                 increment,
@@ -585,12 +812,48 @@ impl Emitter<'_> {
                 }
                 let target = self.nodes[place];
                 let mut object = None;
+                let mut fallback = None;
                 let saved = match target.form {
                     Form::Name => {
                         object = self.object_lookup(target.span, depth)?;
                         if let Some(place) = object {
+                            fallback = self.with_fallback(target.span, place, true)?;
                             self.object_read(target.span, dst, place)?
                         } else {
+                            let name = target
+                                .span
+                                .spelling(self.source)
+                                .ok_or(Error::Unsupported(target.span))?;
+                            let access = self.plan.resolve(name, target.span)?;
+                            if let Some((resolve, put)) =
+                                self.saved_assignment(target.span, dst, true, access)?
+                            {
+                                // ToNumeric can execute guest code that changes which
+                                // activation binds this name. Keep the original base.
+                                let value = self
+                                    .region
+                                    .name(depth + 1, span)
+                                    .ok_or(Error::Limit(span))?
+                                    .register;
+                                let result = if prefix {
+                                    value
+                                } else {
+                                    self.region
+                                        .name(depth + 2, span)
+                                        .ok_or(Error::Limit(span))?
+                                        .register
+                                };
+                                self.words.push(resolve);
+                                let read = self.load(target.span, result)?;
+                                self.words.push(read);
+                                if !prefix {
+                                    self.words.push(Op::ToNumeric.abc(result, result, 0));
+                                }
+                                self.words.push(op.abc(value, result, 0));
+                                self.words.push(put);
+                                self.words.push(Op::Copy.abc(dst, result, 0));
+                                return Ok(dst);
+                            }
                             let word = self.load(target.span, dst)?;
                             self.words.push(word)
                         }
@@ -624,46 +887,14 @@ impl Emitter<'_> {
                 if let Some(r) = saved {
                     self.words.push(r.set(out, self.plan.strict))
                 } else if let Some(place) = object {
-                    self.object_write(target.span, out, place)?
+                    self.write_reference(target.span, out, place, fallback)?
                 } else {
                     self.store(target.span, out)?;
                 }
                 return Ok(dst);
             }
-            Form::Store {
-                place,
-                rhs,
-                compound,
-            } => {
-                let Form::Property { base, key } = self.nodes[place].form else {
-                    unreachable!()
-                };
-                // Preserve the evaluated receiver and key across RHS effects.
-                let r = self.reference(base, key, depth)?;
-                let scratch = depth + r.width;
-                let value = if let Some(token) = compound {
-                    self.prepare_update_key(self.nodes[key].form, r.key, r.base);
-                    let tmp = self
-                        .region
-                        .name(scratch, span)
-                        .ok_or(Error::Limit(span))?
-                        .register;
-                    self.words.push(r.get(tmp));
-                    if logical(token) {
-                        let branch = self.guard(token, tmp, scratch + 1, span)?;
-                        self.emit(rhs, scratch)?;
-                        self.words.push(r.set(tmp, self.plan.strict));
-                        self.complete(branch, span)?;
-                        self.words.push(Op::Copy.abc(dst, tmp, 0));
-                        return Ok(dst);
-                    }
-                    let rhs = self.emit(rhs, scratch + 1)?;
-                    self.words.push(binary_op(token, span)?.abc(tmp, tmp, rhs));
-                    tmp
-                } else {
-                    self.emit(rhs, scratch)?
-                };
-                self.words.push(r.set(value, self.plan.strict));
+            Form::Store { .. } => {
+                let value = self.store_value(index, depth)?;
                 Op::Copy.abc(dst, value, 0)
             }
             Form::Chain { .. } => {
@@ -738,6 +969,7 @@ impl Emitter<'_> {
                 compound,
             } => {
                 if let Some(place) = self.object_lookup(target, depth)? {
+                    let fallback = self.with_fallback(target, place, compound.is_some())?;
                     let value = self.scope_reg(depth + 3, span)?;
                     let mut skip = None;
                     if let Some(token) = compound {
@@ -757,21 +989,18 @@ impl Emitter<'_> {
                             self.emit(rhs, depth + 3)?;
                         }
                     }
-                    self.object_write(target, value, place)?;
+                    self.write_reference(target, value, place, fallback)?;
                     if let Some(skip) = skip {
                         self.complete(skip, span)?;
                     }
                     self.words.push(Op::Copy.abc(dst, value, 0));
                     return Ok(dst);
                 }
-                if self.plan.dynamic_chain
-                    && let Access::Cell(cell) = self
-                        .plan
-                        .resolve(target.spelling(self.source).expect("name"), target)?
-                    && cell.depth != 0
-                {
-                    // Keep the selected environment across arbitrary RHS effects.
-                    let resolve = self.scoped(target, Op::ScopedResolve, dst, cell)?;
+                let access = self
+                    .plan
+                    .resolve(target.spelling(self.source).expect("name"), target)?;
+                let saved = self.saved_assignment(target, dst, compound.is_some(), access)?;
+                if let Some((resolve, put)) = saved {
                     self.words.push(resolve);
                     let value = self
                         .region
@@ -797,7 +1026,6 @@ impl Emitter<'_> {
                             self.emit(rhs, depth + 1)?;
                         }
                     }
-                    let put = self.scoped(target, Op::ScopedPut, dst, cell)?;
                     self.words.push(put);
                     if let Some(skip) = skip {
                         self.complete(skip, span)?;
@@ -824,11 +1052,7 @@ impl Emitter<'_> {
                     }
                     let r = self.emit(rhs, depth + 1)?;
                     self.words.push(binary_op(token, span)?.abc(dst, dst, r));
-                } else if self.plan.strict
-                    && let access @ (Access::ScriptName | Access::Global) = self
-                        .plan
-                        .resolve(target.spelling(self.source).expect("name"), target)?
-                {
+                } else if matches!(access, Access::ScriptName | Access::Global) {
                     // Resolve the reference before evaluating the RHS. PutValue
                     // raises only after the RHS has completed normally.
                     let probe = self.global(
@@ -882,7 +1106,13 @@ impl Emitter<'_> {
                     literal
                 };
                 let n = if bigint || radix != 10 {
-                    let begin = if radix == 10 { 0 } else { 2 };
+                    let begin = if radix == 10 {
+                        0
+                    } else if radix == 8 && !token.starts_with("0o") && !token.starts_with("0O") {
+                        1
+                    } else {
+                        2
+                    };
                     let end = token.len() - usize::from(bigint);
                     let digits = &token.as_bytes()[begin..end];
                     let parsed = ruvex_integer::Integer::parse(
@@ -935,12 +1165,14 @@ impl Emitter<'_> {
                     let at = self.nodes[arg].span;
                     let name = at.spelling(self.source).ok_or(Error::Unsupported(at))?;
                     let fallback = match self.plan.resolve(name, at)? {
-                        Access::ScriptName => self.global(at, Op::DeleteName, dst)?,
-                        Access::Cell(c) if self.plan.dynamic_chain && c.depth != 0 => {
+                        Access::ScriptName | Access::Global => {
+                            self.global(at, Op::DeleteName, dst)?
+                        }
+                        Access::Cell(c) if self.plan.scoped_access(c) => {
                             self.scoped(at, Op::ScopedDelete, dst, c)?
                         }
                         Access::Missing => Op::True.abc(dst, 0, 0),
-                        Access::Global | Access::Implicit { .. } => {
+                        Access::Implicit { .. } => {
                             return Err(Error::Unsupported(at));
                         }
                         _ => Op::False.abc(dst, 0, 0),
@@ -1027,11 +1259,22 @@ impl Emitter<'_> {
                 else {
                     unreachable!()
                 };
+                let first_word = self.words.len();
                 let mut left = if token == "," || logical(token) {
                     self.emit(first, depth)?
                 } else {
                     self.before(first, rhs, depth)?
                 };
+                // Only fold a complete, effect-free operand after name resolution.
+                // A local or dynamically resolved "undefined" must still be read.
+                if token == "??" && left == dst && self.words.len() == first_word + 1 {
+                    let word = self.words[first_word];
+                    if word == Op::Null.abc(dst, 0, 0) || word == Op::Empty.abc(dst, 0, 0) {
+                        self.words.pop();
+                        self.reverse.pop();
+                        self.emit(rhs, depth)?;
+                    }
+                }
                 while self.reverse.len() > base {
                     let i = self.reverse.pop().expect("binary node");
                     let Form::Binary(token, _, right) = self.nodes[i].form else {
@@ -1079,6 +1322,36 @@ impl Emitter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_update_borrows_the_receiver_register() {
+        let copies = |src| {
+            let program = compile_script(src).unwrap();
+            (0..program.words().len())
+                .filter(|&i| program.at(i).unwrap().op == Op::Copy)
+                .count()
+        };
+        let plain = copies("function f(a,i,v){a[i]=v}");
+        assert_eq!(copies("function f(a,i,v){a[i++]=v}"), plain);
+        assert_eq!(copies("function f(a,i,v){a[a++]=v}"), plain + 1);
+    }
+
+    #[test]
+    fn extended_scripts_respect_function_text_limits() {
+        let limit = ruvex_bytecode::MAX_FUNCTION_BYTES;
+        for (head, tail) in [("function f(){", "}"), ("class C {", "}")] {
+            let mut source = alloc::format!(
+                "{head}{}{tail}",
+                " ".repeat(limit - head.len() - tail.len())
+            );
+            assert!(compile_script_with_limit(&source, limit * 2).is_ok());
+            source.insert(head.len(), ' ');
+            assert!(matches!(
+                compile_script_with_limit(&source, limit * 2),
+                Err(Error::Limit(_))
+            ));
+        }
+    }
+
     #[test]
     fn integer_constants_reach_verified_instructions() {
         let p = compile("0x1_FFFF_FFFF_FFFF_FFFFn + 0b1011n").unwrap();

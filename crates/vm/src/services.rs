@@ -7,6 +7,23 @@ use core::num::NonZeroU16;
 use ruvex_bytecode::Decoded;
 use ruvex_heap::{Data, PropertyValue};
 
+#[derive(Clone, Copy)]
+enum NumericInput {
+    Item,
+    Index,
+    Fixed(f64),
+}
+
+impl NumericInput {
+    fn read(self, item: f64, index: u32) -> f64 {
+        match self {
+            Self::Item => item,
+            Self::Index => f64::from(index),
+            Self::Fixed(n) => n,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Resume {
@@ -16,6 +33,8 @@ pub enum Resume {
 }
 pub type GeneratorFamily = fn(&mut Heap, bool) -> Result<(Handle, Handle), StorageError>;
 pub struct Library {
+    pub array_push: NonZeroU16,
+    pub script_entry: NonZeroU16,
     pub async_entry: NonZeroU16,
     pub module_await: fn(&mut Heap) -> Result<Handle, StorageError>,
     pub job: fn(&mut Heap) -> Result<Handle, StorageError>,
@@ -39,7 +58,8 @@ pub struct Library {
     pub import_function: fn(&mut Heap) -> Result<Handle, StorageError>,
     pub sync_continuation: fn(&mut Heap) -> Result<ruvex_heap::Handle, StorageError>,
     pub iterator_key: fn(&mut Heap, bool) -> Result<ruvex_heap::Symbol, StorageError>,
-    /// Materialize a missing standard binding in an installed realm.
+    /// Identify lazy Script globals without installing the realm for ordinary names.
+    pub realm_global: fn(&[u16]) -> bool,
     pub unavailable_intrinsic: fn(&[u16]) -> bool,
     pub install_global: fn(&mut Heap, &[u16]) -> Result<(), StorageError>,
     pub error: fn(&mut Heap, Exception) -> Result<Handle, StorageError>,
@@ -47,6 +67,10 @@ pub struct Library {
     /// Only these callbacks may finish within their caller's paid word.
     pub constructor: fn(NonZeroU16) -> bool,
     pub synchronous: fn(NonZeroU16) -> bool,
+    /// Pure one-step operations on a direct numeric argument.
+    pub unary_number: fn(NonZeroU16, f64) -> Option<Slot>,
+    /// Optional result for a resolved, effect-free native getter.
+    pub read_native: fn(&Heap, NonZeroU16, Slot) -> Option<Result<Slot, Failure>>,
     pub step: fn(&mut Invocation<'_>) -> Result<Option<PropertyValue>, Failure>,
 }
 
@@ -71,11 +95,17 @@ pub struct Invocation<'a> {
     pub length: u64,
     pub output: Option<Handle>,
     pub saved: Option<Slot>,
+    #[cfg(all(
+        feature = "host-memory",
+        target_has_atomic = "64",
+        target_has_atomic = "ptr"
+    ))]
+    pub agent: Option<&'a dyn crate::memory::AgentHost>,
     pub wall_clock: Option<fn() -> i64>,
     pub imports: Option<&'a [DataModule<'a>]>,
     pub heap: &'a mut Heap,
     program: &'a crate::Code<'a>,
-    compiled: Vec<Program>,
+    compiled: Vec<(Program, Option<code::EvalKey>)>,
     eval_site: Option<usize>,
     input: Arguments,
     registers: &'a [Slot],
@@ -84,6 +114,7 @@ pub struct Invocation<'a> {
     resume: Option<(Handle, Resume, Slot)>,
     literal_state: &'a mut LiteralState,
     work: &'a mut u64,
+    native_steps: &'a mut u16,
     global: Option<Handle>,
     reply: Option<Slot>,
     checking_presence: bool,
@@ -124,6 +155,12 @@ impl Invocation<'_> {
         self.async_body = true;
         self.catch = objects::Catch::Armed;
     }
+    pub fn function_target(&self, h: Handle) -> Result<Handle, Failure> {
+        calls::function_target(self.heap, h)
+    }
+    pub fn indirect_eval(&mut self) {
+        self.eval_site = None;
+    }
     pub fn strict_global_eval(&self) -> bool {
         self.eval_site
             .and_then(|pc| self.program.at(pc))
@@ -134,18 +171,7 @@ impl Invocation<'_> {
             .and_then(|pc| self.program.at(pc))
             .is_some_and(|ins| matches!(ins.op, Op::EvalCall | Op::EvalList))
     }
-    /// Execute a verified Script entry through the ordinary register call path.
-    pub fn eval_shadowed(&self, depth: u16, key: &[u16]) -> Result<bool, Failure> {
-        Ok(self
-            .heap
-            .variable_before(
-                self.enclosing.eval_environment(),
-                key,
-                false,
-                usize::from(depth),
-            )?
-            .is_some())
-    }
+    /// Binding metadata for the active direct evaluation site.
     pub fn eval_scope(&self) -> Option<&[u16]> {
         let ins = self.program.at(self.eval_site?.checked_sub(1)?)?;
         if ins.op != Op::EvalScope {
@@ -153,19 +179,96 @@ impl Invocation<'_> {
         }
         self.program.text(ins.bc())
     }
+    /// A verified text-backed literal can outlive its evaluation without
+    /// retaining a whole code unit. Never publish an index into a temporary pool.
+    pub fn detached_eval_literal(&mut self, program: &Program) -> Result<Option<Slot>, Failure> {
+        if program.words().len() != 2 {
+            return Ok(None);
+        }
+        let load = program.at(0).ok_or(StorageError::Kind)?;
+        let ret = program.at(1).ok_or(StorageError::Kind)?;
+        if ret.op != Op::Return
+            || ret.a != load.a
+            || !matches!(load.op, Op::Text | Op::RegExpLiteral)
+        {
+            return Ok(None);
+        }
+        self.program.check_transient(program)?;
+        let data = program.text(load.bc()).ok_or(StorageError::Kind)?;
+        let mut units = self.heap.buffer(data.len())?;
+        units.extend_from_slice(data);
+        if load.op == Op::Text {
+            return Ok(Some(Value::String(Key::Dynamic(self.heap.insert(units)?))));
+        }
+        if self.heap.realm().is_none() {
+            (self.library.install)(self.heap)?;
+        }
+        (self.library.install_global)(self.heap, &b"RegExp".map(u16::from))?;
+        let key = calls::word("lastIndex")?;
+        let raw = self.heap.insert(units)?;
+        Ok(Some(Value::Object(self.heap.regexp_dynamic(raw, key)?)))
+    }
+
+    /// Reuse verified code at its immutable direct-eval site. Each activation
+    /// links fresh aliases that resolve dynamic shadowing at access time.
+    pub fn reuse_eval(&mut self, input: Slot) -> Result<bool, Failure> {
+        let Some(site) = self.eval_site.filter(|_| self.direct_eval()) else {
+            return Ok(false);
+        };
+        let Some((index, key)) = self
+            .program
+            .cached_eval(site, self.string_units(input).ok_or(UNSUPPORTED)?)
+        else {
+            return Ok(false);
+        };
+        let encoded_len = key.encoded_len;
+        // A hit avoids decoding but must pay the same source work and
+        // respect a tighter grant applied between resumptions.
+        if encoded_len >= self.compilation_budget() {
+            return Err(StorageError::Limit.into());
+        }
+        self.charge_compilation(encoded_len as u64 + 1)?;
+        let cells = self.program.functions()[usize::from(index)].cells;
+        self.enter_eval(index, cells, &key.aliases)?;
+        Ok(true)
+    }
     pub fn execute_eval(
         &mut self,
         program: Program,
-        aliases: &[(u8, u8, bool)],
+        aliases: alloc::vec::Vec<(u8, u8, bool)>,
+        input: Option<(Slot, usize)>,
     ) -> Result<(), Failure> {
         if program.entry().slots < 2 || !self.compiled.is_empty() {
             return Err(UNSUPPORTED);
         }
         let index = self.program.next_function()? - 1;
+        self.compiled
+            .try_reserve_exact(1)
+            .map_err(|_| StorageError::Allocation)?;
+        self.enter_eval(index, program.entry().cells, &aliases)?;
+        let key = input.and_then(|(s, len)| {
+            code::EvalKey::new(
+                self.eval_site?,
+                self.string_units(s)?,
+                len,
+                aliases,
+                &program,
+            )
+        });
+
+        self.compiled.push((program, key));
+        Ok(())
+    }
+    fn enter_eval(
+        &mut self,
+        index: u16,
+        cells: u16,
+        aliases: &[(u8, u8, bool)],
+    ) -> Result<(), Failure> {
         let environment = if self.direct_eval()
             && let Some(caller) = self.enclosing.eval_environment()
         {
-            let scope = self.heap.environment(Some(caller), program.entry().cells)?;
+            let scope = self.heap.environment(Some(caller), cells)?;
             for (i, &(depth, key, readonly)) in aliases.iter().enumerate() {
                 self.heap.link_eval_slot(
                     scope,
@@ -185,10 +288,6 @@ impl Invocation<'_> {
         let entry = self
             .heap
             .closure(ruvex_heap::Callable { index, environment })?;
-        self.compiled
-            .try_reserve_exact(1)
-            .map_err(|_| StorageError::Allocation)?;
-        self.compiled.push(program);
         self.forward_list(entry, Value::Undefined, None)
     }
     pub fn compilation_budget(&self) -> usize {
@@ -240,8 +339,14 @@ impl Invocation<'_> {
         self.compiled
             .try_reserve_exact(1)
             .map_err(|_| StorageError::Allocation)?;
-        self.compiled.push(program);
+        self.compiled.push((program, None));
         Ok(Value::Object(fun))
+    }
+    pub fn function_units(
+        &self,
+        index: u16,
+    ) -> Option<impl Iterator<Item = u16> + Clone + use<'_>> {
+        self.program.function_units(index)
     }
     pub fn function_source(&self, index: u16) -> Option<&str> {
         self.program.function_source(index)
@@ -252,6 +357,17 @@ impl Invocation<'_> {
     }
     pub fn argument(&self, i: u32) -> Result<Slot, Failure> {
         Ok(self.input.get(self.heap, self.registers, i)?)
+    }
+
+    /// Borrow list-backed arguments without retaining a pointer across guest code.
+    #[inline]
+    pub fn dense_argument_numbers(&self) -> Option<impl Iterator<Item = Option<f64>> + Clone> {
+        if self.count != self.input.count {
+            return None;
+        }
+        let start = self.input.first as usize;
+        let end = start.checked_add(self.input.count as usize)?;
+        self.heap.dense_numbers(self.input.list?, start..end)
     }
 
     /// Schedule resumption of a suspended generator in its own register window.
@@ -274,7 +390,234 @@ impl Invocation<'_> {
         });
     }
 
-    /// Only a freshly assembled, private dense list can serve as call input.
+    /// Copy starts on a paid range step. Reverse starts after a complete
+    /// pair and borrows six further steps per pair, including both reads.
+    pub fn move_array_prefix<const SWAP: bool>(
+        &mut self,
+        target: Handle,
+        from: u64,
+        to: u64,
+        count: u64,
+        backward: bool,
+    ) -> u64 {
+        if from >= u64::from(u32::MAX)
+            || to >= u64::from(u32::MAX)
+            || self.protected_global(target)
+            || self.heap.has_proxies()
+            || self.reply.is_some()
+            || self.checking_presence
+        {
+            return 0;
+        }
+        let allowance = if SWAP {
+            u32::from(*self.native_steps) / 6
+        } else {
+            1 + u32::from(*self.native_steps)
+        };
+        let limit = count.min(u64::from(allowance)) as u32;
+        let done =
+            self.heap
+                .move_array_prefix::<SWAP>(target, from as u32, to as u32, limit, backward);
+        *self.native_steps -= if SWAP {
+            (done * 6) as u16
+        } else {
+            done.saturating_sub(1) as u16
+        };
+        u64::from(done)
+    }
+
+    /// Pay for additional native steps that cannot call guest code.
+    /// The caller has already paid for the first chunk. Stop before a GC.
+    pub fn debit_private_chunks(&mut self, additional: usize) -> usize {
+        if self.heap.collection_due() {
+            return 0;
+        }
+        let paid = additional.min(usize::from(*self.native_steps));
+        *self.native_steps -= paid as u16;
+        paid
+    }
+
+    /// The current step already covers the first assignment.
+    pub fn fill_array_prefix(
+        &mut self,
+        target: Handle,
+        start: u64,
+        count: u64,
+        value: Slot,
+    ) -> u64 {
+        if start >= u64::from(u32::MAX) || self.protected_global(target) || self.heap.has_proxies()
+        {
+            return 0;
+        }
+        let limit = count.min(1 + u64::from(*self.native_steps)) as u32;
+        let done = self
+            .heap
+            .fill_array_prefix(target, start as u32, limit, value);
+        *self.native_steps -= done.saturating_sub(1) as u16;
+        u64::from(done)
+    }
+
+    /// Only consume additional paid arguments after the current conversion
+    /// completed. The first non-number still needs ordinary ToNumber.
+    pub fn consume_numbers(&mut self, mut consume: impl FnMut(f64)) {
+        if *self.native_steps == 0 || self.count != self.input.count || self.heap.collection_due() {
+            return;
+        }
+        let Some(h) = self.input.list else { return };
+        let Some(start) = (self.input.first as usize).checked_add(self.cursor) else {
+            return;
+        };
+        let n = (self.count as usize)
+            .saturating_sub(self.cursor)
+            .min(usize::from(*self.native_steps));
+        let Some(end) = start.checked_add(n) else {
+            return;
+        };
+        if let Some(values) = self.heap.dense_numbers(h, start..end) {
+            for value in values {
+                let Some(x) = value else { break };
+                consume(x);
+                self.cursor += 1;
+                *self.native_steps -= 1;
+            }
+        }
+    }
+
+    /// Continue a native array push after reading its own writable length.
+    /// Charge only committed writes. A missed guard or allocation leaves the
+    /// cursor at the first unpaid argument for ordinary strict assignment.
+    pub fn push_array_prefix(&mut self, target: Handle, first: Slot) -> bool {
+        if self.count > 1
+            && self.cursor == 0
+            && self.input.list.is_none()
+            && self.count == self.input.count
+            && self.length < u64::from(u32::MAX)
+        {
+            let count = self.count.min(u32::from(*self.native_steps)) as usize;
+            let start = self.input.first as usize;
+            let Some(values) = self.registers.get(start..).and_then(|r| r.get(..count)) else {
+                return false;
+            };
+            let done = self
+                .heap
+                .append_registers(target, self.length as u32, values);
+            self.cursor = done;
+            self.length += done as u64;
+            *self.native_steps -= done as u16;
+            if done < self.count as usize {
+                return false;
+            }
+        }
+        while self.cursor < self.count as usize {
+            if *self.native_steps == 0
+                || self.heap.collection_due()
+                || self.length >= u64::from(u32::MAX)
+            {
+                return false;
+            }
+            let value = if self.cursor == 0 {
+                first
+            } else if let Ok(value) = self.argument(self.cursor as u32) {
+                value
+            } else {
+                return false;
+            };
+            if !matches!(
+                self.heap
+                    .try_append_assignment(target, self.length as u32, value),
+                Ok(true)
+            ) {
+                return false;
+            }
+            self.length += 1;
+            self.cursor += 1;
+            *self.native_steps -= 1;
+        }
+        // The length write and completion are separate observable fuel cuts.
+        if *self.native_steps < 2 || self.heap.collection_due() {
+            return false;
+        }
+        *self.native_steps -= 2;
+        true
+    }
+
+    /// Advance the paid prefix of a dense list for a non-reentrant numeric
+    /// intrinsic. The original list stays rooted in the continuation. If a
+    /// non-number or accessor is reached, snapshot the prefix before the
+    /// ordinary read can run guest code. Never charge a failed probe.
+    pub fn scan_numeric_arguments(&mut self, input: Handle) -> Result<bool, Failure> {
+        let start = self.cursor;
+        if self.output != Some(input)
+            || start as u64 >= self.length
+            || self.length > u64::from(u32::MAX)
+        {
+            return Err(StorageError::Kind.into());
+        }
+        let end =
+            (self.length as usize).min(start.saturating_add(1 + usize::from(*self.native_steps)));
+        if let Some(values) = self.heap.dense_numbers(input, start..end) {
+            let n = values.take_while(Option::is_some).count();
+            if n != 0 {
+                self.cursor += n;
+                *self.native_steps -= (n - 1) as u16;
+                return Ok(true);
+            }
+        }
+        while self.cursor < end {
+            if !matches!(
+                self.heap.direct_index(input, self.cursor as u32)?,
+                Some(Value::Number(_))
+            ) {
+                if self.cursor > start {
+                    break;
+                }
+                let output = self.heap.array()?;
+                for i in 0..start {
+                    let value = calls::item(self.heap, input, i as u32)?;
+                    if !self.heap.append_element(output, value)? {
+                        return Err(StorageError::Kind.into());
+                    }
+                }
+                self.output = Some(output);
+                return Ok(false);
+            }
+            self.cursor += 1;
+        }
+        *self.native_steps -= (self.cursor - start - 1) as u16;
+        Ok(true)
+    }
+
+    /// Continue a private argument snapshot only while every next element
+    /// is own data. Stop before an observable read, a collection or a retry.
+    pub fn extend_argument_list(&mut self, source: Slot) -> Result<(), Failure> {
+        let (Value::Object(input), Some(output)) = (source, self.output) else {
+            return Ok(());
+        };
+        if self.global == Some(input) || self.reply.is_some() || self.pending.is_some() {
+            return Ok(());
+        }
+        let end = self.length.min(u64::from(u32::MAX));
+        while *self.native_steps != 0 && (self.cursor as u64) < end && !self.heap.collection_due() {
+            let Ok(Some(value)) = self.heap.direct_index(input, self.cursor as u32) else {
+                break;
+            };
+            match self.heap.append_element(output, value) {
+                Ok(true) => {}
+                // Re-enter the normal collector with the committed prefix.
+                Err(StorageError::Limit) => break,
+                failure => {
+                    *self.native_steps -= 1;
+                    return Err(failure.err().unwrap_or(StorageError::Kind).into());
+                }
+            }
+            self.cursor += 1;
+            *self.native_steps -= 1;
+        }
+        Ok(())
+    }
+
+    /// Forward a private snapshot or an own numeric list validated for a
+    /// trusted intrinsic that cannot re-enter guest code while reading it.
     pub fn forward_list(
         &mut self,
         target: Handle,
@@ -316,19 +659,182 @@ impl Invocation<'_> {
     pub fn building_text(&self, owner: Handle) -> bool {
         self.enclosing.building_text(self.heap, owner)
     }
-    pub fn global_own(&mut self, name: &[u16]) -> Result<Option<Data<Slot>>, Failure> {
-        let global = self.global.ok_or(UNSUPPORTED)?;
-        Ok(super::names::global_data(
-            self.heap,
-            Some(self.library),
-            self.enclosing.names,
-            global,
-            name,
-        )?
-        .map(|(_, data)| data))
+    fn global_names(&self, global: Handle) -> Result<Option<Handle>, Failure> {
+        if self.global == Some(global) {
+            Ok(self.enclosing.names)
+        } else {
+            Ok(self.heap.parked_names_of(global)?)
+        }
     }
+
+    fn global_entry(
+        &mut self,
+        global: Handle,
+        key: &[u16],
+    ) -> Result<Option<(Handle, Data<Slot>)>, Failure> {
+        let names = self.global_names(global)?;
+        // A borrowed intrinsic may execute outside the active script's realm.
+        if self.heap.is_realm_global(global)?
+            && self.heap.realm_of(global)?.map(|r| r.bindings)
+                != self.heap.realm().map(|r| r.bindings)
+        {
+            let previous = self.heap.enter_realm_of(global)?;
+            let result =
+                super::names::global_data(self.heap, Some(self.library), names, global, key);
+            self.heap.enter_realm_of(previous)?;
+            return result;
+        }
+        super::names::global_data(self.heap, Some(self.library), names, global, key)
+    }
+
+    pub fn global_own(
+        &mut self,
+        global: Handle,
+        name: &[u16],
+    ) -> Result<Option<Data<Slot>>, Failure> {
+        Ok(self.global_entry(global, name)?.map(|(_, data)| data))
+    }
+    pub fn materialize_global(&mut self, global: Handle, key: &[u16]) -> Result<(), Failure> {
+        let (owner, data) = self.global_entry(global, key)?.ok_or(StorageError::Kind)?;
+        if owner == global || !data.attributes.configurable {
+            return Err(StorageError::Kind.into());
+        }
+        let name = objects::copy_key(key)?;
+        let script = self.global_names(global)? == Some(owner);
+        let tombstone = if script {
+            None
+        } else {
+            Some(objects::copy_key(key)?)
+        };
+        self.heap.materialize_global(global, name, data)?;
+        let done = if let Some(name) = tombstone {
+            self.heap.define(
+                owner,
+                name,
+                Data {
+                    value: Value::Boolean(true),
+                    attributes: super::names::DELETED,
+                },
+                |_, _| false,
+            )?
+        } else {
+            self.heap.delete(owner, key)?
+        };
+        if !done {
+            return Err(StorageError::Kind.into());
+        }
+        Ok(())
+    }
+
+    /// A non-configurable data property may become read-only once. Commit
+    /// the new value and attributes together in the original binding table.
+    pub fn lock_global_data(
+        &mut self,
+        global: Handle,
+        key: &[u16],
+        value: Option<Slot>,
+    ) -> Result<bool, Failure> {
+        let Some((owner, mut data)) = self.global_entry(global, key)? else {
+            return Ok(false);
+        };
+        if owner == global || data.attributes.configurable || !data.attributes.writable {
+            return Ok(false);
+        }
+        if let Some(v) = value {
+            data.value = v;
+        }
+        data.attributes.writable = false;
+        Ok(self
+            .heap
+            .define(owner, objects::copy_key(key)?, data, |_, _| false)?)
+    }
+
+    /// Update a virtual global data property without exposing its backing table.
+    /// A missing or physical property continues through ordinary reflection.
+    pub fn update_global_data(
+        &mut self,
+        global: Handle,
+        key: &[u16],
+        value: Option<Slot>,
+    ) -> Result<Option<bool>, Failure> {
+        let Some((owner, mut data)) = self.global_entry(global, key)? else {
+            return Ok(None);
+        };
+        if owner == global {
+            return Ok(None);
+        }
+        if let Some(value) = value {
+            if !data.attributes.writable {
+                return Ok(Some(false));
+            }
+            return Ok(Some(self.heap.replace_hint(owner, key, value, &mut 0)?));
+        } else {
+            if !data.attributes.configurable {
+                return Ok(Some(false));
+            }
+            if Some(owner) == self.global_names(global)? {
+                return Ok(Some(self.heap.delete(owner, key)?));
+            }
+            data = Data {
+                value: Value::Undefined,
+                attributes: super::names::DELETED,
+            };
+        }
+        Ok(Some(self.heap.define(
+            owner,
+            objects::copy_key(key)?,
+            data,
+            |_, _| false,
+        )?))
+    }
+
+    pub fn script_property(&self, global: Handle, key: &[u16]) -> Result<Option<Slot>, Failure> {
+        let Some(names) = self.global_names(global)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .heap
+            .own(names, key)?
+            .filter(|d| d.attributes.enumerable)
+            .map(|d| d.value))
+    }
+
+    /// Copy one object-backed Script binding into a private key snapshot.
+    /// Hidden entries are lexical bindings and never become object keys.
+    pub fn copy_script_key(
+        &mut self,
+        global: Handle,
+        out: Handle,
+        index: usize,
+    ) -> Result<bool, Failure> {
+        let Some(names) = self.global_names(global)? else {
+            return Ok(false);
+        };
+        let Some((key, data)) = self.heap.field(names, index)? else {
+            return Ok(false);
+        };
+        if data.attributes.enumerable {
+            let key = objects::copy_key(&key)?;
+            self.heap
+                .define(out, key, Data::ordinary(Value::Undefined), |_, _| false)?;
+        }
+        Ok(true)
+    }
+
+    /// Check a lazy name without allocating its constructor or namespace.
+    pub fn realm_name_deleted(&self, global: Handle, key: &[u16]) -> Result<bool, Failure> {
+        let bindings = self
+            .heap
+            .realm_of(global)?
+            .ok_or(StorageError::Kind)?
+            .bindings;
+        Ok(self.heap.own(bindings, key)?.is_some_and(|d| {
+            d.attributes == super::names::DELETED && matches!(d.value, Value::Undefined)
+        }))
+    }
+
     pub fn protected_global(&self, h: Handle) -> bool {
-        self.global == Some(h)
+        self.global == Some(h) || self.heap.is_realm_global(h).unwrap_or(false)
     }
     pub fn same(&self, a: Slot, b: Slot) -> bool {
         match (a, b) {
@@ -338,7 +844,7 @@ impl Invocation<'_> {
         }
     }
     pub fn truthy(&self, v: Slot) -> bool {
-        matches!(v, Value::Object(_)) || view(&v, self.program, self.heap).truthy()
+        crate::truthy(v, self.program, self.heap)
     }
     pub fn number(&self, value: Slot) -> Result<f64, Failure> {
         match value {
@@ -367,6 +873,9 @@ impl Invocation<'_> {
             text::string(b, self.program, self.heap),
             self.work,
         )
+    }
+    pub fn metered_literal_hits(&self) -> bool {
+        self.literal_state.metered_hits
     }
     pub fn with_literal_work<T, S: Default + Send + Sync + 'static>(
         &mut self,
@@ -599,7 +1108,7 @@ impl Invocation<'_> {
             );
             return Ok(None);
         }
-        let found = objects::lookup_symbol(self.heap, self.global, base, key)?;
+        let found = objects::lookup_symbol(self.heap, base, key)?;
         self.found_field(found, receiver)
     }
     /// Return a missing field separately from an explicit undefined. The
@@ -650,7 +1159,19 @@ impl Invocation<'_> {
             );
             return Ok(None);
         }
-        let found = objects::lookup(self.heap, self.global, base, key)?;
+        if self.protected_global(base)
+            && let Some(data) = self.global_own(base, key)?
+        {
+            return Ok(Some(Some(data.value)));
+        }
+        let found = objects::lookup(
+            self.heap,
+            Some(self.library),
+            self.enclosing.names,
+            self.global.filter(|&g| g != base),
+            base,
+            key,
+        )?;
         self.found_field(found, receiver)
     }
     fn found_field(
@@ -660,7 +1181,7 @@ impl Invocation<'_> {
     ) -> Result<Option<Option<Slot>>, Failure> {
         match found {
             objects::Found::Data(_, data) => Ok(Some(Some(data.value))),
-            objects::Found::Absent | objects::Found::InvalidIndex => Ok(Some(None)),
+            objects::Found::Absent | objects::Found::InvalidIndex(_) => Ok(Some(None)),
             objects::Found::Accessor { get: None, .. } => Ok(Some(Some(Value::Undefined))),
             objects::Found::Accessor {
                 get: Some(method), ..
@@ -752,6 +1273,90 @@ impl Invocation<'_> {
             argument: objects::Argument::Pass(receiver, value),
         });
     }
+    fn binary_result(&self, pc: usize) -> Option<ruvex_bytecode::Decoded> {
+        if let Some(op) = self.program.at(pc)
+            && matches!(
+                op.op,
+                Op::Plus | Op::Minus | Op::Times | Op::Quotient | Op::Rem
+            )
+            && matches!((op.b, op.c), (2, 3) | (3, 2))
+            && let Some(ret) = self.program.at(pc + 1)
+            && ret.op == Op::Return
+            && ret.a == op.a
+        {
+            Some(op)
+        } else {
+            None
+        }
+    }
+
+    // An absent binding declines the scan. An ordinary first instruction
+    // needs no captured slot. Never retain a value beyond a private batch.
+    fn leading_capture(
+        &self,
+        pc: usize,
+        environment: Option<Handle>,
+    ) -> Option<Option<(Decoded, Slot)>> {
+        let word = self.program.at(pc)?;
+        if word.op != Op::LoadCell {
+            return Some(None);
+        }
+        let value = self.heap.cell(environment?, word.b, word.c).ok()??;
+        Some(Some((word, value)))
+    }
+
+    /// Borrow the heap and a pure two-number callback for a private batch.
+    /// Each success covers the call, arithmetic, return and reply. The
+    /// current service instruction is already paid for the first pair.
+    pub fn numeric_pairs(
+        &mut self,
+        method: Handle,
+    ) -> Option<(&mut Heap, impl FnMut(f64, f64) -> Option<f64> + use<'_>)> {
+        if *self.native_steps < 3
+            || self.reply.is_some()
+            || self.checking_presence
+            || self.heap.has_proxies()
+        {
+            return None;
+        }
+        let (pc, count, environment) = self.enclosing.scalar_callback_body(
+            self.heap,
+            self.program,
+            method,
+            core::mem::size_of_val(self.registers),
+        )?;
+        if count < 2 {
+            return None;
+        }
+        let op = self.binary_result(pc);
+        let capture = if op.is_none() {
+            match self.leading_capture(pc, environment)? {
+                Some((word, Value::Number(n))) => Some((word, n)),
+                Some(_) => return None,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let prefix = u16::from(capture.is_some());
+        let pc = pc + usize::from(prefix);
+        let program = self.program;
+        let steps = &mut *self.native_steps;
+        let mut overhead = 1;
+        Some((self.heap, move |a, b| {
+            let (value, words) = if let Some(op) = op {
+                let (x, y) = if op.b == 2 { (a, b) } else { (b, a) };
+                (super::scalar::arithmetic(op.op, x, y), 2)
+            } else {
+                let fuel = steps.checked_sub(overhead + prefix)?.min(32 - prefix);
+                super::scalar::pair(program, pc, a, b, None, capture, fuel)?
+            };
+            *steps = steps.checked_sub(words + overhead + prefix)?;
+            overhead = 2;
+            Some(value)
+        }))
+    }
+
     pub fn call_two(&mut self, method: Handle, receiver: Slot, args: [Slot; 2]) {
         self.pending = Some(objects::Invoke {
             method,
@@ -834,6 +1439,255 @@ impl Invocation<'_> {
             new_target,
         });
     }
+    /// Consume a run of own numeric elements. The first read was paid by
+    /// the caller. Each further read, guest word and receive step is paid
+    /// before advancing the cursor. Leave the final completion to the caller.
+    pub fn fold_numbers(&mut self, method: Handle, base: Handle, reverse: bool) -> bool {
+        let start = self.cursor;
+        self.scan_numbers::<true>(method, base, reverse, Value::Undefined, false);
+        self.cursor != start
+    }
+
+    /// Stop at the requested truth value. A miss may still consume a prefix.
+    /// The caller resumes ordinary lookup at the first unconsumed position.
+    pub fn search_numbers(
+        &mut self,
+        method: Handle,
+        base: Handle,
+        reverse: bool,
+        receiver: Slot,
+        stop: bool,
+    ) -> Option<(u32, Slot)> {
+        self.scan_numbers::<false>(method, base, reverse, receiver, stop)
+    }
+
+    // Resolve operands once for a comparison immediately returned by
+    // the callback. A leading load shadows its destination parameter.
+    fn numeric_test(
+        &self,
+        pc: usize,
+        count: usize,
+        capture: Option<(usize, Slot)>,
+    ) -> Option<(Op, NumericInput, NumericInput, u16)> {
+        let first = self.program.at(pc)?;
+        let literal = first.op == Op::Constant;
+        let fixed = if literal {
+            Some((usize::from(first.a), self.program.constant(first.bc())?))
+        } else if let Some((dst, Value::Number(n))) = capture {
+            Some((dst, n))
+        } else if capture.is_some() {
+            return None;
+        } else {
+            None
+        };
+        if literal && capture.is_some() {
+            return None;
+        }
+        let at = pc + usize::from(literal);
+        let op = self.program.at(at)?;
+        let ret = self.program.at(at + 1)?;
+        if ret.op != Op::Return || ret.a != op.a {
+            return None;
+        }
+        use Op::*;
+        if !matches!(
+            op.op,
+            StrictEq | StrictNe | Equal | NotEqual | Less | AtMost | Greater | AtLeast
+        ) {
+            return None;
+        }
+        let source = |r: u8| match fixed {
+            Some((dst, n)) if dst == usize::from(r) => Some(NumericInput::Fixed(n)),
+            _ if r == 2 && count >= 1 => Some(NumericInput::Item),
+            _ if r == 3 && count >= 2 => Some(NumericInput::Index),
+            _ => None,
+        };
+        Some((op.op, source(op.b)?, source(op.c)?, 2 + u16::from(literal)))
+    }
+
+    fn scan_numbers<const FOLD: bool>(
+        &mut self,
+        method: Handle,
+        base: Handle,
+        reverse: bool,
+        receiver: Slot,
+        stop: bool,
+    ) -> Option<(u32, Slot)> {
+        if *self.native_steps < 2
+            || self.reply.is_some()
+            || self.checking_presence
+            || self.heap.has_proxies()
+            || self.global == Some(base)
+            || self.length > u64::from(u32::MAX)
+            || self.cursor as u64 >= self.length
+            || (FOLD && !matches!(self.saved, Some(Value::Number(_))))
+        {
+            return None;
+        }
+        let (pc, count, environment) = self.enclosing.scalar_callback_body(
+            self.heap,
+            self.program,
+            method,
+            core::mem::size_of_val(self.registers),
+        )?;
+        // This scan cannot execute guest effects, mutate bindings or collect.
+        // Reuse a leading capture only until the scan yields to the caller.
+        let capture = self.leading_capture(pc, environment)?;
+        // A binary operation returning its result needs no callback frame.
+        // Keep both guest instructions visible to the step budget.
+        let binary = if FOLD && count >= 2 && capture.is_none() {
+            self.binary_result(pc)
+        } else {
+            None
+        };
+        let numeric_capture = match capture {
+            Some((word, Value::Number(n))) => Some((word, n)),
+            _ => None,
+        };
+        let mut pair = FOLD
+            && count >= 2
+            && binary.is_none()
+            && (capture.is_none() || numeric_capture.is_some());
+        let capture = capture.map(|(word, v)| (usize::from(word.a), v));
+        let prefix = u16::from(capture.is_some());
+        let pc = pc + usize::from(prefix);
+        let test = if FOLD {
+            None
+        } else {
+            self.numeric_test(pc, count, capture)
+        };
+        let start = self.cursor;
+        let length = self.length as usize;
+        let view = self.heap.numeric_view(base, length);
+        let range = if reverse {
+            0..length - start
+        } else {
+            start..length
+        };
+        let mut dense = self.heap.dense_numbers(base, range);
+        while (self.cursor as u64) < self.length {
+            let overhead = 1 + prefix + u16::from(self.cursor != start);
+            if *self.native_steps <= overhead {
+                break;
+            }
+            let i = if reverse {
+                self.length - 1 - self.cursor as u64
+            } else {
+                self.cursor as u64
+            };
+            let value = if let Some(read) = &view {
+                Value::Number(read(i as usize)?)
+            } else if let Some(iter) = &mut dense {
+                let item = if reverse {
+                    iter.next_back()
+                } else {
+                    iter.next()
+                };
+                Value::Number(item??)
+            } else if let Ok(Some(value @ Value::Number(_))) =
+                self.heap.direct_index(base, i as u32)
+            {
+                value
+            } else {
+                break;
+            };
+            if let Some(op) = binary {
+                if *self.native_steps < overhead + 2 {
+                    break;
+                }
+                let (Some(Value::Number(acc)), Value::Number(item)) = (self.saved, value) else {
+                    break;
+                };
+                let (x, y) = if op.b == 2 { (acc, item) } else { (item, acc) };
+                self.saved = Some(Value::Number(super::scalar::arithmetic(op.op, x, y)));
+                *self.native_steps -= overhead + 2;
+                self.cursor += 1;
+                continue;
+            }
+            if pair {
+                let (Some(Value::Number(acc)), Value::Number(item)) = (self.saved, value) else {
+                    break;
+                };
+                if let Some((answer, words)) = super::scalar::pair(
+                    self.program,
+                    pc,
+                    acc,
+                    item,
+                    (count >= 3).then_some(i as u32),
+                    numeric_capture,
+                    (*self.native_steps - overhead).min(32 - prefix),
+                ) {
+                    self.saved = Some(Value::Number(answer));
+                    *self.native_steps -= overhead + words;
+                    self.cursor += 1;
+                    continue;
+                }
+                // Do not speculate again on the same callback during this scan.
+                pair = false;
+            }
+            if let Some((op, lhs, rhs, cost)) = test {
+                if *self.native_steps < overhead + cost {
+                    break;
+                }
+                let Value::Number(item) = value else { break };
+                let matched = super::scalar::compare_numbers(
+                    op,
+                    lhs.read(item, i as u32),
+                    rhs.read(item, i as u32),
+                )?;
+                *self.native_steps -= overhead + cost;
+                self.cursor += 1;
+                if matched == stop {
+                    return Some((i as u32, value));
+                }
+                continue;
+            }
+            // Only declared parameters are initialized. Rest and arguments
+            // observers have already been excluded by the verified plan.
+            let mut slots = [Value::Undefined; 16];
+            slots[0] = Value::Object(method);
+            slots[1] = receiver;
+            let first = 2 + usize::from(FOLD);
+            if FOLD && count != 0 {
+                slots[2] = self.saved.expect("numeric accumulator");
+            }
+            if count > first - 2 {
+                slots[first] = value;
+            }
+            if count > first - 1 {
+                slots[first + 1] = Value::Number(i as f64);
+            }
+            if count > first {
+                slots[first + 2] = Value::Object(base);
+            }
+            if let Some((dst, value)) = capture {
+                slots[dst] = value;
+            }
+            let Some((answer, spent)) = Task::scalar_body(
+                self.program,
+                self.heap,
+                pc,
+                environment,
+                &mut slots,
+                u64::from((*self.native_steps - overhead).min(32 - prefix)),
+                None,
+            ) else {
+                break;
+            };
+            if FOLD && !matches!(answer, Value::Number(_)) {
+                break;
+            }
+            *self.native_steps -= overhead + spent as u16;
+            self.cursor += 1;
+            if FOLD {
+                self.saved = Some(answer);
+            } else if self.truthy(answer) == stop {
+                return Some((i as u32, value));
+            }
+        }
+        None
+    }
+
     pub fn call_fold(&mut self, method: Handle, args: [Slot; 4]) {
         self.pending = Some(objects::Invoke {
             method,
@@ -947,6 +1801,16 @@ impl Invocation<'_> {
         name: &str,
     ) -> Result<Option<Option<Slot>>, Failure> {
         let key = calls::word(name)?;
+        // Global var bindings may live outside the object's own field list.
+        // Consult them before following a prototype or invoking a trap.
+        let global = self.protected_global(h);
+        if global
+            && self.reply.is_none()
+            && !self.checking_presence
+            && let Some(data) = self.global_own(h, &key)?
+        {
+            return Ok(Some(Some(data.value)));
+        }
         if self.checking_presence {
             self.checking_presence = false;
             if self.callback_result()? != Value::Boolean(true) {
@@ -958,6 +1822,18 @@ impl Invocation<'_> {
         {
             let name = Value::String(Key::Dynamic(self.heap.insert(key)?));
             return self.ask_presence(h, name);
+        } else if global && self.reply.is_none() {
+            // The global binding table was already checked. Only physical
+            // members and inherited fields remain on this path.
+            let found = objects::lookup(
+                self.heap,
+                Some(self.library),
+                self.enclosing.names,
+                None,
+                h,
+                &key,
+            )?;
+            return self.found_field(found, Value::Object(h));
         }
         self.property_field(h, &key)
     }
@@ -994,10 +1870,23 @@ impl Invocation<'_> {
         let value = self.access().read(Op::Get, base, key)?;
         Ok(self.pending.is_none().then_some(value))
     }
+    // Only the non-configurable virtual array length is free of user
+    // hooks. Even an equal write must still throw when it is read-only.
+    fn length_already_set(&self, target: Handle, length: f64) -> Result<bool, Failure> {
+        Ok(self
+            .heap
+            .length(target)?
+            .is_some_and(|d| d.attributes.writable && f64::from(d.value) == length)
+            && !self.heap.is_proxy(target)?)
+    }
+
     /// Strict length assignment to a collection created by an arbitrary
     /// constructor. Re-enter only for a pending array truncation. A setter
     /// already scheduled on this step must never be called a second time.
     pub fn finish_length(&mut self, target: Handle, length: u64) -> Result<bool, Failure> {
+        if self.length_already_set(target, length as f64)? {
+            return Ok(true);
+        }
         let key = self.index(None)?;
         if self.heap.is_proxy(target)? {
             let f = (self.library.collection_effect)(self.heap, false)?;
@@ -1021,6 +1910,11 @@ impl Invocation<'_> {
 
     /// Commit the cursor when this succeeds, including when a setter is pending.
     pub fn write(&mut self, index: Option<u64>, value: Slot) -> Result<(), Failure> {
+        if let (None, Value::Object(h), Value::Number(n)) = (index, self.receiver, value)
+            && self.length_already_set(h, n)?
+        {
+            return Ok(());
+        }
         let key = self.index(index)?;
         self.write_key(key, value, index.is_some())
     }
@@ -1085,8 +1979,20 @@ impl Invocation<'_> {
 }
 
 impl Task<'_> {
+    /// Opt in to bounded lookup costs on immutable regexp literal hits.
+    /// Off by default so logical work stays independent of cache residency.
+    pub fn set_metered_literal_hits(&mut self, enabled: bool) {
+        self.literal_state.metered_hits = enabled;
+    }
+
+    pub(super) fn discard_metered_literals(&mut self) {
+        if self.literal_state.metered_hits {
+            self.literal_state.data = None;
+        }
+    }
+
     pub fn with_library(mut self, library: &'static Library) -> Result<Self, StorageError> {
-        if self.library.is_some() || self.pc != 0 || self.result.is_some() {
+        if self.library.is_some() || self.reentered || self.pc != 0 || self.result.is_some() {
             return Err(StorageError::Kind);
         }
         self.library = Some(library);
@@ -1098,11 +2004,23 @@ impl Task<'_> {
         invoke: objects::Invoke,
     ) -> Result<Slot, Failure> {
         let library = self.library.ok_or(UNSUPPORTED)?;
+        if !self.strings.has_realms()
+            && let Some(result) =
+                (library.read_native)(&self.strings, code, invoke.argument.receiver())
+        {
+            return result;
+        }
         let registers = invoke.argument.values();
         let count = registers.len() as u32;
         let mut request = Invocation {
             eval_site: None,
             compiled: Vec::new(),
+            #[cfg(all(
+                feature = "host-memory",
+                target_has_atomic = "64",
+                target_has_atomic = "ptr"
+            ))]
+            agent: self.agent,
             wall_clock: self.wall_clock,
             imports: self.imports,
             library,
@@ -1134,6 +2052,7 @@ impl Task<'_> {
             program: &self.program,
             literal_state: &mut self.literal_state,
             work: &mut self.integer_work,
+            native_steps: &mut self.native_steps,
             global: self.calls.global,
             reply: None,
             checking_presence: false,
@@ -1141,12 +2060,17 @@ impl Task<'_> {
             raising: None,
             pending: None,
         };
-        let result = (library.step)(&mut request)?.ok_or(UNSUPPORTED)?;
+        let step = (library.step)(&mut request);
+        if matches!(step, Err(Failure::Uncaught)) {
+            self.calls.thrown = Some(request.raising.ok_or(StorageError::Kind)?);
+            return Err(Failure::Uncaught);
+        }
+        let result = step?.ok_or(UNSUPPORTED)?;
         if request.pending.is_some() || request.forward.is_some() || request.resume.is_some() {
             return Err(UNSUPPORTED);
         }
-        if let Some(program) = request.compiled.pop() {
-            self.program.install(program)?;
+        if let Some((program, key)) = request.compiled.pop() {
+            self.program.install(program, key)?;
         }
         Ok(result)
     }
@@ -1157,9 +2081,67 @@ impl Task<'_> {
         }
         self.service(ins, self.library.ok_or(UNSUPPORTED)?.async_entry)
     }
+    fn try_register_push(&mut self, ins: Decoded, code: NonZeroU16) -> Result<bool, Failure> {
+        let slots = self.frame.slots();
+        let receiver = usize::from(ins.b) + 1;
+        let Value::Object(h) = slots[receiver] else {
+            return Ok(false);
+        };
+        let Some(length) = self.strings.length(h)? else {
+            return Ok(false);
+        };
+        if !length.attributes.writable || self.strings.is_proxy(h)? {
+            return Ok(false);
+        }
+        let count = usize::from(ins.c);
+        let paid = count.min(usize::from(self.native_steps));
+        let args = slots
+            .get(receiver + 1..receiver + 1 + paid)
+            .ok_or(StorageError::Kind)?;
+        let done = match args {
+            [] => 0,
+            [value] if length.value < u32::MAX && !self.strings.collection_due() => {
+                usize::from(matches!(
+                    self.strings.try_append_assignment(h, length.value, *value),
+                    Ok(true)
+                ))
+            }
+            _ => self.strings.append_registers(h, length.value, args),
+        };
+        self.native_steps -= done as u16;
+        let next = u64::from(length.value) + done as u64;
+        if done == count && self.native_steps >= 2 && !self.strings.collection_due() {
+            self.native_steps -= 2;
+            self.calls.finish_route();
+            slots[usize::from(ins.a)] = Value::Number(next as f64);
+        } else {
+            // The length read and successful writes are already paid.
+            // Resume before the first missing assignment, even on GC retry.
+            let state = self.calls.effects();
+            state.native_phase = 1;
+            state.native_length = next;
+            state.cursor = done;
+            self.pc -= 1;
+            self.queue_service_step(ins, code);
+        }
+        Ok(true)
+    }
+
     pub(super) fn service(&mut self, ins: Decoded, code: NonZeroU16) -> Result<(), Failure> {
         let library = self.library.ok_or(UNSUPPORTED)?;
-        let before = *self.calls.effects();
+        // Direct register calls need no Invocation until an observable
+        // boundary. Match the registered native identity, never a key name.
+        if code == library.array_push
+            && ins.op == Op::Call
+            && self.calls.forwarded().is_none()
+            && !self.calls.in_callback()
+            && !self.strings.has_realms()
+            && self.calls.current_effects().native_phase == 0
+            && self.calls.current_effects().saved.is_none()
+            && self.try_register_push(ins, code)?
+        {
+            return Ok(());
+        }
         let (receiver, input) = if let Some(route) = self.calls.forwarded() {
             (route.receiver, route.args)
         } else {
@@ -1169,9 +2151,23 @@ impl Task<'_> {
             )
         };
         #[cfg(feature = "host-memory")]
-        if self.memory.is_some() && code.get() >= memory::FIRST_CODE {
-            return self.memory_call(ins, code, input);
-        }
+        let code = if let Some(spec) = self.memory
+            && code.get() >= memory::FIRST_CODE
+        {
+            if code.get() != memory::MemoryOperation::RunScript as u16 {
+                return self.memory_call(ins, code, input);
+            }
+            if !spec
+                .exports
+                .iter()
+                .any(|(_, op)| *op == memory::MemoryOperation::RunScript)
+            {
+                return Err(Failure::Unsupported(Feature::HostBinding));
+            }
+            library.script_entry
+        } else {
+            code
+        };
         let alternate_target = self.explicit_target(ins)?;
         let slots = self.frame.slots();
         let callee = match self.calls.forwarded() {
@@ -1181,6 +2177,9 @@ impl Task<'_> {
                 _ => return Err(StorageError::Kind.into()),
             },
         };
+        // A synchronous return never rolls back a callback. Borrow the
+        // active state until a suspension actually needs a snapshot.
+        let before = self.calls.current_effects();
         let mut request = Invocation {
             eval_site: if self.calls.forwarded().is_none() && !self.calls.in_callback() {
                 self.pc.checked_sub(1)
@@ -1188,6 +2187,12 @@ impl Task<'_> {
                 None
             },
             compiled: Vec::new(),
+            #[cfg(all(
+                feature = "host-memory",
+                target_has_atomic = "64",
+                target_has_atomic = "ptr"
+            ))]
+            agent: self.agent,
             wall_clock: self.wall_clock,
             imports: self.imports,
             callee,
@@ -1215,6 +2220,7 @@ impl Task<'_> {
             program: &self.program,
             literal_state: &mut self.literal_state,
             work: &mut self.integer_work,
+            native_steps: &mut self.native_steps,
             global: self.calls.global,
             reply: before.value,
             checking_presence: before.checking_presence,
@@ -1231,8 +2237,8 @@ impl Task<'_> {
             if request.pending.is_some() || request.forward.is_some() || request.resume.is_some() {
                 return Err(StorageError::Kind.into());
             }
-            if let Some(program) = request.compiled.pop() {
-                self.program.install(program)?;
+            if let Some((program, key)) = request.compiled.pop() {
+                self.program.install(program, key)?;
             }
             if let Some((service, reply)) = self.calls.finish_route() {
                 self.complete_call(ins.op, ins.a, service, reply, result);
@@ -1257,14 +2263,15 @@ impl Task<'_> {
             if request.pending.is_some() || (request.construct && next.new_target.is_none()) {
                 return Err(StorageError::Kind.into());
             }
-            if let Some(program) = request.compiled.pop() {
-                self.program.install(program)?;
+            if let Some((program, key)) = request.compiled.pop() {
+                self.program.install(program, key)?;
             }
             self.calls.redirect(next)?;
             *self.calls.effects() = Default::default();
             self.pc -= 1;
             return Ok(());
         }
+        let before = *before;
         let mut state = before;
         state.prototype = request.prototype;
         state.keys = request.output;
@@ -1278,8 +2285,8 @@ impl Task<'_> {
         state.cursor = request.cursor;
         let pending = request.pending;
         let start_body = request.async_body;
-        if let Some(program) = request.compiled.pop() {
-            self.program.install(program)?;
+        if let Some((program, key)) = request.compiled.pop() {
+            self.program.install(program, key)?;
         }
         *self.calls.effects() = state;
         if start_body {
@@ -1294,6 +2301,11 @@ impl Task<'_> {
             });
         }
         if let Some(invoke) = pending {
+            if let Some(value) = self.scalar_service_reply(&invoke) {
+                self.complete_call(ins.op, ins.a, true, true, value);
+                self.queue_service_step(ins, code);
+                return Ok(());
+            }
             if let Err(e) = self.callback(ins, invoke) {
                 if state.catch != objects::Catch::Armed
                     || !matches!(e, Failure::Thrown(_) | Failure::Uncaught)
@@ -1304,10 +2316,86 @@ impl Task<'_> {
             }
         } else {
             self.pc -= 1;
+            self.queue_service_step(ins, code);
         }
         Ok(())
     }
+
+    // Only a suspended direct call keeps its instruction and native target.
+    // A callback, route change or GC must go through normal dispatch.
+    fn queue_service_step(&mut self, ins: Decoded, code: NonZeroU16) {
+        if self.native_steps != 0
+            && ins.op == Op::Call
+            && self.calls.forwarded().is_none()
+            && !self.calls.in_callback()
+            && !self.strings.collection_due()
+        {
+            self.next_service = Some(code);
+        }
+    }
+
+    // Only attempt a read-only guest body. The next service step still
+    // consumes its own instruction, including when this exhausts the loan.
+    #[inline(never)]
+    fn scalar_service_reply(&mut self, invoke: &objects::Invoke) -> Option<Slot> {
+        use objects::Argument;
+        if self.native_steps == 0
+            || !matches!(
+                invoke.argument,
+                Argument::Pair(..) | Argument::Visit(..) | Argument::Fold(_)
+            )
+            || self.strings.has_proxies()
+        {
+            return None;
+        }
+        let (pc, parameters, environment) = self.calls.scalar_callback_body(
+            &self.strings,
+            &self.program,
+            invoke.method,
+            core::mem::size_of_val(self.frame.slots()),
+        )?;
+        let mut slots = [Value::Undefined; 16];
+        slots[0] = Value::Object(invoke.method);
+        slots[1] = invoke.argument.receiver();
+        let args = invoke.argument.values();
+        let count = parameters.min(args.len());
+        slots[2..2 + count].copy_from_slice(&args[..count]);
+        let (value, spent) = Self::scalar_body(
+            &self.program,
+            &self.strings,
+            pc,
+            environment,
+            &mut slots,
+            u64::from(self.native_steps),
+            None,
+        )?;
+        self.native_steps -= spent as u16;
+        Some(value)
+    }
+
+    fn redirect_global(&mut self, ins: Decoded) -> Result<(), Failure> {
+        let op = match ins.op {
+            Op::LoadGlobal => Op::LoadName,
+            Op::ProbeGlobal => Op::ProbeName,
+            Op::MissingGlobal => Op::MissingName,
+            Op::StoreGlobal => Op::StoreLoose,
+            Op::StrictStoreGlobal => Op::StoreName,
+            _ => return Err(StorageError::Kind.into()),
+        };
+        self.script_name(Decoded { op, ..ins })
+    }
     pub(super) fn global_binding(&mut self, ins: Decoded) -> Result<(), Failure> {
+        // A later Script may shadow a configurable intrinsic even when
+        // the referring function was compiled before the declaration.
+        if let Some(names) = self.calls.names
+            && let Some(binding) = self.strings.own(
+                names,
+                self.program.text(ins.bc()).ok_or(StorageError::Kind)?,
+            )?
+            && !binding.attributes.enumerable
+        {
+            return self.redirect_global(ins);
+        }
         let library = self.library.ok_or(UNSUPPORTED)?;
         if self.strings.realm().is_none() {
             (library.install)(&mut self.strings)?;
@@ -1321,7 +2409,7 @@ impl Task<'_> {
                     let h = match self.calls.global {
                         Some(h) => h,
                         None => {
-                            let h = self.strings.object()?;
+                            let h = self.strings.global_object()?;
                             self.calls.global = Some(h);
                             h
                         }
@@ -1349,7 +2437,19 @@ impl Task<'_> {
         let slot = &mut self.frame.slots()[usize::from(ins.a)];
         if d.attributes == super::names::DELETED {
             let h = self.calls.global.ok_or(StorageError::Kind)?;
+            if matches!(
+                self.strings.member(h, name)?,
+                Some(Data {
+                    value: ruvex_heap::Member::Accessor(_),
+                    ..
+                })
+            ) {
+                return self.redirect_global(ins);
+            }
             let own = self.strings.own(h, name)?;
+            if own.is_some() && matches!(ins.op, Op::StoreGlobal | Op::StrictStoreGlobal) {
+                return self.redirect_global(ins);
+            }
             match ins.op {
                 Op::MissingGlobal => *slot = Value::Boolean(own.is_none()),
                 Op::ProbeGlobal => *slot = own.map_or(Value::Undefined, |d| d.value),
@@ -1373,6 +2473,17 @@ impl Task<'_> {
             *slot = Value::Boolean(false);
         } else if matches!(ins.op, Op::LoadGlobal | Op::ProbeGlobal) {
             *slot = d.value;
+        } else if !d.attributes.writable
+            || self
+                .calls
+                .global
+                .map(|h| self.strings.global_bindings_restricted(h, true))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            if ins.op == Op::StrictStoreGlobal {
+                return Err(Failure::Thrown(Exception::TypeError));
+            }
         } else {
             let mut key = Vec::new();
             key.try_reserve_exact(name.len())
@@ -1392,11 +2503,14 @@ impl Task<'_> {
 // The VM knows neither the compiled format nor the algorithms in the library.
 // State belongs to one immutable Program and may never retain guest handles.
 #[derive(Default)]
-pub(super) struct LiteralState(Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>);
+pub(super) struct LiteralState {
+    data: Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>,
+    metered_hits: bool,
+}
 
 impl LiteralState {
     fn get<S: Default + Send + Sync + 'static>(&mut self) -> Result<&mut S, StorageError> {
-        if self.0.is_none() {
+        if self.data.is_none() {
             // Stable Rust has fallible Vec allocation. A one-element array
             // preserves alignment and lets the erased allocation own its drop.
             let mut one = Vec::new();
@@ -1406,9 +2520,9 @@ impl LiteralState {
                 .into_boxed_slice()
                 .try_into()
                 .map_err(|_| StorageError::Kind)?;
-            self.0 = Some(value);
+            self.data = Some(value);
         }
-        self.0
+        self.data
             .as_deref_mut()
             .and_then(|v| v.downcast_mut::<[S; 1]>())
             .map(|v| &mut v[0])

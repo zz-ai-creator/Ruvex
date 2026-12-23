@@ -183,3 +183,91 @@ fn includes_handles_skips_and_closes() {
         check(s)
     }
 }
+
+// ECMA-262 edition 17, 27.1.3.3.2 and 27.1.3.3.11. A positive
+// limit above the safe integer range still reaches GetIteratorDirect.
+#[test]
+fn limit_conversion_precedes_next_and_preserves_abrupt_completion() {
+    for method in ["drop", "take"] {
+        for source in [
+            "let log='';let x={get next(){log+='n';return ()=>({done:true})},return(){log+='r';return {}}};let y=Iterator.prototype.M.call(x,{valueOf(){log+='v';return Number.MAX_SAFE_INTEGER+1}});if(log!=='vn'||!y.next().done||log!=='vn')throw 1;42",
+            "let n=0;let o={get next(){throw 1},return(){n++;throw 2}};try{Iterator.prototype.M.call(o,{valueOf(){throw 42}})}catch(e){if(e!==42)throw e}if(n!==1)throw 0;42",
+            "let n=0;let o={get next(){throw 1},get return(){n++;throw 2}};try{Iterator.prototype.M.call(o,NaN)}catch(e){if(!(e instanceof RangeError))throw e}if(n!==1)throw 0;42",
+            "let n=0;let o={get next(){throw 1},return(){n++;return {}}};try{Iterator.prototype.M.call(o,Symbol())}catch(e){if(!(e instanceof TypeError))throw e}if(n!==1)throw 0;42",
+            "let n=0;let o={get next(){throw 1},return(){n++;return {}}};try{Iterator.prototype.M.call(o,{[Symbol.toPrimitive](){throw 42}})}catch(e){if(e!==42)throw e}if(n!==1)throw 0;42",
+            "let n=0;let o={get next(){throw 1},return(){n++;return {}}};try{Iterator.prototype.M.call(o,{get valueOf(){throw 42}})}catch(e){if(e!==42)throw e}if(n!==1)throw 0;42",
+            "let n=0;let o=new Proxy({return(){n++;return {}}},{get(t,k,r){if(k==='next')throw 2;return Reflect.get(t,k,r)}});try{Iterator.prototype.M.call(o,-Infinity)}catch(e){if(!(e instanceof RangeError))throw e}if(n!==1)throw 0;42",
+            "let n=0;let o={get next(){throw 42},return(){n++;return {}}};try{Iterator.prototype.M.call(o,Infinity)}catch(e){if(e!==42)throw e}if(n!==0)throw 0;42",
+        ] {
+            check(&source.replace("prototype.M.call", &format!("prototype.{method}.call")));
+        }
+    }
+}
+
+#[test]
+fn from_observes_proxy_prototypes_after_capturing_next() {
+    for source in [
+        "let log='',p=new Proxy({next(){return {value:21}}},{get(t,k){log+=k===Symbol.iterator?'i':k==='next'?'n':'r';return t[k]},getPrototypeOf(){log+='p';return null}});let w=Iterator.from(p),n=w.next().value+w.next().value;w.return();w.return();log==='inprr'&&n===42?42:0",
+        "let p=new Proxy({next(){}},{getPrototypeOf(){return Iterator.prototype}});Iterator.from(p)===p&&42",
+        "let log='',proto=new Proxy({},{getPrototypeOf(){log+='p';return Iterator.prototype}}),x=Object.create(proto);Object.defineProperty(x,'next',{get(){log+='n'}});Iterator.from(x)===x&&log==='np'&&42",
+        "let p=new Proxy({next(){}},{getPrototypeOf(){throw 42}});try{Iterator.from(p);throw 1}catch(e){e}",
+        "let p=new Proxy({get next(){throw 42}},{getPrototypeOf(){throw 1}});try{Iterator.from(p);throw 1}catch(e){e}",
+        "let r=Proxy.revocable({get next(){r.revoke();return ()=>{}}},{});try{Iterator.from(r.proxy);throw 1}catch(e){e instanceof TypeError&&42}",
+        "let t={next(){return {value:42}}},p=new Proxy(t,{getPrototypeOf(){t.next=()=>{throw 1};return null}});Iterator.from(p).next().value",
+        "let n=0,p=new Proxy({next(){}},{getPrototypeOf(){return ++n===3?Iterator.prototype:p}});Iterator.from(p)===p&&n===3&&42",
+        "let p=new Proxy(Object.preventExtensions({next(){}}),{getPrototypeOf(){return Iterator.prototype}});try{Iterator.from(p);throw 1}catch(e){e instanceof TypeError&&42}",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn limit_conversion_preserves_abrupt_completion_through_close() {
+    for op in ["take", "drop"] {
+        for cleanup in [
+            "get return(){n++;throw 3}",
+            "return(){n++;throw 3}",
+            "return(){n++;return 5}",
+            "get return(){n++;return 6}",
+            "get return(){n++;return null}",
+        ] {
+            for (limit, expected) in [
+                ("{valueOf(){throw token}}", "e===token"),
+                ("{get [Symbol.toPrimitive](){throw token}}", "e===token"),
+                ("{get valueOf(){throw token}}", "e===token"),
+                ("{[Symbol.toPrimitive]:3}", "e instanceof TypeError"),
+                ("-1", "e instanceof RangeError"),
+            ] {
+                check(&format!(
+                    "let token={{}},n=0;let i={{{cleanup},get next(){{n+=100}}}};\
+                     try{{Iterator.prototype.{op}.call(i,{limit})}}\
+                     catch(e){{if({expected})n+=41}};n"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn iterator_setters_respect_global_and_proxy_own_descriptors() {
+    for key in ["'constructor'", "Symbol.toStringTag"] {
+        for body in [
+            "delete globalThis[k];s.call(globalThis,42);Object.getOwnPropertyDescriptor(globalThis,k).value",
+            "delete globalThis[k];let n=0;Object.defineProperty(globalThis,k,{set(v){if(this===globalThis)n=v}});s.call(globalThis,42);n",
+            "delete globalThis[k];Object.defineProperty(globalThis,k,{value:0});let n=0;try{s.call(globalThis,42)}catch(e){if(e instanceof TypeError)n=42};n",
+            "let log='';let p=new Proxy({},{getOwnPropertyDescriptor(t,x){log+='g'},defineProperty(t,x,d){log+='d';return x===k&&d.value===42&&d.writable&&d.enumerable&&d.configurable},set(){throw 1}});s.call(p,42)===undefined&&log==='gd'&&42",
+            "let log='';let p=new Proxy({[k]:0},{getOwnPropertyDescriptor(t,x){log+='g';return Reflect.getOwnPropertyDescriptor(t,x)},set(t,x,v,r){log+='s';return x===k&&v===42&&r===p},defineProperty(){throw 1}});s.call(p,42)===undefined&&log==='gs'&&42",
+            "let n=0;let p=new Proxy({},{getOwnPropertyDescriptor(){throw 42}});try{s.call(p,0)}catch(e){n=e};n",
+            "let p=new Proxy({},{defineProperty(){return false}});let n=0;try{s.call(p,42)}catch(e){if(e instanceof TypeError)n=42};n",
+            "let p=new Proxy({[k]:0},{set(){return false}});let n=0;try{s.call(p,42)}catch(e){if(e instanceof TypeError)n=42};n",
+            "let p=Proxy.revocable({},{});p.revoke();let n=0;try{s.call(p.proxy,0)}catch(e){if(e instanceof TypeError)n=42};n",
+            "let t=Object.create({set [k](v){throw 1}});let p=new Proxy(t,{});s.call(p,42);t[k]",
+            "let t={[k]:1},log='';let p=new Proxy(t,{getOwnPropertyDescriptor(t,x){delete t[x];log+='g';return {configurable:true,value:1}},set(t,x,v,r){log+='s';return r===p&&v===42}});s.call(p,42);log==='gs'&&42",
+            "let t={},log='';let p=new Proxy(t,{getOwnPropertyDescriptor(t,x){t[x]=1;log+='g'},defineProperty(t,x,d){log+='d';return d.enumerable&&d.configurable&&d.writable&&d.value===42}});s.call(p,42);log==='gd'&&42",
+        ] {
+            check(&format!(
+                "let k={key},s=Object.getOwnPropertyDescriptor(Iterator.prototype,k).set;{body}"
+            ));
+        }
+    }
+}

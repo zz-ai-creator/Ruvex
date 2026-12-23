@@ -28,6 +28,22 @@ class EditionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 edition.report(incomplete, rows)
 
+    def test_rule_breakdown_retains_failures_and_excludes_staging(self):
+        cases = [
+            dict(path=path, scope="edition-review", features=[], modes=["strict", "sloppy"])
+            for path in edition.REVIEW_RULES
+        ]
+        rows = {(case["path"], mode): outcome for case in cases
+                for mode, outcome in (("strict", "mismatch"), ("sloppy", "execution-match"))}
+        next(c for c in cases if c["path"] in edition.LEGACY_CALLER)["scope"] = "staging"
+        result = edition.report(cases, rows)
+        for rule, count in [("non-strict-caller", 22), ("iterator-limit", 6),
+                            ("data-view-bounds", 6), ("singleton-sort", 1),
+                            ("promise-try-wrapping", 2)]:
+            self.assertEqual(result["reviewed_rules"][rule],
+                             {"mismatch": count, "execution-match": count})
+        self.assertEqual(result["original_review"]["mismatch"], 37)
+
     def test_only_reviewed_accessors_have_a_version_conflict(self):
         for getter in ("byteLength", "byteOffset", "getInt8"):
             path = f"test/built-ins/DataView/prototype/{getter}/detached-buffer.js"
@@ -35,10 +51,10 @@ class EditionTests(unittest.TestCase):
             self.assertEqual(group, "pending-review" if getter == "getInt8" else "mixed-edition")
 
     def test_legacy_caller_does_not_hide_other_function_tests(self):
-        for number in (75, 76, 79):
+        for number in (74, 75, 76, 79, 93, 94):
             path = f"test/built-ins/Function/15.3.5.4_2-{number}gs.js"
             group = edition.bucket(dict(path=path, scope="edition-review", features=[]))
-            self.assertEqual(group, "pending-review" if number == 76 else "legacy-caller")
+            self.assertEqual(group, "pending-review" if number in (74, 94) else "legacy-caller")
 
     def test_promise_identity_conflict_keeps_the_original_scores(self):
         for name in ("avoids-wrap", "avoids-wrap-for-subclass", "return-value"):

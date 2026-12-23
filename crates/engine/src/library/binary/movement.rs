@@ -35,7 +35,10 @@ fn begin(
     let output = c.heap.element(target)?.ok_or(TYPE)?;
     let origin = c.heap.view_range(source)?.ok_or(TYPE)?.start + from * input.size();
     let destination = c.heap.view_range(target)?.ok_or(TYPE)?.start + to * output.size();
-    let shared = c.heap.view_buffer(source)? == c.heap.view_buffer(target)?;
+    let shared = c.heap.same_buffer_storage(
+        c.heap.view_buffer(source)?.ok_or(TYPE)?,
+        c.heap.view_buffer(target)?.ok_or(TYPE)?,
+    )?;
     let overlaps = shared
         && origin < destination + count * output.size()
         && destination < origin + count * input.size();
@@ -68,7 +71,7 @@ fn capture(c: &mut Invocation<'_>) -> Step {
     let snapshot = c.output.ok_or(StorageError::Kind)?;
     let (count, to) = split(c.length);
     let input = c.heap.element(source)?.ok_or(TYPE)?;
-    let n = (count - c.cursor).min(CHUNK / input.size());
+    let n = (count - c.cursor).min(CHUNK >> input.size().trailing_zeros());
     copy_elements(c.heap, source, snapshot, c.cursor, c.cursor, n)?;
     c.cursor += n;
     if c.cursor == count {
@@ -93,17 +96,55 @@ pub(super) fn copy_elements(
     Ok(())
 }
 
+fn private_span(
+    heap: &Heap,
+    h: Handle,
+    start: usize,
+    count: usize,
+    width: usize,
+) -> Result<bool, Failure> {
+    let buffer = heap.view_buffer(h)?.ok_or(TYPE)?;
+    let block = heap.block(buffer)?.ok_or(TYPE)?;
+    Ok(!block.external()
+        && !block.shared()
+        && heap.view_range(h)?.is_some_and(|range| {
+            start
+                .checked_add(count)
+                .is_some_and(|end| end <= range.len() >> width.trailing_zeros())
+        }))
+}
+
+// The first 4 KiB are already paid. Keep each batch within 64 KiB,
+// charging one more step even for a partial trailing chunk.
+fn paid_span(c: &mut Invocation<'_>, count: usize, width: usize) -> usize {
+    let shift = CHUNK.trailing_zeros() - width.trailing_zeros();
+    let extra = c.debit_private_chunks(((count - 1) >> shift).min(15));
+    count.min((1 + extra) << shift)
+}
+
 fn transfer(c: &mut Invocation<'_>, result: Slot) -> Step {
     let source = c.output.ok_or(StorageError::Kind)?;
     let target = object(c.receiver)?;
     let (from, to) = split(c.length);
-    let width = c
-        .heap
-        .element(target)?
-        .ok_or(TYPE)?
-        .size()
-        .max(c.heap.element(source)?.ok_or(TYPE)?.size());
-    let n = c.cursor.min(CHUNK / width);
+    let input = c.heap.element(source)?.ok_or(TYPE)?;
+    let output = c.heap.element(target)?.ok_or(TYPE)?;
+    let width = input.size().max(output.size());
+    let capacity = CHUNK >> width.trailing_zeros();
+    let n = if c.cursor > capacity
+        && input == output
+        && private_span(
+            c.heap,
+            source,
+            if source == target { from.max(to) } else { from },
+            c.cursor,
+            width,
+        )?
+        && (target == source || private_span(c.heap, target, to, c.cursor, width)?)
+    {
+        paid_span(c, c.cursor, width)
+    } else {
+        c.cursor.min(capacity)
+    };
     let rest = c.cursor - n;
     let shift = if c.phase == BACKWARD { rest } else { 0 };
     copy_elements(c.heap, source, target, from + shift, to + shift, n)?;
@@ -301,19 +342,47 @@ fn fill_chunk(c: &mut Invocation<'_>) -> Step {
     let size = kind.size();
     let view = c.heap.view_range(target)?.ok_or(TYPE)?;
     let buffer = c.heap.view_buffer(target)?.ok_or(TYPE)?;
-    let stop = end.min(start.saturating_add(CHUNK / size));
+    // Element widths are powers of two. Keep the same byte budget at
+    // every pause, including the last partial chunk of an offset view.
+    let shift = size.trailing_zeros();
+    let block = c.heap.block(buffer)?.ok_or(TYPE)?;
+    let external = block.external();
+    let stop = if end - start > CHUNK >> shift
+        && !external
+        && !block.shared()
+        && end <= view.len() >> shift
+    {
+        start + paid_span(c, end - start, size)
+    } else {
+        end.min(start.saturating_add(CHUNK >> shift))
+    };
+    if stop > view.len() >> shift {
+        return Err(TYPE);
+    }
     let range = view.start + start * size..view.start + stop * size;
+    if external {
+        for pos in range.step_by(size) {
+            c.heap.write_buffer(buffer, pos, &bits[..size])?;
+        }
+        c.length = pair(stop, end);
+        return Ok((stop == end).then_some(c.receiver));
+    }
     let dst = c
         .heap
         .buffer_bytes_mut(buffer)?
         .get_mut(range)
         .ok_or(TYPE)?;
-    if size == 1 {
-        dst.fill(bits[0])
-    } else {
-        for part in dst.chunks_exact_mut(size) {
-            part.copy_from_slice(&bits[..size])
-        }
+    // Fixed-width byte arrays need no alignment or temporary buffer.
+    // Preserve the encoded pattern, including signed zero and NaN bits.
+    match size {
+        1 => dst.fill(bits[0]),
+        2 => dst.as_chunks_mut::<2>().0.fill([bits[0], bits[1]]),
+        4 => dst
+            .as_chunks_mut::<4>()
+            .0
+            .fill([bits[0], bits[1], bits[2], bits[3]]),
+        8 => dst.as_chunks_mut::<8>().0.fill(bits),
+        _ => unreachable!("invalid element width"),
     }
     c.length = pair(stop, end);
     Ok((stop == end).then_some(c.receiver))

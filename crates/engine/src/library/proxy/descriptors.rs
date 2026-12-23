@@ -64,7 +64,7 @@ pub(super) fn public(
 }
 
 fn snapshot(c: &mut Invocation<'_>, d: Data<Member>) -> Result<Handle, Failure> {
-    let h = object(reflect::reflect(c, d)?)?;
+    let h = object(reflect::reflect(c, Value::Undefined, d)?)?;
     c.heap.set_prototype(h, Prototype::Null)?;
     Ok(h)
 }

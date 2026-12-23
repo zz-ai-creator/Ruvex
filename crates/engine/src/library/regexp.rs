@@ -5,6 +5,7 @@ mod record;
 pub(super) mod replace;
 pub(super) mod scan;
 pub(super) mod statics;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use ruvex_heap::{Handle, PayloadKey};
 use ruvex_regexp::{Error, Pattern};
@@ -71,6 +72,7 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step 
     let Some(number) = c.number_step(last)? else {
         return Ok(None);
     };
+    let metered_hits = c.metered_literal_hits();
     let Search {
         stateful,
         found,
@@ -81,7 +83,10 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step 
         source,
         input,
         |raw, text, work, cache: &mut LiteralCache| match source {
-            PayloadKey::Literal(index) => cache.search(index, raw, text, number, test, work),
+            PayloadKey::Literal(index) => {
+                cache.metered_hits = metered_hits;
+                cache.search(index, raw, text, number, test, work)
+            }
             PayloadKey::Dynamic(_) => cache.dynamic(raw, text, number, test, work),
             _ => Err(UNKNOWN),
         },
@@ -337,15 +342,18 @@ pub(super) fn describe(c: &mut Invocation<'_>, method: Method) -> Step {
     })))
 }
 
-// Direct mapping bounds retained code to four entries of at most 64 KiB.
+// A short associative table keeps colliding pool indices independent.
+// Bound retained pattern storage to 256 KiB and each pattern to 64 KiB.
 // Cache keys are pool indices in a single immutable program. Mutable lastIndex,
 // descriptors, inputs and match results always belong to the current call.
 #[derive(Default)]
 struct LiteralCache {
-    entries: [Option<Compiled>; 4],
+    metered_hits: bool,
+    entries: VecDeque<Compiled>,
+    literal_bytes: usize,
     // Keep a separate, bounded value key. No managed handles or mutable
     // properties survive a call, even if the original object is collected.
-    dynamic: alloc::vec::Vec<(alloc::vec::Vec<u16>, Compiled)>,
+    dynamic: VecDeque<(alloc::vec::Vec<u16>, Compiled)>,
     dynamic_bytes: usize,
     scratch: ruvex_regexp::Scratch,
 }
@@ -357,13 +365,68 @@ struct Compiled {
 }
 impl Compiled {
     fn new(index: u16, raw: &[u16]) -> Result<Self, Failure> {
-        let mut literal = String::new();
-        literal
-            .try_reserve(raw.len() * 3)
-            .map_err(|_| StorageError::Allocation)?;
-        for unit in char::decode_utf16(raw.iter().copied()) {
-            literal.push(unit.map_err(|_| UNKNOWN)?);
+        // Most short patterns fit in a temporary UTF-8 window. The parser
+        // borrows it only for compilation, never for the cached program.
+        let mut bytes = [0u8; 64];
+        if let Some(span) = bytes.get_mut(..raw.len())
+            && raw.iter().all(|&u| u < 128)
+        {
+            for (byte, &unit) in span.iter_mut().zip(raw) {
+                *byte = unit as u8;
+            }
+            return Self::compile(index, core::str::from_utf8(span).map_err(|_| UNKNOWN)?);
         }
+        let mut literal = String::new();
+        if raw.iter().all(|&u| u < 128) {
+            literal
+                .try_reserve_exact(raw.len())
+                .map_err(|_| StorageError::Allocation)?;
+            literal.extend(raw.iter().map(|&u| char::from(u as u8)));
+        } else {
+            literal
+                .try_reserve(raw.len() * 3)
+                .map_err(|_| StorageError::Allocation)?;
+            let flags = raw
+                .rsplit(|&v| v == u16::from(b'/'))
+                .next()
+                .ok_or(UNKNOWN)?;
+            let unicode = flags.contains(&u16::from(b'u')) || flags.contains(&u16::from(b'v'));
+            let mut remaining = raw.len();
+            for unit in char::decode_utf16(raw.iter().copied()) {
+                remaining -= 1;
+                match unit {
+                    Ok(ch) => literal.push(ch),
+                    Err(err) => {
+                        // Only the compiler input is UTF-8. Keep the original
+                        // UTF-16 pattern for source reflection and cache keys.
+                        let slashes = literal.bytes().rev().take_while(|&v| v == b'\\').count();
+                        if slashes % 2 != 0 {
+                            if unicode {
+                                return Err(Failure::Thrown(Exception::SyntaxError));
+                            }
+                            literal.pop();
+                        }
+                        // Braces prevent merging with an adjacent escaped
+                        // surrogate when the original pair was not contiguous.
+                        literal
+                            .try_reserve(8 + remaining * 3)
+                            .map_err(|_| StorageError::Allocation)?;
+                        literal.push_str(if unicode { "\\u{" } else { "\\u" });
+                        for shift in [12, 8, 4, 0] {
+                            let digit = (err.unpaired_surrogate() >> shift) & 15;
+                            literal.push(b"0123456789abcdef"[usize::from(digit)] as char);
+                        }
+                        if unicode {
+                            literal.push('}');
+                        }
+                    }
+                }
+            }
+        }
+        Self::compile(index, &literal)
+    }
+
+    fn compile(index: u16, literal: &str) -> Result<Self, Failure> {
         let (body, flags) = literal
             .strip_prefix('/')
             .and_then(|s| s.rsplit_once('/'))
@@ -392,6 +455,8 @@ struct Search {
     names: alloc::vec::Vec<(usize, alloc::vec::Vec<u16>)>,
 }
 impl LiteralCache {
+    const MAX_LITERALS: usize = 8;
+
     fn search(
         &mut self,
         index: u16,
@@ -401,18 +466,40 @@ impl LiteralCache {
         test: bool,
         work: &mut u64,
     ) -> Result<Search, Failure> {
-        // Keep charging the logical source cost on hits and misses alike.
-        *work = work
-            .checked_sub(raw.len() as u64)
-            .ok_or(StorageError::Work)?;
-        let slot = &mut self.entries[usize::from(index) % 4];
+        let cached = self.entries.iter().find(|item| item.index == index);
+        // The pool index uniquely identifies immutable source in this task.
+        // Pay for a full table probe on a hit, capped at the original cost.
+        let cost = if self.metered_hits && cached.is_some() {
+            raw.len().min(Self::MAX_LITERALS)
+        } else {
+            raw.len()
+        };
+        *work = work.checked_sub(cost as u64).ok_or(StorageError::Work)?;
         let temporary;
-        let compiled = if slot.as_ref().is_some_and(|item| item.index == index) {
-            slot.as_ref().ok_or(StorageError::Kind)?
+        let compiled = if let Some(hit) = cached {
+            hit
         } else {
             let item = Compiled::new(index, raw)?;
-            if item.pattern.reserved_bytes() <= 64 * 1024 {
-                slot.insert(item)
+            let bytes = item.pattern.reserved_bytes();
+            if bytes <= 64 * 1024 {
+                // Evict only on insertion. Repeated matches never rearrange
+                // compiled programs or retain input references.
+                while self.entries.len() >= Self::MAX_LITERALS
+                    || self.literal_bytes + bytes > 256 * 1024
+                {
+                    self.literal_bytes -= self
+                        .entries
+                        .pop_front()
+                        .ok_or(StorageError::Kind)?
+                        .pattern
+                        .reserved_bytes();
+                }
+                self.entries
+                    .try_reserve_exact(1)
+                    .map_err(|_| StorageError::Allocation)?;
+                self.entries.push_back(item);
+                self.literal_bytes += bytes;
+                self.entries.back().ok_or(StorageError::Kind)?
             } else {
                 temporary = item;
                 &temporary
@@ -451,15 +538,15 @@ impl LiteralCache {
                     &temp
                 } else {
                     while self.dynamic.len() >= 4 || self.dynamic_bytes + bytes > 64 * 1024 {
-                        let (old, entry) = self.dynamic.remove(0);
+                        let (old, entry) = self.dynamic.pop_front().ok_or(StorageError::Kind)?;
                         self.dynamic_bytes -= old.capacity() * 2 + entry.pattern.reserved_bytes();
                     }
                     self.dynamic
                         .try_reserve_exact(1)
                         .map_err(|_| StorageError::Allocation)?;
-                    self.dynamic.push((key, compiled));
+                    self.dynamic.push_back((key, compiled));
                     self.dynamic_bytes += bytes;
-                    &self.dynamic.last().ok_or(StorageError::Kind)?.1
+                    &self.dynamic.back().ok_or(StorageError::Kind)?.1
                 }
             } else {
                 temp = compiled;
@@ -548,7 +635,7 @@ mod tests {
                 .found
                 .is_none()
         );
-        assert_eq!(cache.dynamic.last().unwrap().0, other);
+        assert_eq!(cache.dynamic.back().unwrap().0, other);
         for ch in 'b'..='z' {
             let source = [47, ch as u16, 47];
             cache
@@ -617,6 +704,97 @@ mod tests {
         );
     }
     #[test]
+    fn scratch_and_owned_pattern_sources_agree_at_the_boundary() {
+        for n in [60, 61, 62, 63, 64, 65, 128] {
+            for unit in [97, 0x03bb] {
+                let text = alloc::vec![unit; n];
+                let mut literal = alloc::vec![47];
+                literal.extend_from_slice(&text);
+                literal.extend_from_slice(&[47, 103]);
+                let mut cache = LiteralCache::default();
+                let mut work = 1_000_000;
+                let a = cache
+                    .search(0, &literal, &text, 0., true, &mut work)
+                    .unwrap();
+                let b = cache.dynamic(&literal, &text, 0., true, &mut work).unwrap();
+                assert_eq!(a.found, Some(0..n));
+                assert!(a.stateful);
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn metered_hits_keep_match_cost_and_pay_again_after_eviction() {
+        let mut cache = LiteralCache {
+            metered_hits: true,
+            ..Default::default()
+        };
+        let raw = "/[abcdefghijk]/".encode_utf16().collect::<Vec<_>>();
+        let mut remaining = 10000;
+        for i in 0..=8 {
+            cache
+                .search(i, &raw, &[97], 0., true, &mut remaining)
+                .unwrap();
+            if i == 0 {
+                let cold = 10000 - remaining;
+                let warm = cold - raw.len() as u64 + 8;
+                assert!(
+                    cache
+                        .search(0, &raw, &[97], 0., true, &mut (warm - 1))
+                        .is_err()
+                );
+                cache
+                    .search(0, &raw, &[97], 0., true, &mut { warm })
+                    .unwrap();
+            }
+        }
+        assert!(cache.search(0, &raw, &[97], 0., true, &mut 8).is_err());
+        assert!(!cache.entries.iter().any(|entry| entry.index == 0));
+        // Identical UTF-16 contents do not grant a dynamic value an index.
+        let before = remaining;
+        cache
+            .dynamic(&raw, &[97], 0., true, &mut remaining)
+            .unwrap();
+        let cost = before - remaining;
+        assert!(cost > raw.len() as u64);
+        assert!(
+            cache
+                .dynamic(&raw, &[97], 0., true, &mut (cost - 1))
+                .is_err()
+        );
+        let mut exact = cost;
+        cache.dynamic(&raw, &[97], 0., true, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+    }
+    #[test]
+    fn literal_indices_share_capacity_without_aliasing() {
+        let mut cache = LiteralCache::default();
+        let mut fuel = 1_000_000;
+        for i in 0..12 {
+            let raw = alloc::format!("/{i}/").encode_utf16().collect::<Vec<_>>();
+            cache.search(4 * i, &raw, &[], 0., true, &mut fuel).unwrap();
+            assert_eq!(cache.entries.len(), usize::from(i + 1).min(8));
+        }
+        let large = alloc::format!("/{}/", "x".repeat(512))
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        for i in 100..110 {
+            cache.search(i, &large, &[], 0., true, &mut fuel).unwrap();
+            assert!(cache.literal_bytes <= 256 * 1024);
+            assert_eq!(
+                cache.literal_bytes,
+                cache
+                    .entries
+                    .iter()
+                    .map(|e| e.pattern.reserved_bytes())
+                    .sum::<usize>()
+            );
+        }
+        assert!(cache.literal_bytes > 0);
+        assert!(cache.entries.len() < 8, "{}", cache.literal_bytes);
+    }
+    #[test]
     fn oversized_patterns_leave_no_retained_scratch() {
         let mut cache = LiteralCache::default();
         let large = alloc::format!("/{}/", "x".repeat(4096))
@@ -630,7 +808,7 @@ mod tests {
                 ..Default::default()
             })
         );
-        assert!(cache.entries[0].is_none());
+        assert!(cache.entries.is_empty());
         assert_eq!(cache.scratch.reserved_bytes(), 0);
     }
 }

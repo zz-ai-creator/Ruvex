@@ -85,15 +85,27 @@ impl<'a> Part<'a> {
         match self {
             Self::Text(t) => t.len(),
             Self::Word(w) => w.len(),
-            Self::Number(n) => n.as_str().len(),
+            Self::Number(n) => n.as_bytes().len(),
             Self::Integer(s) => s.len(),
+        }
+    }
+    fn write_short(&self, dst: &mut [u16]) {
+        let bytes = match self {
+            Self::Text(t) => return dst.copy_from_slice(t),
+            Self::Word(w) => w.as_bytes(),
+            Self::Number(n) => n.as_bytes(),
+            Self::Integer(s) => s.as_bytes(),
+        };
+        debug_assert!(bytes.is_ascii());
+        for (unit, byte) in dst.iter_mut().zip(bytes) {
+            *unit = u16::from(*byte);
         }
     }
     fn append(&self, text: &mut Vec<u16>) {
         match self {
             Self::Text(t) => text.extend_from_slice(t),
             Self::Word(w) => text.extend(w.encode_utf16()),
-            Self::Number(n) => text.extend(n.as_str().encode_utf16()),
+            Self::Number(n) => text.extend(n.as_bytes().iter().copied().map(u16::from)),
             Self::Integer(s) => text.extend(s.encode_utf16()),
         }
     }
@@ -113,23 +125,35 @@ pub(super) fn key_units(
     Ok(units)
 }
 
+pub(crate) enum Joined {
+    Inline(ruvex_heap::PreparedText),
+    Buffer(Vec<u16>),
+}
+
 pub(crate) fn joined(
     x: View<'_>,
     y: View<'_>,
     store: &Heap,
-    spare: Option<Vec<u16>>,
+    mut spare: Option<ruvex_heap::PreparedText>,
     work: &mut u64,
-) -> Result<(Vec<u16>, bool), StorageError> {
+) -> Result<(Joined, bool), StorageError> {
     let (a, b) = (
         Part::coerce(x, work, store.available())?,
         Part::coerce(y, work, store.available())?,
     );
     let n = a.len().checked_add(b.len()).ok_or(StorageError::Limit)?;
-    let (mut text, reused) = match spare {
+    if let Some((text, reused)) = ruvex_heap::PreparedText::inline(n, &mut spare, |dst| {
+        let (left, right) = dst.split_at_mut(a.len());
+        a.write_short(left);
+        b.write_short(right);
+    }) {
+        return Ok((Joined::Inline(text), reused));
+    }
+    let (mut text, reused) = match spare.and_then(ruvex_heap::PreparedText::into_buffer) {
         Some(t) if t.capacity() == n => (t, true),
         _ => (store.buffer(n)?, false),
     };
     a.append(&mut text);
     b.append(&mut text);
-    Ok((text, reused))
+    Ok((Joined::Buffer(text), reused))
 }

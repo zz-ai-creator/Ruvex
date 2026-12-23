@@ -75,8 +75,8 @@ fn features(p: &Program) -> u32 {
                 bits |= GLOBALS
             }
             OpenVars | EvalScope | BeginScript | DeclareName | InitName | LoadName | DeleteName
-            | ScopedLoad | ScopedStore | ScopedDelete | MissingName | ProbeName | StoreName
-            | StoreLoose => bits |= SCRIPT_NAMES,
+            | ScopedLoad | ScopedStore | ScopedDelete | CaptureLoose | ResolveLoose
+            | MissingName | ProbeName | StoreName | PutLoose | StoreLoose => bits |= SCRIPT_NAMES,
             Enumerate | NextKey => bits |= ENUMERATION,
             ReferenceKey => bits |= REFERENCE_KEY | OBJECTS,
             IteratorKey | AsyncIteratorKey | SyncContinuation | RequireObject => bits |= ITERATION,
@@ -135,7 +135,15 @@ pub const MAX_BYTES: usize = HEADER
     + MAX_CONSTANTS * 14
     + MAX_METADATA;
 const MAX_METADATA: usize = 4 + MAX_CONSTANTS * 8 + MAX_SOURCE_BYTES;
+const SYNTHETIC_TAG: [u8; 4] = *b"STXT";
 const SOURCE_TAG: [u8; 4] = *b"FTXT";
+const LARGE_SOURCE_TAG: [u8; 4] = *b"LTXT";
+
+fn large_source(ranges: &[(u32, u32)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(a, b)| b.saturating_sub(a) as usize > ruvex_bytecode::MAX_FUNCTION_BYTES)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -221,6 +229,12 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, Error> {
 }
 
 pub fn encode(program: &Program) -> Result<Vec<u8>, Error> {
+    let offsets = program.synthetic_offsets();
+    let extra = if offsets.is_empty() {
+        0
+    } else {
+        4 + offsets.len() * 4
+    };
     let flags = features(program);
     let layout = Layout {
         functions: (flags & FUNCTIONS != 0).then_some(program.functions().len()),
@@ -231,9 +245,9 @@ pub fn encode(program: &Program) -> Result<Vec<u8>, Error> {
         units: program.strings().iter().map(Vec::len).sum(),
         integers: program.integers().len(),
         limbs: program.integers().iter().map(Vec::len).sum(),
-        metadata: program
-            .function_text()
-            .map_or(0, |data| 4 + 8 * data.ranges.len() + data.text.len()),
+        metadata: program.function_text().map_or(0, |data| {
+            4 + 8 * data.ranges.len() + data.text.len() + extra
+        }),
     };
     let len = layout.length()?;
     let mut out = reserved(len)?;
@@ -295,10 +309,25 @@ pub fn encode(program: &Program) -> Result<Vec<u8>, Error> {
         }
     }
     if let Some(data) = program.function_text() {
-        out.extend_from_slice(&SOURCE_TAG);
+        out.extend_from_slice(if !offsets.is_empty() {
+            if large_source(&data.ranges) {
+                return Err(Error::Limit);
+            }
+            &SYNTHETIC_TAG
+        } else if large_source(&data.ranges) {
+            &LARGE_SOURCE_TAG
+        } else {
+            &SOURCE_TAG
+        });
         for &(start, end) in &data.ranges {
             out.extend_from_slice(&start.to_le_bytes());
             out.extend_from_slice(&end.to_le_bytes());
+        }
+        if !offsets.is_empty() {
+            out.extend_from_slice(&(offsets.len() as u32).to_le_bytes());
+            for offset in offsets {
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
         }
         out.extend_from_slice(data.text.as_bytes());
     }
@@ -459,7 +488,8 @@ pub fn decode(bytes: &[u8]) -> Result<Program, Error> {
     if layout.metadata == 0 {
         return Ok(program);
     }
-    if input.next::<4>()? != SOURCE_TAG {
+    let tag = input.next::<4>()?;
+    if !matches!(tag, SOURCE_TAG | LARGE_SOURCE_TAG | SYNTHETIC_TAG) {
         return Err(Error::Features);
     }
     let count = program.functions().len();
@@ -467,10 +497,30 @@ pub fn decode(bytes: &[u8]) -> Result<Program, Error> {
     for _ in 0..count {
         ranges.push((input.word()?, input.word()?));
     }
+    if large_source(&ranges) != (tag == LARGE_SOURCE_TAG) {
+        return Err(Error::Layout);
+    }
+    let mut offsets = Vec::new();
+    if tag == SYNTHETIC_TAG {
+        let count = input.count()?;
+        if count == 0 || count > input.0.len() / 9 {
+            return Err(Error::Layout);
+        }
+        offsets = reserved(count)?;
+        for _ in 0..count {
+            offsets.push(input.word()?);
+        }
+    }
     let mut bytes = reserved(input.0.len())?;
     bytes.extend_from_slice(input.0);
     let text = alloc::string::String::from_utf8(bytes).map_err(|_| Error::Layout)?;
-    program
-        .with_function_text(FunctionText { text, ranges })
-        .map_err(Error::Invalid)
+    let source = FunctionText { text, ranges };
+    if tag == LARGE_SOURCE_TAG {
+        program.with_large_function_text(source)
+    } else {
+        program
+            .with_function_text(source)
+            .and_then(|p| p.with_synthetic_offsets(offsets))
+    }
+    .map_err(Error::Invalid)
 }

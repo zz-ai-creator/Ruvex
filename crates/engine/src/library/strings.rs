@@ -1,6 +1,7 @@
 //! Primitive String operations use UTF-16 offsets, including lone surrogates.
 use super::*;
 mod casing;
+mod normalization;
 use alloc::vec::Vec;
 use ruvex_heap::{PayloadKey, text_charge};
 
@@ -16,9 +17,11 @@ fn copy(c: &mut Invocation<'_>, v: Slot, start: usize, end: usize) -> Step {
     if start == 0 && c.string_length(v) == Some(end) {
         return Ok(Some(v));
     }
-    let mut units = c.heap.buffer(end - start)?;
-    units.extend_from_slice(&c.string_units(v).ok_or(StorageError::Kind)?[start..end]);
-    result(c, units)
+    let units = &c.string_units(v).ok_or(StorageError::Kind)?[start..end];
+    let text = c.heap.copied_text(units)?;
+    Ok(Some(Value::String(PayloadKey::Dynamic(
+        text.publish(c.heap)?,
+    ))))
 }
 
 fn code(n: f64, points: bool) -> Result<u32, Failure> {
@@ -29,7 +32,7 @@ fn code(n: f64, points: bool) -> Result<u32, Failure> {
         }
         Ok(cp)
     } else {
-        Ok((n % 65536.) as i32 as u16 as u32)
+        Ok(u32::from(ruvex_value::to_uint32(n) as u16))
     }
 }
 
@@ -43,14 +46,57 @@ fn push(units: &mut Vec<u16>, cp: u32) {
     }
 }
 
+fn dense_codes(c: &Invocation<'_>, points: bool) -> Result<Option<Vec<u16>>, Failure> {
+    let Some(values) = c.dense_argument_numbers() else {
+        return Ok(None);
+    };
+    let mut units = c.count as usize;
+    for value in values.clone() {
+        let Some(n) = value else { return Ok(None) };
+        // Validate the numeric prefix before reserving output. On a non-number
+        // the general path still performs all observable conversions in order.
+        if points && code(n, true)? >= 0x10000 {
+            units = units.checked_add(1).ok_or(StorageError::Limit)?;
+        }
+    }
+    let mut out = c.heap.buffer(units)?;
+    for value in values {
+        let n = value.expect("immutable numeric arguments");
+        if points {
+            push(&mut out, n as u32);
+        } else {
+            out.push(ruvex_value::to_uint32(n) as u16);
+        }
+    }
+    Ok(Some(out))
+}
+
 fn from_codes(c: &mut Invocation<'_>, points: bool) -> Step {
+    if c.output.is_none()
+        && c.count >= 8
+        && let Some(units) = dense_codes(c, points)?
+    {
+        return result(c, units);
+    }
     // Primitive-only calls require just one output buffer. A conversion that
     // may call the guest keeps completed codes in a private traced array.
+    // Count supplementary units during the existing object scan. Never
+    // coerce arguments here: conversions and errors must stay in order.
+    let mut numeric = true;
+    let mut units = c.count as usize;
     if c.output.is_none() {
         for i in 0..c.count {
-            if matches!(c.argument(i)?, Value::Object(_)) {
-                c.output = Some(c.heap.array()?);
-                break;
+            match c.argument(i)? {
+                Value::Object(_) => {
+                    c.output = Some(c.heap.array()?);
+                    break;
+                }
+                Value::Number(n) => {
+                    if points && (65536.0..=1114111.0).contains(&n) {
+                        units = units.checked_add(1).ok_or(StorageError::Limit)?;
+                    }
+                }
+                _ => numeric = false,
             }
         }
     }
@@ -77,9 +123,23 @@ fn from_codes(c: &mut Invocation<'_>, points: bool) -> Step {
         }
         return result(c, out);
     }
+    if numeric {
+        let mut out = c.heap.buffer(units)?;
+        for i in 0..c.count {
+            let Value::Number(n) = c.argument(i)? else {
+                return Err(StorageError::Kind.into());
+            };
+            push(&mut out, code(n, points)?);
+        }
+        return result(c, out);
+    }
     let mut out = c.heap.buffer(c.count as usize)?;
     for i in 0..c.count {
-        let cp = code(c.number(c.argument(i)?)?, points)?;
+        let n = match c.argument(i)? {
+            Value::Number(n) => n,
+            other => c.number(other)?,
+        };
+        let cp = code(n, points)?;
         if cp >= 0x10000 && text_charge(out.len() + 2)? > c.heap.available() {
             return Err(StorageError::Limit.into());
         }
@@ -168,7 +228,11 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
         v
     };
     match method {
-        LowerCase | UpperCase => casing::call(c, value, method == UpperCase),
+        LowerCase | UpperCase | LocaleLower | LocaleUpper => {
+            casing::call(c, value, matches!(method, UpperCase | LocaleUpper))
+        }
+        Normalize => normalization::call(c, value),
+        LocaleCompare => normalization::compare(c, value),
         Trim | TrimStart | TrimEnd => {
             let (start, end) =
                 utf16::trim_bounds(units(c, value)?, method != TrimEnd, method != TrimStart);
@@ -178,6 +242,19 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
         IndexOf | LastIndexOf | StartsWith | EndsWith | Includes => search::find(c, value, method),
         Split => search::split(c, value),
         Repeat | PadStart | PadEnd => build::fill(c, value, method),
+        HtmlAnchor => build::html(c, value, "a", Some("name")),
+        HtmlBig => build::html(c, value, "big", None),
+        HtmlBlink => build::html(c, value, "blink", None),
+        HtmlBold => build::html(c, value, "b", None),
+        HtmlFontcolor => build::html(c, value, "font", Some("color")),
+        HtmlFontsize => build::html(c, value, "font", Some("size")),
+        HtmlFixed => build::html(c, value, "tt", None),
+        HtmlItalics => build::html(c, value, "i", None),
+        HtmlLink => build::html(c, value, "a", Some("href")),
+        HtmlSmall => build::html(c, value, "small", None),
+        HtmlStrike => build::html(c, value, "strike", None),
+        HtmlSub => build::html(c, value, "sub", None),
+        HtmlSup => build::html(c, value, "sup", None),
         Concat => build::concat(c, value),
         CharAt | At | CharCodeAt | CodePointAt | Slice | Substring | Substr => {
             indexed(c, value, method)

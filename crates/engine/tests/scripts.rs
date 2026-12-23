@@ -34,6 +34,66 @@ fn check(parts: &[&str], expected: Progress<'_>, last: u16) {
 }
 
 #[test]
+fn lexical_names_can_shadow_global_prototype_properties() {
+    check(
+        &[
+            "function read(){return Array}",
+            "let Array=42;typeof this.Array==='function'&&read()",
+        ],
+        Progress::Done(Value::Number(42.)),
+        1,
+    );
+    check(
+        &[
+            "const Number=42;",
+            "try{Number=0}catch(e){e instanceof TypeError&&Number}",
+        ],
+        Progress::Done(Value::Number(42.)),
+        1,
+    );
+    check(
+        &[
+            "'use strict';toString=42;typeof Object.prototype.toString==='function'&&globalThis.toString",
+        ],
+        Progress::Done(Value::Number(42.)),
+        0,
+    );
+    check(
+        &["Object.prototype.extra=42;", "extra"],
+        Progress::Done(Value::Number(42.)),
+        1,
+    );
+    check(
+        &["delete Object.prototype.toString;typeof toString==='undefined'&&42"],
+        Progress::Done(Value::Number(42.)),
+        0,
+    );
+    check(
+        &["typeof toString==='function'&&42"],
+        Progress::Done(Value::Number(42.)),
+        0,
+    );
+    for name in [
+        "toString",
+        "toLocaleString",
+        "valueOf",
+        "constructor",
+        "__proto__",
+    ] {
+        check(
+            &[&format!("const {name}=42;"), &format!("(()=>{name})()")],
+            Progress::Done(Value::Number(42.)),
+            1,
+        );
+    }
+    check(
+        &["const toString=42;typeof globalThis.toString==='function'&&toString"],
+        Progress::Done(Value::Number(42.)),
+        0,
+    );
+}
+
+#[test]
 fn scripts_have_separate_declaration_phases_and_one_shared_realm() {
     let ok = Progress::Done(Value::Number(42.));
     for parts in [
@@ -527,4 +587,49 @@ fn multiline_members_and_arrow_statement_boundaries() {
     ] {
         check(&[source], Progress::Done(Value::Number(42.)), 0);
     }
+}
+
+#[test]
+fn name_updates_preserve_lexical_and_object_boundaries() {
+    for source in [
+        "item={n:41};item.n+this.item",
+        "'use strict';item={n:41};item.n+this.item",
+        "function f(){eval('var item=7');item={n:40};return item.n}f()+item.n+this.item",
+        "let n=0;try{fixed=42}catch(e){if(e instanceof TypeError)n=40}n+fixed+this.item",
+        "let n=0;try{pending=42}catch(e){if(e instanceof ReferenceError)n=40}let pending=1;n+pending+this.item",
+    ] {
+        check(
+            &["this.item=1;let item={n:1};const fixed=1", source],
+            Progress::Done(Value::Number(42.)),
+            1,
+        );
+    }
+}
+
+#[test]
+fn mixed_script_reference_modes() {
+    let setup = "let n=0;Object.setPrototypeOf(this,new Proxy({x:1},{has(){return ++n%2===1},get(){throw 1}}))";
+    let strict = "'use strict';try{x;throw 2}catch(e){if(!(e instanceof ReferenceError))throw e}42";
+    let loose = "if(x!==undefined)throw 3;42";
+    for parts in [[setup, strict, loose], [setup, loose, strict]] {
+        check(&parts, Progress::Done(Value::Number(42.)), 2);
+    }
+    check(
+        &[
+            setup,
+            "'use strict';function readStrict(){return x}",
+            "try{readStrict();throw 2}catch(e){if(!(e instanceof ReferenceError))throw e}42",
+        ],
+        Progress::Done(Value::Number(42.)),
+        2,
+    );
+    check(
+        &[
+            setup,
+            "function readLoose(){return x}",
+            "'use strict';if(readLoose()!==undefined)throw 3;42",
+        ],
+        Progress::Done(Value::Number(42.)),
+        2,
+    );
 }

@@ -23,8 +23,8 @@ pub enum EnumerationTarget {
 #[derive(Clone, Copy, Debug)]
 pub enum Statement {
     Enter,
-    Resource(bool),
-    Release(bool),
+    Resource(bool, bool),
+    Release(bool, Option<usize>),
     Exit,
     Declare {
         kind: Kind,
@@ -144,11 +144,25 @@ impl Parser<'_> {
             | "export" | "extends" | "finally" | "for" | "function" | "if" | "import" | "in"
             | "instanceof" | "new" | "return" | "super" | "switch" | "this" | "throw" | "try"
             | "typeof" | "var" | "void" | "while" | "with" => {
-                return Err(self.error(if escaped || !literal {
-                    ErrorKind::InvalidBinding
-                } else {
-                    ErrorKind::Expected
-                }));
+                return Err(self.error(
+                    if escaped
+                        || !literal
+                        || matches!(
+                            name.as_ref(),
+                            "case"
+                                | "catch"
+                                | "debugger"
+                                | "default"
+                                | "finally"
+                                | "in"
+                                | "instanceof"
+                        )
+                    {
+                        ErrorKind::InvalidBinding
+                    } else {
+                        ErrorKind::Expected
+                    },
+                ));
             }
             "yield" if self.yield_reserved => return Err(self.error(ErrorKind::InvalidBinding)),
             "await" if await_reserved || self.module => {
@@ -240,10 +254,19 @@ impl Parser<'_> {
                 }
                 continue;
             }
+            if self.tail().starts_with("++") || self.tail().starts_with("--") {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
             let name = self.binding_name(Some(kind))?;
             self.skip()?;
             let init = if self.assignment() {
                 Some(self.relation_expr(0, 0, allow_in)?)
+            } else if (!allow_in || self.newline_at != Some(self.pos))
+                && (operators::infix(self.tail(), allow_in).is_some()
+                    || self.tail().starts_with("++")
+                    || self.tail().starts_with("--"))
+            {
+                return Err(self.error(ErrorKind::InvalidBinding));
             } else if kind == Kind::Const
                 && (allow_in || !matches!(identifier_prefix(self.tail()), Some("in" | "of")))
             {
@@ -282,6 +305,7 @@ pub struct EvalContext {
     pub strict: bool,
     pub new_target: bool,
     pub super_property: bool,
+    pub super_call: bool,
     pub field: bool,
 }
 pub fn parse_scoped_eval(s: &str, context: EvalContext) -> Result<Script, Error> {
@@ -292,10 +316,25 @@ pub fn parse_lexical_eval<'a>(
     context: EvalContext,
     names: impl Iterator<Item = &'a str>,
 ) -> Result<Script, Error> {
-    let mut p = Parser::new(s)?;
+    parse_bounded(s, context, names, MAX_BYTES)
+}
+
+/// Set the byte budget for one script. The absolute ceiling is 256 KiB.
+/// Nesting, syntax node and binding limits remain unchanged.
+pub fn parse_script_with_limit(s: &str, limit: usize) -> Result<Script, Error> {
+    parse_bounded(s, EvalContext::default(), core::iter::empty(), limit)
+}
+fn parse_bounded<'a>(
+    s: &str,
+    context: EvalContext,
+    names: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> Result<Script, Error> {
+    let mut p = Parser::bounded(s, limit)?;
     p.strict = context.strict;
     p.new_target = context.new_target;
     p.super_property = context.super_property;
+    p.super_call = context.super_call;
     let statements = body(&mut p)?;
     if context.field
         && let Some(at) = crate::classes::invalid_field_arguments(s, &p.nodes, &p.functions)
@@ -366,7 +405,7 @@ impl Parser<'_> {
                 prologue = false;
                 continue;
             }
-            let expr = self.statement(out, true)?;
+            let expr = self.statement_at(out, true, Some(!body))?;
             if prologue {
                 let Some(index) = expr else {
                     prologue = false;
@@ -380,6 +419,12 @@ impl Parser<'_> {
                         Some("'use strict'" | "\"use strict\"")
                     )
                 {
+                    if let Some(at) = self.legacy_escape {
+                        return Err(Error {
+                            at,
+                            kind: ErrorKind::InvalidToken,
+                        });
+                    }
                     self.strict = true;
                     self.own_strict = true;
                 }
@@ -391,7 +436,7 @@ impl Parser<'_> {
     fn resources(
         &mut self,
         out: &mut Vec<Statement>,
-        pending: &mut Vec<bool>,
+        pending: &mut Vec<(usize, bool)>,
         allowed: bool,
         header: bool,
     ) -> Result<bool, Error> {
@@ -439,8 +484,8 @@ impl Parser<'_> {
             pending
                 .try_reserve(1)
                 .map_err(|_| self.error(ErrorKind::Allocation))?;
-            pending.push(asynchronous);
-            add(out, Statement::Resource(asynchronous), self)?;
+            pending.push((out.len(), asynchronous));
+            add(out, Statement::Resource(asynchronous, false), self)?;
             add(
                 out,
                 Statement::Declare {
@@ -484,10 +529,23 @@ impl Parser<'_> {
         }
         Ok(true)
     }
-    fn release_resources(&self, out: &mut Vec<Statement>, pending: Vec<bool>) -> Result<(), Error> {
-        for asynchronous in pending.into_iter().rev() {
+    fn release_resources(
+        &self,
+        out: &mut Vec<Statement>,
+        pending: Vec<(usize, bool)>,
+    ) -> Result<(), Error> {
+        let shared = pending.len() > 1 && pending.iter().any(|&(_, a)| a);
+        if shared {
+            let (index, asynchronous) = pending[0];
+            out[index] = Statement::Resource(asynchronous, true);
+        }
+        for (offset, (_, asynchronous)) in pending.into_iter().enumerate().rev() {
             add(out, Statement::Finally, self)?;
-            add(out, Statement::Release(asynchronous), self)?;
+            add(
+                out,
+                Statement::Release(asynchronous, shared.then_some(offset)),
+                self,
+            )?;
             add(out, Statement::EndTry, self)?;
         }
         Ok(())
@@ -496,6 +554,10 @@ impl Parser<'_> {
         self.skip()?;
         if self.take(t) {
             Ok(())
+        } else if matches!(t, "(" | ";" | "{" | ":") || (t == ")" && self.tail().starts_with(';')) {
+            // Control headers require an opening parenthesis. Classic for
+            // separators never participate in automatic semicolon insertion.
+            Err(self.error(ErrorKind::InvalidToken))
         } else {
             Err(self.error(ErrorKind::Expected))
         }
@@ -573,7 +635,7 @@ impl Parser<'_> {
             self,
         )?;
         if let Some(a) = resource {
-            add(out, Statement::Resource(a), self)?;
+            add(out, Statement::Resource(a, false), self)?;
             add(
                 out,
                 Statement::Try {
@@ -586,7 +648,7 @@ impl Parser<'_> {
         self.statement(out, false)?;
         if let Some(a) = resource {
             add(out, Statement::Finally, self)?;
-            add(out, Statement::Release(a), self)?;
+            add(out, Statement::Release(a, None), self)?;
             add(out, Statement::EndTry, self)?;
         }
         add(
@@ -607,7 +669,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    // "using of" starts an assignment to the identifier using. Only
+    // An initializer permits a resource named of in a classic loop. Only
     // "await using of of" can declare a resource named of here.
     fn resource_head(&mut self) -> Result<Option<bool>, Error> {
         let asynchronous = match identifier_prefix(self.tail()) {
@@ -638,11 +700,17 @@ impl Parser<'_> {
         let Some(binding) = identifier_prefix(&self.s[self.pos..]) else {
             return Ok(None);
         };
-        if matches!(binding, "in" | "instanceof") || (!asynchronous && binding == "of") {
+        if matches!(binding, "in" | "instanceof") {
             return Ok(None);
         }
         self.pos += binding.len();
         self.skip()?;
+        if !asynchronous && binding == "of" {
+            return Ok((self.tail().starts_with('=')
+                && !self.tail().starts_with("==")
+                && !self.tail().starts_with("=>"))
+            .then_some(false));
+        }
         if identifier_prefix(self.tail()) == Some("of") {
             return Ok(Some(true));
         }
@@ -723,18 +791,12 @@ impl Parser<'_> {
                         let [Statement::Declare { name, init, .. }] = out[start..] else {
                             return Err(self.error(ErrorKind::InvalidBinding));
                         };
-                        if init.is_some() {
-                            // Sloppy var initializers depend on Annex B.
-                            return Err(self.error(
-                                if kind == Kind::Var
-                                    && !self.strict
-                                    && identifier_prefix(self.tail()) == Some("in")
-                                {
-                                    ErrorKind::Expected
-                                } else {
-                                    ErrorKind::InvalidBinding
-                                },
-                            ));
+                        if init.is_some()
+                            && (kind != Kind::Var
+                                || self.strict
+                                || identifier_prefix(self.tail()) != Some("in"))
+                        {
+                            return Err(self.error(ErrorKind::InvalidBinding));
                         }
                         return self.enumeration(
                             out,
@@ -777,18 +839,7 @@ impl Parser<'_> {
                                 return Err(self.error(ErrorKind::InvalidBinding));
                             }
                         }
-                        match place.form {
-                            Form::Name
-                                if self.strict && identifier::restricted(place.span, self.s) =>
-                            {
-                                return Err(self.error(ErrorKind::InvalidBinding));
-                            }
-                            Form::Name | Form::Property { .. } => {}
-                            form if form.invalid_place() => {
-                                return Err(self.error(ErrorKind::InvalidBinding));
-                            }
-                            _ => return Err(self.error(ErrorKind::Expected)),
-                        }
+                        self.check_place(init, false)?;
                         return self.enumeration(out, asynchronous, EnumerationTarget::Place(init));
                     }
                     add(out, Statement::Expression(init), self)?;
@@ -833,7 +884,7 @@ impl Parser<'_> {
         let tail = if keyword == "do" {
             self.skip()?;
             if identifier_prefix(self.tail()) != Some("while") {
-                return Err(self.error(ErrorKind::Expected));
+                return Err(self.error(ErrorKind::InvalidToken));
             }
             self.pos += 5;
             self.expect_token("(")?;
@@ -886,7 +937,7 @@ impl Parser<'_> {
                     self.statement(out, true)?;
                     continue;
                 }
-                _ => return Err(self.error(ErrorKind::Expected)),
+                _ => return Err(self.error(ErrorKind::InvalidToken)),
             };
             self.expect_token(":")?;
             started = true;
@@ -936,6 +987,9 @@ impl Parser<'_> {
                     self.block(out, None)?;
                     add(out, Statement::Exit, self)?;
                 } else {
+                    if identifier_prefix(self.tail()).is_none() {
+                        return Err(self.error(ErrorKind::InvalidBinding));
+                    }
                     let name = self.binding_name(None)?;
                     self.expect_token(")")?;
                     self.block(out, Some(Some(name)))?;
@@ -973,11 +1027,28 @@ impl Parser<'_> {
         out: &mut Vec<Statement>,
         list_item: bool,
     ) -> Result<Option<usize>, Error> {
+        self.statement_at(out, list_item, list_item.then_some(true))
+    }
+
+    // Labels in statement lists inherit the enclosing declaration scope.
+    // A label in a single-statement position cannot introduce a function.
+    fn statement_at(
+        &mut self,
+        out: &mut Vec<Statement>,
+        list_item: bool,
+        label_block: Option<bool>,
+    ) -> Result<Option<usize>, Error> {
         self.skip()?;
         if self.take(";") {
             return Ok(None);
         }
         let keyword = identifier_prefix(&self.s[self.pos..]);
+        if keyword == Some("else")
+            || self.tail().starts_with('*')
+            || (!list_item && self.tail().is_empty())
+        {
+            return Err(self.error(ErrorKind::InvalidToken));
+        }
         if let Some(raw) = keyword {
             let start = self.pos;
             let rest = &self.s[start + raw.len()..];
@@ -1029,13 +1100,27 @@ impl Parser<'_> {
                         },
                         false,
                     ));
-                    self.statement(out, false)?;
+                    self.statement_at(out, false, label_block)?;
                     self.nesting -= 1;
                     self.labels.pop();
                     add(out, Statement::EndLabel, self)?;
                     return Ok(None);
                 }
             }
+        }
+        if keyword == Some("debugger") {
+            // Without an attached debugger the statement completes empty.
+            // It has no expression that could continue across a newline.
+            self.pos += "debugger".len();
+            self.skip()?;
+            if self.take(";")
+                || self.tail().is_empty()
+                || self.tail().starts_with('}')
+                || self.newline_at == Some(self.pos)
+            {
+                return Ok(None);
+            }
+            return Err(self.error(ErrorKind::InvalidToken));
         }
         if matches!(keyword, Some("using" | "await")) {
             self.resources(out, &mut Vec::new(), false, false)?;
@@ -1051,9 +1136,7 @@ impl Parser<'_> {
         }
         // The module item parser consumes export declarations before
         // entering statement grammar. A nested list cannot contain one.
-        if self.module
-            && (keyword == Some("export") || (self.level == 0 && keyword == Some("return")))
-        {
+        if keyword == Some("export") || (self.level == 0 && keyword == Some("return")) {
             return Err(self.error(ErrorKind::InvalidToken));
         }
         if self.strict && keyword == Some("with") {
@@ -1172,6 +1255,9 @@ impl Parser<'_> {
                     self,
                 )?;
             }
+            if self.newline_at != Some(self.pos) && self.tail().starts_with('=') {
+                return Err(self.error(ErrorKind::InvalidToken));
+            }
         } else if keyword == Some("throw") {
             self.pos += 5;
             self.skip()?;
@@ -1190,15 +1276,25 @@ impl Parser<'_> {
             self.bindings(kind, out, true)?;
         } else {
             if keyword == Some("function") || self.async_function_ahead()? {
+                let conditional =
+                    !list_item && matches!(out.last(), Some(Statement::If(_) | Statement::Else));
                 if !list_item {
-                    let mut end = out.len();
-                    while end > 0 && matches!(out[end - 1], Statement::Label) {
-                        end -= 1;
-                    }
-                    if matches!(out.get(end.wrapping_sub(2)), Some(Statement::With(_))) {
+                    if self.strict
+                        || keyword == Some("async")
+                        || (!conditional && label_block.is_none())
+                    {
                         return Err(self.error(ErrorKind::InvalidBinding));
                     }
-                    return Err(self.error(ErrorKind::Expected));
+                    let mark = (self.pos, self.newline_at, self.trailing);
+                    self.pos += "function".len();
+                    self.skip()?;
+                    if self.tail().starts_with('*') {
+                        return Err(self.error(ErrorKind::InvalidBinding));
+                    }
+                    (self.pos, self.newline_at, self.trailing) = mark;
+                    if conditional {
+                        add(out, Statement::Enter, self)?;
+                    }
                 }
                 let n = self.function(self.pos as u32, 0, FunctionKind::Declaration)?;
                 let Form::Function(index) = self.nodes[n].form else {
@@ -1210,10 +1306,13 @@ impl Parser<'_> {
                     Statement::Function {
                         name,
                         index,
-                        block: true,
+                        block: list_item || conditional || label_block == Some(true),
                     },
                     self,
                 )?;
+                if conditional {
+                    add(out, Statement::Exit, self)?;
+                }
                 return Ok(None);
             }
             let index = self.sequence(0, true)?;
@@ -1227,6 +1326,25 @@ impl Parser<'_> {
         {
             return Ok(expression);
         }
+        if matches!(identifier_prefix(self.tail()), Some("else" | "function"))
+            || self.tail().starts_with(['\'', '"'])
+            || self.tail().starts_with(|c: char| c.is_ascii_digit())
+        {
+            return Err(self.error(ErrorKind::InvalidToken));
+        }
+        // ASI was ruled out above. Adjacent identifiers cannot form a
+        // single expression and a block-bodied arrow cannot be assigned to.
+        if let Some(index) = expression {
+            match self.nodes[index].form {
+                Form::Name | Form::This if identifier_prefix(self.tail()).is_some() => {
+                    return Err(self.error(ErrorKind::InvalidToken));
+                }
+                Form::Function(_) if self.tail().starts_with('=') => {
+                    return Err(self.error(ErrorKind::InvalidBinding));
+                }
+                _ => {}
+            }
+        }
         Err(self.error(ErrorKind::Trailing))
     }
 }
@@ -1234,6 +1352,260 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn async_prefix_and_single_statement_declarations() {
+        for src in [
+            "'use strict'; if(x) function f(){}",
+            "'use strict'; if(x); else function f(){}",
+            "'use strict'; a:b:function f(){}",
+            "while(x) label:function f(){}",
+            "with(x) label:function f(){}",
+            "if(x) async function f(){}",
+            "if(x);else function /* gap */ *f(){}",
+            "label: async function* f(){}",
+            "label: function* f(){}",
+            "if (x) a: b: function f() {}",
+            "if (x); else a: function f() {}",
+            "f(1,,2)",
+            "new C(,x)",
+            "async\n(x)=>x",
+            "async /*\n*/ (x)=>x",
+            r"\u0061sync () => {}",
+            r"void \u0061sync function f(){}",
+            "let f = ...x => x",
+        ] {
+            assert!(
+                matches!(
+                    parse_script(src),
+                    Err(Error {
+                        kind: ErrorKind::InvalidToken | ErrorKind::InvalidBinding,
+                        ..
+                    })
+                ),
+                "{src}"
+            );
+        }
+        for src in [
+            "async\n(x)",
+            "async\nfunction f(){}",
+            r"let \u0061sync = x=>x; \u0061sync(1)",
+            r"\u0061sync => 1",
+            "if(x){ async function* f(){} }",
+            "let f = async (...x) => x",
+            "f(1,)",
+            "new C(...args,)",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn debugger_terminates_without_an_expression() {
+        for src in [
+            "debugger",
+            "if (true) debugger; else debugger;",
+            "debugger\n(1)",
+            "function f(){debugger}",
+            "obj.debugger",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+        for src in [
+            "(debugger)",
+            "debugger()",
+            "debugger 1",
+            "function f.a(){}",
+            "function f,g(){}",
+            "function f(){&1}",
+            "let s='' ''",
+        ] {
+            assert!(
+                matches!(
+                    parse_script(src),
+                    Err(Error {
+                        kind: ErrorKind::InvalidToken | ErrorKind::InvalidBinding,
+                        ..
+                    })
+                ),
+                "{src}"
+            );
+        }
+    }
+    #[test]
+    fn invalid_primary_and_statement_boundaries() {
+        for src in [
+            "switch(x){case:break;}",
+            "this value",
+            ";-->",
+            "({x=1})",
+            "//\n.source",
+            "/a//.source",
+            "a.'key'",
+            "a?.'key'",
+            "???",
+            "try",
+            "try{} catch('x'){}",
+            "try{} finally(x){}",
+            "switch(x);",
+            "switch(x){x;}",
+            "case = 1",
+            "finally = 1",
+            "break = 1",
+            "continue = 1",
+            "in = 1",
+        ] {
+            assert!(
+                matches!(
+                    parse_script(src),
+                    Err(Error {
+                        kind: ErrorKind::InvalidToken | ErrorKind::InvalidBinding,
+                        ..
+                    })
+                ),
+                "{src}"
+            );
+        }
+        for src in [
+            ".25",
+            "x ? .25 : .5",
+            "/a/ / .5",
+            "a.default",
+            "let x; ({x=1}={})",
+            "(({x=1})=>x)({})",
+            "this instanceof Object",
+            "x?.1:.2",
+            "a?.catch",
+            "try{} catch({x}){}",
+            "try{} catch{}",
+            "switch(x){case .1:break;default:;}",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn loop_headers_require_explicit_separators_and_bodies() {
+        for src in [
+            "for(a;b){}",
+            "for(a\nb;c){}",
+            "for(a;b;c;){}",
+            "do {};while(false)",
+            "if(a)else x",
+            "if(a)x else y",
+            "{1 2}",
+            "for(x of a) function f(){}",
+            "for(x in a) l:function f(){}",
+        ] {
+            assert!(
+                matches!(
+                    parse_script(src),
+                    Err(Error {
+                        kind: ErrorKind::InvalidToken | ErrorKind::InvalidBinding,
+                        ..
+                    })
+                ),
+                "{src}"
+            );
+        }
+        for src in [
+            "for(;;);",
+            "if(a)x\nelse y",
+            "for(x of a){function f(){}}",
+            "{1\n2}",
+            "do{}while(false) x",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+    }
+    #[test]
+    fn expression_boundaries_and_automatic_semicolons() {
+        for src in [
+            "function(){}",
+            "async function*(){}",
+            "()=>{} = x",
+            "{}=x",
+            "yield x=1",
+            "(yield x)=1",
+            "x\n++;",
+            "x\r--;",
+        ] {
+            assert!(
+                matches!(
+                    parse_script(src),
+                    Err(Error {
+                        kind: ErrorKind::InvalidBinding | ErrorKind::InvalidToken,
+                        ..
+                    })
+                ),
+                "{src}"
+            );
+        }
+        for src in [
+            "(function(){})",
+            "let g=async function*(){}",
+            "yield\nx=1",
+            "(yield in x)",
+            "x\n++y",
+            "function* f(){yield x=1}",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+    }
+    #[test]
+    fn assignment_target_types() {
+        assert!(parse_script("var x\n++y;for(var k in obj){}").is_ok());
+        for src in [
+            "(x+y)=1",
+            "(x,y)++",
+            "++(x?y:z)",
+            "(x=y)=2",
+            "new F()=1",
+            "f()``=1",
+            "f() ||= 1",
+            "import('x')=0",
+            "'use strict';(f())++",
+            "'use strict';for(f() of a);",
+            "for(x+y in a);",
+            "for([{get x(){}}] of a);",
+            "var x += 1;",
+            "var --x;",
+            "var x++;",
+            "var x in obj;",
+            "var x && 1;",
+            "let x ??= 1;",
+            "({default}=o);",
+            "({extends}=o);",
+            "for({[x](){}} of a);",
+            "for({'x'} in a);",
+            "for({1} of a);",
+            "for({...x, y} in a);",
+            "for({x:{m(){}}} in a);",
+            "for([...{set x(v){}}] of a);",
+        ] {
+            assert!(
+                matches!(
+                    parse_script(src),
+                    Err(Error {
+                        kind: ErrorKind::InvalidBinding,
+                        ..
+                    })
+                ),
+                "{src}"
+            );
+        }
+        for src in [
+            "(x)=1",
+            "(obj.x)++",
+            "[x]=a",
+            "({x}=a)",
+            "f()+=1",
+            "(f())++",
+            "for(f() of a);",
+            "'use strict';f().x=1",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+    }
     #[test]
     fn iteration_grammar_and_head_boundaries() {
         for s in [

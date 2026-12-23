@@ -24,9 +24,11 @@ def check(root, host, prefixes):
             counts[result] += 1
         batch.clear()
 
+    paths = tuple("test/" + prefix for prefix in prefixes if not prefix.startswith("@"))
+    realms = "@createRealm" in prefixes
     for entry in run.linked_sources(root / "tests.tar.gz", root / "cases.jsonl"):
         path = entry[0]["path"]
-        if path.startswith(tuple("test/" + prefix for prefix in prefixes)):
+        if path.startswith(paths) or (realms and b"$262.createRealm" in entry[2]):
             batch.append(entry)
             if len(batch) == 32:
                 flush()

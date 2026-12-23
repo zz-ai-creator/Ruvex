@@ -53,27 +53,16 @@ impl<V> Properties<V> {
         layout: &StaticLayout<T>,
         materialize: impl Fn(&T) -> Data<V>,
     ) -> Result<bool, TryReserveError> {
-        if !self.extensible
-            || matches!(
-                self.entries.last(),
-                Some(Field {
-                    key: Name::Symbol(_),
-                    ..
-                })
-            )
-            || layout.0.iter().any(|(key, _)| {
-                self.entries
-                    .iter()
-                    .any(|entry| entry.key.text() == Some(*key))
-            })
+        if !self.entries.flags().extensible
+            || self.string_count() != self.physical_count()
+            || layout.0.iter().any(|(key, _)| self.position(key).is_some())
         {
             return Ok(false);
         }
-        self.entries.try_reserve_exact(layout.count())?;
+        let entries = self.entries.reserve_full(layout.count())?;
         for (key, item) in layout.0 {
-            self.entries.push(Field {
+            entries.push(Field {
                 key: Name::Borrowed(key),
-                index: None,
                 data: materialize(item),
             });
         }

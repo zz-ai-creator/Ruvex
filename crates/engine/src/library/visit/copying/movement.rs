@@ -132,10 +132,23 @@ fn range(c: &mut Invocation<'_>, owner: Handle, op: Method) -> Result<(), Failur
     let from = src + delta;
     let to = dst + delta;
     let v = if op == ArrayFill {
-        c.argument(0)?
+        let value = c.argument(0)?;
+        let done = c.fill_array_prefix(owner, to, count - i, value);
+        if done != 0 {
+            put(c, POSITION, i + done)?;
+            c.phase = CONTINUE;
+            return Ok(());
+        }
+        value
     } else if c.phase == STORE {
         slot(c, ITEM)?
     } else {
+        let done = c.move_array_prefix::<false>(owner, from, to, count - i, backward);
+        if done != 0 {
+            put(c, POSITION, i + done)?;
+            c.phase = CONTINUE;
+            return Ok(());
+        }
         let Some(field) = c.present_field(owner, from)? else {
             return Ok(());
         };
@@ -215,7 +228,29 @@ fn reverse(c: &mut Invocation<'_>, owner: Handle) -> Result<(), Failure> {
         }
         NEXT_PAIR => {
             c.discard_setter_result();
-            put(c, POSITION, lower + 1)?;
+            let next = lower + 1;
+            let done = if next < mid
+                && slot(c, LOW_PRESENT)? == Value::Boolean(true)
+                && slot(c, HIGH_PRESENT)? == Value::Boolean(true)
+            {
+                c.move_array_prefix::<true>(owner, next, upper - 1, mid - next, false)
+            } else {
+                0
+            };
+            if done != 0 {
+                // Keep the same scratch roots as the last completed pair.
+                let low = c
+                    .heap
+                    .direct_index(owner, (upper - done) as u32)?
+                    .ok_or(StorageError::Kind)?;
+                let high = c
+                    .heap
+                    .direct_index(owner, (lower + done) as u32)?
+                    .ok_or(StorageError::Kind)?;
+                save(c, ITEM, low)?;
+                save(c, HIGH_VALUE, high)?;
+            }
+            put(c, POSITION, next + done)?;
             c.phase = LOWER;
         }
         _ => return Err(StorageError::Kind.into()),

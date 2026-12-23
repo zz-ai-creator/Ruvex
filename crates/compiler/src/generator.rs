@@ -19,7 +19,7 @@ impl Emitter<'_> {
             self.words.push(Op::Empty.abc(dst, 0, 0));
         }
         self.words
-            .try_reserve(if self.async_generator { 128 } else { 64 })
+            .try_reserve(if self.async_generator { 192 } else { 64 })
             .map_err(|_| Error::Allocation)?;
         if delegate {
             return self.delegate_yield(span, depth, dst);
@@ -78,7 +78,6 @@ impl Emitter<'_> {
         self.words.push(Op::Empty.abc(arg, 0, 0));
         self.words.push(Op::Empty.abc(kind, 0, 0));
         let call = self.words.len();
-        self.words.push(Op::Call.abc(dst, callee, 1));
         if self.async_generator {
             control::await_step(
                 &mut self.words,
@@ -93,6 +92,8 @@ impl Emitter<'_> {
                     number: tmp,
                 },
             );
+        } else {
+            self.words.push(Op::Call.abc(dst, callee, 1));
         }
         self.words.push(Op::RequireObject.abc(dst, 0, 0));
         self.words.push(done);
@@ -128,20 +129,33 @@ impl Emitter<'_> {
                 control::patch(span, &mut self.words, on_throw, Op::IfFalse, test)?;
             }
             self.words.push(key);
-            self.words.push(Op::Get.abc(callee, callee + 1, test));
-            self.words.push(Op::Null.abc(test, 0, 0));
-            self.words.push(Op::Equal.abc(test, callee, test));
+            if self.async_generator {
+                control::async_resume_method(&mut self.words, callee, test);
+            } else {
+                self.words.push(Op::Get.abc(callee, callee + 1, test));
+            }
+            self.words.push(Op::IsNullish.abc(test, callee, 0));
             self.words.push(branch(self.words.len(), test)?);
             if abrupt {
-                let keys = if self.async_generator {
-                    Some([
-                        self.text_word(span, Op::Text, callee, "done")?,
-                        self.text_word(span, Op::Text, callee, "value")?,
-                    ])
+                let mode = if self.async_generator {
+                    // Async-from-sync throw closes synchronously, but the
+                    // caller observes its rejection only after an await.
+                    // Keep the reason out of Promise resolution: a thrown
+                    // thenable must never be assimilated here.
+                    let native = control::marker(&mut self.words);
+                    let reject = control::marker(&mut self.words);
+                    control::close_iterator(&mut self.words, callee, test, return_key, false);
+                    self.words.push(Exception::TypeError.raise());
+                    control::patch(span, &mut self.words, reject, Op::Guard, tmp)?;
+                    self.words.push(Op::Empty.abc(dst, 0, 0));
+                    control::await_value(&mut self.words, dst, test);
+                    self.words.push(Op::Throw.abc(tmp, 0, 0));
+                    control::patch(span, &mut self.words, native, Op::IfFalse, callee + 4)?;
+                    control::CloseMode::MissingAsyncThrow
                 } else {
-                    None
+                    control::CloseMode::Sync
                 };
-                control::close_protocol(&mut self.words, callee, test, return_key, false, keys);
+                control::close_protocol(&mut self.words, callee, test, return_key, false, mode);
                 self.words.push(Exception::TypeError.raise());
             } else {
                 if self.async_generator {

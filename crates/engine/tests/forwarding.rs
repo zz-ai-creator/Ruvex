@@ -32,6 +32,69 @@ fn check(src: &str) {
 }
 
 #[test]
+fn list_reads_keep_snapshots_and_conversion_order() {
+    for s in [
+        "let a=[{valueOf(){a[1]=0;return 41}},42];String.fromCodePoint.apply(null,a).charCodeAt(1)",
+        "let a=[0,42];Object.defineProperty(a,0,{get(){a[1]=41;return 1}});Reflect.apply((x,y)=>x+y,null,a)",
+        "let a=[1,,0];Object.setPrototypeOf(a,{1:41});Reflect.apply((x,y)=>x+y,null,a)",
+        "let a=[21,21];function f(x,y){a[1]=0;return x+arguments[1]}f.apply(null,a)",
+        "function f(a,b,c){return a+b+c}f.bind(null,10).apply(null,[20,12])",
+        "let a=String.fromCharCode(55296);let s=(''+a)+'';s.charCodeAt(0)===55296?42:0",
+        "let o={valueOf(){return 42}};Number(''+o)",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn append_respects_inherited_index_descriptors() {
+    for s in [
+        "let n=0;Object.defineProperty(Array.prototype,'0',{set(v){n=v}});let a=[];a[0]=42;n+a.length",
+        "Object.defineProperty(Object.prototype,'1',{value:42,writable:false});let a=[0];a[1]=0;a.length===1?a[1]:0",
+        "let a=[];Object.setPrototypeOf(a,{set 0(v){this.result=v}});a[0]=42;a.result",
+        "let a=[];Object.preventExtensions(a);a[0]=3;a.length===0?42:0",
+        "let a=[];Object.defineProperty(a,'length',{writable:false});a[0]=3;a.length===0?42:0",
+        "let a=[];a.tag=1;a[0]=42;Object.keys(a).join(',')==='0,tag'?a[0]:0",
+        "let a=[];a[0]={x:42};let b=a[0];a.length=0;b.x",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn property_stores_preserve_operands_across_callbacks() {
+    for s in [
+        "function f(){let a=[],i=0;a[i]=i;return a[0]+42}f()",
+        "function f(){let a=[],b=a,i=0;a[(a=[],i)]=42;return b[i]}f()",
+        "function f(){let a=[],i=0;a[i]=(i=42);return a[0]}f()",
+        "function f(){let a=[],b=a,i=0;a[i]=(a=[],42);return b[i]}f()",
+        "function f(){let x=41,a={set k(v){x++}};let n=a.k=x;return n+x-41}f()",
+        "function f(){let a={},k={toString(){return 'v'}},v=21;a[k]=v;return a.v+(a[k]=v)}f()",
+        "function f(){let a=new Proxy({},{set(t,k,v){t[k]=v;return true}}),i=0,v=42;a[i]=v;return a[i]}f()",
+        "function f(){'use strict';let a=Object.freeze({}),i=0;try{a[i]=i}catch(e){return e instanceof TypeError?42:0}}f()",
+        "function f(){let a=[],i=0;for(;i<6;i++)a[i]=i;return a[5]+37}f()",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
+fn array_mutations_box_primitive_receivers_once() {
+    for s in [
+        "let n=0;let a={get length(){n++;return {valueOf(){n++;return 1}}},set length(v){n+=v}};Array.prototype.push.call(a,38);a[1]+n",
+        "let a={0:42,length:{valueOf(){return {}},toString(){return '1'}}};Array.prototype.pop.call(a)",
+        "let a={length:{valueOf(){throw 42}}};try{Array.prototype.push.call(a,0)}catch(e){0 in a?0:e}",
+        "Array.prototype.push.call(false,1,2)+40",
+        "Array.prototype.pop.call(3)===undefined?42:0",
+        "try{Array.prototype.push.call('abc',4)}catch(e){e instanceof TypeError?42:0}",
+        "try{Array.prototype.pop.call('abc')}catch(e){e instanceof TypeError?42:0}",
+        "let box;Object.defineProperty(Boolean.prototype,'length',{get(){box=this;return 0},set(n){if(this===box)this.sum=this[0]+n}});Array.prototype.push.call(true,41);box.sum",
+    ] {
+        check(s)
+    }
+}
+
+#[test]
 fn call_uses_actuals_and_the_original_receiver() {
     for s in [
         "function f(x){return this.v+x}f.call({v:40},2)",
@@ -192,5 +255,136 @@ fn unobserved_slots_preserve_shape_and_writes() {
         "function g(){'use strict';return this}let f=g.call;f.apply(g,[42])",
     ] {
         check(src)
+    }
+}
+
+#[test]
+fn dense_argument_runs_stop_before_observable_reads() {
+    for src in [
+        "let a=[1,2,3,4,5,27];((...v)=>v.reduce((x,y)=>x+y)).apply(null,a)",
+        "let a=[1,2,3,0],n=0;Object.defineProperty(a,2,{get(){n++;a[3]=42;return 0}});String.fromCodePoint.apply(null,a).charCodeAt(3)*n",
+        "let a=[1,2,,4];Object.setPrototypeOf(a,{2:42});Reflect.apply((a,b,c)=>c,null,a)",
+        "let a=[1,2,3,4];Object.defineProperty(a,2,{get(){throw 42}});try{Math.max.apply(null,a)}catch(e){e}",
+        "let a=[1,2,3,42];function F(a,b,c,d){this.v=d}Reflect.construct(F,a).v",
+        "let a=[1,2,3,42];let n=0;let p=new Proxy(a,{get(t,k){n++;return t[k]}});Math.max.apply(null,p)===42&&n===5?42:0",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn dense_snapshot_pauses_match_single_steps() {
+    let p = compile_script("let a=[];for(let i=0;i<43;i++)a[i]=i;Reflect.apply(Math.max,null,a)")
+        .unwrap();
+    for slice in [2, 3, 5, 17, 64] {
+        let mut reference = Task::start(&p, 1 << 18).unwrap();
+        let mut batched = Task::start(&p, 1 << 18).unwrap();
+        for turn in 0..4096 {
+            let mut spent = 0;
+            let mut finished = false;
+            for _ in 0..slice {
+                spent += 1;
+                match reference.resume(&mut 1) {
+                    Progress::Paused => {}
+                    Progress::Done(Value::Number(42.)) => {
+                        finished = true;
+                        break;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            let mut budget = slice;
+            let actual = batched.resume(&mut budget);
+            assert_eq!(
+                actual,
+                if finished {
+                    Progress::Done(Value::Number(42.))
+                } else {
+                    Progress::Paused
+                }
+            );
+            assert_eq!(budget, slice - spent);
+            assert_eq!(batched.position(), reference.position());
+            assert_eq!(
+                batched.heap_stats().live_bytes,
+                reference.heap_stats().live_bytes
+            );
+            if finished {
+                break;
+            }
+            if turn % 3 == 0 {
+                batched.collect().unwrap();
+                reference.collect().unwrap();
+            }
+            assert!(turn < 4095);
+        }
+    }
+}
+
+#[test]
+fn numeric_list_borrow_preserves_snapshots_and_coercion_order() {
+    for src in [
+        "let a=[42,2,0];Object.defineProperty(a,2,{get(){a[0]=0;return 3}});Math.max.apply(null,a)",
+        "let a=[42,2,0];Object.defineProperty(a,2,{get(){a.length=0;return 3}});Reflect.apply(String.fromCharCode,null,a).charCodeAt(0)",
+        "let a=[1,2,{valueOf(){a[3]=1;return 0}},42];Math.max.apply(null,a)",
+        "let a=[1,2,{valueOf(){a[3]=1;return 0}},42];String.fromCodePoint.apply(null,a).charCodeAt(3)",
+        "let a=[-1,2,3];Object.defineProperty(a,2,{get(){throw 42}});try{String.fromCodePoint.apply(null,a)}catch(e){e}",
+        "let a=[1,2,,3];Object.setPrototypeOf(a,{2:42});Math.max.apply(null,a)",
+        "let a=[1,2,3];let f=new Proxy(Math.max,{apply(t,b,v){a[0]=0;return v[0]+41}});f.apply(null,a)",
+        "let a=[1,2,3];function f(x){a[0]=0;return x+41}Reflect.apply(f,null,a)",
+        "let a=[0,-0];Object.is(Math.min.apply(null,a),-0)?42:0",
+        "let a=[3,4];Math.hypot.apply(null,a)+37",
+        "let a=[0x1f600,42];String.fromCodePoint.apply(null,a).charCodeAt(2)",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn numeric_reductions_keep_order_after_batch_boundaries() {
+    for src in [
+        "Math.max.apply(null,[1,3,20,42,9])",
+        "Math.min.apply(null,[90,53,80,42,99])",
+        "Object.is(Math.min.apply(null,[1,0,-0,0,2]),-0)?42:0",
+        "Object.is(Math.max.apply(null,[-1,-0,0,-0]),0)?42:0",
+        "let n=0;Math.max.apply(null,[1,2,NaN,{valueOf(){n++;return 0}},4]);n*42",
+        "let n=0;try{Math.min.apply(null,[1,NaN,3,{valueOf(){throw 42}},5])}catch(e){n=e}n",
+        "Math.hypot.apply(null,[0,0,3,4,0])+37",
+        "Math.max.apply(null,Array(42).fill(42))",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn restricted_function_properties_and_strict_arguments_share_the_thrower() {
+    for source in [
+        "for(let k of ['caller','arguments']){let d=Object.getOwnPropertyDescriptor(Function.prototype,k);if(!d.configurable||d.enumerable||d.get!==d.set||Object.isExtensible(d.get))throw 1;for(let f of [function(){'use strict'},()=>1,(function(){}).bind(null),class X{},function*(){},async function(){}]){try{f[k];throw 1}catch(e){if(!(e instanceof TypeError))throw e}try{f[k]=1;throw 1}catch(e){if(!(e instanceof TypeError))throw e}}}42",
+        "function f(){'use strict';let d=Object.getOwnPropertyDescriptor(arguments,'callee');if(d.configurable||d.enumerable||d.get!==d.set||d.get!==Object.getOwnPropertyDescriptor(Function.prototype,'caller').get)throw 1}f();42",
+        "function f(){'use strict';if(Object.hasOwn(arguments,'caller'))throw 1;try{arguments.callee;throw 1}catch(e){if(!(e instanceof TypeError))throw e}}f();42",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn strict_shorthand_preserves_reference_identity_in_literals_and_targets() {
+    check(
+        "(function(){'use strict';let a={eval,arguments};return a.eval===eval&&a.arguments===arguments&&a.arguments[0]})(42)",
+    );
+    check(
+        "(function(){'use strict';[{eval}.x]=[];[...{arguments}.x]=[];({a:{arguments}.x}={});({...{eval}.x}={});return 42})()",
+    );
+}
+
+#[test]
+fn binding_callable_proxies_observes_prototype_then_own_length_then_name() {
+    for source in [
+        "let log='',proto={},p=new Proxy(function(){},{getPrototypeOf(){log+='p';return proto},getOwnPropertyDescriptor(t,k){log+='d';return {value:3,configurable:true}},get(t,k){log+=k==='length'?'l':'n';return k==='length'?3:'test'}});let b=Function.prototype.bind.call(p,null,1);log==='pdln'&&b.length===2&&b.name==='bound test'&&Object.getPrototypeOf(b)===proto&&42",
+        "let log='',p=new Proxy(function(){},{getPrototypeOf(){log+='p';return null},getOwnPropertyDescriptor(){log+='d'},get(t,k){log+=k;return 'ok'}});let b=Function.prototype.bind.call(p);log==='pdname'&&b.length===0&&b.name==='bound ok'&&Object.getPrototypeOf(b)===null&&42",
+        "let p=new Proxy(function(){},{getPrototypeOf(){throw 42},getOwnPropertyDescriptor(){throw 1}});try{Function.prototype.bind.call(p);throw 1}catch(e){e}",
+        "let p=new Proxy(function(){},{getOwnPropertyDescriptor(){throw 42},get(){throw 1}});try{Function.prototype.bind.call(p);throw 1}catch(e){e}",
+    ] {
+        check(source);
     }
 }

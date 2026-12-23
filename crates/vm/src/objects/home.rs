@@ -24,7 +24,8 @@ impl Access<'_> {
         // OrdinarySetWithOwnDescriptor inspects only the receiver's own
         // descriptor. Its prototype cannot supply a second setter.
         let mut next = Data::ordinary(value);
-        if let Some(own) = self.heap.observed_member(receiver, &key)? {
+        let own = self.heap.observed_member(receiver, &key)?;
+        if let Some(own) = own {
             if !matches!(own.value, Member::Value(_)) || !own.attributes.writable {
                 return Ok(false);
             }
@@ -35,7 +36,8 @@ impl Access<'_> {
         }
         match self.heap.numeric_key(receiver, &key)? {
             NumericKey::Ordinary => Ok(self.heap.define(receiver, key, next, |_, _| false)?),
-            NumericKey::Element(i) => {
+            // DefineOwnProperty rejects a missing element before conversion.
+            NumericKey::Element(i) if own.is_some() => {
                 let input = if let Value::Object(h) = value {
                     let Some(v) = self.primitive(h, state)? else {
                         return Ok(true);
@@ -80,12 +82,35 @@ impl Access<'_> {
             };
         }
         let (found, name) = if let Value::Symbol(id) = index {
-            (lookup_symbol(self.heap, self.global, parent, id)?, None)
+            (lookup_symbol(self.heap, parent, id)?, None)
         } else {
             let name = self.key(index)?;
-            (lookup(self.heap, self.global, parent, &name)?, Some(name))
+            (
+                lookup(
+                    self.heap,
+                    self.library,
+                    self.names,
+                    self.global,
+                    parent,
+                    &name,
+                )?,
+                Some(name),
+            )
         };
         match found {
+            Found::InvalidIndex(owner) => {
+                // Integer-indexed assignment ignores an invalid index on a
+                // distinct receiver. A direct store still converts the value.
+                if matches!(receiver, Value::Object(h) if h == owner) {
+                    let set = if op == Op::StrictSetSuper {
+                        Op::StrictSet
+                    } else {
+                        Op::Set
+                    };
+                    self.write(set, receiver, index, value, state)?;
+                }
+                return Ok(());
+            }
             Found::Restricted => return Err(TYPE),
             Found::Intrinsic => return Err(PROTOTYPE),
             Found::Accessor {

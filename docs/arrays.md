@@ -117,6 +117,15 @@ The [standard library call protocol](intrinsics.md) also covers Array.isArray, A
 
 ## Binary storage
 
+Fixed and growable buffers share storage across typed arrays and DataView. Growth preserves the prefix and zeroes new bytes. A slice has independent storage and checks the species result. Transfer, ordinary resize, and host detachment reject shared receivers. By default the backing allocation remains local to the task.
+
+On targets supporting 64-bit and pointer atomics, the host-memory feature exposes `SharedBlock::new(len, maximum, limit)` and `Task::with_shared_memory`. Clone a block handle into independent tasks to make it available as the configured namespace's `shared` property. Each task has its own wrapper and prototypes. The backing store reserves the maximum size in advance and each importing heap budgets the full allocation. Naturally aligned integers share sequentially consistent 64-bit words. Updates retry on conflicting changes to neighboring lanes. An unaligned DataView operation spanning two words or a bulk copy can be observed in parts.
+
+Atomics integer operations capture the initial view length before index conversion and revalidate storage after guest conversions. The final read and update are one non-suspending interpreter step. Local and cross-agent waitAsync queues use the backing buffer and byte offset, so overlapping views can notify one another in FIFO order. Without a host scheduler, synchronous waits return immediately on a mismatch or zero timeout and report an unsupported host binding if they would block. A configured [agent host](native-modules.md#agent-host) controls blocking permission, monotonic time, sleep and cancellation. When blocking is forbidden, synchronous wait throws TypeError after observable argument conversions.
+
+Hosts can opt in to finite deadlines with `Task::set_wait_for_timers(true)`. After `Progress::Paused`, check `waiting_ms()`. If a deadline is present, supply elapsed time through `advance_waits(Duration)` before resuming. The host controls the clock. No OS timer or thread is created. An exported block has 32 pending waiter slots. Additional subscriptions fail with a resource limit. The shared queue serializes registration, cancellation, and notification with a short spin lock. No guest or host callbacks run under that lock. With timer polling enabled, an infinite peer wait reports positive infinity. The host must poll with `advance_waits` on the waiting task to deliver notifications, even when elapsed time is zero. A local infinite wait alone does not keep a task alive. Terminal tasks cancel outstanding subscriptions. Completed tasks cannot be restarted by advancing time.
+
+
 `ruvex-buffer` implements the storage operations below the JavaScript object layer. Run `cargo buffer` to exercise the library on its own. It uses `no_std` and `alloc`, without VM, heap, parser or I/O dependencies.
 
 - A block owns its bytes. It distinguishes attached empty storage from a detached block. A maximum permits resizing. Shrinking can retain capacity, and regrowth zeroes the exposed bytes. Size zero releases the reservation.
@@ -145,7 +154,7 @@ The [typed array constructors](https://tc39.es/ecma262/2026/#sec-typedarray-obje
 | 4 | Int32, Uint32, Float32 | |
 | 8 | Float64 | BigInt64, BigUint64 |
 
-Construct a view from a length, an unshared buffer, another typed array, an iterable or an array-like object. A buffer argument shares storage. A typed array argument copies the values and rejects a change of numeric domain. Iterable construction collects the values before conversion. Array-like construction interleaves reads and conversions. The inherited `from` and `of` methods check the result of a custom constructor before writing elements.
+Construct a view from a length, an ArrayBuffer or SharedArrayBuffer, another typed array, an iterable or an array-like object. A buffer argument shares storage. A typed array argument copies the values and rejects a change of numeric domain. Iterable construction collects the values before conversion. Array-like construction interleaves reads and conversions. The inherited `from` and `of` methods check the result of a custom constructor before writing elements.
 
 ```js
 let samples = Uint16Array.of(4, 12, 21);

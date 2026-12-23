@@ -6,7 +6,7 @@ fn check(
     start: usize,
     expected: Option<core::ops::Range<usize>>,
 ) {
-    let p = Pattern::compile(body, flags).unwrap();
+    let p = Pattern::compile(body, flags).unwrap_or_else(|e| panic!("{body}: {e:?}"));
     let input = text.encode_utf16().collect::<Vec<_>>();
     assert_eq!(
         p.find(&input, start, &mut 10000).unwrap(),
@@ -251,4 +251,74 @@ fn set_operations_are_bounded() {
     assert!(matches!(Pattern::compile(&src, "v"), Err(Error::Limit)));
     let p = Pattern::compile("[[a-z]--[abc]]", "v").unwrap();
     assert_eq!(p.find(&[100], 0, &mut 5), Err(Error::Budget));
+}
+
+#[test]
+fn scoped_modifiers() {
+    check("(?i-:a(?-i:b)c)d", "", "AbCd", 0, Some(0..4));
+    check("(?i:a(?-i:b)c)d", "", "ABCD", 0, None);
+    check("(?-i:a)b", "i", "aB", 0, Some(0..2));
+    check(r"(a)(?i:\1)", "", "aA", 0, Some(0..2));
+    check(r"(?i:(a))\1", "", "Aa", 0, None);
+    check(r"(?i:[a-z])+Z", "", "ABZ", 0, Some(0..3));
+    check(r"(?i:[a-z])+Z", "", "ABz", 0, None);
+    check(r"(?i:[[a-z]&&[b]])", "v", "B", 0, Some(0..1));
+    check("(?ms:^a.b$)", "", "x\na\nb\ny", 0, Some(2..5));
+    check("(?<=a(?i:b))c", "", "aBc", 0, Some(2..3));
+    check("(?s:.)|a.", "", "a\n", 0, Some(0..1));
+    for bad in ["(?-:)", "(?i-i:)", "(?s--i:)", "(?mm:)", "(?g:a)", "(?i)"] {
+        assert!(
+            matches!(Pattern::compile(bad, ""), Err(Error::Invalid)),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn finite_sets_preserve_order_and_backtracking() {
+    check(r"[\q{a|abc|ab|}]", "v", "abc", 0, Some(0..3));
+    check(r"[\q{ab|abc}]c$", "v", "abc", 0, Some(0..3));
+    check(r"[\q{|abc}]x", "v", "x", 0, Some(0..1));
+    check(r"[\q{a|ab|c}&&\q{ab|c}]", "v", "aab", 0, Some(1..3));
+    check(r"[\q{ab|bc}--\q{AB}]", "iv", "ABBC", 0, Some(2..4));
+    check(r"[\q{k|ab}&&\q{K|AB}]", "iv", "K", 0, Some(0..1));
+    check(r"(?<=[\q{ab|cd}])z", "v", "abz", 0, Some(2..3));
+    check(r"[^\q{ab}&&a]", "v", "x", 0, Some(0..1));
+    assert!(matches!(
+        Pattern::compile(r"[^\q{ab}]", "v"),
+        Err(Error::Invalid)
+    ));
+}
+#[test]
+fn emoji_sequences_are_single_class_elements() {
+    check(
+        r"^\p{Emoji_Keycap_Sequence}$",
+        "v",
+        "1\u{fe0f}\u{20e3}",
+        0,
+        Some(0..3),
+    );
+    check(
+        r"[\p{RGI_Emoji_Flag_Sequence}--\q{🇯🇵}]",
+        "v",
+        "🇯🇵 🇫🇷",
+        0,
+        Some(5..9),
+    );
+    check(r"[\p{Basic_Emoji}&&\p{ASCII}]", "v", "A", 0, None);
+    check(r"\p{RGI_Emoji}", "v", "👩‍🚀", 0, Some(0..5));
+}
+
+#[test]
+fn legacy_surrogate_class_ranges() {
+    for body in ["[🐸]", r"[\🐸]", "[🐸-\\uDFFF]", "[A-🐸]"] {
+        check(body, "", "🐸", 0, Some(0..1));
+        check(body, "", "🐸", 1, Some(1..2));
+    }
+    check("[^🐸]", "", "🐸x", 0, Some(2..3));
+    check("[🐸]", "u", "🐸", 0, Some(0..2));
+    check("[🐸]", "v", "🐸", 0, Some(0..2));
+    check(r"\🐸+", "", "🐸🐸", 0, Some(0..2));
+    assert!(Pattern::compile("[🐸-🐸]", "").is_err());
+    assert!(Pattern::compile(r"[\🐸]", "u").is_err());
 }

@@ -2,32 +2,38 @@
 #![no_std]
 extern crate alloc;
 mod arena;
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+pub use ruvex_buffer::SharedBlock;
+pub use ruvex_buffer::Update;
+mod realms;
 mod regexp;
 pub use regexp::RegExpStatics;
 mod collect;
 mod environment;
 mod object;
 mod private;
+mod waiters;
 pub use private::PrivateElement;
 mod roots;
 pub use object::{
-    CallTarget, Callable, CollectionKind, EnumerationStep, FieldName, FieldView, GeneratorFrame,
-    GeneratorState, Iteration, Job, Member, Namespace, NumericKey, PayloadKey, PropertyValue,
-    Prototype, Realm, Scalar, Settlement,
+    Accessors, CallTarget, Callable, CollectionKind, EnumerationStep, FieldName, FieldView,
+    GeneratorFrame, GeneratorState, Iteration, Job, Member, MemoryRead, Namespace, NumericKey,
+    PayloadKey, PropertyValue, Prototype, Realm, Scalar, Settlement,
 };
 pub use object::{MethodTable, PropertyKey};
 pub use ruvex_object::{Attributes, Data, LENGTH, Resize};
 pub use ruvex_value::Symbol;
+mod dense;
 mod sequence;
 #[cfg(test)]
 mod tests;
 mod text;
 
 pub use arena::{Handle, Heap, HeapStats};
-pub use object::Element;
+pub use object::{Element, IndexedWrites, NumberFields};
 pub use roots::{Root, RootScope};
 
-pub use text::text_charge;
+pub use text::{PreparedText, text_charge};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageError {

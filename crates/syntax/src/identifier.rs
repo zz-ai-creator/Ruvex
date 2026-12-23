@@ -154,6 +154,30 @@ mod tests {
     }
 
     #[test]
+    fn strict_shorthand_reads_restricted_names_without_binding_them() {
+        for src in [
+            "'use strict'; ({eval, arguments})",
+            r"'use strict'; ({\u0065val, arg\u0075ments})",
+            "'use strict'; [...{arguments}.x] = []",
+            "'use strict'; ({...{eval}.x} = {})",
+        ] {
+            parse_script(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        }
+        for src in [
+            "({true})",
+            "({false})",
+            "({null})",
+            "({if})",
+            "'use strict'; ({eval} = {})",
+            "'use strict'; let {arguments} = {}",
+            "'use strict'; ({yield})",
+            "({eval = 1})",
+        ] {
+            assert!(parse_script(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
     fn invalid_continuations_and_reserved_bindings_have_definite_errors() {
         for s in [
             "var a\u{2e2f};",

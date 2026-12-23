@@ -97,7 +97,13 @@ Use the platform suffix for the host executable. A delivery batch is capped at 2
 
 ### Memory hook conformance
 
-The [task-scoped memory operations](../docs/native-modules.md#task-scoped-memory-operations) let the test host provide `$262.detachArrayBuffer` and `$262.gc`. Other host facilities remain incomplete. A missing capability is recorded separately from a JavaScript throw. Use `cargo host-memory` to exercise isolation and grants.
+The [task-scoped memory operations](../docs/native-modules.md#task-scoped-memory-operations) let the test host provide `$262.global`, experimental `$262.createRealm`, `$262.evalScript`, `$262.detachArrayBuffer` and `$262.gc`. Other host facilities remain incomplete. A missing capability is recorded separately from a JavaScript throw. Use `cargo host-memory` to exercise isolation and grants.
+
+### Agent conformance
+
+The native test host grants agent operations for linked agent scripts and tests specifying a blocking policy. Each case owns a fresh group of up to 16 workers. Workers execute independent compiled scripts with separate heaps and the same instruction limit. Bounded channels deliver shared blocks and copied reports. The host joins workers at teardown, including workers still waiting for a broadcast. Failure to provide a requested host capability cannot satisfy a negative JavaScript test.
+
+The test host implements a one-shot timeout callback using a private waitAsync location and host-driven monotonic polling. It retains the pinned harness scripts. Blocking permission is independent of async support. Agent cases run in separate subprocess batches under the same partition deadline, with a four-second group budget. This host does not model every embedding or provide a general event loop.
 
 ### Array reduction conformance
 
@@ -152,6 +158,8 @@ table. The linker visits only reachable sources and performs no filesystem
 lookup. The host bundles siblings for dynamic import, including named static
 dependencies between siblings. Parent paths, nested directories and JSON
 resources are outside this transport.
+
+Script packets containing `import` also carry sibling fixtures. A script runs as a script, but importing its own URL evaluates a separate module instance once per task.
 
 An entry syntax failure, a dependency resolution failure and a runtime throw
 have distinct statuses. Only an exact phase and error match earns credit.

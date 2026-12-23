@@ -6,7 +6,7 @@ pub fn trim_char(unit: u16) -> bool {
 }
 
 /// Convert an unsigned power-of-two integer with one final binary64 rounding.
-fn prefixed(bytes: &[u8], width: u32) -> f64 {
+fn prefixed(bytes: &[u16], width: u32) -> f64 {
     if bytes.is_empty() {
         return f64::NAN;
     }
@@ -14,7 +14,10 @@ fn prefixed(bytes: &[u8], width: u32) -> f64 {
     let mut bits = 0usize;
     let mut sticky = false;
     for &b in bytes {
-        let Some(digit) = char::from(b).to_digit(1 << width) else {
+        let Some(digit) = u8::try_from(b)
+            .ok()
+            .and_then(|v| char::from(v).to_digit(1 << width))
+        else {
             return f64::NAN;
         };
         for k in (0..width).rev() {
@@ -54,32 +57,119 @@ pub fn parse_number(mut units: &[u16], scratch: &mut [u8]) -> Option<f64> {
         return Some(0.0);
     }
     let out = scratch.get_mut(..units.len())?;
-    for (dest, &src) in out.iter_mut().zip(units) {
-        if src > 127 {
-            return Some(f64::NAN);
-        }
-        *dest = src as u8;
-    }
-    if let [b'0', letter, tail @ ..] = &*out {
-        match letter.to_ascii_lowercase() {
-            b'b' => return Some(prefixed(tail, 1)),
-            b'o' => return Some(prefixed(tail, 3)),
-            b'x' => return Some(prefixed(tail, 4)),
+    if let [48, letter, tail @ ..] = units {
+        match letter {
+            66 | 98 => return Some(prefixed(tail, 1)),
+            79 | 111 => return Some(prefixed(tail, 3)),
+            88 | 120 => return Some(prefixed(tail, 4)),
             _ => {}
         }
     }
-    let token = core::str::from_utf8(out).ok()?;
-    match token {
-        "Infinity" | "+Infinity" => Some(f64::INFINITY),
-        "-Infinity" => Some(f64::NEG_INFINITY),
-        _ if out
-            .iter()
-            .all(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')) =>
-        {
-            Some(token.parse::<f64>().unwrap_or(f64::NAN))
-        }
-        _ => Some(f64::NAN),
+    // Nineteen decimal digits always fit u64. Convert once to binary64,
+    // then apply the sign to preserve negative zero.
+    let (digits, negative) = match units {
+        [45, rest @ ..] => (rest, true),
+        [43, rest @ ..] => (rest, false),
+        _ => (units, false),
+    };
+    if let Some(value) = short_decimal(digits) {
+        return Some(if negative { -value } else { value });
     }
+    if digits.len() == 8
+        && digits
+            .iter()
+            .copied()
+            .eq(b"Infinity".iter().copied().map(u16::from))
+    {
+        return Some(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    for (dest, &src) in out.iter_mut().zip(units) {
+        let byte = src as u8;
+        if src > 127 || !matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') {
+            return Some(f64::NAN);
+        }
+        *dest = byte;
+    }
+    let token = core::str::from_utf8(out).ok()?;
+    Some(token.parse::<f64>().unwrap_or(f64::NAN))
+}
+
+#[inline]
+fn short_decimal(mut digits: &[u16]) -> Option<f64> {
+    if digits.is_empty() || digits.len() > 19 {
+        return None;
+    }
+    let mut n = 0u64;
+    let start = digits.len();
+    while let [unit, tail @ ..] = digits {
+        let digit = unit.wrapping_sub(u16::from(b'0'));
+        if digit > 9 {
+            break;
+        }
+        n = n * 10 + u64::from(digit);
+        digits = tail;
+    }
+    if digits.is_empty() {
+        return Some(n as f64);
+    }
+    let whole = start - digits.len();
+    let mut fraction = 0;
+    if let [46, tail @ ..] = digits {
+        digits = tail;
+        while let [unit, tail @ ..] = digits {
+            let digit = unit.wrapping_sub(u16::from(b'0'));
+            if digit > 9 {
+                break;
+            }
+            n = n * 10 + u64::from(digit);
+            fraction += 1;
+            digits = tail;
+        }
+    }
+    if (whole == 0 && fraction == 0) || n > 1 << 53 {
+        return None;
+    }
+    let mut exponent = 0i32;
+    if !digits.is_empty() {
+        let [69 | 101, rest @ ..] = digits else {
+            return None;
+        };
+        let (power, negative) = match rest {
+            [45, tail @ ..] => (tail, true),
+            [43, tail @ ..] => (tail, false),
+            _ => (rest, false),
+        };
+        if power.is_empty() {
+            return None;
+        }
+        for unit in power {
+            let digit = unit.wrapping_sub(u16::from(b'0'));
+            if digit > 9 || exponent > 40 {
+                return None;
+            }
+            exponent = exponent * 10 + i32::from(digit);
+        }
+        if negative {
+            exponent = -exponent;
+        }
+    }
+    // Both operands are exact binary64 values. A single operation rounds
+    // once. Multiplying by a rounded reciprocal could round twice.
+    const POWERS: [f64; 23] = [
+        1., 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    let scale = exponent - fraction;
+    let factor = POWERS.get(scale.unsigned_abs() as usize)?;
+    Some(if scale < 0 {
+        n as f64 / factor
+    } else {
+        n as f64 * factor
+    })
 }
 
 /// Fixed-size output for ECMAScript decimal Number rendering.
@@ -102,12 +192,46 @@ impl Write for Decimal {
 }
 
 impl Decimal {
+    /// Decimal::render produces ASCII, so UTF-16 consumers can widen
+    /// these bytes directly without first validating a UTF-8 string.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).expect("formatted UTF-8")
+        core::str::from_utf8(self.as_bytes()).expect("formatted UTF-8")
     }
     pub fn render(n: f64) -> Self {
         let mut out = Self::default();
-        out.format(n).expect("decimal digits and exponent fit");
+        // Safe integers have one exact fixed-point spelling. Larger values
+        // can require a shorter decimal than the integer represented by f64.
+        let integer = n as i64;
+        let magnitude = integer.unsigned_abs();
+        if magnitude < (1 << 53) && integer as f64 == n {
+            let sign = usize::from(integer < 0);
+            if sign != 0 {
+                out.buf[0] = b'-';
+            }
+            if magnitude <= u64::from(u32::MAX) {
+                let mut value = magnitude as u32;
+                out.len = sign + value.checked_ilog10().unwrap_or(0) as usize + 1;
+                for digit in out.buf[sign..out.len].iter_mut().rev() {
+                    // ceil(2^35 / 10) gives the exact quotient for u32.
+                    let q = ((u64::from(value) * 0xcccc_cccd) >> 35) as u32;
+                    *digit = b'0' + (value - q * 10) as u8;
+                    value = q;
+                }
+            } else {
+                let mut value = magnitude;
+                out.len = sign + value.ilog10() as usize + 1;
+                for digit in out.buf[sign..out.len].iter_mut().rev() {
+                    let q = ((u128::from(value) * 0xcccc_cccc_cccc_cccd) >> 67) as u64;
+                    *digit = b'0' + (value - q * 10) as u8;
+                    value = q;
+                }
+            }
+        } else {
+            out.format(n).expect("decimal digits and exponent fit");
+        }
         out
     }
     fn format(&mut self, n: f64) -> fmt::Result {
@@ -246,6 +370,96 @@ mod tests {
         assert!(parse_number(&[0xd800], &mut [0]).unwrap().is_nan());
         assert_eq!(parse_number(&[49], &mut []), None);
     }
+    #[test]
+    fn decimal_scaling_matches_correctly_rounded_conversion() {
+        for base in [
+            "0",
+            "-0.",
+            ".1",
+            "-.5",
+            "123.456",
+            "9007199254740991",
+            "9007199254740992",
+            "9007199254740993",
+            "1.7976931348623157",
+            "2.2250738585072014",
+        ] {
+            for scale in (-30..=30).chain([-325, -324, -308, 308, 309]) {
+                let text = alloc::format!("{base}E{scale:+}");
+                let units = text.encode_utf16().collect::<Vec<_>>();
+                let got = parse_number(&units, &mut [0; 64]).unwrap();
+                assert_eq!(
+                    got.to_bits(),
+                    text.parse::<f64>().unwrap().to_bits(),
+                    "{text}"
+                );
+            }
+        }
+        for text in ["12345.25", "-.5E+2", "1.e-22", "1e22", "-0e+00"] {
+            let mut scratch = [0xab; 24];
+            let units = text.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(
+                parse_number(&units, &mut scratch).unwrap().to_bits(),
+                text.parse::<f64>().unwrap().to_bits()
+            );
+            assert_eq!(scratch, [0xab; 24]);
+        }
+        for text in [".", ".e1", "1e+", "1.2.3", "1e1e2", "e1", "-.E-2", "1e+٠"] {
+            assert!(
+                parse_number(&text.encode_utf16().collect::<Vec<_>>(), &mut [0; 24])
+                    .unwrap()
+                    .is_nan()
+            );
+        }
+    }
+
+    #[test]
+    fn integer_strings_round_once_without_copying_to_scratch() {
+        for s in [
+            "-000",
+            "+00042",
+            "9007199254740993",
+            "-9007199254740995",
+            "9999999999999999999",
+            "-9999999999999999999",
+        ] {
+            let units = s.encode_utf16().collect::<Vec<_>>();
+            let mut scratch = [0xab; 24];
+            assert_eq!(
+                parse_number(&units, &mut scratch).unwrap().to_bits(),
+                s.parse::<f64>().unwrap().to_bits()
+            );
+            assert_eq!(scratch, [0xab; 24]);
+        }
+        for s in ["0x\u{0131}", "0\u{0178}1", "-", "+", "0B2"] {
+            assert!(
+                parse_number(&s.encode_utf16().collect::<Vec<_>>(), &mut [0; 16])
+                    .unwrap()
+                    .is_nan()
+            );
+        }
+    }
+
+    #[test]
+    fn safe_integers_match_general_format_at_width_and_precision_boundaries() {
+        let mut state = 1u64;
+        let samples = (0..20_000).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 11
+        });
+        let widths = (0..=15)
+            .map(|n| 10u64.pow(n))
+            .chain([u64::from(u32::MAX), (1u64 << 53) - 1])
+            .flat_map(|n| [n - 1, n, n + 1]);
+        for i in (0..10_001).chain(widths).chain(samples) {
+            for n in [i as f64, -(i as f64)] {
+                let mut general = Decimal::default();
+                general.format(n).unwrap();
+                assert_eq!(Decimal::render(n).as_str(), general.as_str(), "{n}");
+            }
+        }
+    }
+
     #[test]
     fn shortest_decimal() {
         for (n, s) in [

@@ -148,6 +148,14 @@ fn frozen_name() {
 #[test]
 fn builtin_name() {
     check(
+        r#"["$&", "$+", "$`", "$'"].every(k=>{
+        const g=Object.getOwnPropertyDescriptor(RegExp,k).get;
+        if(g.name!=="get "+k)return false;
+        Object.defineProperty(g,"name",{value:"renamed"});
+        return String(g)==='function get ["'+k+'"]() { [native code] }';
+    })&&42"#,
+    );
+    check(
         r#"let f=Array.prototype.join;Object.defineProperty(f,'name',{value:'other'});let t=Function.prototype.toString.call(f);t.indexOf('join')>=0&&t.indexOf('[native code]')>=0?42:0"#,
     );
 }
@@ -271,4 +279,54 @@ fn descriptor() {
 #[test]
 fn source_utf16() {
     check(r#"let a=()=> '🌐';String(a)==="()=> '🌐'"?42:0"#);
+}
+
+#[test]
+fn extended_class_source_survives_reflection_without_changing_default_limits() {
+    use ruvex_engine::{compile_script_with_large_functions, compile_scripts_with_large_functions};
+    let class = format!(
+        "class C {{/*{}*/ #x=42; read(){{return this.#x}} }}",
+        "λ".repeat(34000)
+    );
+    let expected = class.encode_utf16().count();
+    let check = format!("String(C).length==={expected} && new C().read()");
+    let script = format!("{class};{check}");
+    assert!(compile_script(&script).is_err());
+    assert!(compile_script_with_large_functions(&script, script.len() - 1).is_err());
+    for p in [
+        compile_script_with_large_functions(&script, script.len()).unwrap(),
+        compile_scripts_with_large_functions(&[&class, &check], class.len()).unwrap(),
+    ] {
+        assert!(p.function_text().unwrap().text.contains(&class));
+        assert_eq!(execute(&p, 20000, 1 << 20), Ok(Value::Number(42.)));
+    }
+}
+
+#[test]
+fn extended_source_decodes_large_literals_within_the_admitted_span() {
+    use ruvex_engine::compile_script_with_limit;
+    let prefix = "a".repeat(65537);
+    for script in [
+        format!(r#"let s='{prefix}\x2a';s.charCodeAt(65537)"#),
+        format!(r#"let s=`{prefix}\u002a`;s.charCodeAt(65537)"#),
+        format!(
+            r#"function tag(t){{return t[0]===undefined && t.raw[0].length===65539 && 42}}tag`{prefix}\8`"#
+        ),
+        format!(r#"let x={{'{prefix}':42}};x['{prefix}']"#),
+    ] {
+        assert!(compile_script(&script).is_err());
+        assert!(compile_script_with_limit(&script, script.len() - 1).is_err());
+        let p = compile_script_with_limit(&script, script.len()).unwrap();
+        assert_eq!(execute(&p, 20000, 1 << 20), Ok(Value::Number(42.)));
+    }
+}
+
+#[test]
+fn extended_raw_template_preserves_unpaired_surrogates_and_line_endings() {
+    use ruvex_engine::compile_script_utf16_with_large_functions;
+    let mut src: Vec<u16> = "function tag(t){return t.raw[0].length===65539 && t.raw[0].charCodeAt(65538)===55296 && 42}tag`".encode_utf16().collect();
+    src.extend(core::iter::repeat_n(97, 65537));
+    src.extend([13, 10, 0xd800, 96]);
+    let p = compile_script_utf16_with_large_functions(&src, 256 << 10).unwrap();
+    assert_eq!(execute(&p, 20000, 1 << 20), Ok(Value::Number(42.)));
 }

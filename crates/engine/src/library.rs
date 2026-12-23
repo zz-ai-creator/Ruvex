@@ -33,8 +33,11 @@ mod strings;
 mod symbols;
 mod uri;
 mod visit;
+mod weak;
 mod wrappers;
 static LIBRARY: Library = Library {
+    array_push: core::num::NonZeroU16::new(Method::Push as u16).unwrap(),
+    script_entry: core::num::NonZeroU16::new(Method::RunScript as u16).unwrap(),
     async_entry: core::num::NonZeroU16::new(Method::AsyncEntry as u16).unwrap(),
     module_await: |heap| {
         standard::install(heap)?;
@@ -53,6 +56,11 @@ static LIBRARY: Library = Library {
                 Op::Define => Method::ProxyField,
                 Op::NextKey => Method::ProxyNextKey,
                 Op::Has => Method::ReflectHas,
+                Op::LoadName => Method::GlobalRead,
+                Op::ProbeName => Method::GlobalProbe,
+                Op::MissingName => Method::GlobalMissing,
+                Op::StoreLoose => Method::GlobalWrite,
+                Op::StoreName => Method::GlobalStrictWrite,
                 Op::Delete | Op::StrictDelete => Method::ReflectDeleteProperty,
                 Op::Set | Op::StrictSet | Op::SetSuper | Op::StrictSetSuper => Method::ReflectSet,
                 _ => return Err(StorageError::Kind),
@@ -135,18 +143,26 @@ static LIBRARY: Library = Library {
         }
         .ok_or(StorageError::Kind)
     },
+    realm_global: |key| {
+        if key.len() < 3 {
+            return false;
+        }
+        let mut buf = [0u8; 32];
+        let Some(bytes) = buf.get_mut(..key.len()) else {
+            return false;
+        };
+        for (byte, &unit) in bytes.iter_mut().zip(key) {
+            if unit > 127 {
+                return false;
+            }
+            *byte = unit as u8;
+        }
+        core::str::from_utf8(bytes).is_ok_and(ruvex_compiler::realm_global)
+    },
     unavailable_intrinsic: |key| {
-        [
-            "FinalizationRegistry",
-            "WeakRef",
-            "SharedArrayBuffer",
-            "Atomics",
-            "Intl",
-            "Temporal",
-            "ShadowRealm",
-        ]
-        .iter()
-        .any(|n| key.iter().copied().eq(n.encode_utf16()))
+        ["Temporal", "ShadowRealm"]
+            .iter()
+            .any(|n| key.iter().copied().eq(n.encode_utf16()))
     },
     install_global: standard::install_global,
     scalar_prototype: standard::scalar_prototype,
@@ -170,45 +186,54 @@ static LIBRARY: Library = Library {
         _ => None,
     },
     constructor: |code| Method::resolve(code).is_some_and(is_constructor),
+    unary_number: |code, x| math::unary(Method::resolve(code)?, x),
+    read_native: |heap, code, receiver| {
+        let method = Method::resolve(code)?;
+        binary::is_getter(method).then(|| binary::property(heap, receiver, method))
+    },
     synchronous: |code| {
         Method::resolve(code).is_some_and(|method| {
-            matches!(
-                method,
-                Method::GetParent
-                    | Method::BufferLength
-                    | Method::BufferMaximum
-                    | Method::BufferResizable
-                    | Method::BufferDetached
-                    | Method::ViewLength
-                    | Method::ViewBuffer
-                    | Method::ViewOffset
-                    | Method::SetParent
-                    | Method::ObjectValue
-                    | Method::ThrowTypeError
-                    | Method::FunctionPrototype
-                    | Method::StringValue
-                    | Method::StringToString
-                    | Method::NumberValue
-                    | Method::BooleanValue
-                    | Method::BooleanToString
-                    | Method::SymbolDescription
-                    | Method::SymbolValue
-                    | Method::SymbolPrimitive
-                    | Method::SymbolToString
-                    | Method::BigIntValue
-                    | Method::BigIntLocale
-                    | Method::Boolean
-                    | Method::IsInteger
-                    | Method::IsSafeInteger
-                    | Method::IsNaN
-                    | Method::IsFinite
-            )
+            binary::is_getter(method)
+                || matches!(
+                    method,
+                    Method::GetParent
+                        | Method::SetParent
+                        | Method::ObjectValue
+                        | Method::ThrowTypeError
+                        | Method::FunctionPrototype
+                        | Method::StringValue
+                        | Method::StringToString
+                        | Method::NumberValue
+                        | Method::BooleanValue
+                        | Method::BooleanToString
+                        | Method::SymbolDescription
+                        | Method::SymbolValue
+                        | Method::SymbolPrimitive
+                        | Method::SymbolToString
+                        | Method::BigIntValue
+                        | Method::BigIntLocale
+                        | Method::Boolean
+                        | Method::IsInteger
+                        | Method::IsSafeInteger
+                        | Method::IsNaN
+                        | Method::IsFinite
+                )
         })
     },
     step,
 };
 pub struct Task<'p>(ruvex_vm::Task<'p>);
 impl<'p> Task<'p> {
+    /// Identify a native error without relying on its mutable name or constructor.
+    pub fn uncaught_is_builtin_error(&self, name: &[u16]) -> bool {
+        let Some(code) = self.0.uncaught_intrinsic_error(name) else {
+            return false;
+        };
+        let Some(method) = Method::resolve(code) else {
+            return false;
+        };
+        standard::error_name(method).is_some_and(|n| n.encode_utf16().eq(name.iter().copied()))
+    }
     #[inline]
     pub fn start(p: &'p Program, frame_limit: usize) -> Result<Self, StorageError> {
         Self::with_limits(p, frame_limit, ruvex_vm::Task::DEFAULT_HEAP_LIMIT)
@@ -224,6 +249,29 @@ impl<'p> Task<'p> {
 }
 #[cfg(feature = "host-memory")]
 impl<'p> Task<'p> {
+    #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+    pub fn set_agent_host(&mut self, host: &'p dyn crate::AgentHost) {
+        self.configure_agent(host, |heap| {
+            Ok(standard::binary_constructor(heap, Method::SharedArrayBuffer)?.1)
+        });
+    }
+    /// Grant a shared allocation as the namespace's shared property.
+    /// The wrapper and prototypes are task-local. Only bytes cross agents.
+    #[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+    pub fn with_shared_memory(
+        program: &'p Program,
+        frame_limit: usize,
+        heap_limit: usize,
+        namespace: &'p crate::MemoryNamespace<'p>,
+        shared: crate::SharedBlock,
+    ) -> Result<Self, StorageError> {
+        let mut task = Self::with_memory(program, frame_limit, heap_limit, namespace)?;
+        task.grant_shared_buffer(shared, |heap| {
+            Ok(standard::binary_constructor(heap, Method::SharedArrayBuffer)?.1)
+        })?;
+        Ok(task)
+    }
+
     /// Grant the listed memory operations to this task only. Compile the
     /// inputs with compile_scripts to keep unbound Script names resolvable.
     pub fn with_memory(
@@ -232,7 +280,7 @@ impl<'p> Task<'p> {
         heap_limit: usize,
         namespace: &'p crate::MemoryNamespace<'p>,
     ) -> Result<Self, StorageError> {
-        const _: () = assert!((Method::Unavailable as u16) < ruvex_vm::memory::FIRST_CODE);
+        const _: () = assert!((Method::RegExpCompile as u16) < ruvex_vm::memory::FIRST_CODE);
         ruvex_vm::Task::configured_with_memory(
             program,
             frame_limit,
@@ -274,9 +322,17 @@ fn is_constructor(method: Method) -> bool {
             | Method::SuppressedError
             | Method::EvalError
             | Method::URIError
+            | Method::PlainYearMonth
+            | Method::PlainMonthDay
+            | Method::ZonedDateTime
+            | Method::PlainDateTime
+            | Method::PlainTime
+            | Method::PlainDate
+            | Method::Duration
             | Method::Instant
             | Method::Date
             | Method::RegExp
+            | Method::SharedArrayBuffer
             | Method::ArrayBuffer
             | Method::DataView
             | Method::Int8Array
@@ -297,6 +353,8 @@ fn is_constructor(method: Method) -> bool {
             | Method::Boolean
             | Method::String
             | Method::PromiseCtor
+            | Method::RegistryCtor
+            | Method::WeakRefCtor
             | Method::WeakMapCtor
             | Method::WeakSetCtor
             | Method::MapCtor
@@ -316,8 +374,55 @@ fn is_constructor(method: Method) -> bool {
     )
 }
 
+fn in_target_realm<T>(
+    c: &mut Invocation<'_>,
+    resolve: impl FnOnce(&mut ruvex_heap::Heap) -> Result<T, StorageError>,
+) -> Result<T, Failure> {
+    let Some(new_target) = c.alternate_target else {
+        return Ok(resolve(c.heap)?);
+    };
+    if !c.heap.has_realms() {
+        // GetFunctionRealm still rejects revoked proxies in a single realm.
+        if c.heap.has_proxies() {
+            c.function_target(new_target)?;
+        }
+        return Ok(resolve(c.heap)?);
+    }
+    let target = c.function_target(new_target)?;
+    let previous = c.heap.enter_realm_of(target)?;
+    let result = resolve(c.heap);
+    c.heap.enter_realm_of(previous)?;
+    Ok(result?)
+}
+
 fn step(c: &mut Invocation<'_>) -> Step {
     let method = Method::resolve(c.code).ok_or(UNKNOWN)?;
+    // Proxy internal methods execute in the caller's realm.
+    if c.heap.has_realms()
+        && !matches!(method, Method::ProxyConstructor | Method::ProxyCallable)
+        && c.heap.realm_of(c.callee)?.map(|r| r.bindings) != c.heap.realm().map(|r| r.bindings)
+    {
+        if c.construct && !is_constructor(method) {
+            return Err(TYPE);
+        }
+        if method == Method::Eval {
+            c.indirect_eval();
+        }
+        let previous = c.heap.enter_realm_of(c.callee)?;
+        let result = match step_in_realm(c, method) {
+            Err(Failure::Thrown(kind)) => match (LIBRARY.error)(c.heap, kind) {
+                Ok(h) => Err(c.rethrow(Value::Object(h))),
+                Err(e) => Err(e.into()),
+            },
+            result => result,
+        };
+        c.heap.enter_realm_of(previous)?;
+        return result;
+    }
+    step_in_realm(c, method)
+}
+
+fn step_in_realm(c: &mut Invocation<'_>, method: Method) -> Step {
     if matches!(
         method,
         Method::Function
@@ -406,18 +511,237 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::RegExpRight
         | Method::RegExpCapture => regexp::statics::access(c, method, first),
         Method::RegExpEscape => regexp::constructor::escape(c, first),
-        Method::TemporalPending => Err(Failure::Unsupported(Feature::Temporal)),
+        Method::PlainYearMonth
+        | Method::YmCalendarId
+        | Method::YmEra
+        | Method::YmEraYear
+        | Method::YmYear
+        | Method::YmMonth
+        | Method::YmMonthCode
+        | Method::YmDaysInMonth
+        | Method::YmDaysInYear
+        | Method::YmMonthsInYear
+        | Method::YmInLeapYear
+        | Method::YmFrom
+        | Method::YmWith
+        | Method::YmAdd
+        | Method::YmSubtract
+        | Method::YmUntil
+        | Method::YmSince
+        | Method::YmEquals
+        | Method::YmToString
+        | Method::YmToJSON
+        | Method::YmToLocaleString
+        | Method::YmValueOf
+        | Method::YmToPlainDate
+        | Method::YmCompare => instant::partial::invoke(c, method, first, true),
+        Method::PlainMonthDay
+        | Method::MdCalendarId
+        | Method::MdMonthCode
+        | Method::MdDay
+        | Method::MdFrom
+        | Method::MdWith
+        | Method::MdEquals
+        | Method::MdToString
+        | Method::MdToJSON
+        | Method::MdToLocaleString
+        | Method::MdValueOf
+        | Method::MdToPlainDate => instant::partial::invoke(c, method, first, false),
+        Method::ZonedDateTime
+        | Method::ZoneCalendarId
+        | Method::ZoneEra
+        | Method::ZoneEraYear
+        | Method::ZoneYear
+        | Method::ZoneMonth
+        | Method::ZoneMonthCode
+        | Method::ZoneDay
+        | Method::ZoneDayOfWeek
+        | Method::ZoneDayOfYear
+        | Method::ZoneWeekOfYear
+        | Method::ZoneYearOfWeek
+        | Method::ZoneDaysInWeek
+        | Method::ZoneDaysInMonth
+        | Method::ZoneDaysInYear
+        | Method::ZoneMonthsInYear
+        | Method::ZoneInLeapYear
+        | Method::ZoneHour
+        | Method::ZoneMinute
+        | Method::ZoneSecond
+        | Method::ZoneMillisecond
+        | Method::ZoneMicrosecond
+        | Method::ZoneNanosecond
+        | Method::ZoneTimeZoneId
+        | Method::ZoneOffset
+        | Method::ZoneOffsetNanoseconds
+        | Method::ZoneEpochMilliseconds
+        | Method::ZoneEpochNanoseconds
+        | Method::ZoneHoursInDay
+        | Method::ZoneToPlainDate
+        | Method::ZoneToPlainTime
+        | Method::ZoneToPlainDateTime
+        | Method::ZoneToInstant
+        | Method::ZoneWithTimeZone
+        | Method::ZoneWithCalendar
+        | Method::ZoneToString
+        | Method::ZoneToJSON
+        | Method::ZoneToLocaleString
+        | Method::ZoneFrom
+        | Method::ZoneCompare
+        | Method::ZoneEquals
+        | Method::ZoneAdd
+        | Method::ZoneSubtract
+        | Method::ZoneWithPlainTime
+        | Method::ZoneUntil
+        | Method::ZoneSince
+        | Method::ZoneRound
+        | Method::ZoneWith
+        | Method::ZoneTransition
+        | Method::ZoneValueOf
+        | Method::ZoneStartOfDay => instant::zoned::invoke(c, method, first),
+        Method::PlainDateTime
+        | Method::CivilCalendarId
+        | Method::CivilEra
+        | Method::CivilEraYear
+        | Method::CivilYear
+        | Method::CivilMonth
+        | Method::CivilMonthCode
+        | Method::CivilDay
+        | Method::CivilDayOfWeek
+        | Method::CivilDayOfYear
+        | Method::CivilWeekOfYear
+        | Method::CivilYearOfWeek
+        | Method::CivilDaysInWeek
+        | Method::CivilDaysInMonth
+        | Method::CivilDaysInYear
+        | Method::CivilMonthsInYear
+        | Method::CivilInLeapYear
+        | Method::CivilHour
+        | Method::CivilMinute
+        | Method::CivilSecond
+        | Method::CivilMillisecond
+        | Method::CivilMicrosecond
+        | Method::CivilNanosecond
+        | Method::CivilFrom
+        | Method::CivilCompare
+        | Method::CivilZone
+        | Method::CivilWithCalendar
+        | Method::CivilWithPlainTime
+        | Method::CivilAdd
+        | Method::CivilSubtract
+        | Method::CivilRound
+        | Method::CivilWith
+        | Method::CivilUntil
+        | Method::CivilSince
+        | Method::CivilEquals
+        | Method::CivilToString
+        | Method::CivilToLocaleString
+        | Method::CivilToJSON
+        | Method::CivilValueOf
+        | Method::CivilToPlainDate
+        | Method::CivilToPlainTime => instant::civil::invoke(c, method, first),
+        Method::PlainTime
+        | Method::ClockFrom
+        | Method::ClockCompare
+        | Method::ClockHour
+        | Method::ClockMinute
+        | Method::ClockSecond
+        | Method::ClockMillisecond
+        | Method::ClockMicrosecond
+        | Method::ClockNanosecond
+        | Method::ClockWith
+        | Method::ClockAdd
+        | Method::ClockSubtract
+        | Method::ClockUntil
+        | Method::ClockSince
+        | Method::ClockRound
+        | Method::ClockEquals
+        | Method::ClockToString
+        | Method::ClockToLocaleString
+        | Method::ClockToJSON
+        | Method::ClockValueOf => instant::clock::invoke(c, method, first),
+        Method::PlainDate
+        | Method::PlainFrom
+        | Method::PlainCompare
+        | Method::PlainCalendarId
+        | Method::PlainEra
+        | Method::PlainEraYear
+        | Method::PlainYear
+        | Method::PlainMonth
+        | Method::PlainMonthCode
+        | Method::PlainDay
+        | Method::PlainDayOfWeek
+        | Method::PlainDayOfYear
+        | Method::PlainWeekOfYear
+        | Method::PlainYearOfWeek
+        | Method::PlainDaysInWeek
+        | Method::PlainDaysInMonth
+        | Method::PlainDaysInYear
+        | Method::PlainMonthsInYear
+        | Method::PlainInLeapYear
+        | Method::PlainToYearMonth
+        | Method::PlainToMonthDay
+        | Method::PlainZone
+        | Method::PlainCombine
+        | Method::PlainWithCalendar
+        | Method::PlainWith
+        | Method::PlainEquals
+        | Method::PlainAdd
+        | Method::PlainSubtract
+        | Method::PlainUntil
+        | Method::PlainSince
+        | Method::PlainToString
+        | Method::PlainToJSON
+        | Method::PlainToLocaleString
+        | Method::PlainValueOf => instant::plain::invoke(c, method, first),
+        Method::NowInstant
+        | Method::NowZoneId
+        | Method::NowDate
+        | Method::NowTime
+        | Method::NowDateTime
+        | Method::NowZoned => instant::now(c, method, first),
+        Method::Duration
+        | Method::DurationRound
+        | Method::DurationTotal
+        | Method::DurationWith
+        | Method::DurationAdd
+        | Method::DurationSubtract
+        | Method::DurationCompare
+        | Method::DurationLocale
+        | Method::DurationFrom
+        | Method::DurationNegated
+        | Method::DurationAbs
+        | Method::DurationValue
+        | Method::DurationString
+        | Method::DurationJSON
+        | Method::DurationYears
+        | Method::DurationMonths
+        | Method::DurationWeeks
+        | Method::DurationDays
+        | Method::DurationHours
+        | Method::DurationMinutes
+        | Method::DurationSeconds
+        | Method::DurationMilliseconds
+        | Method::DurationMicroseconds
+        | Method::DurationNanoseconds
+        | Method::DurationSign
+        | Method::DurationBlank => instant::span::invoke(c, method, first),
         Method::Instant
+        | Method::InstantSince
+        | Method::InstantUntil
         | Method::InstantMs
         | Method::InstantNs
         | Method::InstantFrom
         | Method::InstantCompare
+        | Method::InstantAdd
+        | Method::InstantSubtract
+        | Method::InstantLocale
         | Method::InstantRound
         | Method::InstantEquals
         | Method::InstantGetMs
         | Method::InstantGetNs
         | Method::InstantString
         | Method::InstantJSON
+        | Method::InstantZone
         | Method::InstantValue
         | Method::DateInstant => instant::invoke(c, method, first),
         Method::Date
@@ -438,6 +762,8 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::DateToTimeString
         | Method::DateToUTCString
         | Method::DateSetTime
+        | Method::DateGetYear
+        | Method::DateSetYear
         | Method::DateGetFullYear
         | Method::DateSetFullYear
         | Method::DateGetUTCFullYear
@@ -484,6 +810,11 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         Method::RegExpMatch => regexp::matching::symbol(c, first),
         Method::RegExpTest | Method::RegExpExec => regexp::call(c, method, first),
         Method::Proxy | Method::ProxyRevocable | Method::Revoke => proxy::create(c, method, first),
+        Method::GlobalRead
+        | Method::GlobalProbe
+        | Method::GlobalMissing
+        | Method::GlobalWrite
+        | Method::GlobalStrictWrite => proxy::global_reference(c, method, first),
         Method::ProxyNextKey => proxy::next_key(c, first),
         Method::ProxyCallable | Method::ProxyConstructor => proxy::invoke_proxy(c),
         Method::ProxyStrictSet
@@ -493,9 +824,16 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         Method::Iterator | Method::Object if c.derived => Ok(Some(Value::Object(c.heap.object()?))),
         // Non-source arguments pass through unchanged. Source evaluation
         // needs a dynamic lexical environment and a separately verified unit.
-        Method::Eval if matches!(first, Value::String(_)) => functions::evaluate(c, first),
+        Method::Eval if matches!(first, Value::String(_)) => functions::evaluate(c, first, false),
+        Method::RunScript if matches!(first, Value::String(_)) => {
+            functions::evaluate(c, first, true)
+        }
+        Method::RunScript => Err(TYPE),
         Method::Eval => Ok(Some(first)),
-        Method::ModuleAwait
+        Method::ArrayFromAsync
+        | Method::ArrayResume
+        | Method::ArrayReject
+        | Method::ModuleAwait
         | Method::ModuleJoin
         | Method::ImportCall
         | Method::ImportResolve
@@ -541,6 +879,11 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::PromiseExecutor
         | Method::PromiseFulfillFn
         | Method::PromiseRejectFn => promise::step(c, method, first),
+        Method::RegistryCtor
+        | Method::RegistryRegister
+        | Method::RegistryUnregister
+        | Method::WeakRefCtor
+        | Method::WeakRefDeref => weak::call(c, first, method),
         Method::WeakMapCtor
         | Method::WeakMapGet
         | Method::WeakMapSet
@@ -663,7 +1006,27 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::ToHex
         | Method::SetFromBase64
         | Method::SetFromHex => binary::codec::call(c, first, method),
-        Method::ArrayBuffer
+        Method::AtomicAdd
+        | Method::AtomicSub
+        | Method::AtomicAnd
+        | Method::AtomicOr
+        | Method::AtomicXor
+        | Method::AtomicExchange
+        | Method::AtomicCompareExchange
+        | Method::AtomicLoad
+        | Method::AtomicStore
+        | Method::AtomicIsLockFree
+        | Method::AtomicPause
+        | Method::AtomicWait
+        | Method::AtomicWaitAsync
+        | Method::AtomicNotify => binary::atomic::call(c, first, method),
+        Method::SharedArrayBuffer
+        | Method::SharedLength
+        | Method::SharedMaximum
+        | Method::SharedGrowable
+        | Method::SharedGrow
+        | Method::SharedSlice
+        | Method::ArrayBuffer
         | Method::BufferIsView
         | Method::BufferLength
         | Method::BufferMaximum
@@ -754,6 +1117,9 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         Method::Number
         | Method::Boolean
         | Method::NumberValue
+        | Method::NumberFixed
+        | Method::NumberPrecision
+        | Method::NumberExponential
         | Method::NumberToString
         | Method::BooleanValue
         | Method::BooleanToString
@@ -833,6 +1199,10 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::StartsWith
         | Method::EndsWith
         | Method::IsWellFormed
+        | Method::LocaleCompare
+        | Method::Normalize
+        | Method::LocaleLower
+        | Method::LocaleUpper
         | Method::LowerCase
         | Method::UpperCase
         | Method::ToWellFormed
@@ -841,6 +1211,19 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::Repeat
         | Method::Split
         | Method::Substr
+        | Method::HtmlAnchor
+        | Method::HtmlBig
+        | Method::HtmlBlink
+        | Method::HtmlBold
+        | Method::HtmlFontcolor
+        | Method::HtmlFontsize
+        | Method::HtmlFixed
+        | Method::HtmlItalics
+        | Method::HtmlLink
+        | Method::HtmlSmall
+        | Method::HtmlStrike
+        | Method::HtmlSub
+        | Method::HtmlSup
         | Method::Concat
         | Method::TrimStart
         | Method::TrimEnd
@@ -858,8 +1241,11 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
                 return Err(TYPE);
             }
             let global = matches!(first,Value::Object(h) if c.protected_global(h));
-            if global && method != Method::HasOwn {
-                return Err(UNKNOWN);
+            if global
+                && matches!(method, Method::Keys | Method::OwnNames)
+                && let Value::Object(h) = first
+            {
+                return reflect::global_keys(c, h, method == Method::OwnNames);
             }
             let n = c.string_length(first);
             if method == Method::HasOwn {
@@ -867,7 +1253,9 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
                     return Ok(None);
                 };
                 let yes = match key {
-                    PropertyKey::Text(name) if global => c.global_own(&name)?.is_some(),
+                    PropertyKey::Text(name) if global => {
+                        matches!(first,Value::Object(h) if c.heap.member(h,&name)?.is_some() || c.global_own(h,&name)?.is_some())
+                    }
                     PropertyKey::Text(name) => standard::has_own(c.heap, first, n, &name)?,
                     PropertyKey::Symbol(id) => {
                         matches!(first,Value::Object(h) if c.heap.symbol_member(h,id)?.is_some())
@@ -930,13 +1318,17 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         Method::ObjectLocale => array_text::object_locale(c),
         Method::NumberLocale => wrappers::call(c, Value::Undefined, Method::NumberToString),
         Method::ArrayToString => array_text::to_string(c),
-        Method::Push | Method::Pop => mutate(c, method == Method::Push),
+        Method::Push | Method::Pop => mutate(c, method == Method::Push, first),
         Method::IsExtensible
         | Method::IsFrozen
         | Method::IsSealed
         | Method::Freeze
         | Method::Seal
         | Method::PreventExtensions => integrity(c, first, method),
+        Method::DefineGetter
+        | Method::DefineSetter
+        | Method::LookupGetter
+        | Method::LookupSetter => descriptor::accessors::run(c, method),
         Method::DefineProperty => descriptor::define(c, first),
         Method::DefineProperties => descriptor::many(c, first),
         Method::ThrowTypeError => Err(TYPE),
@@ -1022,7 +1414,7 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::Trunc
         | Method::GlobalFinite
         | Method::GlobalNaN => math::call(c, first, method),
-        Method::Unavailable => Err(UNKNOWN),
+        Method::RegExpCompile => regexp::constructor::recompile(c, first),
     }
 }
 
@@ -1052,19 +1444,49 @@ fn array(c: &mut Invocation<'_>, first: Slot) -> Step {
 
 // Each transition owns at most one observable read, write or deletion. A
 // setter advances its phase before guest entry. A getter waits for a reply.
-fn mutate(c: &mut Invocation<'_>, push: bool) -> Step {
+fn mutate(c: &mut Invocation<'_>, push: bool, first: Slot) -> Step {
     const MAX: u64 = (1 << 53) - 1;
-    if c.phase == 0 {
+    // ToObject runs once, even when inherited accessors suspend this call.
+    if !matches!(c.receiver, Value::Object(_)) {
         if matches!(c.receiver, Value::Null | Value::Undefined) {
             return Err(TYPE);
         }
-        if !matches!(c.receiver, Value::Object(_)) {
-            return Err(Failure::Unsupported(Feature::PrimitivePrototype));
+        if c.output.is_none() {
+            let Some(Value::Object(wrapper)) = wrappers::wrap(c, c.receiver)? else {
+                return Err(StorageError::Kind.into());
+            };
+            c.output = Some(wrapper);
         }
-        let Some(v) = c.read(None)? else {
+        c.receiver = Value::Object(c.output.ok_or(StorageError::Kind)?);
+    }
+    if c.phase == 0 {
+        if push
+            && c.saved.is_none()
+            && let Value::Object(h) = c.receiver
+            && let Some(length) = c.heap.length(h)?
+            && length.attributes.writable
+            && !c.heap.is_proxy(h)?
+        {
+            c.length = u64::from(length.value);
+            c.phase = 1;
+            return Ok(c
+                .push_array_prefix(h, first)
+                .then_some(Value::Number(c.length as f64)));
+        }
+        let v = if let Some(value) = c.saved {
+            value
+        } else {
+            let Some(value) = c.read(None)? else {
+                return Ok(None);
+            };
+            c.saved = Some(value);
+            value
+        };
+        let Some(number) = c.number_step(v)? else {
             return Ok(None);
         };
-        let length = (c.number(v)? as u64).min(MAX);
+        c.saved = None;
+        let length = (number as u64).min(MAX);
         if push && length + u64::from(c.count) > MAX {
             return Err(TYPE);
         }
@@ -1122,7 +1544,10 @@ fn integrity(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
         return Ok(Some(Value::Boolean(c.heap.extensible(h)?)));
     }
     if test {
-        if c.heap.extensible(h)? {
+        if c.heap.extensible(h)?
+            || (c.protected_global(h)
+                && !c.heap.global_bindings_restricted(h, method == IsFrozen)?)
+        {
             return Ok(Some(Value::Boolean(false)));
         }
         let Some(field) = c
@@ -1137,16 +1562,8 @@ fn integrity(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
             return Ok(Some(Value::Boolean(false)));
         }
     } else {
-        if c.protected_global(h) && method != PreventExtensions {
-            return Err(UNKNOWN);
-        }
         if c.cursor == 0 {
-            if c.heap.is_indexed(h)?
-                && c.heap
-                    .block(c.heap.view_buffer(h)?.ok_or(TYPE)?)?
-                    .ok_or(TYPE)?
-                    .resizable()
-            {
+            if c.heap.variable_index_set(h)? {
                 return Err(TYPE);
             }
             standard::expose_symbols(c.heap, h)?;
@@ -1159,6 +1576,9 @@ fn integrity(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
             return Err(TYPE);
         }
         if method == PreventExtensions || !c.heap.restrict_field(h, c.cursor, method == Freeze)? {
+            if method != PreventExtensions && c.protected_global(h) {
+                c.heap.restrict_global_bindings(h, method == Freeze)?;
+            }
             return Ok(Some(first));
         }
     }

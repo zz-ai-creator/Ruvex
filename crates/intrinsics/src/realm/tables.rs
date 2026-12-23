@@ -4,7 +4,7 @@ use super::Method;
 use core::num::NonZeroU16;
 use ruvex_heap::MethodTable;
 
-const fn ascii<const N: usize>(name: &str) -> [u16; N] {
+pub(super) const fn ascii<const N: usize>(name: &str) -> [u16; N] {
     let mut out = [0; N];
     let mut i = 0;
     while i < N {
@@ -95,7 +95,7 @@ methods!(
     ARRAY,
     ("isArray", 1, IsArray),
     ("from", 1, ArrayFrom),
-    ("fromAsync", 1, Unavailable),
+    ("fromAsync", 1, ArrayFromAsync),
     ("of", 0, ArrayOf),
 );
 
@@ -144,10 +144,10 @@ methods!(
 methods!(
     OBJECT_LEGACY,
     ("toLocaleString", 0, ObjectLocale),
-    ("__defineGetter__", 2, Unavailable),
-    ("__defineSetter__", 2, Unavailable),
-    ("__lookupGetter__", 1, Unavailable),
-    ("__lookupSetter__", 1, Unavailable),
+    ("__defineGetter__", 2, DefineGetter),
+    ("__defineSetter__", 2, DefineSetter),
+    ("__lookupGetter__", 1, LookupGetter),
+    ("__lookupSetter__", 1, LookupSetter),
 );
 
 methods!(
@@ -181,28 +181,28 @@ methods!(
     ("split", 2, Split),
     ("substr", 2, Substr),
     ("concat", 1, Concat),
-    ("anchor", 1, Unavailable),
-    ("big", 0, Unavailable),
-    ("blink", 0, Unavailable),
-    ("bold", 0, Unavailable),
-    ("fontcolor", 1, Unavailable),
-    ("fontsize", 1, Unavailable),
-    ("fixed", 0, Unavailable),
-    ("italics", 0, Unavailable),
-    ("link", 1, Unavailable),
-    ("localeCompare", 1, Unavailable),
+    ("anchor", 1, HtmlAnchor),
+    ("big", 0, HtmlBig),
+    ("blink", 0, HtmlBlink),
+    ("bold", 0, HtmlBold),
+    ("fontcolor", 1, HtmlFontcolor),
+    ("fontsize", 1, HtmlFontsize),
+    ("fixed", 0, HtmlFixed),
+    ("italics", 0, HtmlItalics),
+    ("link", 1, HtmlLink),
+    ("localeCompare", 1, LocaleCompare),
     ("match", 1, StringMatch),
     ("matchAll", 1, StringMatchAll),
-    ("normalize", 0, Unavailable),
+    ("normalize", 0, Normalize),
     ("replace", 2, StringReplace),
     ("replaceAll", 2, StringReplaceAll),
     ("search", 1, StringSearch),
-    ("small", 0, Unavailable),
-    ("strike", 0, Unavailable),
-    ("sub", 0, Unavailable),
-    ("sup", 0, Unavailable),
-    ("toLocaleLowerCase", 0, Unavailable),
-    ("toLocaleUpperCase", 0, Unavailable),
+    ("small", 0, HtmlSmall),
+    ("strike", 0, HtmlStrike),
+    ("sub", 0, HtmlSub),
+    ("sup", 0, HtmlSup),
+    ("toLocaleLowerCase", 0, LocaleLower),
+    ("toLocaleUpperCase", 0, LocaleUpper),
     ("toLowerCase", 0, LowerCase),
     ("toUpperCase", 0, UpperCase),
 );

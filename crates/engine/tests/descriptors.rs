@@ -74,3 +74,21 @@ fn length_conversion_and_descending_delete_resume_without_repeating_getters() {
         check(s)
     }
 }
+
+#[test]
+fn accessor_helpers_preserve_keys_descriptors_and_receivers() {
+    for src in [
+        "let o={},k=Symbol(),f=function(){return this.x};o.x=42;o.__defineGetter__(k,f);o.__lookupGetter__(k)===f&&o[k]",
+        "let a={},b=Object.create(a);a.__defineSetter__('x',function(v){this.y=v});b.x=42;b.y",
+        "let a={get x(){throw 1}},b=Object.create(a);b.__lookupGetter__('x')===Object.getOwnPropertyDescriptor(a,'x').get&&42",
+        "let a={get x(){throw 1}},b=Object.create(a,{x:{value:1}});b.__lookupGetter__('x')===undefined&&42",
+        "let n=0;try{({}).__defineSetter__({toString(){n++;return 'x'}},undefined)}catch(e){n===0&&e instanceof TypeError&&42}",
+        "let n=0;let p=new Proxy({get x(){throw 1}},{getOwnPropertyDescriptor(t,k){n++;return Reflect.getOwnPropertyDescriptor(t,k)}});let k={toString(){n++;return 'x'}};({__proto__:p}).__lookupGetter__(k);n===2&&42",
+        "Object.defineProperty(this,'field',{value:1,writable:true});Object.defineProperties(this,{field:{value:42}});this.field",
+        "this.value=42;let o={};Object.defineProperty(o,'x',this);o.x",
+        "var value=42;let o={};Object.defineProperty(o,'x',this);o.x",
+        "Object.prototype.value=42;let o={};Object.defineProperty(o,'x',this);o.x",
+    ] {
+        check(src);
+    }
+}

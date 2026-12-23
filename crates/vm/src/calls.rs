@@ -18,6 +18,7 @@ const MAX_CALLERS: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Context {
+    realm: Option<Handle>,
     receiver: Slot,
     new_target: Option<Handle>,
     environment: Option<Handle>,
@@ -58,6 +59,60 @@ pub(super) struct Calls {
     generators: Vec<generator::Running>,
 }
 impl Calls {
+    /// Find an effect-free callback candidate. Every executed word is
+    /// checked again by scalar_body before its result can be committed.
+    pub(super) fn scalar_callback_body(
+        &self,
+        heap: &Heap,
+        program: &crate::Code<'_>,
+        method: Handle,
+        frame: usize,
+    ) -> Option<(usize, usize, Option<Handle>)> {
+        if self.in_callback()
+            || self.forwarded().is_some()
+            || self.depth() >= MAX_CALLERS
+            || heap.collection_due()
+            || heap.has_realms()
+        {
+            return None;
+        }
+        let CallTarget::Guest(function) = heap.call_target(method).ok()? else {
+            return None;
+        };
+        let body = &program.functions()[usize::from(function.index)];
+        let width = usize::from(body.slots);
+        if body.cells != 0
+            || body.generator
+            || body.asynchronous
+            || body.derived
+            || body.class_constructor
+            || width > 16
+            || program.observes_arguments(function.index)
+            || (function.environment.is_some() && program.writes_cell(function.index))
+            || width * size_of::<Slot>()
+                > self.limit.checked_sub(self.bytes().checked_add(frame)?)?
+        {
+            return None;
+        }
+        let environment = self.scalar_environment(heap, function.environment)?;
+        Some((
+            body.start as usize,
+            usize::from(body.parameters).min(4),
+            environment,
+        ))
+    }
+
+    // A miss must enter normally to preserve allocation and collection boundaries.
+    fn scalar_environment(&self, heap: &Heap, parent: Option<Handle>) -> Option<Option<Handle>> {
+        match parent {
+            None => Some(None),
+            Some(outer) => heap
+                .cached_call_environment(self.active.environment, outer)
+                .ok()?
+                .map(Some),
+        }
+    }
+
     pub(super) fn eval_environment(&self) -> Option<Handle> {
         self.active.environment
     }
@@ -74,6 +129,7 @@ impl Calls {
             routes: Vec::new(),
             interrupted: Vec::new(),
             active: Context {
+                realm: None,
                 receiver: Value::Undefined,
                 new_target: None,
                 environment,
@@ -91,6 +147,36 @@ impl Calls {
             generators: Vec::new(),
         })
     }
+    pub(super) fn restart(&mut self, cells: u16, heap: &mut Heap) -> Result<(), StorageError> {
+        if !self.parents.is_empty()
+            || !self.routes.is_empty()
+            || !self.interrupted.is_empty()
+            || !self.generators.is_empty()
+            || self.saved != 0
+            || self.active.pending_callbacks != 0
+        {
+            return Err(StorageError::Kind);
+        }
+        let environment = if cells == 0 {
+            None
+        } else {
+            Some(heap.environment(None, cells)?)
+        };
+        self.active = Context {
+            realm: self.active.realm,
+            receiver: Value::Undefined,
+            new_target: None,
+            environment,
+            function: 0,
+            building: None,
+            pending_callbacks: 0,
+            effects: Default::default(),
+        };
+        self.thrown = None;
+        self.roots.clear();
+        Ok(())
+    }
+
     /// Inspect only live suspended operations. An abandoned sequence can
     /// remain in the heap until tracing without suppressing later calls.
     pub(super) fn building_text(&self, heap: &Heap, owner: Handle) -> bool {
@@ -104,6 +190,9 @@ impl Calls {
             })
     }
 
+    pub(super) fn current_effects(&self) -> &objects::PropertyState {
+        &self.active.effects
+    }
     pub fn effects(&mut self) -> &mut objects::PropertyState {
         &mut self.active.effects
     }
@@ -249,7 +338,14 @@ impl Task<'_> {
         {
             v
         } else {
-            match objects::lookup(&mut self.strings, self.calls.global, handle, &key)? {
+            match objects::lookup(
+                &mut self.strings,
+                self.library,
+                self.calls.names,
+                self.calls.global,
+                handle,
+                &key,
+            )? {
                 objects::Found::Data(_, d) => d.value,
                 objects::Found::Accessor {
                     get: Some(method), ..
@@ -269,9 +365,16 @@ impl Task<'_> {
         };
         // A primitive prototype requires GetFunctionRealm, which can
         // observe a revocation performed by the prototype getter.
-        if !matches!(parent, Value::Object(_)) && self.strings.has_proxies() {
-            self.check_constructor_realm(handle)?;
-        }
+        let parent = if !matches!(parent, Value::Object(_))
+            && (self.strings.has_proxies() || self.strings.has_realms())
+        {
+            let target = function_target(&self.strings, handle)?;
+            self.strings
+                .realm_of(target)?
+                .map_or(parent, |realm| Value::Object(realm.object))
+        } else {
+            parent
+        };
         let obj = self.strings.object()?;
         if let Value::Object(parent) = parent {
             self.strings
@@ -279,6 +382,201 @@ impl Task<'_> {
         }
         Ok(Some(obj))
     }
+    fn class_call_error(&mut self, handle: Handle) -> Failure {
+        let kind = Exception::TypeError;
+        if !self.strings.has_realms() {
+            return Failure::Thrown(kind);
+        }
+        let Ok(previous) = self.strings.enter_realm_of(handle) else {
+            return Failure::Storage(StorageError::Kind);
+        };
+        let value = self.materialize(kind);
+        if let Err(e) = self.strings.enter_realm_of(previous) {
+            return e.into();
+        }
+        match value {
+            Ok(v) => {
+                self.calls.thrown = Some(v);
+                Failure::Uncaught
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn activate_guest(&mut self, target: Option<Handle>) -> Result<(), Failure> {
+        if self.strings.has_realms() {
+            self.calls.active.realm = self.strings.activate_script(
+                target,
+                &mut self.calls.global,
+                &mut self.calls.names,
+            )?;
+        }
+        Ok(())
+    }
+    pub(super) fn crosses_realm(&self) -> bool {
+        self.strings.has_realms()
+            && self
+                .calls
+                .parents
+                .last()
+                .is_some_and(|p| p.context.realm != self.calls.active.realm)
+    }
+    /// Attempt a short guest invocation in a private register window.
+    /// The call itself is already charged. Commit only at Return so partial
+    /// fuel or an effect resumes through the usual visible activation.
+    #[inline(never)]
+    pub(super) fn scalar_call(&mut self, ins: Decoded, budget: &mut u64) -> Option<()> {
+        const WIDTH: usize = 16;
+        if *budget == 0
+            || self.strings.collection_due()
+            || self.strings.has_realms()
+            || self.calls.in_callback()
+            || self.calls.forwarded().is_some()
+            || self.calls.depth() >= MAX_CALLERS
+        {
+            return None;
+        }
+        let at = usize::from(ins.b);
+        let Value::Object(handle) = self.frame.slots()[at] else {
+            return None;
+        };
+        let CallTarget::Guest(function) = self.strings.call_target(handle).ok()? else {
+            return None;
+        };
+        let body = &self.program.functions()[usize::from(function.index)];
+        let width = usize::from(body.slots);
+        if body.cells != 0
+            || body.generator
+            || body.asynchronous
+            || body.derived
+            || body.class_constructor
+            || width > WIDTH
+            || width * size_of::<Slot>() > self.calls.limit.checked_sub(self.frame_bytes())?
+            || (function.environment.is_some()
+                && self.program.has_nonterminal_write(function.index))
+            || self.program.tail_call(self.pc - 1)
+        {
+            return None;
+        }
+        let environment = self
+            .calls
+            .scalar_environment(&self.strings, function.environment)?;
+        let count = usize::from(ins.c.min(body.parameters)) + 2;
+        let start = body.start as usize;
+        let inputs = &self.frame.slots()[at..at + count];
+        // A direct return or a single pure operation can read the caller's
+        // argument window in place. Exclude extra arguments and never read
+        // a missing parameter from a neighboring live register.
+        if self.program.direct_result(function.index) {
+            let first = self.program.at(start)?;
+            let direct = if first.op == Op::Return {
+                Some((
+                    inputs
+                        .get(usize::from(first.a))
+                        .copied()
+                        .unwrap_or(Value::Undefined),
+                    1,
+                ))
+            } else if *budget >= 2 && usize::from(first.b.max(first.c)) < count {
+                scalar::evaluate(first, inputs, &self.program, &self.strings).map(|v| (v, 2))
+            } else {
+                None
+            };
+            if let Some((value, spent)) = direct {
+                self.frame.slots()[usize::from(ins.a)] = value;
+                self.previous = None;
+                *budget -= spent;
+                return Some(());
+            }
+        }
+        let mut registers = [Value::Undefined; WIDTH];
+        registers.get_mut(..count)?.copy_from_slice(inputs);
+        let mut pending = None;
+        let (value, spent) = Self::scalar_body(
+            &self.program,
+            &self.strings,
+            body.start as usize,
+            environment,
+            &mut registers,
+            *budget,
+            Some(&mut pending),
+        )?;
+        // All guards must precede the only guest mutation. On rejection
+        // ordinary entry still sees the original caller and bindings.
+        if let Some(store) = pending {
+            let saved = registers[usize::from(store.a)];
+            if !self
+                .strings
+                .set_cell(environment?, store.b, store.c, saved, false)
+                .ok()?
+            {
+                return None;
+            }
+        }
+        self.frame.slots()[usize::from(ins.a)] = value;
+        self.previous = None;
+        *budget -= spent;
+        Some(())
+    }
+
+    #[inline(always)]
+    pub(super) fn scalar_body(
+        program: &crate::Code<'_>,
+        heap: &Heap,
+        start: usize,
+        environment: Option<Handle>,
+        registers: &mut [Slot],
+        budget: u64,
+        pending: Option<&mut Option<Decoded>>,
+    ) -> Option<(Slot, u64)> {
+        let mut pc = start;
+        for offset in 0..budget.min(32) {
+            let word = program.at(pc)?;
+            pc += 1;
+            let dst = usize::from(word.a);
+            // Follow pure forward control flow without charging skipped words.
+            // A back edge or coercion returns to the ordinary activation.
+            if matches!(word.op, Op::IfTrue | Op::IfFalse | Op::Jump) {
+                let taken = if word.op == Op::Jump {
+                    true
+                } else {
+                    let Value::Boolean(flag) = registers[dst] else {
+                        return None;
+                    };
+                    flag == (word.op == Op::IfTrue)
+                };
+                if taken {
+                    pc = pc.checked_add(usize::try_from(word.displacement()).ok()?)?;
+                }
+                continue;
+            }
+            if word.op == Op::Return {
+                return Some((registers[dst], offset + 1));
+            }
+            // Only ordinary calls can commit a final store. Callback scans
+            // can still decline a result and must stay side-effect free.
+            if pending.is_some() && word.op == Op::StoreCell {
+                let spent = offset + 2;
+                if spent > budget.min(32) {
+                    return None;
+                }
+                let ret = program.at(pc)?;
+                if ret.op != Op::Return {
+                    return None;
+                }
+                *pending? = Some(word);
+                return Some((registers[usize::from(ret.a)], spent));
+            }
+            let value = if word.op == Op::LoadCell {
+                heap.cell(environment?, word.b, word.c).ok()??
+            } else {
+                scalar::evaluate(word, registers, program, heap)?
+            };
+            registers[dst] = value;
+        }
+        None
+    }
+
     fn enter(&mut self, ins: Decoded, callback: Option<objects::Invoke>) -> Result<(), Failure> {
         if let Some(request) = callback
             && matches!(request.argument, objects::Argument::Construct(..))
@@ -319,6 +617,23 @@ impl Task<'_> {
             CallTarget::Absent => return Err(Failure::Thrown(Exception::TypeError)),
             CallTarget::Native(code) => {
                 let Some(request) = callback else {
+                    // A first direct call can borrow its numeric operand without
+                    // constructing a resumable Invocation or entering another realm.
+                    if ins.op == Op::Call
+                        && ins.c == 1
+                        && self.calls.forwarded().is_none()
+                        && !self.calls.in_callback()
+                        && !self.strings.has_realms()
+                        && self.calls.current_effects().native_phase == 0
+                        && self.calls.current_effects().saved.is_none()
+                        && let Value::Number(x) = self.frame.slots()[usize::from(ins.b) + 2]
+                        && let Some(lib) = self.library
+                        && let Some(value) = (lib.unary_number)(code, x)
+                    {
+                        self.calls.finish_route();
+                        self.frame.slots()[usize::from(ins.a)] = value;
+                        return Ok(());
+                    }
                     return self.service(ins, code);
                 };
                 let library = self
@@ -370,7 +685,7 @@ impl Task<'_> {
                     Op::Construct | Op::ConstructList | Op::SuperCall | Op::SuperList
                 ))
         {
-            return Err(Failure::Thrown(Exception::TypeError));
+            return Err(self.class_call_error(handle));
         }
         // An implicit constructor with a direct base can share the caller's
         // actuals. Keep the original handle for new.target and allocation.
@@ -386,6 +701,27 @@ impl Task<'_> {
         if callback.is_none() && self.program.tail_call(self.pc - 1) {
             return self.transfer(ins, function, &body);
         }
+        // A direct call takes a contiguous register slice and has no
+        // construction state or pending service result. Specialize the
+        // shared frame setup only after all target and tail checks.
+        if ins.op == Op::Call && callback.is_none() {
+            return self.push_guest::<true>(ins, None, handle, callee, function, &body);
+        }
+        self.push_guest::<false>(ins, callback, handle, callee, function, &body)
+    }
+
+    fn push_guest<const DIRECT: bool>(
+        &mut self,
+        ins: Decoded,
+        callback: Option<objects::Invoke>,
+        handle: Handle,
+        callee: Handle,
+        function: Callable,
+        body: &ruvex_bytecode::Function,
+    ) -> Result<(), Failure> {
+        let at = usize::from(ins.b);
+        debug_assert!(!DIRECT || (ins.op == Op::Call && callback.is_none()));
+        let callback = if DIRECT { None } else { callback };
         if self.calls.parents.len() >= MAX_CALLERS {
             return Err(StorageError::Limit.into());
         }
@@ -421,13 +757,14 @@ impl Task<'_> {
                 actuals = Some(Inputs::Direct(input));
             }
         }
-        let inputs =
-            if callback.is_none() && matches!(ins.op, Op::Call | Op::Construct | Op::SuperCall) {
-                let count = usize::from(ins.c.min(body.parameters)) + 2;
-                &self.frame.slots()[at..at + count]
-            } else {
-                &[][..]
-            };
+        let inputs = if DIRECT
+            || callback.is_none() && matches!(ins.op, Op::Call | Op::Construct | Op::SuperCall)
+        {
+            let count = usize::from(ins.c.min(body.parameters)) + 2;
+            &self.frame.slots()[at..at + count]
+        } else {
+            &[][..]
+        };
         let mut next = self.calls.spare.take_with_inputs(
             body.slots.into(),
             self.calls.limit - bytes,
@@ -444,7 +781,7 @@ impl Task<'_> {
             let values = invoke.argument.values();
             let count = values.len().min(usize::from(body.parameters));
             r[2..2 + count].copy_from_slice(&values[..count]);
-        } else if matches!(ins.op, Op::CallList | Op::ConstructList | Op::SuperList) {
+        } else if !DIRECT && matches!(ins.op, Op::CallList | Op::ConstructList | Op::SuperList) {
             let source = self.frame.slots();
             let (h, len) = list(&self.strings, source[usize::from(ins.c)])?;
             let r = next.slots();
@@ -462,14 +799,14 @@ impl Task<'_> {
                 body.cells,
             )?)
         };
-        let (constructed, new_target) = if callback.is_none()
+        let (constructed, new_target) = if !DIRECT
+            && callback.is_none()
             && matches!(
                 ins.op,
                 Op::Construct | Op::ConstructList | Op::SuperCall | Op::SuperList
             ) {
             next.slots()[0] = Value::Object(callee);
-            let Some(state) =
-                self.begin_construct(ins, handle, &body, environment, next.slots())?
+            let Some(state) = self.begin_construct(ins, handle, body, environment, next.slots())?
             else {
                 return Ok(());
             };
@@ -500,6 +837,7 @@ impl Task<'_> {
             }),
         });
         self.calls.active = Context {
+            realm: None,
             receiver,
             new_target,
             environment,
@@ -508,13 +846,14 @@ impl Task<'_> {
             pending_callbacks: 0,
             effects: Default::default(),
         };
+        self.activate_guest(Some(handle))?;
         self.pc = body.start as usize;
         self.previous = None;
         Ok(())
     }
     /// Discard a failed operation rather than committing its normal result.
     /// A suspended getter, setter or library call shares the caller's site.
-    pub(super) fn unwind_caller(&mut self) {
+    pub(super) fn unwind_caller(&mut self) -> Result<(), Failure> {
         if self.calls.running_generator().is_some() {
             self.close_active_generator();
         }
@@ -523,6 +862,7 @@ impl Task<'_> {
         self.calls.spare.replace(&mut self.frame, parent.window);
         self.calls.active = parent.context;
         self.pc = parent.call_pc;
+        self.activate_guest(parent.context.realm)
     }
     /// Unwind native forwarding routes before the enclosing guest handler.
     /// The outer invocation resumes at its original, still payable call site.
@@ -561,6 +901,7 @@ impl Task<'_> {
         self.calls.spare.replace(&mut self.frame, parent.window);
 
         self.calls.active = parent.context;
+        self.activate_guest(parent.context.realm)?;
         self.pc = parent.call_pc + 1;
         // A failed derived return belongs to the caller's construction site.
         let result = parent.constructed.finish(&self.strings, result)?;
@@ -600,7 +941,20 @@ impl Task<'_> {
             | Op::GetIndex
             | Op::GetSuper
             | Op::PrivateGet
+            | Op::LoadName
+            | Op::ProbeName
+            | Op::CaptureLoose
+            | Op::ResolveLoose
+            | Op::MissingName
+            | Op::LoadGlobal
+            | Op::ProbeGlobal
+            | Op::MissingGlobal
             | Op::GetLiteral => self.frame.slots()[usize::from(destination)] = result,
+            Op::PutLoose
+            | Op::StoreLoose
+            | Op::StoreName
+            | Op::StoreGlobal
+            | Op::StrictStoreGlobal => {}
             Op::Set | Op::PrivateSet | Op::StrictSet | Op::SetSuper | Op::StrictSetSuper
                 if !resume_value => {}
             _ if resume_value => {
@@ -630,6 +984,17 @@ impl Task<'_> {
             return self.enter(ins, Some(invoke));
         }
         entered
+    }
+    pub(super) fn strict_caller(&self) -> bool {
+        if self.calls.active.function == 0
+            && let Some(strict) = self.script_strict
+        {
+            return strict;
+        }
+        self.program
+            .functions()
+            .get(usize::from(self.calls.active.function))
+            .is_some_and(|f| f.strict)
     }
     fn receiver(&mut self) -> Result<Slot, Failure> {
         let ctx = self.calls.active;
@@ -664,7 +1029,7 @@ impl Task<'_> {
             }
         }
         if self.calls.global.is_none() {
-            self.calls.global = Some(self.strings.object()?);
+            self.calls.global = Some(self.strings.global_object()?);
         }
         Ok(Value::Object(self.calls.global.expect("created global")))
     }
@@ -809,6 +1174,34 @@ impl Task<'_> {
         Ok(Key::Dynamic(self.strings.insert(text)?))
     }
 
+    #[inline]
+    pub(super) fn dispatch_cell(&mut self, ins: Decoded) -> Result<(), Failure> {
+        if self.calls.in_callback() || self.calls.active.effects.converting_key {
+            return self.control(ins);
+        }
+        self.cell_op(ins)
+    }
+
+    // Lexical cells are already allocated. Reads and writes cannot request
+    // a collection retry, including shared and imported bindings.
+    #[inline]
+    fn cell_op(&mut self, ins: Decoded) -> Result<(), Failure> {
+        let env = self.calls.active.environment.ok_or(StorageError::Kind)?;
+        let slot = &mut self.frame.slots()[usize::from(ins.a)];
+        if ins.op == Op::LoadCell {
+            *slot = self
+                .strings
+                .cell(env, ins.b, ins.c)?
+                .ok_or(Failure::Thrown(Exception::ReferenceError))?;
+        } else if !self
+            .strings
+            .set_cell(env, ins.b, ins.c, *slot, ins.op == Op::InitCell)?
+        {
+            return Err(Failure::Thrown(Exception::ReferenceError));
+        }
+        Ok(())
+    }
+
     fn function_op(&mut self, ins: Decoded) -> Result<(), Failure> {
         let a = usize::from(ins.a);
         let env = self.calls.active.environment;
@@ -841,6 +1234,7 @@ impl Task<'_> {
             return self.enter(ins, None);
         }
         let out = match ins.op {
+            Op::LoadCell | Op::StoreCell | Op::InitCell => return self.cell_op(ins),
             Op::Call
             | Op::Construct
             | Op::CallList
@@ -863,13 +1257,18 @@ impl Task<'_> {
             | Op::ScopedDelete
             | Op::ScopedResolve
             | Op::ScopedPut
+            | Op::CaptureLoose
+            | Op::ResolveLoose
             | Op::MissingName
             | Op::ProbeName
             | Op::StoreName
+            | Op::PutLoose
             | Op::StoreLoose => return self.script_name(ins),
+            // A resumed lookup may already have moved to an ordinary prototype.
             Op::NextKey
-                if self.strings.has_proxies()
-                    && matches!(self.frame.slots()[usize::from(ins.b)], Value::Object(_)) =>
+                if self.calls.effects().value.is_some()
+                    || matches!(self.frame.slots()[usize::from(ins.b)], Value::Object(cursor)
+                    if self.strings.has_proxies() || (self.library.is_some() && self.strings.enumerating_global(cursor)?)) =>
             {
                 if let Some(value) = self.calls.effects().value.take() {
                     value
@@ -877,6 +1276,9 @@ impl Task<'_> {
                     let lib = self
                         .library
                         .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
+                    if self.strings.realm().is_none() {
+                        (lib.install)(&mut self.strings)?;
+                    }
                     let method = (lib.reflect)(&mut self.strings, Op::NextKey)?;
                     let cursor = self.frame.slots()[usize::from(ins.b)];
                     return self.route_callback(
@@ -910,10 +1312,24 @@ impl Task<'_> {
             Op::Arguments => return self.arguments(a, None),
             Op::Rest => return self.arguments(a, Some(ins.b)),
             Op::RegisterModule => {
+                // Rejection records may precede the first initializer closure.
+                if self.strings.realm().is_none() {
+                    (self
+                        .library
+                        .ok_or(Failure::Unsupported(Feature::HostBinding))?
+                        .install)(&mut self.strings)?;
+                }
                 let initializer = self.frame.slots()[a];
                 match initializer {
                     Value::Null | Value::Undefined => {}
                     Value::Object(h) if self.strings.is_callable(h)? => {}
+                    Value::Object(h)
+                        if self.strings.length(h)?.is_some_and(|len| len.value == 2)
+                            && matches!(self.strings.direct_index(h,0)?,Some(Value::Object(f)) if self.strings.is_callable(f)?)
+                            && matches!(
+                                self.strings.direct_index(h, 1)?,
+                                Some(Value::String(_))
+                            ) => {}
                     _ => return Err(StorageError::Kind.into()),
                 }
                 let root = self.strings.realm().ok_or(StorageError::Kind)?.registry;
@@ -1054,27 +1470,21 @@ impl Task<'_> {
                 )?);
                 return Ok(());
             }
-            Op::LoadCell => self
-                .strings
-                .cell(env.ok_or(StorageError::Kind)?, ins.b, ins.c)?
-                .ok_or(Failure::Thrown(Exception::ReferenceError))?,
-            Op::StoreCell | Op::InitCell => {
-                if !self.strings.set_cell(
-                    env.ok_or(StorageError::Kind)?,
-                    ins.b,
-                    ins.c,
-                    self.frame.slots()[a],
-                    ins.op == Op::InitCell,
-                )? {
-                    return Err(Failure::Thrown(Exception::ReferenceError));
-                }
-                return Ok(());
-            }
             _ => unreachable!(),
         };
         self.frame.slots()[a] = out;
         Ok(())
     }
+    pub(super) fn open_variables(&mut self, body: bool) -> Result<(), Failure> {
+        let env = self.calls.eval_environment().ok_or(StorageError::Kind)?;
+        if body {
+            self.calls.active.environment = Some(self.strings.body_environment(env)?);
+        } else {
+            self.strings.open_variables(env)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn control(&mut self, mut ins: Decoded) -> Result<(), Failure> {
         // Preserve the original opcode in the verified program for the
         // intrinsic identity check, including calls resumed after suspension.
@@ -1083,7 +1493,7 @@ impl Task<'_> {
             Op::EvalList | Op::StrictEvalList => Op::CallList,
             op => op,
         };
-        let due = self.strings.collection_due()
+        let mut due = self.strings.collection_due()
             && (self.calls.active.effects.converting_key
                 || self.calls.in_callback()
                 || matches!(
@@ -1098,6 +1508,7 @@ impl Task<'_> {
                         | Op::StoreGlobal
                         | Op::StrictStoreGlobal
                         | Op::DeclareName
+                        | Op::PutLoose
                         | Op::StoreLoose
                         | Op::Closure
                         | Op::GeneratorStart
@@ -1123,22 +1534,38 @@ impl Task<'_> {
                 &mut self.strings,
             )?;
         }
-        let before = self.integer_work;
-        let result = self.function_op(ins);
-        if !due
-            && matches!(result, Err(Failure::Storage(StorageError::Limit)))
-            && self.strings.used() != 0
-        {
-            self.calls.collect(
-                &self.program,
-                self.pc - 1,
-                self.frame.slots(),
-                &mut self.strings,
-            )?;
-            self.integer_work = before;
-            return self.function_op(ins);
+        let mut next = None;
+        loop {
+            let before = self.integer_work;
+            let mut result = match next {
+                None => self.function_op(ins),
+                Some(code) => self.service(ins, code),
+            };
+            if !due
+                && matches!(result, Err(Failure::Storage(StorageError::Limit)))
+                && self.strings.used() != 0
+            {
+                self.calls.collect(
+                    &self.program,
+                    self.pc - 1,
+                    self.frame.slots(),
+                    &mut self.strings,
+                )?;
+                self.discard_metered_literals();
+                self.integer_work = before;
+                result = self.function_op(ins);
+            }
+            next = self.next_service.take();
+            result?;
+            if next.is_none() {
+                return Ok(());
+            }
+            // The preceding step committed its continuation and rewound PC.
+            // Re-enter with a fresh retry checkpoint and a paid instruction.
+            self.native_steps -= 1;
+            self.pc += 1;
+            due = false;
         }
-        result
     }
 }
 
@@ -1155,11 +1582,9 @@ pub(super) fn list(heap: &Heap, v: Slot) -> Result<(Handle, u32), StorageError> 
     Ok((h, n))
 }
 pub(super) fn item(heap: &Heap, h: Handle, i: u32) -> Result<Slot, StorageError> {
-    let (_, data) = heap.field(h, i as usize)?.ok_or(StorageError::Kind)?;
-    match data.value {
-        ruvex_heap::Member::Value(v) => Ok(v),
-        _ => Err(StorageError::Kind),
-    }
+    // Call lists and bound records are private dense data arrays.
+    // Enumeration would recompute the virtual length position per argument.
+    heap.direct_index(h, i)?.ok_or(StorageError::Kind)
 }
 
 pub(super) fn argument_key(mut i: u32) -> Result<Vec<u16>, StorageError> {
@@ -1184,4 +1609,23 @@ pub(super) fn word(s: &str) -> Result<Vec<u16>, StorageError> {
         .map_err(|_| StorageError::Allocation)?;
     key.extend(s.encode_utf16());
     Ok(key)
+}
+
+pub(super) fn function_target(heap: &Heap, mut h: Handle) -> Result<Handle, Failure> {
+    for _ in 0..MAX_CALLERS {
+        if heap.is_proxy(h)? {
+            let record = heap
+                .proxy_record(h)?
+                .ok_or(Failure::Thrown(Exception::TypeError))?;
+            h = heap.proxy_parts(record)?.0;
+        } else if let CallTarget::Bound(record) = heap.call_target(h)? {
+            let Value::Object(target) = item(heap, record, 0)? else {
+                return Err(StorageError::Kind.into());
+            };
+            h = target;
+        } else {
+            return Ok(h);
+        }
+    }
+    Err(StorageError::Work.into())
 }

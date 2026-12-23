@@ -5,7 +5,7 @@ use ruvex_bytecode::Decoded;
 
 impl Task<'_> {
     #[inline(never)]
-    pub(super) fn operate(&mut self, ins: Decoded) -> Result<(), Failure> {
+    pub(super) fn operate(&mut self, ins: Decoded, budget: &mut u64) -> Result<(), Failure> {
         use Op::*;
         use Value::{Boolean, Number};
         let dst = usize::from(ins.a);
@@ -15,6 +15,31 @@ impl Task<'_> {
         let work_before = self.integer_work;
         let mut more = false;
         let initial = *self.calls.effects();
+        // A primitive append has no conversion or callback. Leave scheduled
+        // tracing, overwrite reuse and quota retries to the general path.
+        if ins.op == Plus
+            && self.recycle
+            && initial.value.is_none()
+            && self.previous.is_none()
+            && let (Value::String(Key::Dynamic(a)), Value::String(Key::Literal(id))) =
+                (slots[x], slots[y])
+            && !self.strings.collection_due()
+        {
+            let suffix = self.program.text(id).expect("verified string constant");
+            match self.strings.extend_units(a, suffix) {
+                Ok(Some(result)) => {
+                    if self.calls.depth() == 0
+                        && let Value::String(Key::Dynamic(old)) = slots[dst]
+                    {
+                        self.previous = Some(old);
+                    }
+                    slots[dst] = Value::String(Key::Dynamic(result));
+                    return Ok(());
+                }
+                Ok(None) | Err(StorageError::Limit) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let mut effects = initial;
         let mut invoke = None;
         let global = self.calls.global;
@@ -226,7 +251,9 @@ impl Task<'_> {
                             slots[x]
                         };
                         if let Value::Object(h) = source
-                            && access.heap.is_proxy(h)?
+                            && (access.heap.is_proxy(h)?
+                                || (ins.op != Define
+                                    && (global == Some(h) || access.heap.is_realm_global(h)?)))
                         {
                             if effects.value.is_some() {
                                 return Ok(slots[dst]);
@@ -270,8 +297,20 @@ impl Task<'_> {
                     } else {
                         base
                     };
+                    // A super store can have an ordinary lookup base and an
+                    // exotic receiver. Reflect implements the receiver's own
+                    // descriptor and definition steps, including proxy traps.
+                    let super_receiver = matches!(ins.op, SetSuper | StrictSetSuper)
+                        && matches!(slots[dst + 1], Value::Object(r) if global == Some(r)
+                            || access.heap.is_realm_global(r)?
+                            || access.heap.is_proxy(r)?);
                     if let Value::Object(h) = base
-                        && access.proxy_path(h, key, matches!(ins.op, Delete | StrictDelete))?
+                        && (super_receiver
+                            || access.proxy_path(
+                                h,
+                                key,
+                                matches!(ins.op, Delete | StrictDelete),
+                            )?)
                     {
                         let library = access
                             .library
@@ -306,22 +345,32 @@ impl Task<'_> {
                             more = effects.resize.is_some();
                             Ok(slots[dst])
                         }
-                        Get | Delete | StrictDelete => access.read(ins.op, slots[x], key),
+                        Get | Delete | StrictDelete => match (ins.op, key) {
+                            (Get, Value::String(Key::Literal(id))) => {
+                                access.read_hinted(Get, slots[x], key, self.hints.at(id))
+                            }
+                            _ => access.read(ins.op, slots[x], key),
+                        },
                         GetIndex => access.read(Get, slots[x], Number(f64::from(ins.c))),
-                        GetLiteral => access.read(
-                            Get,
-                            slots[x],
-                            Value::String(Key::Literal(self.program.literal(self.pc - 1, ins.c))),
-                        ),
+                        GetLiteral => {
+                            let id = self.program.literal(self.pc - 1, ins.c);
+                            access.read_hinted(
+                                Get,
+                                slots[x],
+                                Value::String(Key::Literal(id)),
+                                self.hints.at(id),
+                            )
+                        }
                         Has => access.read(Has, slots[y], key),
                         InstanceOf => {
                             let target = effects.saved.unwrap_or(slots[y]);
                             if effects.native_phase == 2 {
                                 let value = effects.value.take().ok_or(StorageError::Kind)?;
-                                return Ok(Boolean(
-                                    matches!(value, Value::Object(_))
-                                        || view(&value, access.program, access.heap).truthy(),
-                                ));
+                                return Ok(Boolean(crate::truthy(
+                                    value,
+                                    access.program,
+                                    access.heap,
+                                )));
                             }
                             if !matches!(target, Value::Object(_)) {
                                 return Err(Failure::Thrown(Exception::TypeError));
@@ -418,7 +467,9 @@ impl Task<'_> {
                         }
                     };
                 }
-                Not if matches!(slots[x], Value::Object(_)) => return Ok(Boolean(false)),
+                Not if matches!(slots[x], Value::Object(_)) => {
+                    return Ok(Boolean(!crate::truthy(slots[x], &self.program, strings)));
+                }
                 Negate | Positive | BitNot | ToNumeric | Increment | Decrement | ToText
                     if matches!(slots[x], Value::Object(_)) =>
                 {
@@ -430,8 +481,10 @@ impl Task<'_> {
                 {
                     let equal = match (slots[x], slots[y]) {
                         (Value::Object(a), Value::Object(b)) => Some(a == b),
-                        (Value::Null | Value::Undefined, _)
-                        | (_, Value::Null | Value::Undefined) => Some(false),
+                        (Value::Null | Value::Undefined, Value::Object(h))
+                        | (Value::Object(h), Value::Null | Value::Undefined) => {
+                            Some(matches!(ins.op, Equal | NotEqual) && crate::html_dda(strings, h))
+                        }
                         _ if matches!(ins.op, StrictEq | StrictNe) => Some(false),
                         _ => None,
                     };
@@ -508,7 +561,7 @@ impl Task<'_> {
                 _ => numeric(read(i), strings.available()),
             };
             let value = match ins.op {
-                Constant | Text | BigInt | Empty | Null | True | False | Copy => {
+                Constant | Text | BigInt | Empty | Null | True | False | Copy | IsNullish => {
                     unreachable!("handled before effect setup")
                 }
                 RegExpLiteral | TemplateObject => unreachable!("template operation"),
@@ -525,6 +578,7 @@ impl Task<'_> {
                         Value::String(_) => "string",
                         Value::BigInt { .. } => "bigint",
                         Value::Symbol(_) => "symbol",
+                        Value::Object(h) if crate::html_dda(strings, h) => "undefined",
                         Value::Object(h) if strings.is_callable(h)? => "function",
                         Value::Object(_) | Value::Null => "object",
                     };
@@ -577,6 +631,24 @@ impl Task<'_> {
                         .then(|| strings.take_overwritten(key))
                         .flatten()
                     });
+                    if self.recycle
+                        && let (Value::String(Key::Dynamic(a)), Value::String(b)) =
+                            (slots[x], slots[y])
+                        && let Some(result) = match b {
+                            Key::Dynamic(h) => strings.extend_prefix(a, h)?,
+                            Key::Literal(id) => strings.extend_units(
+                                a,
+                                self.program.text(id).expect("verified string constant"),
+                            )?,
+                            Key::Unit(h, i) => {
+                                let unit = strings.get(h).expect("traced text")[i as usize];
+                                strings.extend_units(a, &[unit])?
+                            }
+                            _ => None,
+                        }
+                    {
+                        return Ok(Value::String(Key::Dynamic(result)));
+                    }
                     let (text, reused) = joined(
                         view(&slots[x], &self.program, strings),
                         view(&slots[y], &self.program, strings),
@@ -584,7 +656,28 @@ impl Task<'_> {
                         spare,
                         work,
                     )?;
-                    let result = strings.insert(text)?;
+                    let result = match text {
+                        text::Joined::Inline(short) => short.publish(strings)?,
+                        text::Joined::Buffer(text)
+                            if self.recycle
+                                && (text.len() >= 1024
+                                    || (text.len() >= 16
+                                        && matches!(slots[x], Value::String(Key::Dynamic(_)))
+                                        && matches!(
+                                            slots[y],
+                                            Value::String(Key::Literal(_) | Key::Unit(..))
+                                        )))
+                                && matches!(
+                                    slots[y],
+                                    Value::String(
+                                        Key::Dynamic(_) | Key::Literal(_) | Key::Unit(..)
+                                    )
+                                ) =>
+                        {
+                            strings.start_prefix(text)?
+                        }
+                        text::Joined::Buffer(text) => strings.insert(text)?,
+                    };
                     if reused {
                         self.reused = self.reused.saturating_add(1);
                     }
@@ -653,12 +746,13 @@ impl Task<'_> {
                 | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal | EvalScope
                 | OpenVars | BeginScript | DeclareName | InitName | LoadName | DeleteName
                 | ScopedLoad | ScopedStore | ScopedDelete | ScopedResolve | ScopedPut
-                | MissingName | ProbeName | StoreName | StoreLoose | Jump | IfTrue | IfFalse
-                | Return | Raise | Guard | Throw | FreshCells | ModuleAwait | GeneratorStart
-                | Yield | YieldResult | ResumeKind | NextCells | Enumerate | NextKey
-                | RequireObject | ProbeScope | BoxScope | ObjectFlag | UnscopablesKey
-                | IteratorKey | AsyncIteratorKey | ImportMeta | RegisterResource | ModuleJoin
-                | ImportFunction | SyncContinuation | ArrayPrefix => {
+                | CaptureLoose | ResolveLoose | MissingName | ProbeName | StoreName | PutLoose
+                | StoreLoose | Jump | IfTrue | IfFalse | Return | Raise | Guard | Throw
+                | FreshCells | ModuleAwait | GeneratorStart | Yield | YieldResult | ResumeKind
+                | NextCells | Enumerate | NextKey | RequireObject | ProbeScope | BoxScope
+                | ObjectFlag | UnscopablesKey | IteratorKey | AsyncIteratorKey | ImportMeta
+                | RegisterResource | ModuleJoin | ImportFunction | SyncContinuation
+                | ArrayPrefix => {
                     unreachable!("control handled separately")
                 }
             };
@@ -763,6 +857,18 @@ impl Task<'_> {
             return Ok(());
         }
         if more {
+            // A validated length assignment has already removed its first
+            // element. Continue only pure deletions and retain the final
+            // completion instruction, including strict-mode failure.
+            if let Some(target) = effects.resize
+                && *budget != 0
+                && matches!(ins.op, Set | StrictSet)
+                && let Value::Object(h) = slots[dst]
+                && matches!(slots[x], Value::String(_))
+                && !self.strings.collection_due()
+            {
+                *budget -= self.strings.remove_index_tail(h, target, *budget)?;
+            }
             *self.calls.effects() = effects;
             self.pc -= 1;
             return Ok(());

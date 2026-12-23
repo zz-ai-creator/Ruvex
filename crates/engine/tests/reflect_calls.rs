@@ -156,3 +156,57 @@ fn array_length_reentrancy() {
         check(source);
     }
 }
+
+#[test]
+fn revoked_new_target_is_checked_only_when_a_fallback_is_needed() {
+    for constructor in [
+        "Object",
+        "Function",
+        "Boolean",
+        "Error",
+        "EvalError",
+        "RangeError",
+        "ReferenceError",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+        "Number",
+        "Date",
+        "String",
+        "RegExp",
+        "Array",
+        "Int8Array",
+        "Map",
+        "Set",
+        "WeakMap",
+        "WeakSet",
+        "ArrayBuffer",
+        "SharedArrayBuffer",
+        "DataView",
+        "Promise",
+        "(function*(){}).constructor",
+        "(async function*(){}).constructor",
+        "(async function(){}).constructor",
+        "function(){}",
+        "class A{}",
+        "class A extends Array{}",
+    ] {
+        let args = match constructor {
+            "Date" => "[0]",
+            "DataView" => "[new ArrayBuffer(0)]",
+            "Promise" => "[()=>{}]",
+            _ => "[]",
+        };
+        check(&format!(
+            "let hits=0,{{proxy,revoke}}=Proxy.revocable(function(){{}},{{get(){{hits++;revoke();return undefined}}}});try{{Reflect.construct({constructor},{args},proxy);throw 1}}catch(e){{if(!(e instanceof TypeError)||hits!==1)throw 2}}42"
+        ));
+    }
+    for source in [
+        "let proto={},r=Proxy.revocable(function(){},{get(){r.revoke();return proto}});Object.getPrototypeOf(Reflect.construct(Array,[],r.proxy))===proto&&42",
+        "let n=0,r=Proxy.revocable(function(){},{get(){r.revoke();return 1}});try{Reflect.construct(Error,[{toString(){n++;return 'x'}}],r.proxy);throw 1}catch(e){e instanceof TypeError&&n===0&&42}",
+        "let r=Proxy.revocable(function(){},{get(){return null}});Reflect.construct(Error,[{toString(){r.revoke();return 'x'}}],r.proxy).message==='x'&&42",
+        "let r=Proxy.revocable(function(){},{}),b=r.proxy.bind(null);Object.defineProperty(b,'prototype',{get(){r.revoke();return undefined}});try{Reflect.construct(Map,[],b);throw 1}catch(e){e instanceof TypeError&&42}",
+    ] {
+        check(source);
+    }
+}

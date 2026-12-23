@@ -65,8 +65,12 @@ pub fn scalar_prototype(heap: &mut Heap, value: Scalar) -> Result<Handle, Storag
         ] {
             put(heap, ctor, key, Value::Number(n), FIXED)?;
         }
-        for (key, arity) in [("toExponential", 1), ("toFixed", 1), ("toPrecision", 1)] {
-            declare(heap, proto, key, arity, Method::Unavailable)?;
+        for (key, method) in [
+            ("toExponential", Method::NumberExponential),
+            ("toFixed", Method::NumberFixed),
+            ("toPrecision", Method::NumberPrecision),
+        ] {
+            declare(heap, proto, key, 1, method)?;
         }
     }
     if kind == Method::BigInt {

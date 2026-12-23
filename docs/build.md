@@ -230,7 +230,7 @@ The command with `--unit` omits integration targets unless a selected path names
 
 Run from the checkout root with the pinned toolchain. Use a repository-local ignored target directory, Cargo home, build directory and temporary directory. Set CARGO_NET_OFFLINE=true. Use a fresh output directory per run. The level selector prints commands before execution and elapsed seconds and exit status per completed command. Pass --plan for inspection. Without paths it reads staged, unstaged and untracked changes. The default `python -B tools/validate.py` selects affected Rust consumers and relevant Test262 groups, or tool tests for validation scripts and documentation. Empty trees require no work. Unknown impact and deleted Rust files escalate to L3. The explicit numbered modes retain conservative fallback. Use `python -B tools/validate.py auto crates/calendar/src/lib.rs --plan` to preview a selection.
 
-Place the pinned tests.tar.gz and matching cases.jsonl under target/work/test262 for focused checks. Optionally extract a successful conformance-summary artifact into its baseline subdirectory. Missing inputs are reported as deferred to CI. With no baseline, local semantic outcomes are diagnostic. Calendar changes exercise Date and Instant, syntax edits exercise identifiers, ASI and whitespace, and VM changes exercise object access and calls. The selection in tools/validate.py is a feedback aid. Every mainline revision still needs the full matrix.
+Place the pinned tests.tar.gz and matching cases.jsonl under target/work/test262 for focused checks. Optionally extract a successful conformance-summary artifact into its baseline subdirectory. Missing inputs are reported as deferred to CI. With no baseline, local semantic outcomes are diagnostic. Realm and host changes select linked tests containing `$262.createRealm` across directories. Binary storage and waiter changes select Atomics, SharedArrayBuffer, ArrayBuffer, DataView and TypedArray. Weak reference, collection, and job queue changes exercise WeakRef, FinalizationRegistry, WeakMap, WeakSet, and Promise together. Number wrapper changes include the Number suite. Script binding and dynamic entry changes include global code, identifier resolution, eval, and lexical, variable and function declarations. Calendar changes exercise the entire Date and Temporal directories, including namespace and Now tests, syntax edits exercise identifiers, ASI and whitespace, and VM changes exercise object access and calls. The selection in tools/validate.py is a feedback aid. Every mainline revision still needs the full matrix.
 
 | Level | Entry | Work |
 | --- | --- | --- |
@@ -249,6 +249,63 @@ Batch related changes before pushing. The Check workflow runs on mainline pushes
 The previous successful mainline push supplies the comparison artifact. Missing or expired artifacts, pin changes and incomplete ledgers fail closed. Preserve an approved baseline before changing the pin. The trend report contains the last 30 measurements and exact regressions and gains. A new fault cannot be offset by another gain. Known mismatches remain visible. The workflow retains this artifact for 90 days subject to repository limits.
 
 CLI trend samples include process launch, compilation and execution of a verified integer loop, with one warmup and seven timed runs. Job wall time includes runner setup. Rounded minutes by OS count only jobs completed at inventory time. Check the final Actions usage view for actual consumption and account allowances. macOS and Windows capacity is reserved for platform-specific execution and shipping checks. The eight Linux partitions share a single host build. Parallel execution reduces latency while adding setup and artifact transfer overhead. Keep fixed-hardware performance gates separate.
+
+## Resource diagnostics
+
+The conformance host uses a one-million-unit execution slice, an 8 MiB managed heap and a 64 KiB source limit per script by default. Use the same binary input packets with `--resume` to measure up to eight slices on a single task. The first two output fields are status and offset. The four additional fields are the first paused instruction, number of resumptions, maximum sampled depth and consumed fuel.
+
+Use `--fuel-only` to replay up to 64 slices with the primary source, heap and collection limits. It reports peak charged heap bytes and collection count in addition to the resume fields. Keep these diagnostics out of the acceptance ledger.
+
+For exhaustive input sweeps still paused after 64 slices, the host accepts `--long-fuel` for up to 256 slices with the same non-fuel limits. Compare the first paused instruction with the shorter replay. This diagnostic cannot replace a primary result.
+
+For a pinned run, `python -B tools/conformance/resume.py ARCHIVE INVENTORY CANDIDATE HOST OUTPUT --fuel-only` checks the first paused instruction against the primary ledger. It writes `fuel-only.jsonl` and `fuel-only.json` separately from the eight-slice continuation report.
+
+Use the host's `--source-only` option to diagnose scripts and module graphs with units exceeding 64 KiB. It allows 256 KiB per source unit while keeping the 64 KiB limit on each retained function or class source span. Aggregate module graph limits, heap size, collection settings and the single fuel slice stay unchanged. The output has the same eight fields as `--fuel-only`.
+
+Compare with `--source-functions` to additionally allow retained function and class spans up to 256 KiB each. The aggregate retained text limit remains 1 MiB. Both source profiles preserve the primary heap, work and scheduling budgets.
+
+Replay historical resource limits from a complete merged baseline with a fresh host.
+
+```sh
+python -B tools/conformance/limits.py ARCHIVE INVENTORY BASELINE HOST target/work/replay --status limit-work --status limit-storage --status limit-syntax
+```
+
+Omit the status filters to select all historical limits in the edition review.
+For correctness checks, `--jobs 1` through `--jobs 8` select the number of
+independent host processes. The default is one. Outstanding packets are bounded
+to twice that number, and the ledger retains input order. Each case runs its
+primary and supplemental profiles sequentially. Use serial runs for performance
+measurements. Use
+`--partition 0 128` for the first of 128 deterministic partitions and give each run
+a fresh directory. Split slower groups further to stay within the 255-second replay
+budget. The current primary outcome determines which additional profiles run.
+`diagnostics.jsonl` records packet hashes and individual attempts. In
+`diagnostics.json`, dispositions count each path and mode once, while supplemental
+counts include every profile attempted. Unexpected outcomes take precedence over
+matches and fail the command. These diagnostics never update acceptance totals.
+
+To validate the complete selection, run the same command with a new output directory
+and replace the partition option with `--merge PART_0 PART_1 ...`. Supply every
+partition, including empty ones. The merger checks the baseline, runner and
+executable identities, reconstructs each packet and expected probe sequence, and
+recomputes dispositions once per mode. It does not execute JavaScript or combine
+results produced by different builds.
+
+To separate native work exhaustion from the first fuel pause, replay the same packet with the following profiles. All use the primary 8 MiB heap, collection settings and source limits. Diagnostics return the eight fields described above. The primary run still returns two fields.
+
+| Native work policy | One slice | Up to 64 slices |
+| --- | --- | --- |
+| Default | No flags | `--fuel-only` |
+| Raise the shared work allowance to 512 million | `--work-only` | `--fuel-work` |
+| Charge bounded literal cache hits at the original allowance | `--lookup-only` | `--fuel-lookup` |
+
+Compare within one column to isolate native work policy. Compare within one row to isolate resumptions. A transition from `limit-work` to `limit-fuel` identifies a second constraint. Keep both statuses in the diagnostic record.
+
+Compare `--extended` with `--extended-work` to isolate native work exhaustion. The latter changes only the shared work allowance from 64 million to 512 million units per task. By default, repeated regular expression searches charge the logical source length even on cache hits. A diagnostic success does not change the primary result or measure elapsed time.
+
+Use `--extended-lookup` to compare against `--extended` with the same 64 million units. This diagnostic opts into `Task::set_metered_literal_hits(true)`. A resident immutable regular expression literal pays up to eight units for a lookup instead of its full source length. Matching still consumes work. Dynamic patterns, cache misses and evicted literals retain full source charges. A collection retry that refunds work discards cached patterns in this mode. Results depend on cache residency and stay outside the acceptance ledger.
+
+For separate large-input experiments, `--extended` permits up to 64 slices, a 64 MiB managed heap and 256 KiB per standalone script without a module graph. It requests tracing after 8 MiB of net heap growth. Use `--extended-entries` for an otherwise identical run with a 256-entry collection interval instead. Both append peak charged heap bytes and collection count. Charged bytes exclude native process overhead. Supply complete packets followed by EOF. Keep these measurements separate from the primary ledger and the eight-slice replay.
 
 ## Reuse and evidence
 

@@ -11,7 +11,7 @@ from run import INDEX_DIGEST, PIN, digest
 EXTENSIONS = {"iterator-includes", "iterator-chunking"}
 # Sections 27.1.3.3.2 and 27.1.3.3.11 allow large positive limits.
 # These files combine later upper-bound assertions with valid edition tests.
-MIXED = {
+ITERATOR_LIMITS = {
     f"test/built-ins/Iterator/prototype/{method}/{case}.js"
     for method in ("drop", "take")
     for case in ("argument-effect-order", "argument-validation-failure-closes-underlying",
@@ -21,11 +21,11 @@ MIXED = {
 
 # Sections 25.3.4.2 and 25.3.4.3 require TypeError for out-of-bounds
 # views, while these pinned files also expect zero for such views.
-MIXED.update(
+VIEW_BOUNDS = {
     f"test/built-ins/DataView/prototype/{getter}/{case}.js"
     for getter in ("byteLength", "byteOffset")
     for case in ("detached-buffer", "resizable-array-buffer-auto", "resizable-array-buffer-fixed")
-)
+}
 
 
 # These legacy tests read caller on a non-strict function and expect
@@ -33,7 +33,7 @@ MIXED.update(
 # restricted properties of Function.prototype (ECMA-262 10.2.4).
 LEGACY_CALLER = {
     f"test/built-ins/Function/15.3.5.4_2-{number}gs.js"
-    for number in (12, 14, 75, *range(77, 94))
+    for number in (12, 14, *range(75, 94))
 } | {
     f"test/language/arguments-object/10.6-13-a-{number}.js"
     for number in (2, 3)
@@ -41,15 +41,27 @@ LEGACY_CALLER = {
 
 
 # Edition 17 section 23.1.3.30 still reads and writes a singleton.
-MIXED.add("test/built-ins/Array/prototype/sort/precise-length-1-no-access.js")
+SINGLETON_SORT = {"test/built-ins/Array/prototype/sort/precise-length-1-no-access.js"}
 
 
 # Edition 17 section 27.2.4.8 creates the capability before calling the
 # callback and returns its promise, even when the callback returns a promise.
-MIXED.update({
+PROMISE_WRAP = {
     "test/built-ins/Promise/try/avoids-wrap.js",
     "test/built-ins/Promise/try/avoids-wrap-for-subclass.js",
-})
+}
+
+REVIEW_RULES = {
+    path: rule
+    for rule, paths in (
+        ("non-strict-caller", LEGACY_CALLER),
+        ("iterator-limit", ITERATOR_LIMITS),
+        ("data-view-bounds", VIEW_BOUNDS),
+        ("singleton-sort", SINGLETON_SORT),
+        ("promise-try-wrapping", PROMISE_WRAP),
+    )
+    for path in paths
+}
 
 
 def bucket(case):
@@ -57,7 +69,7 @@ def bucket(case):
         return case["scope"]
     if case["path"] in LEGACY_CALLER:
         return "legacy-caller"
-    if case["path"] in MIXED:
+    if case["path"] in REVIEW_RULES:
         return "mixed-edition"
     if EXTENSIONS.intersection(case["features"]):
         return "extension"
@@ -67,6 +79,7 @@ def bucket(case):
 def report(cases, rows):
     remaining = dict(rows)
     groups = defaultdict(Counter)
+    reviewed = defaultdict(Counter)
     original = Counter()
     for case in cases:
         group = bucket(case)
@@ -78,10 +91,12 @@ def report(cases, rows):
             groups[group][result] += 1
             if case["scope"] == "edition-review":
                 original[result] += 1
+                if (rule := REVIEW_RULES.get(case["path"])) is not None:
+                    reviewed[rule][result] += 1
     if remaining:
         raise ValueError("unexpected test modes")
     return dict(pin=PIN, total=len(rows), original_review=original,
-                groups=groups, conformance="not-evaluated")
+                groups=groups, reviewed_rules=reviewed, conformance="not-evaluated")
 
 
 if __name__ == "__main__":

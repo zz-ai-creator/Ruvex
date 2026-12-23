@@ -8,7 +8,6 @@ pub(in crate::library) fn operation(c: &mut Invocation<'_>, first: Slot, method:
     let Value::Object(h) = first else {
         return Err(TYPE);
     };
-    checked(c, first)?;
     match method {
         ReflectDefineProperty => descriptor::define(c, first),
         ReflectGetOwnPropertyDescriptor => one(c, first),
@@ -19,17 +18,27 @@ pub(in crate::library) fn operation(c: &mut Invocation<'_>, first: Slot, method:
         }
         ReflectIsExtensible => Ok(Some(Value::Boolean(c.heap.extensible(h)?))),
         ReflectPreventExtensions => {
-            if c.heap.is_indexed(h)?
-                && c.heap
-                    .block(c.heap.view_buffer(h)?.ok_or(TYPE)?)?
-                    .ok_or(TYPE)?
-                    .resizable()
-            {
+            if c.heap.variable_index_set(h)? {
                 return Ok(Some(Value::Boolean(false)));
             }
             standard::expose_symbols(c.heap, h)?;
             c.heap.prevent_extensions(h)?;
             Ok(Some(Value::Boolean(true)))
+        }
+        ReflectOwnKeys if c.protected_global(h) => {
+            let Some(snapshot) = c.prototype else {
+                let snapshot = c.heap.object()?;
+                c.heap.set_prototype(snapshot, Prototype::Null)?;
+                c.prototype = Some(snapshot);
+                return Ok(None);
+            };
+            if c.output.is_none() {
+                if snapshot_global_key(c, h, snapshot, true, true)? {
+                    return Ok(None);
+                }
+                c.cursor = 0;
+            }
+            own_keys(c, snapshot)
         }
         ReflectOwnKeys => own_keys(c, h),
         _ if matches!(c.cursor, DEFINE | DELEGATE)
@@ -46,6 +55,12 @@ pub(in crate::library) fn operation(c: &mut Invocation<'_>, first: Slot, method:
             match method {
                 ReflectDeleteProperty => {
                     let ok = match key {
+                        PropertyKey::Text(k) if c.protected_global(h) => {
+                            match c.update_global_data(h, &k, None)? {
+                                Some(ok) => ok,
+                                None => c.heap.delete(h, &k)?,
+                            }
+                        }
                         PropertyKey::Text(k) => c.heap.delete(h, &k)?,
                         PropertyKey::Symbol(id) => c.heap.delete_symbol(h, id)?,
                     };
@@ -101,8 +116,14 @@ fn access(c: &mut Invocation<'_>, target: Handle, key: PropertyKey, op: Method) 
     };
     let mut h = target;
     let descriptor = loop {
-        if c.protected_global(h) {
-            return Err(UNKNOWN);
+        if c.protected_global(h)
+            && let PropertyKey::Text(name) = &key
+            && let Some(d) = c.global_own(h, name)?
+        {
+            break Some(Data {
+                value: Member::Value(d.value),
+                attributes: d.attributes,
+            });
         }
         if c.heap.is_proxy(h)? {
             let f = standard::internal_method(c.heap, op)?;
@@ -162,7 +183,8 @@ fn access(c: &mut Invocation<'_>, target: Handle, key: PropertyKey, op: Method) 
                     return Ok(Some(Value::Boolean(false)));
                 }
             }
-            Member::Accessor { get, set: write } => {
+            Member::Accessor(pair) => {
+                let (get, write) = pair.methods();
                 if set {
                     let Some(f) = write else {
                         return Ok(Some(Value::Boolean(false)));
@@ -187,8 +209,13 @@ fn access(c: &mut Invocation<'_>, target: Handle, key: PropertyKey, op: Method) 
     let Value::Object(r) = receiver else {
         return Ok(Some(Value::Boolean(false)));
     };
-    checked(c, receiver)?;
     let value = c.argument(2)?;
+    if c.protected_global(r)
+        && let PropertyKey::Text(name) = &key
+        && let Some(ok) = c.update_global_data(r, name, Some(value))?
+    {
+        return Ok(Some(Value::Boolean(ok)));
+    }
     if c.heap.is_proxy(r)? {
         let name = proxy::key_value(c, key)?;
         c.output = Some(r);

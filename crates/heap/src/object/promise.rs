@@ -39,6 +39,7 @@ impl Promise {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
+    Cleanup,
     Reaction {
         continuation: Handle,
         result: Settlement,
@@ -52,6 +53,10 @@ pub enum Job {
 
 #[derive(Clone, Copy)]
 enum Action {
+    Cleanup {
+        registry: Handle,
+        slot: usize,
+    },
     Reaction {
         source: Handle,
         continuation: Handle,
@@ -70,6 +75,8 @@ pub(crate) struct Link {
 impl Link {
     pub(crate) fn edge(&self, i: usize) -> Option<Handle> {
         match (i, self.action) {
+            (0, Action::Cleanup { registry, .. }) => Some(registry),
+            (1, Action::Cleanup { .. }) => self.next,
             (0, Action::Reaction { source, .. }) => Some(source),
             (1, Action::Reaction { continuation, .. }) => Some(continuation),
             (2, Action::Reaction { .. }) | (3, Action::Thenable { .. }) => self.next,
@@ -113,7 +120,7 @@ impl Heap {
         let h = self.object()?;
         let header = self.header_mut(h)?;
         header.identity = Identity::Promise(id);
-        header.parent = Prototype::Link(proto);
+        header.set_parent(h, Prototype::Link(proto))?;
         Ok(h)
     }
 
@@ -227,6 +234,7 @@ impl Heap {
             unreachable!()
         };
         Some(match data[0].action {
+            Action::Cleanup { .. } => Job::Cleanup,
             Action::Reaction {
                 source,
                 continuation,
@@ -246,6 +254,65 @@ impl Heap {
         })
     }
 
+    pub(super) fn reserve_cleanup(
+        &mut self,
+        registry: Handle,
+        slot: usize,
+    ) -> Result<Handle, StorageError> {
+        self.new_job(Action::Cleanup { registry, slot })?
+            .head
+            .ok_or(StorageError::Kind)
+    }
+    pub(super) fn enqueue_cleanup(&mut self, job: Handle) {
+        self.jobs = self.append_jobs(
+            self.jobs,
+            Queue {
+                head: Some(job),
+                tail: Some(job),
+            },
+        );
+    }
+    // Remove cancelled cleanup jobs in one pass without disturbing the
+    // active job or the relative order of unrelated reactions.
+    pub(super) fn remove_cancelled(&mut self, id: Handle) {
+        let mut previous: Option<Handle> = None;
+        let mut cursor = self.jobs.head;
+        while let Some(job) = cursor {
+            let Some(Payload::Job(data)) = self.lookup(job) else {
+                unreachable!()
+            };
+            cursor = data[0].next;
+            if let Action::Cleanup { registry, slot } = data[0].action
+                && registry == id
+                && self.is_cancelled(id, slot, job)
+            {
+                if let Some(tail) = previous {
+                    let Some(Payload::Job(data)) = &mut self.entries[tail.index as usize].payload
+                    else {
+                        unreachable!()
+                    };
+                    data[0].next = cursor;
+                } else {
+                    self.jobs.head = cursor;
+                }
+                drop(self.reclaim(job.index as usize));
+            } else {
+                previous = Some(job);
+            }
+        }
+        self.jobs.tail = previous;
+    }
+    pub fn cleanup_callback(&mut self) -> Result<Option<(Handle, PropertyValue)>, StorageError> {
+        let id = self.jobs.head.ok_or(StorageError::Kind)?;
+        let Some(Payload::Job(data)) = self.lookup(id) else {
+            return Err(StorageError::Kind);
+        };
+        let Action::Cleanup { registry, slot } = data[0].action else {
+            return Err(StorageError::Kind);
+        };
+        Ok(self.start_cleanup(registry, slot, id))
+    }
+
     pub fn finish_job(&mut self) -> bool {
         let Some(id) = self.jobs.head else {
             return false;
@@ -253,7 +320,11 @@ impl Heap {
         let Some(Payload::Job(data)) = self.lookup(id) else {
             unreachable!()
         };
+        let action = data[0].action;
         self.jobs.head = data[0].next;
+        if let Action::Cleanup { registry, slot } = action {
+            self.finish_cleanup(registry, slot, id);
+        }
         if self.jobs.head.is_none() {
             self.jobs.tail = None;
         }

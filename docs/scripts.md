@@ -16,9 +16,52 @@ assert_eq!(task.resume(&mut fuel), Progress::Done(Value::Number(42.0)));
 assert_eq!(task.script_index(), 2);
 ```
 
+## Script boundaries
+
+Each source has its own directive prologue. A strict Script does not change the mode of the next Script. A function called from another Script retains the mode of its definition. The [BeginScript instruction](instructions.md) carries the mode and ordinal through RVBC serialization and execution pauses.
+
+For example, a proxy in the global prototype chain can report a binding during resolution and remove it before the read. In that case a strict read throws a ReferenceError and a non-strict read produces undefined.
+
+## Repeating an entry in one task
+
+After a normal return, call `Task::restart()` before terminal collection to
+schedule the same verified entry at instruction zero. Call `resume` with fuel
+to execute it. A paused or failed task cannot restart. A terminal `collect`
+may release everything except the result and closes the restart window.
+
+The register window is cleared and captured entry cells are allocated afresh.
+Global objects, prototype mutations, host bindings, stored closures and their
+original cells remain in the same realm. Repeated declarations and side effects
+can therefore be observable. The heap, statistics, dynamic code limit and
+remaining integer work persist. A fresh cell allocation may fail under quota.
+Use separate tasks for different trust domains or independent executions.
+
+```rust
+use ruvex_engine::{compile_script, Progress, Task, Value};
+
+let program = compile_script("Array.prototype.n=(Array.prototype.n||0)+1").unwrap();
+let mut task = Task::start(&program, 1 << 18).unwrap();
+let mut fuel = 20_000;
+assert_eq!(task.resume(&mut fuel), Progress::Done(Value::Number(1.0)));
+task.restart().unwrap();
+assert_eq!(task.resume(&mut fuel), Progress::Done(Value::Number(2.0)));
+```
+
+## Optional object storage reuse
+
+`Task::set_object_reuse(slots)` permits the collector to retain cleared headers
+and buffers of at most four fields for future ordinary objects. No guest roots
+are retained. The default is zero. The maximum is one slot per 32 KiB of heap
+limit, capped at 256. The free list is reserved when enabled. Changing its size
+discards the previous cache, and zero releases it. Use
+`Task::recycled_object_bytes()` to inspect the additional storage outside
+logical live heap charges. Measure representative workloads before enabling it.
+
 ## Boundaries
 
 Each input gets its own parser, directives and early errors. The linker retains a single owner for literal indices and function records. A closure created in one Script can access an object or text allocated by another in the same task. Register windows can be reused across top-level sections. Captured root block cells have disjoint indices. No mutable JavaScript state is shared when a second task starts from that program.
+
+A host with an explicit `RunScript` grant may enter a separate Script from a guest call. It uses the same global environment, preserves the caller's script ordinal and does not capture its lexical scope. Compilation consumes the dynamic source budget. A syntax error is catchable. A missing host operation remains a separate failure.
 
 Only the current Script instantiates its declarations. A later declaration cannot make a name visible while evaluating an earlier Script. Functions resolve shared names when executed. A private traced dictionary distinguishes variables, provisional implicit globals, mutable and immutable lexical names and their initialization states. A read before initialization throws even under typeof. Strict assignment to a missing binding fails. Sloppy assignment can introduce a provisional name. Local references need no host resolver. A host can opt into a [task-scoped memory namespace](native-modules.md#task-scoped-memory-operations) for an otherwise unresolved Script name. Use `compile_scripts` even for a single source when linking a host name.
 
@@ -26,7 +69,7 @@ Only the current Script instantiates its declarations. A later declaration canno
 
 ## Limits and checks
 
-This interface precompiles every section before executing any. It cannot append a new source to a running task. [For-in](control.md#property-enumeration) can enumerate object-backed variable and function declarations. Lexical bindings never become properties of the global object. Non-strict eval distinguishes variable and function declarations on global data properties. A non-extensible global rejects new global declarations while existing writable properties and local variables remain usable. Global accessors, redefinition of virtual built-ins and general host job scheduling require further work. A failure during a later parse prevents the whole group from starting. A runtime exception stops the ordered execution. Use a new task for an unrelated group.
+This interface precompiles every section before executing any. It cannot append a new source to a running task. [For-in](control.md#property-enumeration) can enumerate object-backed variable and function declarations. Lexical bindings never become properties of the global object. Non-strict eval distinguishes variable and function declarations on global data properties. A non-extensible global rejects new global declarations while existing writable properties and local variables remain usable. Configurable built-ins can be redefined as accessors. General host job scheduling remains separate. A failure during a later parse prevents the whole group from starting. A runtime exception stops the ordered execution. Use a new task for an unrelated group.
 
 Use `cargo scripts` to exercise cross-Script lookup, redeclaration, closures, isolation, numeric and string literals, early exits, single-word resumption and collection. The file integration test also drops the producer and executes an encoded linked group in another process. The [test driver](../tools/README.md) supplies real helper sources and records helper failures separately.
 

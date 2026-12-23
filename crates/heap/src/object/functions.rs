@@ -102,6 +102,45 @@ impl Heap {
         Ok(fun)
     }
 
+    /// Build a fresh error prototype in property order. Its initial name
+    /// shares the immutable constructor label, never the mutable descriptor.
+    pub fn error_prototype(
+        &mut self,
+        constructor: Handle,
+        display: Option<NonZeroU16>,
+    ) -> Result<Handle, StorageError> {
+        let Identity::NamedBuiltin(label, _) = self.header(constructor)?.identity else {
+            return Err(StorageError::Kind);
+        };
+        const MESSAGE: &[u16] = &[109, 101, 115, 115, 97, 103, 101];
+        const TO_STRING: &[u16] = &[116, 111, 83, 116, 114, 105, 110, 103];
+        let name = descriptor(Value::String(PayloadKey::Dynamic(label)), true, true);
+        let message = descriptor(Value::String(PayloadKey::Empty), true, true);
+        let link = descriptor(Value::Object(constructor), true, true);
+        let proto = self.object()?;
+        if let Some(code) = display {
+            let method = Data {
+                value: Member::Deferred { code, arity: 0 },
+                attributes: name.attributes,
+            };
+            self.initial_fields(
+                proto,
+                &[
+                    (TO_STRING, method),
+                    (NAME, name),
+                    (MESSAGE, message),
+                    (CONSTRUCTOR, link),
+                ],
+            )?;
+        } else {
+            self.initial_fields(
+                proto,
+                &[(NAME, name), (MESSAGE, message), (CONSTRUCTOR, link)],
+            )?;
+        }
+        Ok(proto)
+    }
+
     pub fn initial_name(&self, fun: Handle) -> Result<&[u16], StorageError> {
         match self.header(fun)?.identity {
             Identity::NamedBuiltin(name, _) => self.get(name).ok_or(StorageError::InvalidHandle),
@@ -132,7 +171,7 @@ impl Heap {
         }
         let wrapper = self.object()?;
         let header = self.header_mut(wrapper)?;
-        header.parent = parent;
+        header.set_parent(wrapper, parent)?;
         header.identity = Identity::Function(CallTarget::Bound(record));
         Ok((wrapper, record))
     }

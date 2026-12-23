@@ -21,6 +21,28 @@ fn fixed_and_resizable_constructors_enforce_bounds_before_allocating() {
 }
 
 #[test]
+fn compact_bounds_preserve_fixed_zero_and_tracking() {
+    let mut b = Block::new(8, Some(32), 32).unwrap();
+    let fixed = View::new(&b, 8, Some(0), Width::Four).unwrap();
+    let tracking = View::new(&b, 8, None, Width::Four).unwrap();
+    assert_ne!(fixed.bounds(), tracking.bounds());
+    let odd = View::new(&b, 1, Some(4), Width::Byte).unwrap();
+    assert_eq!(odd.bounds().view(Width::Two), Err(Error::Misaligned));
+    let short = View::new(&b, 0, Some(2), Width::Byte).unwrap();
+    assert_eq!(short.bounds().view(Width::Four), Err(Error::Misaligned));
+    for len in [7, 8, 11, 12, 31, 32] {
+        b.resize(len, 64).unwrap();
+        for v in [fixed, tracking] {
+            let restored = v.bounds().view(v.width()).unwrap();
+            assert_eq!(restored, v);
+            assert_eq!(restored.range(&b), v.range(&b));
+        }
+    }
+    assert_eq!(fixed.count(&b), Ok(0));
+    assert_eq!(tracking.count(&b), Ok(6));
+}
+
+#[test]
 fn grow_shrink_restore_and_detach() {
     let mut b = Block::new(9, Some(16), 32).unwrap();
     let bytes = View::new(&b, 0, None, Width::Byte).unwrap();
@@ -122,4 +144,64 @@ fn lengths_round_down_for_all_tracking_views() {
             }
         }
     }
+}
+
+#[test]
+fn shared_block_grows_without_detach_or_transfer() {
+    let mut b = Block::new_shared(2, Some(6), 8).unwrap();
+    b.bytes_mut().unwrap()[0] = 42;
+    assert!(b.resize(1, 8).is_err());
+    assert!(b.transfer(2, true, 8).is_err());
+    b.detach();
+    assert!(b.grow(1, 8).is_err());
+    assert!(b.grow(7, 8).is_err());
+    assert!(b.grow(6, 3).is_err());
+    assert_eq!(b.bytes().unwrap(), &[42, 0]);
+    b.grow(6, 8).unwrap();
+    assert_eq!(b.bytes().unwrap(), &[42, 0, 0, 0, 0, 0]);
+    assert!(Block::new_shared(2, None, 8).unwrap().grow(2, 8).is_err());
+}
+
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[test]
+fn queue_order_survives_slot_reuse_cancellation_and_timeout() {
+    let b = SharedBlock::new(16, None, 4096).unwrap();
+    let first = b.subscribe(0, Width::Four, 0).unwrap().unwrap();
+    let second = b.subscribe(0, Width::Eight, 0).unwrap().unwrap();
+    drop(first);
+    let last = b.subscribe(0, Width::Eight, 0).unwrap().unwrap();
+    assert_eq!(b.notify(0, 1), 1);
+    assert_eq!(second.poll(true), Some(true));
+    assert_eq!(last.poll(false), None);
+    assert_eq!(last.poll(true), Some(false));
+    assert_eq!(b.notify(0, 1), 0);
+    assert_eq!(last.poll(false), Some(false));
+    b.write(0, &[1]).unwrap();
+    assert!(b.subscribe(0, Width::Four, 0).unwrap().is_none());
+    let mut tickets = alloc::vec::Vec::new();
+    drop(second);
+    drop(last);
+    for _ in 0..32 {
+        tickets.push(b.subscribe(8, Width::Four, 0).unwrap().unwrap());
+    }
+    assert!(matches!(b.subscribe(8, Width::Four, 0), Err(Error::Limit)));
+    drop(tickets);
+    assert_eq!(b.notify(8, usize::MAX), 0);
+}
+
+#[cfg(all(target_has_atomic = "64", target_has_atomic = "ptr"))]
+#[test]
+fn export_failure_preserves_views_and_success_uses_shared_growth() {
+    let mut b = Block::new_shared(4, Some(2048), 4096).unwrap();
+    b.write_at(0, &[42]).unwrap();
+    let view = View::new(&b, 0, None, Width::Four).unwrap();
+    assert!(matches!(b.export(128), Err(Error::Limit)));
+    assert_eq!(view.read_bits(&b, 0), Ok(42));
+    let handle = b.export(4096).unwrap();
+    let mut peer = Block::import(handle);
+    peer.grow(12, 4096).unwrap();
+    assert_eq!(view.count(&b), Ok(3));
+    assert_eq!(view.read_bits(&b, 2), Ok(0));
+    assert_eq!(peer.update(0, Width::Four, Update::Add(1)), Ok(42));
+    assert_eq!(view.read_bits(&b, 0), Ok(43));
 }

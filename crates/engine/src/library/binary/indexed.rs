@@ -32,7 +32,7 @@ pub(super) fn construct(c: &mut Invocation<'_>, first: Slot, kind: Element) -> S
         };
         Some(n)
     };
-    if c.alternate_target.is_some() && c.prototype.is_none() {
+    if c.prototype.is_none() {
         let Some(p) = prototype(c, Method::for_element(kind))? else {
             return Ok(None);
         };
@@ -101,7 +101,7 @@ fn with_buffer(c: &mut Invocation<'_>, h: Handle, kind: Element) -> Step {
         let Some(n) = index(c, c.argument(1)?)? else {
             return Ok(None);
         };
-        if n % kind.size() as u64 != 0 {
+        if n & (kind.size() as u64 - 1) != 0 {
             return Err(RANGE);
         }
         c.length = n;
@@ -122,17 +122,14 @@ fn with_buffer(c: &mut Invocation<'_>, h: Handle, kind: Element) -> Step {
     let offset = size(c.length)?;
     let count = count.map(size).transpose()?;
     let free = len.checked_sub(offset).ok_or(RANGE)?;
-    if count.is_some_and(|n| n > free / kind.size())
+    if count.is_some_and(|n| n > free >> kind.size().trailing_zeros())
         || (count.is_none()
             && !c.heap.block(h)?.ok_or(TYPE)?.resizable()
-            && free % kind.size() != 0)
+            && free & (kind.size() - 1) != 0)
     {
         return Err(RANGE);
     }
-    let proto = match c.prototype {
-        Some(h) => h,
-        None => standard::binary_constructor(c.heap, Method::for_element(kind))?.1,
-    };
+    let proto = c.prototype.ok_or(StorageError::Kind)?;
     Ok(Some(Value::Object(
         c.heap.indexed_view(proto, h, offset, count, kind)?,
     )))

@@ -3,6 +3,23 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn decimal_rounding_and_notation() {
+    for src in [
+        "(1.25).toFixed(1)==='1.3'&&(-1.25).toFixed(1)==='-1.3'&&42",
+        "(2.55).toFixed(1)==='2.5'&&(-0.0001).toFixed(2)==='-0.00'&&42",
+        "(0.5).toFixed(0)==='1'&&(-0).toFixed(2)==='0.00'&&42",
+        "(99.5).toPrecision(2)==='1.0e+2'&&(0.000001).toPrecision(2)==='0.0000010'&&42",
+        "(1e-7).toPrecision(3)==='1.00e-7'&&Number.MIN_VALUE.toExponential(2)==='4.94e-324'&&42",
+        "(1000).toExponential()==='1e+3'&&(0.0123).toExponential()==='1.23e-2'&&42",
+        "(1e21).toFixed(2)==='1e+21'&&(1).toFixed(100).length===102&&42",
+        "let n=0;new Number(1.25).toPrecision({valueOf(){n++;return 2}})==='1.3'&&n===1&&42",
+        "try{(1).toPrecision(0)}catch(e){e instanceof RangeError&&42}",
+    ] {
+        check(src)
+    }
+}
+
+#[test]
 fn values_and_brands() {
     for src in [
         "Number()===0&&Number.isNaN(Number(undefined))&&Number(42n)",

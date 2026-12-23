@@ -151,15 +151,19 @@ pub(in crate::library) fn iterable_list(c: &mut Invocation<'_>, source: Slot) ->
 }
 
 pub(in crate::library) fn iterator_method(c: &mut Invocation<'_>, source: Slot) -> Step {
+    lookup_method(c, source, &b"iterator".map(u16::from))
+}
+pub(in crate::library) fn lookup_method(
+    c: &mut Invocation<'_>,
+    source: Slot,
+    name: &[u16],
+) -> Step {
     let proto = match source {
         Value::Object(h) => h,
         Value::String(_) => c.heap.realm().ok_or(UNKNOWN)?.string,
         v => standard::scalar_prototype(c.heap, ruvex_heap::Scalar::from_value(v).ok_or(TYPE)?)?,
     };
-    let key = c
-        .heap
-        .well_known(&b"iterator".map(u16::from))?
-        .ok_or(StorageError::Kind)?;
+    let key = c.heap.well_known(name)?.ok_or(StorageError::Kind)?;
     let Some(method) = c.symbol_field(proto, source, key)? else {
         return Ok(None);
     };

@@ -3,6 +3,9 @@ mod stepped;
 #[test]
 fn native_error_construction() {
     for src in [
+        "let p=TypeError.prototype;Object.defineProperty(TypeError,'name',{value:'Changed'});p.name==='TypeError'&&TypeError.name==='Changed'&&42",
+        "let p=RangeError.prototype;p.name='Changed';RangeError.name==='RangeError'&&new RangeError().toString()==='Changed'&&42",
+        "Object.getOwnPropertyNames(Error.prototype).join(',')==='toString,name,message,constructor'&&Object.getOwnPropertyNames(SyntaxError.prototype).join(',')==='name,message,constructor'&&42",
         "new SuppressedError(1,2,'oops').toString()==='SuppressedError: oops'&&42",
         "let t=Error.prototype.toString;t.call({})==='Error'&&t.call({name:'',message:42})==='42'&&42",
         "let n='';let e={get name(){n+='a';return {toString(){n+='b';return 'N'}}},get message(){n+='c';return {toString(){n+='d';return 'M'}}}};Error.prototype.toString.call(e)==='N: M'&&n==='abcd'&&42",

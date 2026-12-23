@@ -1,6 +1,12 @@
 //! Object environment lookup for non-strict with statements.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum SavedWrite {
+    Pair(u32),
+    Strict,
+}
+
 impl Emitter<'_> {
     pub(super) fn scope_reg(&mut self, depth: u16, span: Span) -> Result<u8, Error> {
         Ok(self
@@ -100,11 +106,10 @@ impl Emitter<'_> {
             self.words.push(Op::Get.abc(filter, object, filter));
             self.words.push(Op::ObjectFlag.abc(test, filter, 0));
             self.words
-                .push(Op::IfFalse.branch(test, 3).expect("no filter"));
+                .push(Op::IfFalse.branch(test, 2).expect("no filter"));
             self.words.push(Op::Get.abc(test, filter, key));
-            self.words.push(Op::Not.abc(test, test, 0));
             self.words
-                .push(Op::IfFalse.branch(test, 2).expect("excluded"));
+                .push(Op::IfTrue.branch(test, 2).expect("excluded"));
             self.words.push(Op::Copy.abc(base, object, 0));
             done.push(self.words.len());
             self.words.push(0);
@@ -174,11 +179,114 @@ impl Emitter<'_> {
         self.words.push(Op::Jump.branch(0, 1).expect("resolved"));
         self.words.push(fallback);
     }
+    pub(super) fn saved_assignment(
+        &mut self,
+        target: Span,
+        dst: u8,
+        compound: bool,
+        access: Access,
+    ) -> Result<Option<(u32, u32)>, Error> {
+        Ok(match access {
+            Access::Cell(cell) if self.plan.scoped_access(cell) => {
+                let resolve = self.scoped(target, Op::ScopedResolve, dst, cell)?;
+                let put = self.scoped(target, Op::ScopedPut, dst, cell)?;
+                Some((resolve, put))
+            }
+            Access::ScriptName | Access::Global
+                if !self.plan.strict && (!compound || self.plan.dynamic_chain) =>
+            {
+                let op = if compound {
+                    Op::CaptureLoose
+                } else {
+                    Op::ResolveLoose
+                };
+                let resolve = self.global(target, op, dst)?;
+                let index = ruvex_bytecode::Decoded::decode(resolve)
+                    .expect("name probe")
+                    .bc();
+                Some((resolve, Op::PutLoose.indexed(dst, index)))
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn save_write(
+        &mut self,
+        target: Span,
+        slot: u8,
+        compound: bool,
+        access: Access,
+    ) -> Result<Option<(u32, SavedWrite)>, Error> {
+        if self.plan.strict && !compound && matches!(access, Access::ScriptName | Access::Global) {
+            let op = if matches!(access, Access::Global) {
+                Op::MissingGlobal
+            } else {
+                Op::MissingName
+            };
+            return Ok(Some((self.global(target, op, slot)?, SavedWrite::Strict)));
+        }
+        Ok(self
+            .saved_assignment(target, slot, compound, access)?
+            .map(|(resolve, put)| (resolve, SavedWrite::Pair(put))))
+    }
+    pub(super) fn commit_write(
+        &mut self,
+        target: Span,
+        slot: u8,
+        src: u8,
+        write: SavedWrite,
+    ) -> Result<(), Error> {
+        match write {
+            SavedWrite::Strict => {
+                self.words
+                    .push(Op::IfFalse.branch(slot, 1).expect("resolved"));
+                self.words.push(Exception::ReferenceError.raise());
+                self.store(target, src)
+            }
+            SavedWrite::Pair(put) => {
+                if src != slot + 1 {
+                    self.words.push(Op::Copy.abc(slot + 1, src, 0));
+                }
+                self.words.push(put);
+                Ok(())
+            }
+        }
+    }
+
+    // When the object lookup misses, its key register is free to hold the
+    // fallback binding. On a hit keep the original key and skip resolution.
+    pub(super) fn with_fallback(
+        &mut self,
+        target: Span,
+        (base, key): (u8, u8),
+        compound: bool,
+    ) -> Result<Option<SavedWrite>, Error> {
+        let access = self
+            .plan
+            .resolve(target.spelling(self.source).expect("name"), target)?;
+        let Some((resolve, put)) = self.save_write(target, key, compound, access)? else {
+            return Ok(None);
+        };
+        self.words
+            .push(Op::IfTrue.branch(base, 1).expect("object binding"));
+        self.words.push(resolve);
+        Ok(Some(put))
+    }
+
     pub(super) fn object_write(
         &mut self,
         span: Span,
         src: u8,
+        place: (u8, u8),
+    ) -> Result<(), Error> {
+        self.write_reference(span, src, place, None)
+    }
+    pub(super) fn write_reference(
+        &mut self,
+        span: Span,
+        src: u8,
         (base, key): (u8, u8),
+        fallback: Option<SavedWrite>,
     ) -> Result<(), Error> {
         self.words.push(
             Op::IfFalse
@@ -188,7 +296,11 @@ impl Emitter<'_> {
         self.checked_set(base, key, src, base + 3);
         let done = self.words.len();
         self.words.push(0);
-        self.store(span, src)?;
+        if let Some(put) = fallback {
+            self.commit_write(span, key, src, put)?;
+        } else {
+            self.store(span, src)?;
+        }
         control::patch(span, &mut self.words, done, Op::Jump, 0)
     }
 }

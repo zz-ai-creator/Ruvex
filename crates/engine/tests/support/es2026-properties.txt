@@ -1,0 +1,106 @@
+Object | assign/2 create/2 defineProperties/2 defineProperty/3 entries/1 freeze/1 fromEntries/1 getOwnPropertyDescriptor/2 getOwnPropertyDescriptors/1 getOwnPropertyNames/1 getOwnPropertySymbols/1 getPrototypeOf/1 groupBy/2 hasOwn/2 is/2 isExtensible/1 isFrozen/1 isSealed/1 keys/1 preventExtensions/1 prototype seal/1 setPrototypeOf/2 values/1
+Object.prototype | constructor hasOwnProperty/1 isPrototypeOf/1 propertyIsEnumerable/1 toLocaleString/0 toString/0 valueOf/0 __proto__ get=__proto__/0 set=__proto__/1 __defineGetter__/2 __defineSetter__/2 __lookupGetter__/1 __lookupSetter__/1
+Function | prototype
+Function.prototype | apply/2 bind/1 call/1 constructor toString/0 @hasInstance/1
+Boolean | prototype
+Boolean.prototype | constructor toString/0 valueOf/0
+Symbol | asyncIterator for/1 hasInstance isConcatSpreadable iterator keyFor/1 match matchAll prototype replace search species split toPrimitive toStringTag unscopables
+Symbol.prototype | constructor get=description/0 toString/0 valueOf/0 @toPrimitive/1 @toStringTag
+Error | isError/1 prototype
+Error.prototype | constructor message name toString/0
+TypeError | prototype
+TypeError.prototype | constructor message name
+AggregateError | prototype
+AggregateError.prototype | constructor message name
+Number | EPSILON isFinite/1 isInteger/1 isNaN/1 isSafeInteger/1 MAX_SAFE_INTEGER MAX_VALUE MIN_SAFE_INTEGER MIN_VALUE NaN NEGATIVE_INFINITY parseFloat/1 parseInt/2 POSITIVE_INFINITY prototype
+Number.prototype | constructor toExponential/1 toFixed/1 toLocaleString/0 toPrecision/1 toString/1 valueOf/0
+BigInt | asIntN/2 asUintN/2 prototype
+BigInt.prototype | constructor toLocaleString/0 toString/0 valueOf/0 @toStringTag
+Math | E LN10 LN2 LOG10E LOG2E PI SQRT1_2 SQRT2 @toStringTag abs/1 acos/1 acosh/1 asin/1 asinh/1 atan/1 atanh/1 atan2/2 cbrt/1 ceil/1 clz32/1 cos/1 cosh/1 exp/1 expm1/1 floor/1 fround/1 f16round/1 hypot/2 imul/2 log/1 log1p/1 log10/1 log2/1 max/2 min/2 pow/2 random/0 round/1 sign/1 sin/1 sinh/1 sqrt/1 sumPrecise/1 tan/1 tanh/1 trunc/1
+Date | now/0 parse/1 prototype UTC/7
+Date.prototype | constructor getDate/0 getDay/0 getFullYear/0 getHours/0 getMilliseconds/0 getMinutes/0 getMonth/0 getSeconds/0 getTime/0 getTimezoneOffset/0 getUTCDate/0 getUTCDay/0 getUTCFullYear/0 getUTCHours/0 getUTCMilliseconds/0 getUTCMinutes/0 getUTCMonth/0 getUTCSeconds/0 setDate/1 setFullYear/3 setHours/4 setMilliseconds/1 setMinutes/3 setMonth/2 setSeconds/2 setTime/1 setUTCDate/1 setUTCFullYear/3 setUTCHours/4 setUTCMilliseconds/1 setUTCMinutes/3 setUTCMonth/2 setUTCSeconds/2 toDateString/0 toISOString/0 toJSON/1 toLocaleDateString/0 toLocaleString/0 toLocaleTimeString/0 toString/0 toTimeString/0 toUTCString/0 valueOf/0 @toPrimitive/1
+String | fromCharCode/1 fromCodePoint/1 prototype raw/1
+String.prototype | at/1 charAt/1 charCodeAt/1 codePointAt/1 concat/1 constructor endsWith/1 includes/1 indexOf/1 isWellFormed/0 lastIndexOf/1 localeCompare/1 match/1 matchAll/1 normalize/0 padEnd/1 padStart/1 repeat/1 replace/2 replaceAll/2 search/1 slice/2 split/2 startsWith/1 substring/2 toLocaleLowerCase/0 toLocaleUpperCase/0 toLowerCase/0 toString/0 toUpperCase/0 toWellFormed/0 trim/0 trimEnd/0 trimStart/0 valueOf/0 @iterator/0
+Object.getPrototypeOf(""[Symbol.iterator]()) | next/0 @toStringTag
+RegExp | escape/1 prototype get=@species/0
+RegExp.prototype | constructor exec/1 get=dotAll/0 get=flags/0 get=global/0 get=hasIndices/0 get=ignoreCase/0 @match/1 @matchAll/1 get=multiline/0 @replace/2 @search/1 get=source/0 @split/2 get=sticky/0 test/1 toString/0 get=unicode/0 get=unicodeSets/0
+Object.getPrototypeOf("".matchAll(/x/g)) | next/0 @toStringTag
+Array | from/1 fromAsync/1 isArray/1 of/0 prototype get=@species/0
+Array.prototype | at/1 concat/1 constructor copyWithin/2 entries/0 every/1 fill/1 filter/1 find/1 findIndex/1 findLast/1 findLastIndex/1 flat/0 flatMap/1 forEach/1 includes/1 indexOf/1 join/1 keys/0 lastIndexOf/1 map/1 pop/0 push/1 reduce/1 reduceRight/1 reverse/0 shift/0 slice/2 some/1 sort/1 splice/2 toLocaleString/0 toReversed/0 toSorted/1 toSpliced/2 toString/0 unshift/1 values/0 with/2 @iterator/0 @unscopables
+Object.getPrototypeOf([].values()) | next/0 @toStringTag
+Object.getPrototypeOf(Uint8Array) | from/1 of/0 prototype get=@species/0
+Object.getPrototypeOf(Uint8Array).prototype | at/1 get=buffer/0 get=byteLength/0 get=byteOffset/0 constructor copyWithin/2 entries/0 every/1 fill/1 filter/1 find/1 findIndex/1 findLast/1 findLastIndex/1 forEach/1 includes/1 indexOf/1 join/1 keys/0 lastIndexOf/1 get=length/0 map/1 reduce/1 reduceRight/1 reverse/0 set/1 slice/2 some/1 sort/1 subarray/2 toLocaleString/0 toReversed/0 toSorted/1 toString/0 values/0 with/2 @iterator/0 get=@toStringTag/0
+Uint8Array | BYTES_PER_ELEMENT prototype fromBase64/1 fromHex/1
+Uint8Array.prototype | BYTES_PER_ELEMENT constructor setFromBase64/1 setFromHex/1 toBase64/0 toHex/0
+Map | groupBy/2 prototype get=@species/0
+Map.prototype | clear/0 constructor delete/1 entries/0 forEach/1 get/1 getOrInsert/2 getOrInsertComputed/2 has/1 keys/0 set/2 get=size/0 values/0 @iterator/0 @toStringTag
+Object.getPrototypeOf(new Map().keys()) | next/0 @toStringTag
+Set | prototype get=@species/0
+Set.prototype | add/1 clear/0 constructor delete/1 difference/1 entries/0 forEach/1 has/1 intersection/1 isDisjointFrom/1 isSubsetOf/1 isSupersetOf/1 keys/0 get=size/0 symmetricDifference/1 union/1 values/0 @iterator/0 @toStringTag
+Object.getPrototypeOf(new Set().keys()) | next/0 @toStringTag
+WeakMap | prototype
+WeakMap.prototype | constructor delete/1 get/1 getOrInsert/2 getOrInsertComputed/2 has/1 set/2 @toStringTag
+WeakSet | prototype
+WeakSet.prototype | add/1 constructor delete/1 has/1 @toStringTag
+ArrayBuffer | isView/1 prototype get=@species/0
+ArrayBuffer.prototype | get=byteLength/0 constructor get=detached/0 get=maxByteLength/0 get=resizable/0 resize/1 slice/2 transfer/0 transferToFixedLength/0 @toStringTag
+SharedArrayBuffer | prototype get=@species/0
+SharedArrayBuffer.prototype | get=byteLength/0 constructor grow/1 get=growable/0 get=maxByteLength/0 slice/2 @toStringTag
+DataView | prototype
+DataView.prototype | get=buffer/0 get=byteLength/0 get=byteOffset/0 constructor getBigInt64/1 getBigUint64/1 getFloat16/1 getFloat32/1 getFloat64/1 getInt8/1 getInt16/1 getInt32/1 getUint8/1 getUint16/1 getUint32/1 setBigInt64/2 setBigUint64/2 setFloat16/2 setFloat32/2 setFloat64/2 setInt8/2 setInt16/2 setInt32/2 setUint8/2 setUint16/2 setUint32/2 @toStringTag
+Atomics | add/3 and/3 compareExchange/4 exchange/3 isLockFree/1 load/2 or/3 store/3 sub/3 wait/4 waitAsync/4 notify/3 xor/3 @toStringTag
+JSON | isRawJSON/1 parse/2 rawJSON/1 stringify/3 @toStringTag
+WeakRef | prototype
+WeakRef.prototype | constructor deref/0 @toStringTag
+FinalizationRegistry | prototype
+FinalizationRegistry.prototype | constructor register/2 unregister/1 @toStringTag
+Object.getPrototypeOf([].values().take(1)) | next/0 return/0 @toStringTag
+Iterator | concat/0 from/1 prototype
+Object.getPrototypeOf(Iterator.from({next(){}})) | next/0 return/0
+Iterator.prototype | constructor get=constructor/0 set=constructor/1 drop/1 every/1 filter/1 find/1 flatMap/1 forEach/1 map/1 reduce/1 some/1 take/1 toArray/0 @iterator/0 @toStringTag get=@toStringTag/0 set=@toStringTag/1
+Object.getPrototypeOf(Object.getPrototypeOf((async function*(){}).prototype)) | @asyncIterator/0
+Promise | all/1 allSettled/1 any/1 prototype race/1 reject/1 resolve/1 try/1 withResolvers/0 get=@species/0
+Promise.prototype | catch/1 constructor finally/1 then/2 @toStringTag
+(function*(){}).constructor | prototype
+(function*(){}).constructor.prototype | constructor prototype @toStringTag
+(async function*(){}).constructor | prototype
+(async function*(){}).constructor.prototype | constructor prototype @toStringTag
+Object.getPrototypeOf((function*(){}).prototype) | constructor next/1 return/1 throw/1 @toStringTag
+Object.getPrototypeOf((async function*(){}).prototype) | constructor next/1 return/1 throw/1 @toStringTag
+(async function(){}).constructor | prototype
+(async function(){}).constructor.prototype | constructor @toStringTag
+Reflect | apply/3 construct/2 defineProperty/3 deleteProperty/2 get/2 getOwnPropertyDescriptor/2 getPrototypeOf/1 has/2 isExtensible/1 ownKeys/1 preventExtensions/1 set/3 setPrototypeOf/2 @toStringTag
+Proxy | revocable/2
+globalThis | globalThis Infinity NaN undefined eval/1 isFinite/1 isNaN/1 parseFloat/1 parseInt/2 decodeURI/1 decodeURIComponent/1 encodeURI/1 encodeURIComponent/1 AggregateError:2 Array:1 ArrayBuffer:1 BigInt:1 BigInt64Array:3 BigUint64Array:3 Boolean:1 DataView:1 Date:7 Error:1 EvalError:1 FinalizationRegistry:1 Float16Array:3 Float32Array:3 Float64Array:3 Function:1 Int8Array:3 Int16Array:3 Int32Array:3 Iterator:0 Map:0 Number:1 Object:1 Promise:1 Proxy:2 RangeError:1 ReferenceError:1 RegExp:2 Set:0 SharedArrayBuffer:1 String:1 Symbol:0 SyntaxError:1 TypeError:1 Uint8Array:3 Uint8ClampedArray:3 Uint16Array:3 Uint32Array:3 URIError:1 WeakMap:0 WeakRef:1 WeakSet:0 Atomics JSON Math Reflect
+RangeError | prototype
+URIError | prototype
+EvalError | prototype
+SyntaxError | prototype
+ReferenceError | prototype
+RangeError.prototype | constructor message name
+URIError.prototype | constructor message name
+EvalError.prototype | constructor message name
+SyntaxError.prototype | constructor message name
+ReferenceError.prototype | constructor message name
+Int8Array | BYTES_PER_ELEMENT prototype
+Uint8ClampedArray | BYTES_PER_ELEMENT prototype
+Int16Array | BYTES_PER_ELEMENT prototype
+Uint16Array | BYTES_PER_ELEMENT prototype
+Int32Array | BYTES_PER_ELEMENT prototype
+Uint32Array | BYTES_PER_ELEMENT prototype
+Float16Array | BYTES_PER_ELEMENT prototype
+Float32Array | BYTES_PER_ELEMENT prototype
+Float64Array | BYTES_PER_ELEMENT prototype
+BigInt64Array | BYTES_PER_ELEMENT prototype
+BigUint64Array | BYTES_PER_ELEMENT prototype
+Int8Array.prototype | BYTES_PER_ELEMENT constructor
+Uint8ClampedArray.prototype | BYTES_PER_ELEMENT constructor
+Int16Array.prototype | BYTES_PER_ELEMENT constructor
+Uint16Array.prototype | BYTES_PER_ELEMENT constructor
+Int32Array.prototype | BYTES_PER_ELEMENT constructor
+Uint32Array.prototype | BYTES_PER_ELEMENT constructor
+Float16Array.prototype | BYTES_PER_ELEMENT constructor
+Float32Array.prototype | BYTES_PER_ELEMENT constructor
+Float64Array.prototype | BYTES_PER_ELEMENT constructor
+BigInt64Array.prototype | BYTES_PER_ELEMENT constructor
+BigUint64Array.prototype | BYTES_PER_ELEMENT constructor

@@ -132,3 +132,39 @@ fn failed_growth_and_result_publication_do_not_advance() {
     assert_eq!(h.collect(&[]).unwrap().live_bytes, 0);
     assert_eq!(h.advance_enumeration(c), Err(StorageError::InvalidHandle));
 }
+
+#[test]
+fn compact_names_compare_by_content_across_storage_forms() {
+    assert_eq!(size_of::<Spelling>(), size_of::<Vec<u16>>());
+    for n in [0, 1, INLINE, INLINE + 1, 32] {
+        let units = vec![0xd800; n];
+        let name = Spelling::snapshot(&units).unwrap();
+        assert_eq!(name.name().as_ref(), units.as_slice());
+        assert!(matches!(name, Spelling::Inline(..)) == (n <= INLINE));
+        assert!(Spelling::Owned(units).matches(&name.name()));
+    }
+    assert!(!Spelling::Index(1).matches(&[48, 49]));
+    assert!(Spelling::Index(1).matches(&[49]));
+}
+
+#[test]
+fn numeric_snapshot_survives_deletion_promotion_and_inherited_names() {
+    let h = &mut Heap::new(65536);
+    let parent = h.object().unwrap();
+    let a = h.array().unwrap();
+    assert!(h.set_prototype(a, Prototype::Link(parent)).unwrap());
+    for obj in [a, parent] {
+        for i in [1, 10, 10000] {
+            put(h, obj, &FieldName::index(i));
+        }
+    }
+    put(h, parent, &[48, 49]);
+    let c = h.start_enumeration(a).unwrap();
+    assert_eq!(next(h, c), Some(vec![49]));
+    assert!(h.delete(a, &FieldName::index(10)).unwrap());
+    put(h, a, &[120]);
+    assert_eq!(next(h, c), Some(FieldName::index(10000).to_vec()));
+    assert_eq!(next(h, c), Some(FieldName::index(10).to_vec()));
+    assert_eq!(next(h, c), Some(vec![48, 49]));
+    assert_eq!(next(h, c), None);
+}

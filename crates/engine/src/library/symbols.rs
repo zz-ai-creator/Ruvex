@@ -3,7 +3,7 @@ use super::*;
 use ruvex_heap::{Data, Handle, PayloadKey, Prototype, Scalar, Symbol};
 
 fn registry(c: &mut Invocation<'_>, create: bool) -> Result<Option<Handle>, Failure> {
-    let root = c.heap.realm().ok_or(StorageError::Kind)?.registry;
+    let root = c.heap.agent_registry().ok_or(StorageError::Kind)?;
     let key = b"globalSymbolRegistry".map(u16::from);
     if let Some(d) = c.heap.own(root, &key)? {
         let Value::Object(h) = d.value else {

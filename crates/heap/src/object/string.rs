@@ -2,48 +2,6 @@
 //! descriptors are virtual, and never allocate a table of character objects.
 use super::*;
 use crate::Attributes;
-use core::ops::Deref;
-
-#[derive(Debug)]
-pub struct FieldName<'a>(Name<'a>);
-#[derive(Debug)]
-enum Name<'a> {
-    Borrowed(&'a [u16]),
-    Decimal([u16; 10], u8),
-}
-impl Deref for FieldName<'_> {
-    type Target = [u16];
-    fn deref(&self) -> &Self::Target {
-        match &self.0 {
-            Name::Borrowed(key) => key,
-            Name::Decimal(units, at) => &units[*at as usize..],
-        }
-    }
-}
-impl PartialEq<&[u16]> for FieldName<'_> {
-    fn eq(&self, other: &&[u16]) -> bool {
-        &**self == *other
-    }
-}
-impl<'a> FieldName<'a> {
-    pub(super) fn borrowed(k: &'a [u16]) -> Self {
-        Self(Name::Borrowed(k))
-    }
-    pub(super) fn index(mut n: u32) -> Self {
-        let mut units = [0; 10];
-        let mut at = 10;
-        loop {
-            at -= 1;
-            units[at] = 48 + (n % 10) as u16;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        Self(Name::Decimal(units, at as u8))
-    }
-}
-
 pub(super) fn character(id: Handle, i: u32) -> Data<Member> {
     Data {
         value: Member::Value(Value::String(PayloadKey::Unit(id, i))),
@@ -77,7 +35,7 @@ impl Heap {
         };
         let h = self.object()?;
         let head = self.header_mut(h)?;
-        head.parent = Prototype::Link(parent);
+        head.set_parent(h, Prototype::Link(parent))?;
         head.identity = Identity::Text(text);
         let mut key = Vec::new();
         key.try_reserve_exact(LENGTH.len())

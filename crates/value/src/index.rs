@@ -13,8 +13,10 @@ pub fn canonical_numeric_index(key: &[u16]) -> Option<f64> {
     }
     let n = parse_number(key, &mut [0; 32])?;
     Decimal::render(n)
-        .as_str()
-        .encode_utf16()
+        .as_bytes()
+        .iter()
+        .copied()
+        .map(u16::from)
         .eq(key.iter().copied())
         .then_some(n)
 }

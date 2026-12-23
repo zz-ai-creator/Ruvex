@@ -68,3 +68,19 @@ fn numeric_and_converted_operands_agree_including_signed_zero() {
     }
     assert_eq!(run("let x=0/0;x!==x&&0===-0"), Value::Boolean(true));
 }
+
+#[test]
+fn numeric_loops_preserve_postfix_results_and_conversion_exits() {
+    for src in [
+        "function f(){let i=0,k=0;while(i<200)k+=i++;return k===19900&&42};f()",
+        "function f(){let i=0,k=0;while(i<200){if(i%2===0)k+=i++;else i++}return k===9900&&42};f()",
+        "function f(){let i=0,k=0,c=0;while(i<150){if(i===75)i={valueOf(){c++;return 75}};k+=i++}return c===1&&k===11175&&42};f()",
+        "function f(){let i=0n,k=0n;while(i<100n)k+=i++;return k===4950n&&42};f()",
+        "function f(){let a=[],n=0,i=0;while(i<100)a[n++]=-i++;return Object.is(a[0],-0)&&a[99]===-99&&42};f()",
+        "function f(){let a=[],i=0;while(i<100)a[i]=+i++;return a[42]};f()",
+        "function f(){let i=0,k=0;try{while(i<120){if(i===90)i=Symbol();k+=i++}}catch(e){return e instanceof TypeError&&typeof i==='symbol'&&k===4005&&42}};f()",
+        "function f(){let i=120,k=0;while(i>0){if(i===90)i='90';k+=i--}return k===7260&&42};f()",
+    ] {
+        check(src);
+    }
+}

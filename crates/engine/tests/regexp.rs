@@ -187,6 +187,14 @@ fn string_match() {
 #[test]
 fn construct_regexp() {
     for src in [
+        r"let n=0;for(let f of ['u','v'])for(let p of ['\\a','\\01','[\\c0]','[\\d-z]','\\'+'\n'])try{RegExp(p,f)}catch(e){if(e instanceof SyntaxError)n++}n===10",
+        r"RegExp('[\\d-z]').test('-')&&RegExp('[a-\\s]').test(' ')",
+        r"RegExp('\\a').test('a')&&RegExp('[\\-]','u').test('-')&&RegExp('\n','u').test('\n')",
+        r"let s='\ud800';let r=RegExp(s,'u');r.source===s&&r.test(s)&&!r.test('😀')",
+        r"let s='\udfff';RegExp('['+s+']').test(s)&&RegExp(s,'v').test(s)",
+        r"let s='\ud800';RegExp('\\'+s).test(s)&&RegExp('\\\\'+s,'u').test('\\'+s)",
+        r"let n=0;for(let f of ['','u','v'])try{RegExp('(?<a\ud800>x)',f)}catch(e){if(e instanceof SyntaxError)n++}n===3",
+        r"let ok=false;try{RegExp('\\'+'\ud800','u')}catch(e){ok=e instanceof SyntaxError}ok",
         r"let r=RegExp('b{9007199254740991}','u');!r.test('b')",
         r"let ok=false;try{RegExp('b{9007199254740991,9007199254740990}')}catch(e){ok=e instanceof SyntaxError}ok",
         r"let r=RegExp.escape('a+b-c/ d');r==='\\x61\\+b\\x2dc\\/\\x20d'&&new RegExp(r).test('a+b-c/ d')",
@@ -335,5 +343,24 @@ fn unicode_sets() {
             Ok(Value::Boolean(true)),
             "{src}"
         );
+    }
+}
+
+#[path = "support/stepped.rs"]
+mod stepped;
+
+#[test]
+fn recompile_keeps_identity_and_orders_observable_updates() {
+    for src in [
+        r#"let r=/x/g;r.lastIndex=4;let s=r.compile('a','i');s===r&&r.lastIndex===0&&r.test('A')&&42"#,
+        r#"let r=/x/g;r.lastIndex=4;try{r.compile('[')}catch(e){if(!(e instanceof SyntaxError))throw e};r.source==='x'&&r.lastIndex===4&&42"#,
+        r#"let r=/x/;Object.defineProperty(r,'lastIndex',{value:5,writable:false});try{r.compile('z');throw 1}catch(e){if(!(e instanceof TypeError))throw e};r.lastIndex===5&&r.source==='z'&&42"#,
+        r#"let r=/x/,s=/y/i;s[Symbol.match]=false;r.compile(s);s.compile('a');r.test('Y')&&s.test('a')&&42"#,
+        r#"let r=/x/,s=new RegExp('a','i');r.compile(s);s.compile('z');r.test('A')&&42"#,
+        r#"let r=/x/,log='';r.compile({toString(){log+='p';return 'a'}},{toString(){log+='f';return 'g'}});log==='pf'&&r.global&&r.test('a')&&42"#,
+        r#"let r=new RegExp('x'),t=new Proxy(function(){},{get(o,k){if(k==='prototype'){r.compile('b');return RegExp.prototype}return o[k]}});let s=Reflect.construct(RegExp,[r],t);s.source==='x'&&r.source==='b'&&42"#,
+        r#"class D extends RegExp{}let d=new D('x'),r=/a/;Object.setPrototypeOf(d,RegExp.prototype);try{d.compile('y');throw 1}catch(e){if(!(e instanceof TypeError))throw e};r.compile(d);r.test('x')&&42"#,
+    ] {
+        stepped::check(src);
     }
 }

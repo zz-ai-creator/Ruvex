@@ -46,6 +46,9 @@ impl Heap {
             for slot in &mut self.entries {
                 // Reset pending weak links too, preserving the free list.
                 if slot.payload.is_some() {
+                    if let Some(Payload::TextBuffer(_, live)) = &mut slot.payload {
+                        *live = 0;
+                    }
                     slot.marked = false;
                     slot.link = NONE;
                 }
@@ -55,12 +58,24 @@ impl Heap {
         self.clear_dead_weak();
         for i in 0..self.entries.len() {
             if self.entries[i].marked {
+                match &mut self.entries[i].payload {
+                    Some(Payload::TextBuffer(text, live)) => {
+                        // The backing capacity stays charged until reclaimed.
+                        text.truncate(*live);
+                        *live = 0;
+                    }
+                    Some(Payload::Object(object)) => object.release_empty_storage(),
+                    _ => {}
+                }
                 self.entries[i].marked = false;
-            } else if self.entries[i].payload.is_some() {
-                drop(self.reclaim(i));
+            } else if self.entries[i].payload.is_some()
+                && let Some(Payload::Object(object)) = self.reclaim(i)
+            {
+                self.recycle_object(object);
             }
         }
         self.threshold = self.stats.live_entries.saturating_add(self.interval);
+        self.byte_threshold = self.stats.live_bytes.saturating_add(self.byte_interval);
         self.stats.collections = self.stats.collections.saturating_add(1);
         self.stats.mark_visits = self.stats.mark_visits.saturating_add(trace.visits);
         self.stats.weak_passes = self.stats.weak_passes.saturating_add(trace.weak_passes);
@@ -91,6 +106,13 @@ impl Heap {
             t.head = self.entries[i].link;
             self.entries[i].link = NONE;
             t.visits += 1;
+            if let Some(Payload::Prefix(owner, len)) = self.entries[i].payload {
+                let index = self.check(owner)?;
+                let Some(Payload::TextBuffer(_, live)) = &mut self.entries[index].payload else {
+                    return Err(StorageError::Kind);
+                };
+                *live = (*live).max(len);
+            }
             let mut cursor = 0;
             loop {
                 let edge = match &self.entries[i].payload {
@@ -104,6 +126,15 @@ impl Heap {
                         Some(Some(h)) => Some(h),
                     },
                     Some(Payload::Promise(state)) if cursor == 0 => state[0].edge(),
+                    Some(Payload::Registry(data)) => match data[0].edge(cursor) {
+                        None => break,
+                        Some(Some(h)) => Some(h),
+                        Some(None) => {
+                            t.spend(1)?;
+                            cursor += 1;
+                            continue;
+                        }
+                    },
                     Some(Payload::Job(job)) => job[0].edge(cursor),
                     Some(Payload::Ordered(state)) => match state[0].edge(cursor) {
                         None => break,
@@ -136,7 +167,7 @@ impl Heap {
                             }
                         }
                     }
-                    Some(Payload::Environment(values, _, table)) => match values.get(cursor) {
+                    Some(Payload::Environment(values, table)) => match values.get(cursor) {
                         None if cursor == values.len() && table.is_some() => *table,
                         None => break,
                         Some(v) => match v.edge() {
@@ -148,11 +179,24 @@ impl Heap {
                             }
                         },
                     },
-                    Some(Payload::View(v)) if cursor == 0 => Some(v[0].buffer),
+                    Some(Payload::View(v)) if cursor == 0 => Some(v.buffer),
+                    Some(Payload::Prefix(owner, _)) if cursor == 0 => Some(*owner),
                     Some(Payload::Sequence(s)) if cursor == 0 => Some(s[0].owner),
                     Some(Payload::Enumeration(s)) if cursor == 0 => s[0].owner,
                     Some(Payload::Enumeration(s)) if cursor == 1 => s[0].global,
                     Some(Payload::Shared(v)) if cursor == 0 => super::environment::root(*v),
+                    Some(Payload::Dense(values)) => {
+                        let Some(value) = values.get(cursor) else {
+                            break;
+                        };
+                        if let Some(h) = super::environment::root(Some(*value)) {
+                            Some(h)
+                        } else {
+                            t.spend(1)?;
+                            cursor += 1;
+                            continue;
+                        }
+                    }
                     Some(Payload::Record(fields)) => fields.get(cursor).copied(),
                     Some(Payload::Symbol(description)) if cursor == 0 => *description,
                     _ => None,
@@ -172,11 +216,29 @@ impl Heap {
             let e = &self.entries[i];
             weak |= matches!(e.payload, Some(Payload::Ephemerons(_)))
                 || matches!(&e.payload,Some(Payload::Ordered(t)) if t[0].weak_len()!=0);
-            if e.roots != 0 {
+            if e.roots != 0 || e.kept_next != crate::arena::NONE {
                 self.shade(i, t)
             }
         }
-        if let Some(r) = self.realm {
+        for slot in 0..self.suspended.len() {
+            t.spend(1)?;
+            let state = &self.suspended[slot];
+            let roots = state
+                .scalar
+                .into_iter()
+                .chain([state.symbols])
+                .chain(state.parked)
+                .chain(state.regexp.roots());
+            for h in roots.flatten() {
+                t.spend(1)?;
+                let i = self.check(h)?;
+                self.shade(i, t);
+            }
+        }
+        for index in 0..=self.suspended.len() {
+            let Some(r) = self.realm_at(index as u16) else {
+                continue;
+            };
             t.spend(8)?;
             for h in [
                 r.thrower,
@@ -196,6 +258,7 @@ impl Heap {
             .scalar_prototypes
             .into_iter()
             .chain([self.symbol_constructor, self.jobs.root()])
+            .chain(self.parked)
             .chain(self.regexp_statics.roots())
             .flatten()
         {
@@ -203,13 +266,24 @@ impl Heap {
             let i = self.check(h)?;
             self.shade(i, t);
         }
+        for i in 0..self.waiters.len() {
+            let waiter = &self.waiters[i];
+            t.spend(2)?;
+            for h in [waiter.buffer, waiter.promise] {
+                let index = self.check(h)?;
+                self.shade(index, t);
+            }
+        }
         for h in value_roots {
             let i = self.check(*h)?;
             if !matches!(
                 self.entries[i].payload,
                 Some(
                     Payload::Text(_)
+                        | Payload::InlineText(..)
+                        | Payload::Prefix(..)
                         | Payload::Sequence(_)
+                        | Payload::Dense(_)
                         | Payload::Sum(_)
                         | Payload::Integer(_)
                         | Payload::Object(_)
@@ -284,6 +358,12 @@ impl Heap {
     fn clear_dead_weak(&mut self) {
         self.atoms.retain(|h| self.entries[h.index as usize].marked);
         for i in 0..self.entries.len() {
+            if self.entries[i].marked
+                && matches!(self.entries[i].payload, Some(Payload::Registry(_)))
+            {
+                self.queue_dead_targets(i);
+                continue;
+            }
             if self.entries[i].marked
                 && matches!(&self.entries[i].payload, Some(Payload::Ordered(t)) if t[0].weak_len()!=0)
             {

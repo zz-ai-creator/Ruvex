@@ -122,7 +122,7 @@ impl Task<'_> {
     ) -> Result<(), Failure> {
         let body = self.program.functions()[function.index as usize];
         if body.class_constructor && !self.calls.constructing(ins.op) {
-            return Err(Failure::Thrown(Exception::TypeError));
+            return Err(self.class_call_error(route.target));
         }
         let callback = self.calls.in_callback();
         // A constructor must still apply the base or derived return rule.
@@ -209,6 +209,7 @@ impl Task<'_> {
             });
         }
         self.calls.active = Context {
+            realm: None,
             receiver,
             new_target,
             environment,
@@ -217,6 +218,7 @@ impl Task<'_> {
             pending_callbacks: 0,
             effects: Default::default(),
         };
+        self.activate_guest(Some(route.target))?;
         self.pc = body.start as usize;
         self.previous = None;
         Ok(())

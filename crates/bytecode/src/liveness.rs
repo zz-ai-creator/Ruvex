@@ -62,18 +62,17 @@ impl Decoded {
             | InitCell | StoreCell | StoreGlobal | StrictStoreGlobal | InitName | StoreName
             | ScopedStore | StoreLoose => ([Some(self.a), None, None], None),
             ProbeScope => ([self.a.checked_add(1), None, None], write),
-            ScopedPut => ([Some(self.a), self.a.checked_add(1), None], None),
+            ScopedPut | PutLoose => ([Some(self.a), self.a.checked_add(1), None], None),
             Constant | Text | RegExpLiteral | TemplateObject | BigInt | Empty | Null | True
             | False | NewObject | NewArray | PrivateName | NewTarget | SuperBase | Rest
             | Closure | LoadCell | Receiver | IteratorKey | UnscopablesKey | AsyncIteratorKey
             | NewNamespace | ImportMeta | RegisterResource | ModuleJoin | ImportFunction
             | SyncContinuation | LoadGlobal | ProbeGlobal | MissingGlobal | LoadName
-            | DeleteName | ScopedLoad | ScopedDelete | ScopedResolve | MissingName | ProbeName => {
-                ([None; 3], write)
-            }
-            BoxScope | ObjectFlag | Copy | Negate | Positive | Not | TypeOf | BitNot | ToKey
-            | ToText | ToNumeric | Increment | Decrement | Enumerate | NextKey | ArrayPrefix
-            | GetIndex | GetLiteral => ([Some(self.b), None, None], write),
+            | DeleteName | ScopedLoad | ScopedDelete | ScopedResolve | CaptureLoose
+            | ResolveLoose | MissingName | ProbeName => ([None; 3], write),
+            BoxScope | ObjectFlag | IsNullish | Copy | Negate | Positive | Not | TypeOf
+            | BitNot | ToKey | ToText | ToNumeric | Increment | Decrement | Enumerate | NextKey
+            | ArrayPrefix | GetIndex | GetLiteral => ([Some(self.b), None, None], write),
             Plus | Minus | Times | Power | Quotient | Rem | Less | Greater | AtMost | AtLeast
             | StrictEq | StrictNe | Equal | NotEqual | BitAnd | BitOr | BitXor | ShiftLeft
             | ShiftRight | LogicalRight | Get | Has | ReferenceKey | InstanceOf | Delete

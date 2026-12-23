@@ -68,7 +68,7 @@ impl Task<'_> {
             return step(&mut self.strings, input);
         }
         if let (Some(h), Some(names)) = (self.calls.global, self.calls.names) {
-            if input == Value::Object(h) {
+            if self.library.is_none() && input == Value::Object(h) {
                 return Ok(Some(Value::Object(
                     self.strings.enumerate_script_names(names, h)?,
                 )));

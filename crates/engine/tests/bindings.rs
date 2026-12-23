@@ -9,6 +9,24 @@ fn result(s: &str) -> Result<Value, Error> {
 }
 
 #[test]
+fn global_var_preserves_existing_realm_properties() {
+    for src in [
+        "var Math; Math.abs(-42)",
+        "delete JSON && typeof JSON==='undefined' && 42",
+        "x=1;delete x && typeof x==='undefined' && 42",
+        "var eval; delete eval; eval=42; globalThis.eval",
+        "var Math; delete globalThis.Math; typeof Math==='undefined' && 42",
+        "var eval; eval('40+2')",
+        "var eval; for ([eval] of [[42]]) {} globalThis.eval",
+        "var Array; Array=42; globalThis.Array",
+        "var eval; delete eval && typeof eval==='undefined' && !('eval' in globalThis) && 42",
+        "var eval; let d=Object.getOwnPropertyDescriptor(globalThis,'eval'); d.configurable&&!d.enumerable&&d.writable&&42",
+    ] {
+        assert_eq!(result(src), Ok(Number(42.0)), "{src}");
+    }
+}
+
+#[test]
 fn hoisting_and_block_shadowing_are_lexical() {
     for (s, v) in [
         ("x;{var x=42;}", Undefined),
@@ -116,9 +134,10 @@ fn isolated_dynamic_names_and_immutable_globals() {
     assert_eq!(result("function* f(){}"), Ok(Undefined));
     assert_eq!(result("typeof RegExp==='function'"), Ok(Boolean(true)));
     assert_eq!(result("typeof Date==='function'"), Ok(Boolean(true)));
-    for s in ["var Math; Math", "function* f(yield){}"] {
-        assert!(matches!(result(s), Err(Error::Compile(_))), "{s}");
-    }
+    assert!(matches!(
+        result("function* f(yield){}"),
+        Err(Error::Compile(_))
+    ));
 }
 
 #[test]
@@ -209,5 +228,30 @@ fn unused_declarations_do_not_consume_slots_or_skip_initializers() {
     assert_eq!(
         result("'use strict';var Infinity=0"),
         Err(Error::Thrown(TypeError))
+    );
+}
+
+#[test]
+fn sloppy_call_places_throw_after_call_before_rhs() {
+    for expr in [
+        "f()=rhs()",
+        "(f())+=rhs()",
+        "++f()",
+        "f()--",
+        "for(f() in {x:1});",
+        "for(f() of [1]);",
+    ] {
+        let src = format!(
+            "let n=0;function f(){{n++;return 1}}function rhs(){{n=1000}}try{{{expr}}}catch(e){{if(e instanceof ReferenceError)n+=41}}n"
+        );
+        assert_eq!(result(&src), Ok(Number(42.0)), "{expr}");
+    }
+    assert_eq!(
+        result("function f(){throw 42}let n=0;try{f()=1}catch(e){n=e}n"),
+        Ok(Number(42.0))
+    );
+    assert_eq!(
+        result("let n=42;function f(){n=1}for(f() of []);n"),
+        Ok(Number(42.0))
     );
 }

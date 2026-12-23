@@ -123,3 +123,96 @@ fn large_lengths_yield_and_output_respects_the_heap_budget() {
         Progress::Failed(StorageError::Limit)
     );
 }
+
+#[test]
+fn canonical_string_order_is_consistent() {
+    for src in [
+        r"Object.is('é'.localeCompare('e\u0301'),0)&&42",
+        r"let a='é',b='e\u0301';a.localeCompare('f')===b.localeCompare('f')&&a.localeCompare('f')<0&&42",
+        r"let s='';let a={toString(){s+='a';return 'x'}},b={toString(){s+='b';return 'x'}};String.prototype.localeCompare.call(a,b)===0&&s==='ab'&&42",
+        r"'\ud800'.localeCompare('\ud801')<0&&'\ud801'.localeCompare('\ud800')>0&&42",
+    ] {
+        check(src)
+    }
+}
+
+#[test]
+fn normalization_and_default_case_conversion() {
+    for src in [
+        r"'\ud800e\u0301\udfff'.normalize()==='\ud800\u00e9\udfff'&&42",
+        r"'\u1100\u1161\u11a8'.normalize('NFC')==='\uac01'&&42",
+        r"'\ufb03'.normalize('NFKD')==='ffi'&&42",
+        r"'\u0315\u0301'.repeat(40).normalize('NFD')==='\u0301'.repeat(40)+'\u0315'.repeat(40)&&42",
+        r"let s='';let x={toString(){s+='x';return 'A'}};let f={toString(){s+='f';return 'NFC'}};String.prototype.normalize.call(x,f)==='A'&&s==='xf'&&42",
+        r"try{'a'.normalize('nfc')}catch(e){e instanceof RangeError&&42}",
+        r"let o={toString(){throw 1}};'A'.toLocaleLowerCase(o)==='a'&&'ß'.toLocaleUpperCase()==='SS'&&42",
+        r"String.prototype.toLowerCase!==String.prototype.toLocaleLowerCase&&42",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn lazy_intrinsic_tags_are_visible_before_symbol_lookup() {
+    check(
+        "var toString=Object.prototype.toString;let p=new Promise(()=>{});let before=toString.call(p);delete Promise.prototype[Symbol.toStringTag];before==='[object Promise]'&&toString.call(p)==='[object Object]'&&42",
+    );
+}
+
+#[test]
+fn legacy_numeric_and_string_literals() {
+    for src in [
+        "052",
+        "00042 + 08",
+        "0o52",
+        "+'042'",
+        "({052:42})[42]",
+        r"'\052'.charCodeAt(0)",
+        r"'\400'===' 0' && '\89'==='89' && 42",
+        r"((s)=>s[0]===undefined&&s.raw[0]==='\\052'&&42)`\052`",
+        r#"try{eval("'\\052';'use strict'")}catch(e){e instanceof SyntaxError&&42}"#,
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn indexed_store_exits_preserve_receiver_and_post_increment() {
+    check(
+        "let a=[],i=0,n=0;Object.defineProperty(Array.prototype,'35',{set(v){if(this===a)n=v+i},configurable:true});while(i<100)a[i++]=i;delete Array.prototype[35];n===72&&a.length===100&&!(35 in a)&&a[99]===100&&42",
+    );
+    check(
+        "'use strict';let a=[],i=0;Object.defineProperty(a,'35',{value:1});try{while(i<100)a[i++]=i}catch(e){if(!(e instanceof TypeError))throw e}i===36&&a[34]===35&&a[35]===1&&42",
+    );
+}
+
+#[test]
+fn local_updates_preserve_aliases_and_evaluation_order() {
+    for src in [
+        "function f(){let a=[],i=0;a[i++]=42;return i===1&&a[0]}f()",
+        "function f(){let a=[],i=43;a[0]=--i;return a[0]}f()",
+        "function f(){let a=[],i=0;a[i]=++i;return i===1&&a[0]===1&&42}f()",
+        "function f(){let a={valueOf(){return 1}},old=a;a[a++]=42;return a===2&&old[1]}f()",
+        "function f(){let a=[],old=a,i={valueOf(){a=[];return 0}};a[i++]=42;return a.length===0&&old[0]}f()",
+        "function f(){let a=[],i=1n;a[i--]=42;return i===0n&&a[1]}f()",
+        "function f(){let a=21;return a+a++}f()",
+        "function f(){let a=21,b=21;return a+b++}f()",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn indexed_sequences_stop_at_inherited_elements_and_receiver_changes() {
+    for src in [
+        "let a=[],n=0;Object.defineProperty(Object.prototype,'67',{set(v){n=v},configurable:true});for(let i=0;i<150;i++)a[i]=i;delete Object.prototype[67];n===67&&!Object.hasOwn(a,67)&&a[149]===149&&42",
+        "let a=[];Object.defineProperty(Array.prototype,'80',{value:23,configurable:true});for(let i=0;i<160;i++)a[i]=i;let x=a[80];delete Array.prototype[80];x===23&&!Object.hasOwn(a,80)&&a[159]===159&&42",
+        "'use strict';let a=[],caught=false;Object.defineProperty(Object.prototype,'55',{value:23,configurable:true});try{for(let i=0;i<160;i++)a[i]=i}catch(e){caught=e instanceof TypeError}delete Object.prototype[55];caught&&a.length===55&&42",
+        "let a=[],b=[];for(let i=0;i<160;i++){a[i]=i;b[i]=i+1};b[41]===42&&a[42]",
+        "let a=[];for(let i=0;i<120;i++){a[i]=i;a[i]=i+1};a.length===120&&a[41]",
+        "let a=[];for(let i=0;i<120;i++)a[2*i]=i;!(1 in a)&&a.length===239&&a[84]",
+        "let a=new Uint8ClampedArray(100);for(let i=0;i<200;i++)a[i]=i+0.5;a[41]===42&&a[42]",
+    ] {
+        check(src);
+    }
+}

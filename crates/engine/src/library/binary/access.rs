@@ -1,5 +1,5 @@
 use super::*;
-use ruvex_heap::PayloadKey;
+use ruvex_heap::Element;
 use standard::math::{half_bits, half_value};
 
 pub(super) fn call(
@@ -27,7 +27,13 @@ pub(super) fn call(
         c.length = n;
         c.cursor = 1;
         c.phase = 0;
-        if write {
+        // A numeric argument cannot invoke guest code. Pay the second
+        // step here only when no conversion or collection must intervene.
+        if write
+            && (matches!(method, SetBigInt64 | SetBigUint64)
+                || !matches!(c.argument(1)?, Value::Number(_))
+                || c.debit_private_chunks(1) == 0)
+        {
             return Ok(None);
         }
     }
@@ -53,12 +59,14 @@ pub(super) fn call(
         if !little {
             bytes[..width].reverse()
         }
-        c.heap.buffer_bytes_mut(b)?[range].copy_from_slice(&bytes[..width]);
+        c.heap.write_buffer(b, range.start, &bytes[..width])?;
         return Ok(Some(Value::Undefined));
     }
     let mut bytes = [0; 8];
     let block = c.heap.block(b)?.ok_or(TYPE)?;
-    bytes[..width].copy_from_slice(&block.bytes().map_err(|_| TYPE)?[range]);
+    block
+        .read_into(range.start, &mut bytes[..width])
+        .map_err(|_| TYPE)?;
     if !little {
         bytes[..width].reverse()
     }
@@ -73,7 +81,9 @@ pub(super) fn call(
         GetFloat16 => half_value(value as u16),
         GetFloat32 => f64::from(f32::from_bits(value as u32)),
         GetFloat64 => f64::from_bits(value),
-        GetBigInt64 | GetBigUint64 => return bigint(c.heap, value, method == GetBigInt64),
+        // Snapshot both limbs in the slot, independent of subsequent writes.
+        GetBigInt64 => return Ok(Some(Element::BigInt64.decode(value))),
+        GetBigUint64 => return Ok(Some(Element::BigUint64.decode(value))),
         _ => return Err(UNKNOWN),
     };
     Ok(Some(Value::Number(x)))
@@ -89,21 +99,4 @@ fn bits_step(c: &mut Invocation<'_>, input: Slot, method: Method) -> Result<Opti
         })),
         _ => Ok(c.uint32_step(input)?.map(u64::from)),
     }
-}
-
-fn bigint(heap: &mut Heap, n: u64, signed: bool) -> Step {
-    let negative = signed && (n as i64) < 0;
-    let magnitude = if negative { n.wrapping_neg() } else { n };
-    let words = if magnitude == 0 {
-        PayloadKey::Empty
-    } else {
-        let mut words = alloc::vec::Vec::new();
-        words.try_reserve_exact(2).map_err(StorageError::from)?;
-        words.push(magnitude as u32);
-        if magnitude > u64::from(u32::MAX) {
-            words.push((magnitude >> 32) as u32)
-        }
-        PayloadKey::Dynamic(heap.insert_integer(words)?)
-    };
-    Ok(Some(Value::BigInt { negative, words }))
 }

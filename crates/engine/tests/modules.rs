@@ -24,6 +24,128 @@ fn run(input: &[(&str, &str)]) {
     }
 }
 #[test]
+fn exported_patterns_expose_only_live_bound_names() {
+    run(&[
+        (
+            "dep",
+            "export let {key:[x=40], ...rest}={key:[],extra:2};export function inc(){x+=rest.extra}",
+        ),
+        (
+            "main",
+            "import * as ns from 'dep';if ('key' in ns || ns.x!==40)throw 1;ns.inc();if(ns.x!==42)throw 2;",
+        ),
+    ]);
+    run(&[
+        ("dep", "export var {value = await 42} = {};"),
+        ("main", "import {value} from 'dep';if(value!==42)throw 3;"),
+    ]);
+}
+
+#[test]
+fn rejected_sibling_prevents_parent_execution() {
+    let graph = [
+        ModuleSource {
+            specifier: "main",
+            source: "import 'wait';import 'fail';throw 1;",
+        },
+        ModuleSource {
+            specifier: "wait",
+            source: "await new Promise(()=>{});",
+        },
+        ModuleSource {
+            specifier: "fail",
+            source: "await 0; throw 42;",
+        },
+    ];
+    let program = compile_modules(&graph, "main").unwrap();
+    let mut task = Task::start(&program, 1 << 18).unwrap();
+    assert_eq!(
+        task.resume(&mut 100000),
+        Progress::Raised(Value::Number(42.))
+    );
+}
+
+#[test]
+fn independent_modules_start_before_await_resumes() {
+    run(&[
+        (
+            "main",
+            "import 'first';import 'other';import 'first';if(globalThis.trace!=='abc')throw 1;",
+        ),
+        (
+            "first",
+            "globalThis.trace='a';await 0;globalThis.trace+='c'",
+        ),
+        ("other", "globalThis.trace+='b'"),
+    ]);
+    run(&[
+        (
+            "main",
+            "import 'a';import {check} from 'b';if(check!==false||!globalThis.ready)throw 1;",
+        ),
+        ("a", "globalThis.ready=false;await 0;globalThis.ready=true;"),
+        ("b", "export const {ready:check}=globalThis;"),
+    ]);
+    run(&[
+        (
+            "main",
+            "import {x,inc} from 'a';import * as ns from 'a';import 'b';inc();if(x!==42||ns.x!==42)throw 1;",
+        ),
+        (
+            "a",
+            "export let x=await new Promise(resolve=>globalThis.wake=resolve);export function inc(){x++}",
+        ),
+        ("b", "globalThis.wake(41);"),
+    ]);
+}
+
+#[test]
+fn json_modules_are_data_and_share_identity() {
+    run(&[
+        (
+            "main",
+            r#"import x from 'data.json' with {type:'json'};import * as ns from 'data.json' with {type:'json'};if(x!==ns.default||x.n!==42||x.__proto__!==3||Object.getPrototypeOf(x)!==Object.prototype)throw 1;x.extra=42;if((await import('data.json',{with:{type:'json'}})).default.extra!==42)throw 2;"#,
+        ),
+        (
+            "data.json",
+            r#"{"__proto__":3,"n":0,"n":4.2e1,"items":[true,false,null,"中\uD800"]}"#,
+        ),
+    ]);
+    for source in [
+        "01",
+        "-",
+        "[1,]",
+        "{bad:1}",
+        "true;throw 1",
+        "1e+",
+        "{}",
+        r#""\x41""#,
+    ] {
+        let graph = [
+            ModuleSource {
+                specifier: "main",
+                source: "import x from 'v.json' with {type:'json'}",
+            },
+            ModuleSource {
+                specifier: "v.json",
+                source,
+            },
+        ];
+        if source == "{}" {
+            assert!(compile_modules(&graph, "main").is_ok());
+        } else {
+            assert!(
+                matches!(
+                    compile_modules(&graph, "main"),
+                    Err(ModuleError::DependencySyntax(_))
+                ),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn live_cells_and_aliases() {
     run(&[
         (
@@ -164,6 +286,16 @@ fn distinct_module_metadata() {
     run(&[
         (
             "main",
+            "import {C,meta} from 'dep';let c=new C();if(c.x!==meta||C.x!==meta||C.y!==meta||c.get()!==meta||meta===import.meta)throw 1",
+        ),
+        (
+            "dep",
+            "export const meta=import.meta;export class C{x=import.meta;static x=import.meta;static {this.y=import.meta}get=()=>import.meta}",
+        ),
+    ]);
+    run(&[
+        (
+            "main",
             "import {meta,get} from 'a';if(meta!==get()||meta===import.meta||Object.getPrototypeOf(meta)!==null)throw 1;import.meta.x=1;if(import.meta.x!==1)throw 2",
         ),
         (
@@ -191,6 +323,28 @@ fn idle_module_does_not_run_past_unsettled_await() {
 }
 
 #[test]
+fn dependency_link_errors_precede_importer_attribute_errors() {
+    let graph = [
+        ModuleSource {
+            specifier: "main",
+            source: "import 'child'; import 'other' with {custom:'data'}",
+        },
+        ModuleSource {
+            specifier: "child",
+            source: "import {absent} from 'child'",
+        },
+        ModuleSource {
+            specifier: "other",
+            source: "throw 1",
+        },
+    ];
+    assert!(matches!(
+        compile_modules(&graph, "main"),
+        Err(ModuleError::MissingExport)
+    ));
+}
+
+#[test]
 fn source_linker_does_not_silently_ignore_attributes() {
     run(&[("main", "import 'dep' with {};"), ("dep", "export {};")]);
     let graph = [
@@ -206,6 +360,35 @@ fn source_linker_does_not_silently_ignore_attributes() {
     assert!(matches!(
         compile_modules(&graph, "main"),
         Err(ModuleError::UnsupportedAttributes)
+    ));
+}
+
+#[test]
+fn escaped_names_link_to_live_cells() {
+    run(&[
+        (
+            "dep",
+            r"export let \u0078=41;export { x as \u03bc };export function inc(){x++}",
+        ),
+        (
+            "main",
+            r"import {μ as \u0079,inc} from 'dep';import * as ns from 'dep';inc();if(y!==42||ns.x!==42||ns.μ!==42)throw 1;",
+        ),
+    ]);
+    run(&[
+        ("dep", r#"let a=42;export {\u0061 as "answer"}"#),
+        (
+            "main",
+            r"import {\u0061nswer} from 'dep';if(answer!==42)throw 1;",
+        ),
+    ]);
+    let input = [ModuleSource {
+        specifier: "main",
+        source: r"let x=1; export {x as μ,x as \u03bc}",
+    }];
+    assert!(matches!(
+        compile_modules(&input, "main"),
+        Err(ModuleError::Compile(_))
     ));
 }
 
@@ -345,6 +528,48 @@ fn linked_names_win_over_data_and_do_not_cross_task_boundaries() {
         task.configure_imports(Some(&data)).unwrap();
         assert_eq!(task.resume(&mut 10000), Progress::Done(Value::Undefined));
     }
+}
+
+#[test]
+fn json_requests_validate_type_before_reusing_cached_modules() {
+    let graph = [
+        ModuleSource {
+            specifier: "entry",
+            source: "await import('v.json',{with:{type:'json'}});let n=0;for(let opts of [undefined,{with:{type:'text'}},{with:{type:'json',extra:'x'}}]){try{await import('v.json',opts)}catch(e){if(e instanceof TypeError)n++}}if(n!==3)throw 1;",
+        },
+        ModuleSource {
+            specifier: "v.json",
+            source: "42",
+        },
+    ];
+    let program = ruvex_engine::compile_module_bundle(&[], &graph, "entry").unwrap();
+    let mut task = Task::start(&program, 1 << 20).unwrap();
+    assert_eq!(task.resume(&mut 100000), Progress::Done(Value::Undefined));
+}
+
+#[test]
+fn deferred_modules_preserve_json_attributes() {
+    let graph = [
+        ModuleSource {
+            specifier: "entry",
+            source: "let a=await import('lazy');let b=await import('v.json',{with:{type:'json'}});if(a.v!==b.default||a.n!==42)throw 1;",
+        },
+        ModuleSource {
+            specifier: "lazy",
+            source: "import v from 'v.json' with {type:'json'};import {x} from 'dep';export {v};export const n=v.x+x;",
+        },
+        ModuleSource {
+            specifier: "dep",
+            source: "export const x=2;",
+        },
+        ModuleSource {
+            specifier: "v.json",
+            source: r#"{"x":40}"#,
+        },
+    ];
+    let program = ruvex_engine::compile_module_bundle(&[], &graph, "entry").unwrap();
+    let mut task = Task::start(&program, 1 << 20).unwrap();
+    assert_eq!(task.resume(&mut 100000), Progress::Done(Value::Undefined));
 }
 
 #[test]
@@ -710,4 +935,100 @@ fn loop_resources() {
         "main",
         "let n='';let x={[Symbol.dispose](){n+='x'}};let src={[Symbol.iterator](){return this},next(){return {value:x}},return(){n+='r';return {}}};for(using a of src){break}if(n!=='xr')throw 1",
     )]);
+}
+
+#[test]
+fn explicit_module_source_and_function_budgets() {
+    use ruvex_engine::{ModuleLimits, execute};
+    let large = "x".repeat(66000);
+    let body = format!("export function f(){{/*{large}*/return 42}}");
+    let literal = format!("export const a='{large}'");
+    let data = format!(r#""{large}""#);
+    let source_only = ModuleLimits::new(128 << 10, 64 << 10);
+    let extended = ModuleLimits::new(128 << 10, 128 << 10);
+    for (main, name, dependency, needs_function) in [
+        (
+            "import {a} from 'dep';if(a.length!==66000)throw 1",
+            "dep",
+            &literal,
+            false,
+        ),
+        (
+            "import {f} from 'dep';if(f()!==42||String(f).length<66000)throw 1",
+            "dep",
+            &body,
+            true,
+        ),
+        (
+            "import a from 'd.json' with {type:'json'};if(a.length!==66000)throw 1",
+            "d.json",
+            &data,
+            false,
+        ),
+    ] {
+        let table = [
+            ModuleSource {
+                specifier: "main",
+                source: main,
+            },
+            ModuleSource {
+                specifier: name,
+                source: dependency,
+            },
+        ];
+        assert!(compile_modules(&table, "main").is_err());
+        assert_eq!(
+            source_only.compile(&[], &table, "main").is_err(),
+            needs_function
+        );
+        let program = extended.compile(&[], &table, "main").unwrap();
+        assert_eq!(execute(&program, 20000, 1 << 20), Ok(Value::Undefined));
+    }
+    let table = [
+        ModuleSource {
+            specifier: "main",
+            source: "if((await import('dep')).f()!==42)throw 1",
+        },
+        ModuleSource {
+            specifier: "dep",
+            source: &body,
+        },
+    ];
+    assert!(source_only.bundle(&[], &table, "main").is_err());
+    let p = extended.bundle(&[], &table, "main").unwrap();
+    assert_eq!(execute(&p, 20000, 1 << 20), Ok(Value::Undefined));
+    let script = "import('dep');";
+    assert!(source_only.script_bundle(&[script], &table[1..]).is_err());
+    assert!(extended.script_bundle(&[script], &table[1..]).is_ok());
+}
+
+#[test]
+fn extended_module_limits_keep_per_unit_and_total_caps() {
+    use ruvex_engine::ModuleLimits;
+    let limits = ModuleLimits::new(usize::MAX, usize::MAX);
+    let raw = " ".repeat(256 << 10);
+    let graph: Vec<_> = ["main", "a", "b", "c"]
+        .into_iter()
+        .map(|specifier| ModuleSource {
+            specifier,
+            source: &raw,
+        })
+        .collect();
+    assert!(limits.compile(&[], &graph, "main").is_ok());
+    assert!(matches!(
+        limits.compile(&["1"], &graph, "main"),
+        Err(ModuleError::Limit)
+    ));
+    assert!(
+        limits
+            .compile(
+                &[],
+                &[ModuleSource {
+                    specifier: "main",
+                    source: &(raw + " ")
+                }],
+                "main"
+            )
+            .is_err()
+    );
 }

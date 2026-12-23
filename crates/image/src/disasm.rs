@@ -92,16 +92,19 @@ pub fn disassemble(p: &Program, out: &mut impl Write) -> fmt::Result {
             Constant => writeln!(out, "r{a}, n{}", ins.bc())?,
             BigInt => writeln!(out, "r{a}, i{}", ins.bc())?,
             ImportMeta => writeln!(out, "r{a} module={}", ins.bc())?,
+            OpenVars if ins.a == 1 => writeln!(out, " body")?,
             OpenVars => writeln!(out)?,
             EvalScope => writeln!(out, "s{}", ins.bc())?,
-            BeginScript => writeln!(out, "script={}", ins.bc())?,
+            BeginScript => writeln!(out, "script={} strict={}", ins.bc(), ins.a != 0)?,
             DeclareName => writeln!(out, "kind={a}, s{}", ins.bc())?,
             InitName | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
-            | ScopedResolve | ScopedPut | ProbeScope | MissingName | ProbeName | StoreName
-            | StoreLoose | Text | RegExpLiteral | TemplateObject | RegisterModule | LoadGlobal
-            | StoreGlobal | StrictStoreGlobal | ProbeGlobal | MissingGlobal => {
+            | ScopedResolve | ScopedPut | ProbeScope | CaptureLoose | ResolveLoose
+            | MissingName | ProbeName | StoreName | PutLoose | StoreLoose | Text
+            | RegExpLiteral | TemplateObject | RegisterModule | LoadGlobal | StoreGlobal
+            | StrictStoreGlobal | ProbeGlobal | MissingGlobal => {
                 writeln!(out, "r{a}, s{}", ins.bc())?
             }
+            NewObject => writeln!(out, "r{a}, capacity={b}")?,
             GetLiteral => writeln!(out, "r{a}, r{b}, s{c}")?,
             GetIndex => writeln!(out, "r{a}, r{b}, index={c}")?,
             ArrayPrefix => writeln!(out, "r{a}, r{b}, count={c}")?,
@@ -109,14 +112,14 @@ pub fn disassemble(p: &Program, out: &mut impl Write) -> fmt::Result {
             Jump => writeln!(out, "-> {:06}", destination())?,
             Guard | IfTrue | IfFalse => writeln!(out, "r{a} -> {:06}", destination())?,
             Empty | True | False | Null | Return | Throw | NewNamespace | SealNamespace
-            | NewObject | NewArray | Elide | NewTarget | Receiver | Arguments | IteratorKey
+            | NewArray | Elide | NewTarget | Receiver | Arguments | IteratorKey
             | UnscopablesKey | AsyncIteratorKey | RegisterResource | ModuleJoin
             | ImportFunction | SyncContinuation | RequireObject | CheckHeritage => {
                 writeln!(out, "r{a}")?
             }
-            BoxScope | ObjectFlag | Copy | Negate | Positive | Not | TypeOf | BitNot | ToKey
-            | ToText | SetPrototype | Append | Extend | Spread | ToNumeric | Increment
-            | Decrement | Enumerate | NextKey => writeln!(out, "r{a}, r{b}")?,
+            BoxScope | ObjectFlag | IsNullish | Copy | Negate | Positive | Not | TypeOf
+            | BitNot | ToKey | ToText | SetPrototype | Append | Extend | Spread | ToNumeric
+            | Increment | Decrement | Enumerate | NextKey => writeln!(out, "r{a}, r{b}")?,
             Plus | Minus | Times | Power | Quotient | Rem | Less | Greater | AtMost | AtLeast
             | StrictEq | StrictNe | Equal | NotEqual | BitAnd | BitOr | BitXor | ShiftLeft
             | ShiftRight | LogicalRight | Get | Has | ReferenceKey | InstanceOf | Delete

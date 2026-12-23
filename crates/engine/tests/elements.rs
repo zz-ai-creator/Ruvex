@@ -386,6 +386,199 @@ fn sort_stable() {
 }
 
 #[test]
+fn sort_reentrant_numeric_and_converted_replies() {
+    check(
+        "let a=new Uint8Array([42,2,1]);let b=a.toSorted((x,y)=>{a.fill(0);return [y,x].sort((u,v)=>u-v)[0]===x?-1:1});a[0]===0&&b[2]",
+    );
+    check(
+        "let a=new Int16Array([42,1,2]);a.sort((x,y)=>({valueOf(){return new Uint8Array([1,2]).sort()[0]*(x-y)}}));a[2]",
+    );
+    check("let a=new Int8Array([42,1]);a.sort(()=>NaN);a[0]");
+}
+
+#[test]
+fn sort_numeric_pairs_match_single_steps_and_preserve_nan_ties() {
+    check(
+        "let a=new Float32Array([3,1,-1,-0,0,2,4,5]);let b=a.toSorted((x,y)=>y-x);b.join()==='5,4,3,2,1,0,0,-1'&&Object.is(b[5],-0)&&a[0]===3?42:0",
+    );
+    check(
+        "let a=new Float64Array([NaN,1,2,3]);a.sort((x,y)=>x-y);Number.isNaN(a[0])&&a[3]===3?42:0",
+    );
+    check(
+        "let a=new Int32Array([3,6,2,5,1,4,0]);a.sort((x,y)=>x-y);a.join()==='0,1,2,3,4,5,6'?42:0",
+    );
+    check(
+        "let a=new BigInt64Array([3n,1n]);try{a.sort((x,y)=>x-y)}catch(e){if(e instanceof TypeError&&a[0]===3n)a[0]=42n}Number(a[0])",
+    );
+}
+
+#[test]
+fn sort_resumes_long_unpaired_and_exhausted_runs() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let p = compile_script(
+        "let a=new Uint16Array(1537);for(let i=0;i<a.length;i++)a[i]=i;
+         let up=a.toSorted((x,y)=>x-y),down=a.toSorted((x,y)=>y-x);
+         for(let i=0;i<a.length;i++)if(up[i]!==i||down[i]!==1536-i)throw i;
+         for(let sign of [1,-1]){
+           let b=a.toSorted((x,y)=>sign*(x-y));
+           for(let i=0;i<b.length;i++)if(b[i] !== (sign>0?i:1536-i))throw i;
+         } a[42]",
+    )
+    .unwrap();
+    let mut expected = None;
+    for batch in [1, 4, 5, 31, 127, 1_000_000] {
+        let mut t = Task::start(&p, 1 << 20).unwrap();
+        let mut remaining = 1_000_000;
+        loop {
+            let grant = batch.min(remaining);
+            let mut fuel = grant;
+            let result = t.resume(&mut fuel);
+            remaining -= grant - fuel;
+            if result != Progress::Paused {
+                assert_eq!(result, Progress::Done(Value::Number(42.)));
+                assert_eq!(*expected.get_or_insert(remaining), remaining);
+                break;
+            }
+            assert!(remaining > 0 && fuel == 0);
+        }
+    }
+}
+
+#[test]
+fn sort_pair_budget_matches_individual_calls() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    'cases: for source in [
+        "(()=>{let k=-2,a=new Int32Array([1,3,2]);a.sort((x,y)=>k*x-y*k);return a.join()==='3,2,1'?42:0})()",
+        "(()=>{let k=2,m=-3,a=new Int32Array([1,3,2]);a.sort((x,y)=>(k+m)*(x-y));return a.join()==='3,2,1'?42:0})()",
+        "(()=>{let k=1,a=new Uint8Array([2,3,1]),f=(x,y)=>k*(x-y);a.sort(f);k=-1;a.sort(f);return a.join()==='3,2,1'?42:0})()",
+        "let a=new Uint16Array([7,1,9,3,4,0,8,6,5,2]);a.sort((x,y)=>x-y);a[9]+33",
+        "let a=new Int32Array([7,-1,5,3,4,0,8,2]);a.sort((x,y)=>(x/2|0)-(y/2|0));a.join()==='-1,0,3,2,5,4,7,8'?42:0",
+        "let a=new Float64Array([3,-1,-3,2]);a.sort((x,y)=>x*x-y*y);a.join()==='-1,2,3,-3'?42:0",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut slow = Task::start(&p, 1 << 18).unwrap();
+        for cut in 1..=2000 {
+            let expected = slow.resume(&mut 1);
+            let mut fast = Task::start(&p, 1 << 18).unwrap();
+            let mut fuel = cut;
+            assert_eq!(fast.resume(&mut fuel), expected, "fuel {cut}");
+            assert_eq!(fuel, 0);
+            if expected == Progress::Done(Value::Number(42.)) {
+                continue 'cases;
+            }
+            assert_eq!(expected, Progress::Paused);
+            assert_eq!(fast.position(), slow.position(), "fuel {cut}");
+            assert_eq!(fast.resume(&mut 2000), Progress::Done(Value::Number(42.)));
+        }
+        panic!("sort exceeded budget");
+    }
+}
+
+#[test]
+fn sort_numeric_pair_rejects_observable_inputs() {
+    check(
+        "let a=new Int32Array([1,2,3]);let n=0;a.sort((x,y)=>{n++;return y*y-x*x});n>0&&a[0]===3?42:0",
+    );
+    check(
+        "let a=new Int32Array([1,2,3]);a.sort(function(x,y){'use strict';return this===undefined?y*y-x*x:0});a[0]===3?42:0",
+    );
+    check("let a=new Int32Array([1,2,3]);a.sort((x,y,z)=>z===undefined?y*y-x*x:0);a[0]===3?42:0");
+}
+
+#[test]
+fn sort_publishes_only_live_elements_after_comparison() {
+    check(
+        "let b=new ArrayBuffer(8,{maxByteLength:16});let a=new Uint16Array(b);a.set([5,3,2,1]);a.sort((x,y)=>{b.resize(4);return x-y});a.join()==='1,2'?42:0",
+    );
+    check(
+        "let b=new ArrayBuffer(8,{maxByteLength:16});let a=new Uint16Array(b,0,4);a.set([5,3,2,1]);a.sort((x,y)=>{b.resize(4);return x-y});new Uint16Array(b).join()==='5,3'?42:0",
+    );
+    check(
+        "let a=new Uint32Array([3,2,1]);let b;a.sort((x,y)=>{if(!b)b=a.buffer.transfer();return x-y});a.length===0&&new Uint32Array(b).join()==='3,2,1'?42:0",
+    );
+    check("let a=new Int16Array([9,4,3,1,8]);a.subarray(1,4).sort();a.join()==='9,1,3,4,8'?42:0");
+    check(
+        "let a=new Uint8Array(new SharedArrayBuffer(4));a.set([3,1,4,2]);a.sort();a.join()==='1,2,3,4'?42:0",
+    );
+}
+
+#[test]
+fn sorted_snapshots_skip_workspace_and_check_chunk_boundaries() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let run = |index| {
+        let p = compile_script(&format!(
+            "let a=new Int32Array(1025);a[{index}]=42;let b=a.toSorted();b[1024]===42&&b[1023]===0&&a[{index}]===42?42:0"
+        )).unwrap();
+        let mut task = Task::start(&p, 1 << 20).unwrap();
+        assert_eq!(task.resume(&mut 20000), Progress::Done(Value::Number(42.)));
+        task.heap_stats().live_bytes
+    };
+    let ordered = run(1024);
+    for index in [511, 1023] {
+        assert!(run(index) >= ordered + 1025 * 4);
+    }
+}
+
+#[test]
+fn sort_private_tails_preserve_order_and_callback_schedule() {
+    check(
+        "let a=new Int16Array([4,3,2,1,0]);let log='';let b=a.toSorted((x,y)=>{log+=x+':'+y+',';a.fill(-1);return x-y});log==='4:3,2:1,3:1,3:2,1:0,'&&b.join()==='0,1,2,3,4'&&a[0]===-1?42:0",
+    );
+    check(
+        "let a=new BigUint64Array([0n,1n,2n,3n,4n,5n,6n]);a.sort();a.join()==='0,1,2,3,4,5,6'?42:0",
+    );
+}
+
+#[test]
+fn sort_continues_across_multiple_private_chunks() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let p = compile_script(
+        "let a=new Int32Array(1025);for(let i=0;i<a.length;i++)a[i]=1024-i;let b=a.toSorted();let ok=a[0]===1024;for(let i=0;i<b.length;i++)ok=ok&&b[i]===i;ok?42:0"
+    ).unwrap();
+    let mut task = Task::start(&p, 1 << 20).unwrap();
+    for _ in 0..10000 {
+        match task.resume(&mut 37) {
+            Progress::Paused => continue,
+            result => {
+                assert_eq!(result, Progress::Done(Value::Number(42.)));
+                return;
+            }
+        }
+    }
+    panic!("sort did not finish within the execution budget");
+}
+
+#[test]
+fn sort_default_numeric_order_across_widths() {
+    for ctor in ["Float16Array", "Float32Array", "Float64Array"] {
+        check(&format!(
+            "let a=new {ctor}([NaN,Infinity,0,-0,-Infinity,-1,1,-NaN]);let b=a.toSorted();b.join()==='-Infinity,-1,0,0,1,Infinity,NaN,NaN'&&Object.is(b[2],-0)&&Object.is(b[3],0)&&a[0]!==a[0]?42:0"
+        ));
+    }
+    for ctor in ["Int8Array", "Int16Array", "Int32Array"] {
+        check(&format!(
+            "let a=new {ctor}([3,-1,0,-128,127]);a.sort().join()==='-128,-1,0,3,127'?42:0"
+        ));
+    }
+    for ctor in [
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Uint16Array",
+        "Uint32Array",
+    ] {
+        check(&format!(
+            "let a=new {ctor}([255,3,128,0,1]);a.sort().join()==='0,1,3,128,255'?42:0"
+        ));
+    }
+    check(
+        "let a=new BigInt64Array([9007199254740993n,-1n,9007199254740992n]);a.sort().join()==='-1,9007199254740992,9007199254740993'?42:0",
+    );
+    check(
+        "let a=new BigUint64Array([-1n,9007199254740993n,9007199254740992n]);a.sort().join()==='9007199254740992,9007199254740993,18446744073709551615'?42:0",
+    );
+}
+
+#[test]
 fn sort_abrupt() {
     check(r#"let a=new Int8Array([3,42]);try{a.sort(()=>{throw 2})}catch{}a[1]"#);
 }
@@ -537,4 +730,17 @@ fn locale_return() {
 #[test]
 fn locale_reentrant() {
     check(r#"let a=[1];a[1]=a;a.toLocaleString()==='1,'?42:0"#);
+}
+
+#[test]
+fn shared_views_track_growth_and_slice_owns_its_storage() {
+    check(
+        "let b=new SharedArrayBuffer(4,{maxByteLength:12}),a=new Uint8Array(b),v=new DataView(b),f=new Uint8Array(b,0,4);a[1]=42;b.grow(12);a.length===12&&f.length===4&&v.byteLength===12&&v.getUint8(11)===0&&v.getUint8(1)",
+    );
+    check(
+        "let b=new SharedArrayBuffer(4,{maxByteLength:8}),a=new Uint8Array(b);a[2]=42;let s=b.slice(2);a[2]=0;!s.growable&&s instanceof SharedArrayBuffer&&new Uint8Array(s)[0]",
+    );
+    check(
+        "let b=new SharedArrayBuffer(2,{maxByteLength:8});let n=0;try{b.grow({valueOf(){b.grow(6);return 4}})}catch(e){if(e instanceof RangeError)n=36}n+b.byteLength",
+    );
 }

@@ -89,3 +89,24 @@ fn combinator_callbacks_survive_collection_and_ignore_second_calls() {
         check(src)
     }
 }
+
+#[test]
+fn promise_try_preserves_capability_order_and_abrupt_completion() {
+    for source in [
+        "let log='';class P extends Promise{constructor(f){log+='c';super(f)}}let p=P.resolve(1);log='';let q=P.try(()=>{log+='f';return p});if(log!=='cf'||p===q||!(q instanceof P))throw 1;42",
+        "let n=0;function C(f){f(()=>{throw 1},e=>{if(e instanceof TypeError)n++})}let p=Promise.try.call(C,null);if(n!==1||!(p instanceof C))throw 1;42",
+        "let n=0;function C(f){f(()=>{throw 42},()=>{n++})}try{Promise.try.call(C,()=>1);throw 1}catch(e){if(e!==42||n)throw 1}42",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn try_uses_private_argument_list_and_rejects_non_callable() {
+    for source in [
+        "let n=0;function C(exec){exec(v=>n=v,()=>n=0)};Object.defineProperty(Array.prototype,0,{set(){throw 1},configurable:true});Promise.try.call(C,x=>x,42);n",
+        "let n=0;function C(exec){exec(v=>n=v,e=>n=e instanceof TypeError?42:0)};Promise.try.call(C,42);n",
+    ] {
+        check(source);
+    }
+}

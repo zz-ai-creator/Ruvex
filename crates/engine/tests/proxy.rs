@@ -612,3 +612,112 @@ fn proxy_proxy_length_conversion() {
         "let a=[];let p=new Proxy({length:{value:{valueOf(){return 42}}}},{});Object.defineProperties(a,p);a.length",
     );
 }
+
+#[test]
+fn global_proxy_invariants() {
+    for source in [
+        "let p=new Proxy(this,{});p.Date===Date&&42",
+        "let p=new Proxy(this,{});Reflect.ownKeys(p).includes('Math')&&42",
+        "let p=new Proxy(this,{get(){return 42}});p.Date",
+        "let p=new Proxy(this,{get(){return 0}});try{p.NaN}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{set(){return true}});Object.freeze(this);try{p.Date=0}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{has(){return false}});try{'Infinity' in p}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{deleteProperty(){return true}});Object.seal(this);try{delete p.Math}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{getOwnPropertyDescriptor(){}});try{Object.getOwnPropertyDescriptor(p,'undefined')}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{ownKeys(){return []}});try{Reflect.ownKeys(p)}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{ownKeys:Reflect.ownKeys});Reflect.ownKeys(p).includes('Date')&&42",
+        "let p=new Proxy(this,{defineProperty(){return true}});try{Object.defineProperty(p,'Infinity',{value:2})}catch(e){e instanceof TypeError&&42}",
+        "var item=1;let p=new Proxy(this,{has(){return false}});try{'item' in p}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{get(t,k){Object.defineProperty(t,k,{value:42,configurable:false,writable:false});return 1}});try{p.Math}catch(e){e instanceof TypeError&&Math}",
+        "let p=new Proxy(this,{get(t,k){delete t[k];return 42}});p.Math===42&&typeof Math==='undefined'&&42",
+        "let p=new Proxy(this,{has(t,k){Object.preventExtensions(t);return false}});try{'Date' in p}catch(e){e instanceof TypeError&&42}",
+        "let s=Symbol();Object.defineProperty(this,s,{value:1});let p=new Proxy(this,{get(){return 0}});try{p[s]}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{get(){return 1}});Object.defineProperty(this,'Math',{get:undefined,configurable:false});try{p.Math}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{ownKeys(t){Object.preventExtensions(t);return Reflect.ownKeys(t).filter(k=>k!=='Date')}});try{Reflect.ownKeys(p)}catch(e){e instanceof TypeError&&42}",
+        "let p=new Proxy(this,{get(){return NaN}});Number.isNaN(p.NaN)&&42",
+        "let p=new Proxy(this,{getOwnPropertyDescriptor:Reflect.getOwnPropertyDescriptor});Object.getOwnPropertyDescriptor(p,'Date').value===Date&&42",
+        "let p=new Proxy(this,{getPrototypeOf:Reflect.getPrototypeOf});Object.preventExtensions(this);Object.getPrototypeOf(p)===Object.prototype&&42",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn primitive_conversion_observes_get_traps_and_receiver() {
+    for source in [
+        "let p=new Proxy({},{get(t,k){if(k===Symbol.toPrimitive||k==='toString')return;if(k==='valueOf')return ()=>42;throw 1}});if(String.prototype.padEnd.call(p,7,'bloopie')!=='42bloop')throw 2;42",
+        "let o={[Symbol.toPrimitive](h){if(this!==p)throw 1;return 42}},p=new Proxy(Object.create(new Proxy(o,{})),{});String(p);42",
+        "let o={[Symbol.toPrimitive](h){if(this!==p)throw 1;return 42}},p=new Proxy(Object.create(new Proxy(o,{})),{});Number(p);42",
+        "let o={[Symbol.toPrimitive](h){if(this!==p)throw 1;return 42}},p=new Proxy(Object.create(new Proxy(o,{})),{});p+1;42",
+        "let o={[Symbol.toPrimitive](h){if(this!==p)throw 1;return 42}},p=new Proxy(Object.create(new Proxy(o,{})),{});p+'a';42",
+        "let log='',p=new Proxy({},{get(t,k){log+=k===Symbol.toPrimitive?'s':k==='toString'?'t':k==='valueOf'?'v':'x';if(k==='valueOf')return ()=>42}});String(p);if(log!=='stv')throw 1;42",
+        "let log='',p=new Proxy({},{get(t,k){log+=k===Symbol.toPrimitive?'s':k==='toString'?'t':k==='valueOf'?'v':'x';if(k==='valueOf')return ()=>42}});String.prototype.padEnd.call(p,7,\"bloopie\");if(log!=='stv')throw 1;42",
+        "let log='',p=new Proxy({},{get(t,k){log+=k===Symbol.toPrimitive?'s':k==='toString'?'t':k==='valueOf'?'v':'x';if(k==='valueOf')return ()=>42}});Number(p);if(log!=='sv')throw 1;42",
+        "let log='',p=new Proxy({},{get(t,k){log+=k===Symbol.toPrimitive?'s':k==='toString'?'t':k==='valueOf'?'v':'x';if(k==='valueOf')return ()=>42}});p+1;if(log!=='sv')throw 1;42",
+        "let log='',p=new Proxy({},{get(t,k){log+=k===Symbol.toPrimitive?'s':k==='toString'?'t':k==='valueOf'?'v':'x';if(k==='valueOf')return ()=>42}});p==0;if(log!=='sv')throw 1;42",
+        "let p=new Proxy({},{get(t,k,r){if(r!==p||k!==Symbol.toPrimitive)throw 1;return function(h){if(this!==p||h!=='string')throw 1;return 'x'}}});if(({x:42})[p]!==42)throw 1;42",
+        "let p=new Proxy({},{get(t,k){if(k===Symbol.toPrimitive)return h=>h==='default'?42:0}});if(p+0!==42)throw 1;42",
+        "let p=new Proxy({},{get(t,k){if(k===Symbol.toPrimitive)return h=>h==='number'?42:0}});if(+p!==42)throw 1;42",
+        "let log='',p=new Proxy({},{get(t,k){log+=k===Symbol.toPrimitive?'s':k==='valueOf'?'v':'t'}});try{p==0;throw 1}catch(e){if(!(e instanceof TypeError)||log!=='svt')throw 2}42",
+        "let r=Proxy.revocable({},{get(t,k){r.revoke()}});try{String(r.proxy);throw 1}catch(e){if(!(e instanceof TypeError))throw 1}42",
+        "let x=Object.create(new Proxy({},{get(t,k,r){if(r!==x)throw 1;if(k==='valueOf')return function(){if(this!==x)throw 1;return 42}}}));if(+x!==42)throw 1;42",
+        "let x=new Proxy({},{get(){throw 42}});try{+x;throw 1}catch(e){if(e!==42)throw 1}42",
+        "let x=new Proxy({},{get(t,k){if(k===Symbol.toPrimitive)return 1}});try{+x;throw 1}catch(e){if(!(e instanceof TypeError))throw 1}42",
+    ] {
+        stepped::check(source);
+    }
+}
+
+#[test]
+fn nested_invariants_survive_outer_revocation() {
+    for (trap, action, expected) in [
+        ("get(){r.revoke();return 2}", "q.x", "d!"),
+        (
+            "set(){r.revoke();return true}",
+            "Reflect.set(q,'x',2)",
+            "d!",
+        ),
+        ("set(){r.revoke();return false}", "Reflect.set(q,'x',2)", ""),
+        ("has(){r.revoke();return true}", "'x' in q", ""),
+        ("has(){r.revoke();return false}", "'x' in q", "d!"),
+        (
+            "deleteProperty(){r.revoke();return true}",
+            "Reflect.deleteProperty(q,'x')",
+            "d!",
+        ),
+        (
+            "getOwnPropertyDescriptor(){r.revoke()}",
+            "Object.getOwnPropertyDescriptor(q,'x')",
+            "d!",
+        ),
+        (
+            "getOwnPropertyDescriptor(){r.revoke();return {value:1}}",
+            "Object.getOwnPropertyDescriptor(q,'x')",
+            "de",
+        ),
+        (
+            "defineProperty(){r.revoke();return true}",
+            "Reflect.defineProperty(q,'x',{value:1})",
+            "de",
+        ),
+        (
+            "ownKeys(){r.revoke();return []}",
+            "Reflect.ownKeys(q)",
+            "ekd!",
+        ),
+    ] {
+        check(&format!(
+            r#"
+            let log='', t=Object.defineProperty({{}},'x',{{value:1}});
+            let inner=new Proxy(t,{{
+                getOwnPropertyDescriptor(t,k){{log+='d';return Reflect.getOwnPropertyDescriptor(t,k)}},
+                isExtensible(){{log+='e';return true}},
+                ownKeys(){{log+='k';return ['x']}}
+            }});
+            let r=Proxy.revocable(inner,{{{trap}}}),q=r.proxy;
+            try{{{action}}}catch(e){{if(!(e instanceof TypeError))throw e;log+='!'}}
+            log==='{expected}'&&42
+        "#
+        ));
+    }
+}

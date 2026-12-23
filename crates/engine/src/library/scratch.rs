@@ -1,6 +1,6 @@
-//! Shared scratch space for interruptible standard library methods. Fields
-//! are private own data properties, traced through the invocation's saved
-//! handle and never obtained via prototype lookup.
+//! Private scratch space for interruptible standard library methods.
+//! Sparse records use the saved handle. Fixed layouts can use the output
+//! root for contiguous values. Neither path consults guest prototypes.
 use super::*;
 use ruvex_heap::Handle;
 
@@ -19,11 +19,7 @@ pub(super) fn slot(c: &Invocation<'_>, i: u8) -> Result<Slot, Failure> {
 
 pub(super) fn save(c: &mut Invocation<'_>, i: u8, v: Slot) -> Result<(), Failure> {
     let record = storage(c)?;
-    if !c.heap.replace_index(record, u32::from(i), v)?
-        && !c
-            .heap
-            .create_data_property(record, standard::decimal(i.into())?, v)?
-    {
+    if !c.heap.store_array_slot(record, u32::from(i), v)? {
         return Err(StorageError::Kind.into());
     }
     Ok(())
@@ -34,4 +30,27 @@ pub(super) fn begin(c: &mut Invocation<'_>, owner: Handle) -> Result<(), Failure
     standard::append(c.heap, fields, Value::Object(owner))?;
     c.saved = Some(Value::Object(fields));
     Ok(())
+}
+
+/// For methods with a fixed private layout and a spare output root.
+/// The prefix contains only values, with no property keys or descriptors.
+pub(super) mod dense {
+    use super::*;
+
+    pub(crate) fn begin(c: &mut Invocation<'_>, count: u8) -> Result<(), Failure> {
+        c.output = Some(c.heap.dense_with_slots(count)?);
+        Ok(())
+    }
+
+    pub(crate) fn buffer(c: &Invocation<'_>) -> Result<Handle, Failure> {
+        Ok(c.output.ok_or(StorageError::Kind)?)
+    }
+
+    pub(crate) fn slot(c: &Invocation<'_>, i: u8) -> Result<Slot, Failure> {
+        Ok(c.heap.dense_get(buffer(c)?, usize::from(i))?)
+    }
+
+    pub(crate) fn save(c: &mut Invocation<'_>, i: u8, value: Slot) -> Result<(), Failure> {
+        Ok(c.heap.dense_store(buffer(c)?, usize::from(i), value)?)
+    }
 }

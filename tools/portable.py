@@ -8,7 +8,15 @@ import os
 import subprocess
 import tempfile
 
+# An actual isolated code unit followed by a source-level escape.
+UNIT_SCRIPT = (
+    "function f(){return ()=>'\ud800\\uDFFF'}"
+    "let g=f();g.toString()===\"()=>'\ud800\\\\uDFFF'\"&&"
+    "f.toString().includes(g.toString())&&g().length===2?42:0"
+)
 CASES = {
+    "function-units-le": (b"\xff\xfe" + UNIT_SCRIPT.encode("utf-16-le", "surrogatepass"), "42"),
+    "function-units-be": (b"\xfe\xff" + UNIT_SCRIPT.encode("utf-16-be", "surrogatepass"), "42"),
     "function-function-body": ("function f(a){ /*inside*/ return a; }\nf.toString()==='function f(a){ /*inside*/ return a; }'?42:0", "42"),
     "function-arrow-scope": ("let a=x => x+1; a.toString()==='x => x+1'?42:0", "42"),
     "function-arrow-group": ("let a=( x ) => (x*3);a.toString()==='( x ) => (x*3)'?42:0", "42"),
@@ -783,6 +791,8 @@ def compiler_id(binary):
 
 
 def image_key(compiler, source, format_id, arguments=("compile", "main.js", "-o", "image.rvbc")):
+    if isinstance(source, bytes):
+        source = {"bytes": hashlib.sha256(source).hexdigest()}
     return hashlib.sha256(json.dumps([compiler, source, format_id, arguments],
                                      ensure_ascii=True).encode()).hexdigest()
 
@@ -799,7 +809,7 @@ def produce(binary, folder, cache=None):
     with tempfile.TemporaryDirectory() as scratch:
         main = Path(scratch) / "main.js"
         for name, (source, _) in CASES.items():
-            main.write_text(source, encoding="utf8", newline="\n")
+            main.write_bytes(source if isinstance(source, bytes) else source.encode("utf8"))
             dest = folder / f"{name}.rvbc"
             if cache:
                 entry = cache / image_key(compiler, source, format_id)
@@ -817,6 +827,7 @@ def produce(binary, folder, cache=None):
                     temp.write(hashlib.sha256(data).digest() + data)
                 pending.append((Path(temp.name), entry))
             hashes[name] = fingerprint(dest)
+    check_unit_images(folder, hashes)
     if cache and compiler_id(binary) != compiler:
         raise ValueError("compiler changed during production")
     for temp_path, entry in pending:
@@ -826,10 +837,22 @@ def produce(binary, folder, cache=None):
     return hits
 
 
+def check_unit_images(folder, hashes):
+    if "function-units-le" not in CASES:
+        return
+    if hashes["function-units-le"] != hashes["function-units-be"]:
+        raise ValueError("UTF-16 byte order affected the image")
+    image = (folder / "function-units-le.rvbc").read_bytes()
+    size = int.from_bytes(image[32:36], "little")
+    if not 4 <= size <= len(image) - 48 or image[-size:][:4] != b"STXT":
+        raise ValueError("missing isolated source unit metadata")
+
+
 def verify(binary, folder, wasi=False):
     hashes = json.loads((folder / "hashes.json").read_bytes())
     if set(hashes) != CASES.keys():
         raise ValueError("wrong case inventory")
+    check_unit_images(folder, hashes)
     cmd = ["node", str(Path(__file__).with_name("wasi.mjs").resolve()), binary] if wasi else [binary]
     results = {}
     for name, (_, expected) in CASES.items():

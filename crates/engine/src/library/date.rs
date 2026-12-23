@@ -125,7 +125,8 @@ pub(super) fn invoke_date(c: &mut Invocation<'_>, method: Method, arg: Slot) -> 
         _ => {}
     }
     let (i, count) = match method {
-        DateGetFullYear => (0, 0),
+        DateGetFullYear | DateGetYear => (0, 0),
+        DateSetYear => (0, 1),
         DateSetFullYear => (0, 3),
         DateGetUTCFullYear => (0, 0),
         DateSetUTCFullYear => (0, 3),
@@ -161,7 +162,12 @@ pub(super) fn invoke_date(c: &mut Invocation<'_>, method: Method, arg: Slot) -> 
         return number(if date.is_nan() {
             date
         } else {
-            f64::from(fields(date as i64).ok_or(TYPE)?[i])
+            let field = fields(date as i64).ok_or(TYPE)?[i];
+            f64::from(if method == DateGetYear {
+                field - 1900
+            } else {
+                field
+            })
         });
     }
     // Preserve the original date if argument coercion mutates this receiver.
@@ -180,7 +186,7 @@ pub(super) fn invoke_date(c: &mut Invocation<'_>, method: Method, arg: Slot) -> 
         i,
         count,
         core::array::from_fn(|j| f64::from(f[j])),
-        false,
+        method == DateSetYear,
     )?
     else {
         return Ok(None);

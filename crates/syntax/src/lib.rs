@@ -7,7 +7,7 @@ mod identifier;
 mod numeric;
 mod regexp;
 mod template;
-pub use template::template_units;
+pub use template::{template_units, template_units_with_limit};
 mod operators;
 pub use identifier::identifier_value;
 use operators::Infix;
@@ -18,6 +18,7 @@ pub use functions::{Function, FunctionKind, ParameterPattern};
 pub use object::FieldKind;
 use ruvex_source::Span;
 pub const MAX_BYTES: usize = 65536;
+const MAX_EXTENDED_BYTES: usize = 256 << 10;
 const MAX_DEPTH: u16 = 96;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -47,25 +48,6 @@ impl Link {
             Self::Property(index) => Some(index),
             Self::Call(last) => last,
         }
-    }
-}
-
-impl Form {
-    // These forms cannot be reinterpreted as assignment patterns.
-    fn invalid_place(self) -> bool {
-        matches!(
-            self,
-            Self::Chain { .. }
-                | Self::Function(_)
-                | Self::ImportMeta
-                | Self::NewTarget
-                | Self::Unary(..)
-                | Self::Literal
-                | Self::Numeric { .. }
-                | Self::String
-                | Self::This
-                | Self::RegExp
-        )
     }
 }
 
@@ -254,6 +236,7 @@ struct Parser<'a> {
     uses_home: bool,
     new_target: bool,
     own_strict: bool,
+    legacy_escape: Option<u32>,
     enumerates: bool,
     newline_at: Option<usize>,
     // The last non-empty trivia run can end a concise arrow body.
@@ -264,10 +247,11 @@ struct Parser<'a> {
 mod script;
 pub use script::modules::{
     ExportBinding, ImportAttribute, ImportBinding, ModuleLinks, parse_module,
+    parse_module_with_limit,
 };
 pub use script::{
     EnumerationTarget, EvalContext, Kind, Pattern, Script, Statement, parse_eval_script,
-    parse_lexical_eval, parse_scoped_eval, parse_script,
+    parse_lexical_eval, parse_scoped_eval, parse_script, parse_script_with_limit,
 };
 
 fn line_terminator(c: char) -> bool {
@@ -287,7 +271,12 @@ use ruvex_identifier::escape_value;
 /// Decode UTF-16 code units, including lone surrogates. The scanner uses
 /// the same state machine with no output allocation.
 pub fn string_units(literal: &str) -> Result<Vec<u16>, Error> {
-    let mut p = Parser::new(literal)?;
+    string_units_with_limit(literal, MAX_BYTES)
+}
+
+/// Decode a quoted literal within a caller-selected source byte limit.
+pub fn string_units_with_limit(literal: &str, limit: usize) -> Result<Vec<u16>, Error> {
+    let mut p = Parser::bounded(literal, limit)?;
     let mut units = Vec::new();
     units
         .try_reserve_exact(literal.len())
@@ -299,9 +288,36 @@ pub fn string_units(literal: &str) -> Result<Vec<u16>, Error> {
     Ok(units)
 }
 
+// The scanner already validated the complete quoted property name. Compare
+// ASCII special names without allocating a second UTF-16 copy of a large key.
+fn quoted_key_matches(literal: &str, word: &str) -> Result<bool, Error> {
+    debug_assert!(word.is_ascii());
+    let body = &literal[1..literal.len() - 1];
+    let mut parser = Parser::bounded(body, body.len())?;
+    let mut expected = word.bytes();
+    while let Some(c) = parser.tail().chars().next() {
+        parser.pos += c.len_utf8();
+        let unit = if c == '\\' {
+            let Some(unit) = parser.escape_unit()? else {
+                continue;
+            };
+            unit
+        } else {
+            c as u32
+        };
+        if expected.next().map(u32::from) != Some(unit) {
+            return Ok(false);
+        }
+    }
+    Ok(expected.next().is_none())
+}
+
 impl<'a> Parser<'a> {
     fn new(s: &'a str) -> Result<Self, Error> {
-        if s.len() > MAX_BYTES {
+        Self::bounded(s, MAX_BYTES)
+    }
+    fn bounded(s: &'a str, limit: usize) -> Result<Self, Error> {
+        if s.len() > limit.min(MAX_EXTENDED_BYTES) {
             return Err(Error {
                 at: 0,
                 kind: ErrorKind::Limit,
@@ -326,6 +342,7 @@ impl<'a> Parser<'a> {
             uses_home: false,
             new_target: false,
             own_strict: false,
+            legacy_escape: None,
             enumerates: false,
             newline_at: None,
             trailing: (0, 0),
@@ -360,7 +377,24 @@ impl<'a> Parser<'a> {
             {
                 0
             }
-            '0'..='9' => return Err(self.error(ErrorKind::Expected)),
+            '0'..='9' => {
+                if self.strict {
+                    return Err(self.error(invalid));
+                }
+                self.legacy_escape.get_or_insert((self.pos - 2) as u32);
+                if e >= '8' {
+                    return Ok(Some(e as u32));
+                }
+                let mut n = e as u32 - 48;
+                for _ in 0..if e <= '3' { 2 } else { 1 } {
+                    let Some(&digit @ b'0'..=b'7') = self.s.as_bytes().get(self.pos) else {
+                        break;
+                    };
+                    n = n * 8 + u32::from(digit - b'0');
+                    self.pos += 1;
+                }
+                n
+            }
             't' => 9,
             'b' => 8,
             'n' => 10,
@@ -427,11 +461,18 @@ impl<'a> Parser<'a> {
 
     fn skip_trivia(&mut self) -> Result<(), Error> {
         let bytes = self.s.as_bytes();
+        let start = self.pos == 0;
         while let Some(&b) = bytes.get(self.pos) {
             match b {
                 b' ' | b'\t' => self.pos += 1,
-                b'\n'..=b'\r' | b'/' | 128..=255 => return self.trivia(),
-                b'#' if self.pos == 0 => return self.trivia(),
+                b'<' if !self.module && self.tail().starts_with("<!--") => {
+                    return self.trivia(start);
+                }
+                b'-' if start && !self.module && self.tail().starts_with("-->") => {
+                    return self.trivia(start);
+                }
+                b'\n'..=b'\r' | b'/' | 128..=255 => return self.trivia(start),
+                b'#' if self.pos == 0 => return self.trivia(start),
                 _ => break,
             }
         }
@@ -439,10 +480,18 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn trivia(&mut self) -> Result<(), Error> {
+    fn trivia(&mut self, start: bool) -> Result<(), Error> {
         let mut line = false;
         loop {
-            if self.tail().starts_with("//") || (self.pos == 0 && self.tail().starts_with("#!")) {
+            if self.pos != 0 && self.tail().starts_with("#!") {
+                return Err(self.error(ErrorKind::InvalidToken));
+            }
+            // Script-only legacy comments. A block comment containing a line
+            // terminator also permits a closing marker after its final delimiter.
+            let html = !self.module
+                && (self.tail().starts_with("<!--")
+                    || ((start || line) && self.tail().starts_with("-->")));
+            if html || self.tail().starts_with("//") || self.tail().starts_with("#!") {
                 self.pos += self
                     .tail()
                     .find(line_terminator)
@@ -473,7 +522,11 @@ impl<'a> Parser<'a> {
     }
     fn primary_error(&self) -> Error {
         let raw = self.tail();
-        if raw.starts_with("#!") {
+        if raw.starts_with(['?', '>', ':', '&', '|'])
+            || (raw.starts_with('.') && !raw.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+            || raw.starts_with("#!")
+            || raw.starts_with(['=', ';', ')', ']'])
+        {
             return self.error(ErrorKind::InvalidToken);
         }
         let skip = usize::from(raw.starts_with('#'));
@@ -485,6 +538,15 @@ impl<'a> Parser<'a> {
         }
         self.error(ErrorKind::Expected)
     }
+}
+
+/// True only when the normal Script scanner consumes the whole source
+/// without finding a token. Errors and oversized inputs require parsing.
+pub fn is_trivia_only(source: &str) -> bool {
+    let Ok(mut parser) = Parser::new(source) else {
+        return false;
+    };
+    parser.skip_trivia().is_ok() && parser.pos == source.len()
 }
 
 pub fn parse(s: &str) -> Result<Tree, Error> {
@@ -710,6 +772,27 @@ impl Parser<'_> {
         self.heights.push(height);
         Ok(n)
     }
+    // A bare call in sloppy code is the web-compat target. It must be
+    // evaluated before raising ReferenceError. Logical assignments require
+    // simple targets even in sloppy code. Patterns are parsed separately.
+    fn check_place(&self, index: usize, logical: bool) -> Result<(), Error> {
+        let item = self.nodes[index];
+        match item.form {
+            Form::Property { .. } => Ok(()),
+            Form::Name if !self.strict || !identifier::restricted(item.span, self.s) => Ok(()),
+            Form::Call { callee, .. }
+                if !self.strict
+                    && !logical
+                    && !matches!(self.nodes[callee].form, Form::Import | Form::Super) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error {
+                at: item.span.start,
+                kind: ErrorKind::InvalidBinding,
+            }),
+        }
+    }
     fn update(
         &mut self,
         start: u32,
@@ -717,24 +800,7 @@ impl Parser<'_> {
         increment: bool,
         prefix: bool,
     ) -> Result<usize, Error> {
-        let item = self.nodes[place];
-        if item.form.invalid_place()
-            || matches!(item.form, Form::Call{callee,..} if matches!(self.nodes[callee].form,Form::Import))
-        {
-            return Err(self.error(ErrorKind::InvalidBinding));
-        }
-        if !matches!(item.form, Form::Property { .. } | Form::Name) {
-            return Err(self.error(ErrorKind::Expected));
-        }
-        if self.strict
-            && matches!(item.form, Form::Name)
-            && identifier::restricted(item.span, self.s)
-        {
-            return Err(Error {
-                at: item.span.start,
-                kind: ErrorKind::InvalidBinding,
-            });
-        }
+        self.check_place(place, false)?;
         self.push(
             start,
             Form::Update {
@@ -781,6 +847,9 @@ impl Parser<'_> {
             self.skip()?;
             if self.take(")") {
                 break;
+            }
+            if self.tail().starts_with(',') {
+                return Err(self.error(ErrorKind::InvalidToken));
             }
             let at = self.pos as u32;
             let spread = self.take("...");
@@ -832,6 +901,11 @@ impl Parser<'_> {
             }
             self.pos += 5;
             self.skip()?;
+            // A bare yield is an AssignmentExpression, not a valid
+            // conditional-expression test without parentheses.
+            if self.tail().starts_with('?') {
+                return Err(self.error(ErrorKind::InvalidToken));
+            }
             let empty = self.newline_at == Some(self.pos)
                 || self.tail().is_empty()
                 || self.tail().starts_with([',', ';', ':', ')', ']', '}']);
@@ -980,7 +1054,7 @@ impl Parser<'_> {
                 self.pos += 1;
                 self.skip()?;
                 if script::identifier_prefix(self.tail()) != Some("target") {
-                    return Err(self.error(ErrorKind::Expected));
+                    return Err(self.error(ErrorKind::InvalidToken));
                 }
                 self.pos += 6;
                 self.push(start, Form::NewTarget)?
@@ -1062,6 +1136,12 @@ impl Parser<'_> {
         } else if self.take("(") {
             let n = self.sequence(depth + 1, true)?;
             self.skip()?;
+            if self.tail().starts_with(';')
+                || matches!(self.nodes[n].form, Form::Name)
+                    && script::identifier_prefix(self.tail()).is_some()
+            {
+                return Err(self.error(ErrorKind::InvalidToken));
+            }
             if !self.take(")") {
                 return Err(self.error(ErrorKind::Expected));
             }
@@ -1176,7 +1256,7 @@ impl Parser<'_> {
                     } else {
                         let at = self.pos as u32;
                         let name = script::identifier_prefix(self.tail())
-                            .ok_or_else(|| self.error(ErrorKind::Expected))?;
+                            .ok_or_else(|| self.error(ErrorKind::InvalidToken))?;
                         self.pos += name.len();
                         self.push(at, Form::Key)?
                     };
@@ -1200,6 +1280,10 @@ impl Parser<'_> {
                 continue;
             }
             chain = false;
+            // Valid arrow heads were consumed before postfix parsing.
+            if self.tail().starts_with("=>") && matches!(self.nodes[left].form, Form::Call { .. }) {
+                return Err(self.error(ErrorKind::InvalidToken));
+            }
             let Some(infix) = operators::infix(self.tail(), allow_in) else {
                 break;
             };
@@ -1209,7 +1293,8 @@ impl Parser<'_> {
                 }
                 self.pos += compound.map_or(1, |op| op.len() + 1);
                 let target = self.nodes[left];
-                if matches!(target.form, Form::Property { .. }) {
+                self.check_place(left, matches!(compound, Some("||" | "&&" | "??")))?;
+                if matches!(target.form, Form::Property { .. } | Form::Call { .. }) {
                     let rhs = self.relation_expr(0, depth + 1, allow_in)?;
                     return self.push(
                         start,
@@ -1219,22 +1304,6 @@ impl Parser<'_> {
                             compound,
                         },
                     );
-                }
-                if target.form.invalid_place()
-                    || matches!(target.form, Form::Call{callee,..} if matches!(self.nodes[callee].form,Form::Import))
-                    || !matches!(target.form, Form::Name)
-                        && matches!(compound, Some("||" | "&&" | "??"))
-                {
-                    return Err(self.error(ErrorKind::InvalidBinding));
-                }
-                if !matches!(target.form, Form::Name) {
-                    return Err(self.error(ErrorKind::Expected));
-                }
-                if self.strict && identifier::restricted(target.span, self.s) {
-                    return Err(Error {
-                        at: target.span.start,
-                        kind: ErrorKind::InvalidBinding,
-                    });
                 }
                 let rhs = self.relation_expr(0, depth + 1, allow_in)?;
                 return self.push(
@@ -1299,6 +1368,37 @@ impl Parser<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn private_keys_require_class_members_and_new_target_is_literal() {
+        for src in [
+            "({#x: 1})",
+            "({get #x(){}})",
+            "({set #x(v){}})",
+            "({async *#m(){}})",
+            "class C { #x; field = { #x(){} } }",
+            r"function f(){new.t\u0061rget}",
+            "function f(){new.other}",
+        ] {
+            assert!(
+                matches!(
+                    parse_script(src),
+                    Err(Error {
+                        kind: ErrorKind::InvalidBinding | ErrorKind::InvalidToken,
+                        ..
+                    })
+                ),
+                "{src}"
+            );
+        }
+        for src in [
+            "class C { #x; async *#m(){} f(){return {x:this.#x}} }",
+            "function f(){return new /* gap */ . target}",
+            "({'#x':1, ['#y']:2})",
+        ] {
+            assert!(parse_script(src).is_ok(), "{src}");
+        }
+    }
+
+    #[test]
     fn trivia_and_script_boundaries() {
         for sep in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
             let mut script = alloc::string::String::from("#! first");
@@ -1331,6 +1431,46 @@ mod tests {
         assert!(parse_script("1\u{85}2").is_err());
     }
     #[test]
+    fn legacy_tokens_observe_strictness_and_template_context() {
+        for text in [
+            r"'\123'",
+            r"'\8'",
+            r"'\08'",
+            "077",
+            "009.5e1",
+            "08",
+            "00.toString()",
+        ] {
+            assert!(parse_script(text).is_ok(), "{text}");
+            assert_eq!(
+                parse_script(&alloc::format!("'use strict';{text}"))
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::InvalidToken
+            );
+        }
+        for text in [
+            r"'\0';'use strict'",
+            r"function f(){'\1'} 'use strict'",
+            r"tag`\8`",
+        ] {
+            assert!(parse_script(text).is_ok(), "{text}");
+        }
+        for text in [
+            r"'\8'; 'use strict'",
+            r"function f(){'\123';'use strict'}",
+            "00n",
+            "08_0",
+            "01e2",
+        ] {
+            assert_eq!(
+                parse_script(text).unwrap_err().kind,
+                ErrorKind::InvalidToken,
+                "{text}"
+            );
+        }
+    }
+    #[test]
     fn distinguish_unsupported_from_definite_errors() {
         for src in [
             "/*",
@@ -1349,11 +1489,7 @@ mod tests {
             );
         }
         assert!(parse_script(r"\u0061").is_ok());
-        for src in [
-            "'\\123'",
-            "a.b =",
-            "function f({ name = class extends {} }) {}",
-        ] {
+        for src in ["a +", "a.b =", "function f({ name = class extends {} }) {}"] {
             assert_ne!(
                 parse_script(src).unwrap_err().kind,
                 ErrorKind::InvalidToken,
@@ -1438,12 +1574,53 @@ mod tests {
         }
     }
     #[test]
+    fn control_headers_require_parentheses_and_expressions() {
+        for s in [
+            "while true break;",
+            "for i;;){}",
+            "while({1}){}",
+            "for(;;{x++;}){}",
+            "for({x=0;x++;};;){}",
+        ] {
+            assert_eq!(
+                parse_script(s).err().unwrap().kind,
+                ErrorKind::InvalidToken,
+                "{s}"
+            );
+        }
+        for s in ["while({1:0}) break;", "for(;false;{x}){}", "({x=1}=obj)"] {
+            assert!(parse_script(s).is_ok(), "{s}");
+        }
+    }
+    #[test]
+    fn bounded_script_retains_wide_error_offsets() {
+        let mut s = " ".repeat(MAX_BYTES + 9);
+        s.push(')');
+        assert_eq!(parse_script(&s).err().unwrap().kind, ErrorKind::Limit);
+        assert_eq!(
+            parse_script_with_limit(&s, s.len()).err().unwrap().at as usize,
+            MAX_BYTES + 9
+        );
+        assert_eq!(
+            parse_script_with_limit("42", 1).err().unwrap().kind,
+            ErrorKind::Limit
+        );
+        assert!(parse_script_with_limit("42", 2).is_ok());
+        assert_eq!(
+            parse_script_with_limit(&" ".repeat((256 << 10) + 1), usize::MAX)
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::Limit
+        );
+    }
+    #[test]
     fn precedence_and_limits() {
         let t = parse("1 + 2 * 4 > 2 ? true : false").unwrap();
         assert!(matches!(t.nodes[t.root].form, Form::Choice { .. }));
         for s in [
             "0x",
-            "01",
+            "01n",
             "true false",
             "3 ? 1",
             "4--1",
@@ -1460,5 +1637,20 @@ mod tests {
         );
         assert_eq!(parse(&"!".repeat(500)).unwrap_err().kind, ErrorKind::Limit);
         assert!(parse(&("1+".repeat(500) + "1")).is_ok());
+    }
+    #[test]
+    fn admitted_literal_bounds_and_special_keys() {
+        let body = "a".repeat(MAX_BYTES + 1);
+        let literal = alloc::format!("'{body}'");
+        assert!(string_units(&literal).is_err());
+        assert!(template_units(&body, false).is_err());
+        assert!(string_units_with_limit(&literal, literal.len() - 1).is_err());
+        assert!(template_units_with_limit(&body, true, body.len() - 1).is_err());
+        let over = "a".repeat(MAX_EXTENDED_BYTES + 1);
+        assert!(template_units_with_limit(&over, true, usize::MAX).is_err());
+        assert!(string_units_with_limit(&alloc::format!("'{over}'"), usize::MAX).is_err());
+        assert!(quoted_key_matches(r#"'__pr\u006fto__'"#, "__proto__").unwrap());
+        assert!(quoted_key_matches("'con\\\r\nstructor'", "constructor").unwrap());
+        assert!(!quoted_key_matches(r#"'prototype\0'"#, "prototype").unwrap());
     }
 }

@@ -145,23 +145,6 @@ impl Task<'_> {
         Ok((active != Value::Object(h)).then_some(h))
     }
 
-    pub(super) fn check_constructor_realm(&self, mut h: Handle) -> Result<(), Failure> {
-        for _ in 0..MAX_CALLERS {
-            if self.strings.is_proxy(h)? {
-                let record = self.strings.proxy_record(h)?.ok_or(TYPE)?;
-                h = self.strings.proxy_parts(record)?.0;
-            } else if let CallTarget::Bound(record) = self.strings.call_target(h)? {
-                let Value::Object(target) = item(&self.strings, record, 0)? else {
-                    return Err(StorageError::Kind.into());
-                };
-                h = target;
-            } else {
-                return Ok(());
-            }
-        }
-        Err(StorageError::Work.into())
-    }
-
     pub(super) fn begin_construct(
         &mut self,
         ins: Decoded,

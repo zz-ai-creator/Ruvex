@@ -17,6 +17,15 @@ pub(super) struct Reference {
     private: bool,
 }
 impl Reference {
+    pub(super) fn ordinary(base: u8, key: u8) -> Self {
+        Self {
+            base,
+            key,
+            width: 2,
+            private: false,
+        }
+    }
+
     pub fn get(&self, dst: u8) -> u32 {
         let op = if self.private {
             Op::PrivateGet

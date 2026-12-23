@@ -46,8 +46,9 @@ fn main() {
     let src = fs::read_to_string(args.next().expect("input file")).unwrap();
     let expected: f64 = args.next().expect("expected result").parse().unwrap();
     assert!(expected.is_finite());
-    let split = match args.next().as_deref() {
-        None => false,
+    let mode = args.next();
+    let split = match mode.as_deref() {
+        None | Some("--reuse" | "--reuse-objects") => false,
         Some("--phases") => true,
         _ => panic!("unknown option"),
     };
@@ -56,7 +57,23 @@ fn main() {
     let p = compile_script(&src).unwrap();
     let compile = start.elapsed().as_nanos();
     let first = Instant::now();
-    full(&p, expected);
+    let mut shared = matches!(mode.as_deref(), Some("--reuse" | "--reuse-objects"))
+        .then(|| Task::start(&p, FRAME).unwrap());
+    let run = |task: &mut Task<'_>| {
+        let mut fuel = FUEL;
+        let Progress::Done(Value::Number(n)) = task.resume(&mut fuel) else {
+            panic!("expected a numeric result")
+        };
+        assert_eq!(n.to_bits(), expected.to_bits());
+    };
+    if let Some(task) = &mut shared {
+        if mode.as_deref() == Some("--reuse-objects") {
+            task.set_object_reuse(256).unwrap();
+        }
+        run(task);
+    } else {
+        full(&p, expected);
+    }
     println!("{compile} {} {expected}", first.elapsed().as_nanos());
     for batch in 0..8 {
         let mut sums = [0u128; 9];
@@ -66,6 +83,9 @@ fn main() {
                 for (sum, n) in sums.iter_mut().zip(phases(&p, expected)) {
                     *sum += n;
                 }
+            } else if let Some(task) = &mut shared {
+                task.restart().unwrap();
+                run(task);
             } else {
                 full(&p, expected)
             }
@@ -79,6 +99,9 @@ fn main() {
                 println!("{total}");
             }
         }
+    }
+    if let Some(task) = &shared {
+        eprintln!("recycled_object_bytes={}", task.recycled_object_bytes());
     }
     // Keep this process alive for a sample taken by the external controller.
     io::stdin().read_line(&mut String::new()).unwrap();

@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tarfile
@@ -27,12 +28,15 @@ def check_output(path):
 INDEX_DIGEST = "12a3c481ae236b0b7e0b0e03dbc1bbb35020a8b9f1e469e68ce4c1af981d3b74"
 MODULE, ASYNC, HOST, RAW = 1, 2, 4, 8
 GRAPH = 16
+AGENT, NO_BLOCK = 32, 64
 STRICT = b'"use strict";\n'
 SHARD = 256
 LIMITS = {"limit", "limit-syntax", "limit-compile", "limit-helper", "limit-link",
           "limit-storage", "limit-allocation", "limit-identity", "limit-work", "limit-fuel"}
 STATUS = LIMITS | {
-    "normal", "runtime-AsyncIncomplete", "runtime-Thrown", "runtime-Test262Error", "runtime-TypeError", "runtime-RangeError", "runtime-ReferenceError", "runtime-SyntaxError",
+    "normal", "runtime-AsyncIncomplete", "runtime-Thrown", "runtime-Test262Error",
+    "runtime-EvalError", "runtime-URIError", "runtime-AggregateError", "runtime-SuppressedError", "runtime-Error",
+    "runtime-TypeError", "runtime-RangeError", "runtime-ReferenceError", "runtime-SyntaxError",
     "resolution-SyntaxError", "parse-SyntaxError", "storage-error", "invalid-bytecode", "harness-error", "unsupported-helper-runtime",
     "unsupported-module", "unsupported-async", "unsupported-host",
     "unsupported-runtime", "unsupported-realm", "unsupported-syntax", "unsupported-harness", "unsupported-compile",
@@ -45,8 +49,6 @@ def digest(file):
 
 def module_packet(payload, path, siblings):
     """Attach only same-directory module identities and unmodified file bytes."""
-    if not payload[0] & MODULE:
-        raise ValueError("graph requires a module")
     entry = path.rsplit("/", 1)[-1]
     fields = [("./" + entry).encode()]
     for name, data in sorted(siblings.items()):
@@ -57,21 +59,55 @@ def module_packet(payload, path, siblings):
             b"".join(struct.pack("<I", len(item)) + item for item in fields))
 
 
+# A fixture can refer back to an ordinary test module in a cycle.
+# Keep literal same-directory edges only. Never open a path from guest text.
+SIBLING = re.compile(rb"""(?:\bfrom|\bimport)\s*["']\./([^'"\\/\r\n]+\.js)["']""")
+
+
+def module_siblings(payload, fixtures, siblings):
+    if not siblings:
+        return fixtures
+    # Exclude the binary header and harness scripts from dependency discovery.
+    length = struct.unpack_from("<I", payload, 5)[0]
+    available = {**fixtures, **siblings}
+    pending = [payload[9:9 + length]]
+    reached = set()
+    while pending:
+        for raw in SIBLING.findall(pending.pop()):
+            name = raw.decode("utf-8", errors="replace")
+            if name in available and name not in reached:
+                reached.add(name)
+                pending.append(available[name])
+    return {**fixtures, **{name: siblings[name] for name in reached if name in siblings}}
+
+
 def linked_sources(archive, index):
     if digest(archive) != PIN["archive_sha256"]:
         raise ValueError("incorrect archive")
     fixtures = defaultdict(dict)
+    if digest(index) != INDEX_DIGEST:
+        raise ValueError("incorrect case inventory")
+    # Retain ordinary module sources only, never the complete script corpus.
+    with index.open(encoding="utf-8") as entries:
+        modules = {case["path"] for case in map(json.loads, entries) if "module" in case["modes"]}
+    siblings = defaultdict(dict)
     prefix = "test262-" + PIN["revision"] + "/test/"
     with tarfile.open(archive, "r|gz") as stream:
         for member in stream:
-            if (member.isfile() and member.name.startswith(prefix)
-                    and member.name.endswith("_FIXTURE.js")):
-                folder, name = member.name[len(prefix):].rsplit("/", 1)
-                fixtures["test/" + folder][name] = stream.extractfile(member).read()
+            if not member.isfile() or not member.name.startswith(prefix):
+                continue
+            folder, _, name = member.name[len(prefix):].rpartition("/")
+            folder = "test/" + folder
+            if name.endswith(("_FIXTURE.js", "_FIXTURE.json")):
+                fixtures[folder][name] = stream.extractfile(member).read()
+            elif folder + "/" + name in modules:
+                siblings[folder][name] = stream.extractfile(member).read()
     for case, mode, payload in sources(archive, index):
-        if mode == "module":
+        if mode == "module" or b"import" in payload:
             path = case["path"]
-            payload = module_packet(payload, path, fixtures[path.rsplit("/", 1)[0]])
+            folder = path.rsplit("/", 1)[0]
+            files = module_siblings(payload, fixtures[folder], siblings[folder]) if mode == "module" else fixtures[folder]
+            payload = module_packet(payload, path, files)
         yield case, mode, payload
 
 
@@ -112,7 +148,11 @@ def packet(case, mode, data, prelude):
         bits |= ASYNC
     if "raw" in flags:
         bits |= RAW
-    if case["locale"] or {"CanBlockIsTrue", "CanBlockIsFalse"} & flags or case["scope"] == "host":
+    if {"CanBlockIsTrue", "CanBlockIsFalse"} & flags or any(b"$262.agent" in script for script in (data, *prelude)):
+        bits |= AGENT
+        if "CanBlockIsFalse" in flags:
+            bits |= NO_BLOCK
+    if case["locale"] or case["scope"] == "host":
         bits |= HOST
     if mode == "strict":
         data = STRICT + data
@@ -214,13 +254,18 @@ def evaluate(archive, index, host, output, *, number=0, total=1):
 
     with ledger.open("x", encoding="utf8", newline="\n") as log:
         for entry in partitions(linked_sources(archive, index), number, total):
+            # Blocking agents must not consume the subprocess deadline of
+            # other scripts. Keep the same per-case fuel and shard deadline.
+            agent = bool(entry[2][0] & AGENT)
+            if agent and batch:
+                flush()
             batch.append(entry)
             # Long Unicode scans and URI loops can exceed the process timeout
             # before a full batch returns. Preserve order and all guest limits.
             path = entry[0]["path"]
             slow = path.startswith(("test/built-ins/RegExp/property-escapes/",
                                     "test/built-ins/decodeURI", "test/built-ins/encodeURI"))
-            if len(batch) >= (min(32, SHARD) if slow else SHARD):
+            if agent or len(batch) >= (min(32, SHARD) if slow else SHARD):
                 flush()
         if batch:
             flush()

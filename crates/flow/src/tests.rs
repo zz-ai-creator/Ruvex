@@ -336,3 +336,19 @@ fn catch_fallthrough_requires_one_entry_and_a_proven_payload() {
         assert_eq!(block, unchanged);
     }
 }
+
+#[test]
+fn conditional_back_edge_crossing_a_return_requests_simplification() {
+    for op in [Op::IfTrue, Op::IfFalse] {
+        let mut code = vec![
+            Op::Return.abc(0, 0, 0),
+            Op::Increment.abc(1, 1, 0),
+            Op::Less.abc(2, 1, 0),
+            op.branch(2, -4).unwrap(),
+            Op::Return.abc(1, 0, 0),
+        ];
+        assert!(candidate(&code));
+        Pass::default().simplify(&mut code, 0, &[]).unwrap();
+        assert_eq!(code, [Op::Return.abc(0, 0, 0), Op::Return.abc(1, 0, 0)]);
+    }
+}

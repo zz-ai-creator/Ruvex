@@ -6,8 +6,10 @@ use alloc::vec::Vec;
 use core::ops::Range;
 mod compile;
 mod cycles;
+mod emoji;
 mod fold;
 mod reference;
+mod runs;
 mod sets;
 
 /// Query a generated Unicode range set without compiling a pattern.
@@ -34,6 +36,7 @@ type Result<T> = core::result::Result<T, Error>;
 #[derive(Clone, Copy)]
 enum Test {
     Range(u32, u32),
+    Choices(usize, usize),
     Property(u16, u16, bool),
     Digit,
     Space,
@@ -45,7 +48,7 @@ struct Predicate(Test, bool);
 #[derive(Clone, Copy)]
 enum Op {
     Consume(Predicate),
-    Class(usize, usize, bool),
+    Class(usize, usize, bool, bool),
     Set(usize, usize, bool),
     Start,
     End,
@@ -156,15 +159,80 @@ impl Scratch {
     }
 }
 
+const IGNORE_CASE: u8 = 1;
+const MULTILINE: u8 = 2;
+const DOT_ALL: u8 = 4;
+
+// Each instruction is compiled in one lexical context, even when a
+// backtracking edge re-enters the middle of a modified group.
+struct Scoped<'a> {
+    pattern: &'a Pattern,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+}
+impl Scoped<'_> {
+    fn class_member(
+        &self,
+        lo: usize,
+        hi: usize,
+        ordered: bool,
+        cp: u32,
+        fuel: &mut u64,
+    ) -> Result<bool> {
+        let mut tests = &self.members[lo..hi];
+        if ordered && !self.ignore_case {
+            while !tests.is_empty() {
+                spend(fuel)?;
+                let mid = tests.len() / 2;
+                let Test::Range(a, b) = tests[mid].0 else {
+                    unreachable!()
+                };
+                if cp < a {
+                    tests = &tests[..mid];
+                } else if cp > b {
+                    tests = &tests[mid + 1..];
+                } else {
+                    return Ok(true);
+                }
+            }
+        } else {
+            for test in tests {
+                spend(fuel)?;
+                if test.matches(cp, self) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+impl core::ops::Deref for Scoped<'_> {
+    type Target = Pattern;
+    fn deref(&self) -> &Pattern {
+        self.pattern
+    }
+}
+impl Pattern {
+    fn scoped(&self, pc: usize) -> Scoped<'_> {
+        let flags = self.modes.get(pc).copied().unwrap_or(self.flags);
+        Scoped {
+            pattern: self,
+            ignore_case: flags & IGNORE_CASE != 0,
+            multiline: flags & MULTILINE != 0,
+            dot_all: flags & DOT_ALL != 0,
+        }
+    }
+}
 pub struct Pattern {
     code: Vec<Op>,
     members: Vec<Predicate>,
-    multiline: bool,
-    dot_all: bool,
+    singles: Vec<u32>,
+    flags: u8,
+    modes: Vec<u8>,
     unicode: bool,
     unicode_sets: bool,
     steps: Vec<compile::set::Step>,
-    ignore_case: bool,
     sticky: bool,
     captures: usize,
     targets: Vec<usize>,
@@ -180,8 +248,15 @@ fn word(c: u32) -> bool {
     matches!(c,48..=57|65..=90|95|97..=122)
 }
 impl Predicate {
-    fn matches(self, c: u32, p: &Pattern) -> bool {
+    fn matches(self, c: u32, p: &Scoped<'_>) -> bool {
         let yes = match self.0 {
+            Test::Choices(lo, hi) => p.singles[lo..hi]
+                .binary_search(&if p.ignore_case {
+                    fold::representative(c)
+                } else {
+                    c
+                })
+                .is_ok(),
             Test::Range(a, b) => p.in_range(c, a, b),
             Test::Property(start, end, negative) => p.property(c, start, end, negative),
             Test::Digit => (48..=57).contains(&c),
@@ -244,6 +319,7 @@ impl Pattern {
     pub fn reserved_bytes(&self) -> usize {
         self.targets.capacity() * size_of::<usize>()
             + self.code.capacity() * size_of::<Op>()
+            + self.modes.capacity()
             + self.steps.capacity() * size_of::<compile::set::Step>()
             + self.members.capacity() * size_of::<Predicate>()
             + self.names.capacity() * size_of::<(usize, alloc::string::String)>()
@@ -306,6 +382,19 @@ impl Pattern {
         if self.counters != 0 || self.assertions || !self.targets.is_empty() {
             return self.dependent(input, pos, fuel, groups);
         }
+        if let [
+            Op::Jump(1),
+            Op::Jump(2),
+            atom @ (Op::Consume(_) | Op::Class(..) | Op::Set(..)),
+            Op::Accept,
+        ] = self.code.as_slice()
+            && self.modes.is_empty()
+        {
+            return self.scan_atom(*atom, input, pos, fuel);
+        }
+        if let Some(plan) = self.run_plan() {
+            return self.scan_run(plan, input, pos, fuel);
+        }
         seen.try_reserve_exact(self.code.len())
             .map_err(|_| Error::Allocation)?;
         seen.resize(self.code.len(), (usize::MAX, usize::MAX));
@@ -330,6 +419,7 @@ impl Pattern {
                         break;
                     }
                     seen[pc] = (pos, guard);
+                    let scoped = self.scoped(pc);
                     let pass = match self.code[pc] {
                         Op::Open(..) | Op::Close(_) => {
                             if groups.is_some() {
@@ -371,37 +461,32 @@ impl Pattern {
                             pc = a;
                             continue;
                         }
-                        Op::Start => before.is_none() || self.multiline && before.is_some_and(line),
-                        Op::End => after.is_none() || self.multiline && after.is_some_and(line),
+                        Op::Start => {
+                            before.is_none() || scoped.multiline && before.is_some_and(line)
+                        }
+                        Op::End => after.is_none() || scoped.multiline && after.is_some_and(line),
                         Op::Boundary(inv) => {
-                            (before.is_some_and(|c| self.is_word(c))
-                                != after.is_some_and(|c| self.is_word(c)))
+                            (before.is_some_and(|c| scoped.is_word(c))
+                                != after.is_some_and(|c| scoped.is_word(c)))
                                 != inv
                         }
                         Op::Consume(test) => {
-                            if after.is_some_and(|c| test.matches(c, self)) {
+                            if after.is_some_and(|c| test.matches(c, &scoped)) {
                                 push(next, (pc + 1, origin, usize::MAX, log))?;
                             }
                             break;
                         }
                         Op::Set(lo, hi, inv) => {
                             if let Some(c) = after
-                                && self.set_member(lo, hi, c, fuel)? != inv
+                                && scoped.set_member(lo, hi, c, fuel)? != inv
                             {
                                 push(next, (pc + 1, origin, usize::MAX, log))?;
                             }
                             break;
                         }
-                        Op::Class(lo, hi, inv) => {
+                        Op::Class(lo, hi, inv, ordered) => {
                             if let Some(c) = after {
-                                let mut hit = false;
-                                for predicate in &self.members[lo..hi] {
-                                    spend(fuel)?;
-                                    if predicate.matches(c, self) {
-                                        hit = true;
-                                        break;
-                                    }
-                                }
+                                let hit = scoped.class_member(lo, hi, ordered, c, fuel)?;
                                 if hit != inv {
                                     push(next, (pc + 1, origin, usize::MAX, log))?;
                                 }

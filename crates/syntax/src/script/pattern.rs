@@ -156,12 +156,17 @@ impl Parser<'_> {
             self.skip()?;
             if !self.take(":") {
                 if !self.tail().starts_with([',', '}', '=']) {
-                    return Err(self.error(ErrorKind::Expected));
+                    return Err(self.error(ErrorKind::InvalidBinding));
                 }
-                // Reparse shorthand as a binding identifier, including strict errors.
+                // A shorthand key must itself be a valid identifier, even
+                // when the assignment target parser accepts expressions.
+                self.pos = at as usize;
+                self.identifier(false)?;
                 self.pos = at as usize;
             }
             return Ok(key);
+        } else if self.tail().starts_with('#') {
+            return Err(self.error(ErrorKind::InvalidToken));
         } else if self.tail().starts_with('.')
             || self
                 .tail()
@@ -174,7 +179,11 @@ impl Parser<'_> {
         } else {
             return Err(self.error(ErrorKind::Expected));
         };
-        self.expect_token(":")?;
+        // Only identifiers can form shorthand binding properties.
+        self.skip()?;
+        if !self.take(":") {
+            return Err(self.error(ErrorKind::InvalidBinding));
+        }
         Ok(key)
     }
 }

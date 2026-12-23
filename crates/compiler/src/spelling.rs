@@ -7,6 +7,7 @@ use ruvex_syntax::{EnumerationTarget, Pattern, identifier_value};
 #[derive(Default)]
 pub(super) struct Source<'s> {
     pub raw: &'s str,
+    pub originals: &'s [(usize, usize, u16)],
     decoded: Vec<(Span, String)>,
 }
 
@@ -50,6 +51,7 @@ impl<'s> Source<'s> {
         let mut source = Self {
             raw,
             decoded: Vec::new(),
+            originals: &[],
         };
         if raw.as_bytes().contains(&b'\\') {
             source.collect(nodes, statements, children)?;

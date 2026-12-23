@@ -7,11 +7,28 @@ use alloc::vec::Vec;
 #[inline]
 pub fn to_uint32(n: f64) -> u32 {
     // Truncation to i64 followed by narrowing is exact below 2^63.
-    // The cast alone saturates outside this range, so reduce first there.
+    // Larger inputs are already integral, but a direct cast saturates.
     if n.abs() < 9223372036854775808.0 {
         (n as i64) as u32
     } else {
-        ((n % 4294967296.0) as i64) as u32
+        large_uint32(n.to_bits())
+    }
+}
+
+// At exponent e >= 63 the significand is shifted left by e - 52.
+// Only its low word contributes. At e >= 84 even the lowest bit is
+// outside the result, and the same zero covers infinities and NaNs.
+#[cold]
+fn large_uint32(bits: u64) -> u32 {
+    let exponent = ((bits >> 52) & 0x7ff) as u32;
+    if exponent >= 1023 + 84 {
+        return 0;
+    }
+    let low = (bits as u32) << (exponent - (1023 + 52));
+    if bits >> 63 == 0 {
+        low
+    } else {
+        low.wrapping_neg()
     }
 }
 

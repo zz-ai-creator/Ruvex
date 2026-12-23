@@ -15,6 +15,7 @@ pub const MAX_UNITS: usize = 1 << 20;
 /// Aggregate UTF-8 budget shared by all functions, including nested ones.
 pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 pub const MAX_FUNCTION_BYTES: usize = 1 << 16;
+pub const MAX_LARGE_FUNCTION_BYTES: usize = 1 << 18;
 
 // Append-only within this image version. One list defines both the
 // discriminants and the checked decoder, so a new variant cannot be omitted.
@@ -45,7 +46,7 @@ instructions! {
     HomePrototype, GetSuper, SetSuper, StrictSetSuper,
     PrivateName, PrivateField, PrivateMethod, PrivateGetter, PrivateSetter, PrivateGet, PrivateSet, PrivateHas,
     GeneratorStart, Yield, YieldResult, ResumeKind,
-    ToText, TemplateObject, RegExpLiteral, AsyncIteratorKey, SyncContinuation, ImportFunction, ModuleAwait, ImportMeta, NewNamespace, BindExport, SealNamespace, PublishModule, BeginModule, RegisterModule, BindImport, ModuleJoin, RegisterResource, MissingName, MissingGlobal, ProbeGlobal, StrictStoreGlobal, EvalCall, EvalList, StrictEvalCall, StrictEvalList, EvalScope, OpenVars, DeleteName, ScopedLoad, ScopedStore, ScopedDelete, ScopedResolve, ScopedPut, BoxScope, ObjectFlag, UnscopablesKey, ProbeScope, IfTrue,
+    ToText, TemplateObject, RegExpLiteral, AsyncIteratorKey, SyncContinuation, ImportFunction, ModuleAwait, ImportMeta, NewNamespace, BindExport, SealNamespace, PublishModule, BeginModule, RegisterModule, BindImport, ModuleJoin, RegisterResource, MissingName, MissingGlobal, ProbeGlobal, StrictStoreGlobal, EvalCall, EvalList, StrictEvalCall, StrictEvalList, EvalScope, OpenVars, DeleteName, ScopedLoad, ScopedStore, ScopedDelete, ScopedResolve, ScopedPut, BoxScope, ObjectFlag, UnscopablesKey, ProbeScope, IfTrue, PutLoose, ResolveLoose, CaptureLoose, IsNullish,
 }
 
 /// Guest error tags are independent of register indexes and host faults.
@@ -187,6 +188,7 @@ pub struct FunctionText {
 #[derive(Debug)]
 pub struct Program {
     source: Option<FunctionText>,
+    synthetic: Vec<u32>,
     transfers: transfers::Transfers,
     slots: u16,
     words: Vec<u32>,
@@ -226,6 +228,37 @@ impl Program {
         integers: Vec<Vec<u32>>,
         functions: Vec<Function>,
     ) -> Result<Self, Invalid> {
+        Self::verify_context(slots, words, pool, strings, integers, functions, false)
+    }
+
+    /// Only for direct eval linked to the three live cells of a derived
+    /// constructor. Standalone programs and RVBC must use verify_unit.
+    pub fn verify_derived_eval(
+        slots: u16,
+        words: Vec<u32>,
+        pool: Vec<f64>,
+        strings: Vec<Vec<u16>>,
+        integers: Vec<Vec<u32>>,
+        functions: Vec<Function>,
+    ) -> Result<Self, Invalid> {
+        Self::verify_context(slots, words, pool, strings, integers, functions, true)
+    }
+
+    fn verify_context(
+        slots: u16,
+        words: Vec<u32>,
+        pool: Vec<f64>,
+        strings: Vec<Vec<u16>>,
+        integers: Vec<Vec<u32>>,
+        functions: Vec<Function>,
+        derived_eval: bool,
+    ) -> Result<Self, Invalid> {
+        if derived_eval && functions.first().is_none_or(|f| !f.strict || f.cells < 3) {
+            return Err(Invalid {
+                pc: 0,
+                fault: Fault::Layout,
+            });
+        }
         if functions.len() > MAX_CONSTANTS
             || integers.len() > MAX_CONSTANTS
             || integers.iter().any(|v| v.last() == Some(&0))
@@ -284,6 +317,7 @@ impl Program {
         }
         let mut code = Self {
             source: None,
+            synthetic: Vec::new(),
             transfers: Default::default(),
             functions,
             integers,
@@ -345,7 +379,7 @@ impl Program {
                     return Err(invalid);
                 }
             }
-            code.structure(pc, inst, owner)
+            code.structure(pc, inst, owner, derived_eval)
                 .map_err(|fault| Invalid { pc, fault })?;
         }
         for (idx, f) in code
@@ -367,7 +401,16 @@ impl Program {
         Ok(code)
     }
     /// Attach validated source data without changing the executable tables.
-    pub fn with_function_text(mut self, data: FunctionText) -> Result<Self, Invalid> {
+    pub fn with_function_text(self, data: FunctionText) -> Result<Self, Invalid> {
+        self.attach_text(data, MAX_FUNCTION_BYTES)
+    }
+
+    /// Accept explicitly extended function ranges under the same aggregate cap.
+    pub fn with_large_function_text(self, data: FunctionText) -> Result<Self, Invalid> {
+        self.attach_text(data, MAX_LARGE_FUNCTION_BYTES)
+    }
+
+    fn attach_text(mut self, data: FunctionText, maximum: usize) -> Result<Self, Invalid> {
         let invalid = Invalid {
             pc: 0,
             fault: Fault::Layout,
@@ -383,18 +426,20 @@ impl Program {
         for &(a, b) in &data.ranges {
             if (a, b) != (0, 0)
                 && (a >= b
-                    || (b - a) as usize > MAX_FUNCTION_BYTES
+                    || (b - a) as usize > maximum
                     || data.text.get(a as usize..b as usize).is_none())
             {
                 return Err(invalid);
             }
         }
+        self.synthetic = Vec::new();
         self.source = Some(data);
         Ok(self)
     }
 
     /// Discard all retained function spellings, including nested ones.
     pub fn without_function_text(mut self) -> Self {
+        self.synthetic = Vec::new();
         self.source = None;
         self
     }
@@ -403,6 +448,76 @@ impl Program {
         self.source.as_ref()
     }
 
+    /// Byte offsets of synthetic uXXXX or \uXXXX spellings in retained text.
+    pub fn synthetic_offsets(&self) -> &[u32] {
+        &self.synthetic
+    }
+
+    pub fn synthetic_bytes(&self) -> usize {
+        self.synthetic.capacity() * core::mem::size_of::<u32>()
+    }
+
+    pub fn with_synthetic_offsets(mut self, offsets: Vec<u32>) -> Result<Self, Invalid> {
+        let invalid = Invalid {
+            pc: 0,
+            fault: Fault::Layout,
+        };
+        let source = self.source.as_ref().ok_or(invalid)?;
+        let mut end = 0;
+        for &pos in &offsets {
+            let start = pos as usize;
+            let tail = source.text.get(start..).ok_or(invalid)?;
+            let spelling = tail.strip_prefix('\\').unwrap_or(tail);
+            let digits = spelling
+                .strip_prefix('u')
+                .and_then(|s| s.get(..4))
+                .ok_or(invalid)?;
+            if start < end || !matches!(u16::from_str_radix(digits, 16), Ok(0xd800..=0xdfff)) {
+                return Err(invalid);
+            }
+            end = start + 5 + usize::from(tail.starts_with('\\'));
+        }
+        if !offsets.is_empty() {
+            for &(a, b) in &source.ranges {
+                for boundary in [a, b] {
+                    let index = offsets.partition_point(|&p| p < boundary);
+                    if index > 0 {
+                        let start = offsets[index - 1] as usize;
+                        let size = 5 + usize::from(source.text.as_bytes()[start] == b'\\');
+                        if start + size > boundary as usize {
+                            return Err(invalid);
+                        }
+                    }
+                }
+            }
+        }
+        self.synthetic = offsets;
+        Ok(self)
+    }
+
+    /// Return the original ECMAScript code units, including isolated surrogates.
+    pub fn function_units(&self, index: u16) -> Option<impl Iterator<Item = u16> + Clone + '_> {
+        let source = self.source.as_ref()?;
+        let &(a, b) = source.ranges.get(usize::from(index))?;
+        if a == b {
+            return None;
+        }
+        let first = self.synthetic.partition_point(|&p| p < a);
+        let last = self.synthetic.partition_point(|&p| p < b);
+        let text = source.text.as_str();
+        let mut from = a as usize;
+        Some((first..=last).flat_map(move |i| {
+            let at = if i == last { b } else { self.synthetic[i] } as usize;
+            let chunk = &text[from..at];
+            let unit = (i != last).then(|| {
+                from = at + 5 + usize::from(text.as_bytes()[at] == b'\\');
+                u16::from_str_radix(&text[from - 4..from], 16).expect("verified surrogate")
+            });
+            chunk.encode_utf16().chain(unit)
+        }))
+    }
+
+    /// UTF-8 parser spelling. Use function_units for observable JS source.
     pub fn function_source(&self, index: u16) -> Option<&str> {
         let data = self.source.as_ref()?;
         let &(a, b) = data.ranges.get(usize::from(index))?;
@@ -481,7 +596,7 @@ impl Program {
         }
         Ok(())
     }
-    fn verify_eval_scope(&self, index: usize, key: u16) -> Result<(), Fault> {
+    fn verify_eval_scope(&self, index: usize, key: u16, derived_eval: bool) -> Result<(), Fault> {
         let data = self.text(key).ok_or(Fault::Pool)?;
         let Some((&flag, mut rest)) = data.split_first() else {
             return Err(Fault::Layout);
@@ -498,7 +613,7 @@ impl Program {
             if count > 256
                 || *depth > 255
                 || *cell > 255
-                || !matches!(kind, 67 | 77 | 73 | 76 | 75 | 86 | 87)
+                || !matches!(kind, 67 | 77 | 73 | 76 | 75 | 86 | 87 | 72)
             {
                 return Err(Fault::Layout);
             }
@@ -519,11 +634,33 @@ impl Program {
             {
                 return Err(Fault::Layout);
             }
+            if tail[..n] == b"[[DerivedConstructor]]".map(u16::from) {
+                // The receiver may be initialized exactly once through the
+                // live alias. All three aliases must name the same frame.
+                if !(at == 0 && derived_eval || self.functions[at].derived) {
+                    return Err(Fault::Target);
+                }
+                let prefix = [83, *depth, 0, 77]
+                    .into_iter()
+                    .chain("this\0".encode_utf16())
+                    .chain([*depth, 1, 67])
+                    .chain("new.target\0".encode_utf16())
+                    .chain([*depth, 2, 67]);
+                if count != 3 || !prefix.eq(data[..data.len() - tail.len()].iter().copied()) {
+                    return Err(Fault::Layout);
+                }
+            }
             rest = &tail[n + 1..];
         }
         Ok(())
     }
-    fn structure(&self, pc: usize, inst: Decoded, index: usize) -> Result<(), Fault> {
+    fn structure(
+        &self,
+        pc: usize,
+        inst: Decoded,
+        index: usize,
+        derived_eval: bool,
+    ) -> Result<(), Fault> {
         use Op::*;
         let owner = self
             .functions
@@ -535,8 +672,10 @@ impl Program {
             .get(index + 1)
             .map_or(self.words.len(), |f| f.start as usize);
         let Decoded { op, a, b, c } = inst;
-        if !matches!(op, Jump | Raise | DeclareName | PublishModule | BeginModule)
-            && u16::from(a) >= owner.slots
+        if !matches!(
+            op,
+            Jump | Raise | DeclareName | PublishModule | BeginModule | BeginScript
+        ) && u16::from(a) >= owner.slots
         {
             return Err(Fault::Register);
         }
@@ -620,7 +759,7 @@ impl Program {
                     return Err(Fault::Reserved);
                 }
             }
-            BindImport if !owner.asynchronous => return Err(Fault::Reserved),
+            // Static joins bind in the entry frame, deferred joins in async frames.
             BindExport | BindImport => {
                 if (index != 0 && !owner.asynchronous)
                     || u16::from(b) >= owner.slots
@@ -656,7 +795,7 @@ impl Program {
                     }
                     at = usize::from(self.functions[at].parent);
                 }
-                if self.functions.get(at).is_none_or(|f| !f.derived) {
+                if !(derived_eval && at == 0) && self.functions.get(at).is_none_or(|f| !f.derived) {
                     return Err(Fault::Target);
                 }
             }
@@ -695,21 +834,22 @@ impl Program {
                 }
             }
             OpenVars => {
-                if index == 0 || owner.cells == 0 || a != 0 || b != 0 || c != 0 {
+                if index == 0 || owner.cells == 0 || a > 1 || b != 0 || c != 0 {
                     return Err(Fault::Layout);
                 }
             }
             BeginScript => {
-                if index != 0 || a != 0 {
+                if index != 0 || a > 1 {
                     return Err(Fault::Reserved);
                 }
             }
             EvalScope | RegisterModule | DeclareName | InitName | Text | RegExpLiteral
             | TemplateObject | LoadGlobal | StoreGlobal | StrictStoreGlobal | ProbeGlobal
             | MissingGlobal | LoadName | DeleteName | ScopedLoad | ScopedStore | ScopedDelete
-            | ScopedResolve | ScopedPut | ProbeScope | MissingName | ProbeName | StoreName
-            | StoreLoose => {
-                if matches!(op, ScopedPut | ProbeScope) && u16::from(a) + 2 > owner.slots {
+            | ScopedResolve | ScopedPut | ProbeScope | CaptureLoose | ResolveLoose
+            | MissingName | ProbeName | StoreName | StoreLoose | PutLoose => {
+                if matches!(op, ScopedPut | ProbeScope | PutLoose) && u16::from(a) + 2 > owner.slots
+                {
                     return Err(Fault::Register);
                 }
                 if matches!(
@@ -720,7 +860,12 @@ impl Program {
                     else {
                         return Err(Fault::Layout);
                     };
-                    if name.is_empty() || !(1..=255).contains(depth) || *slot > 255 || *mode > 2 {
+                    if name.is_empty()
+                        || *depth > 255
+                        || (*depth == 0 && index != 0 && *mode != 2)
+                        || *slot > 255
+                        || *mode > 2
+                    {
                         return Err(Fault::Layout);
                     }
                     let mut at = index;
@@ -742,10 +887,10 @@ impl Program {
                     {
                         return Err(Fault::Layout);
                     }
-                    self.verify_eval_scope(index, inst.bc())?;
+                    self.verify_eval_scope(index, inst.bc(), derived_eval)?;
                 }
                 if (op == EvalScope && a != 0)
-                    || (op == DeclareName && a > 4)
+                    || (op == DeclareName && a & 0x7f > 5)
                     || (matches!(op, RegisterModule | DeclareName | InitName) && index != 0)
                 {
                     return Err(Fault::Reserved);
@@ -759,17 +904,21 @@ impl Program {
                     return Err(Fault::Pool);
                 }
             }
-            Empty | Null | True | False | Return | Throw | NewObject | NewArray | Elide
-            | PrivateName | Receiver | IteratorKey | AsyncIteratorKey | UnscopablesKey
-            | RegisterResource | ModuleJoin | ImportFunction | SyncContinuation | RequireObject
-            | CheckHeritage => {
+            NewObject => {
+                if b > 3 || c != 0 {
+                    return Err(Fault::Reserved);
+                }
+            }
+            Empty | Null | True | False | Return | Throw | NewArray | Elide | PrivateName
+            | Receiver | IteratorKey | AsyncIteratorKey | UnscopablesKey | RegisterResource
+            | ModuleJoin | ImportFunction | SyncContinuation | RequireObject | CheckHeritage => {
                 if b != 0 || c != 0 {
                     return Err(Fault::Reserved);
                 }
             }
-            BoxScope | ObjectFlag | Copy | Negate | Positive | Not | TypeOf | BitNot
-            | SetPrototype | Spread | Append | Extend | ToKey | ToText | ToNumeric | Increment
-            | Decrement | Enumerate | NextKey => {
+            BoxScope | ObjectFlag | IsNullish | Copy | Negate | Positive | Not | TypeOf
+            | BitNot | SetPrototype | Spread | Append | Extend | ToKey | ToText | ToNumeric
+            | Increment | Decrement | Enumerate | NextKey => {
                 if c != 0 {
                     return Err(Fault::Reserved);
                 }
@@ -977,8 +1126,44 @@ mod tests {
         Program::verify(2, input, vec![]).unwrap_err().fault
     }
     #[test]
+    fn standalone_units_cannot_claim_a_derived_eval_activation() {
+        let root = Function {
+            slots: 2,
+            cells: 3,
+            strict: true,
+            ..Function::default()
+        };
+        for op in [SuperBase, BindThis] {
+            let words = vec![NewObject.abc(0, 0, 0), op.abc(0, 0, 0), Return.abc(0, 0, 0)];
+            assert_eq!(
+                Program::verify_unit(2, words.clone(), vec![], vec![], vec![], vec![root])
+                    .unwrap_err()
+                    .fault,
+                Fault::Target
+            );
+            Program::verify_derived_eval(2, words, vec![], vec![], vec![], vec![root]).unwrap();
+        }
+        let marker = "S\0\u{2}C[[DerivedConstructor]]\0".encode_utf16().collect();
+        let words = vec![
+            EvalScope.indexed(0, 0),
+            EvalCall.abc(0, 0, 0),
+            Return.abc(0, 0, 0),
+        ];
+        assert_eq!(
+            Program::verify_unit(2, words, vec![], vec![marker], vec![], vec![root])
+                .unwrap_err()
+                .fault,
+            Fault::Target
+        );
+    }
+
+    #[test]
     fn namespace_operations_check_reserved_fields_and_root_cells() {
         let done = Return.abc(0, 0, 0);
+        assert_eq!(
+            rejected(vec![BindImport.abc(0, 1, 0), done]),
+            Fault::Register
+        );
         for op in [BeginModule, PublishModule] {
             assert_eq!(rejected(vec![op.indexed(0, 0), done]), Fault::Register);
         }

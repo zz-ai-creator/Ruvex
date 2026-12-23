@@ -1,5 +1,12 @@
 //! Gregorian civil time independent of the host clock, locale and time zone.
 #![no_std]
+mod clock;
+mod zoned;
+pub use zoned::ZonedDateTime;
+pub mod duration;
+mod plain;
+pub use clock::{PlainDateTime, PlainTime};
+pub use plain::PlainDate;
 
 pub const DAY_MS: i64 = 86_400_000;
 pub const TIME_LIMIT: i64 = 100_000_000 * DAY_MS;
@@ -175,4 +182,4 @@ mod tests {
 mod instant;
 pub use instant::{Instant, Rounding};
 mod parse;
-pub use parse::parse_iso;
+pub use parse::{ExplicitOffset, ZonedInput, iso_zone, parse_iso};

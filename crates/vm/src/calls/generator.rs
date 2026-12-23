@@ -221,6 +221,7 @@ impl Task<'_> {
             _ => return Err(StorageError::Kind.into()),
         }
         let context = Context {
+            realm: None,
             receiver: frame.receiver,
             new_target: None,
             environment: frame.environment,
@@ -258,6 +259,7 @@ impl Task<'_> {
             mode,
         });
         self.calls.active = context;
+        self.activate_guest(Some(h))?;
         self.pc = pc;
         self.previous = None;
         Ok(())

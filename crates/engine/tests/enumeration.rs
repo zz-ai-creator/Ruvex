@@ -65,6 +65,11 @@ fn malformed_heads_fail_before_execution() {
         "for(let a,b in {}){}",
         "for(const a=1 in {}){}",
         "'use strict';for(var a=1 in {}){}",
+        "for(var a=1 of []){}",
+        "for(let a=1 in {}){}",
+        "for(var [a]=[] in {}){}",
+        "for(var {a}={} in {}){}",
+        "for(var a=1,b in {}){}",
         "for(let a in {}){var a}",
         "'use strict';for(eval in {}){}",
         "for(const a;false;){}",
@@ -188,5 +193,22 @@ fn invalid_value_loop_heads_are_rejected() {
         "for((1+2) of []){}",
     ] {
         assert!(ruvex_engine::compile_script(src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn sloppy_for_in_initializer_runs_once_before_the_source() {
+    for source in [
+        "for(var a=42 in {});a",
+        "let n=0,v;for(var k=++n in (v=k,{a:0,b:1}))n++;n===3&&v===1&&k==='b'&&42",
+        "let x;for(var k=42 in (x=()=>k,null));x()",
+        "let n=0;try{for(var k=(()=>{throw 42})() in (++n,{}));}catch(e){n+=e};n",
+        "let n=0;try{for(var k=42 in (()=>{throw 1})());}catch(e){n=k};n",
+        "let o={k:0};with(o){for(var k=42 in {});}o.k===42&&k===undefined&&42",
+        "function f(){for(var k=42 in null);return k};f()",
+        "for(var k=function(){} in {});k.name==='k'&&42",
+        "var n=0;for(var k=++n in {x:1,y:2}){if(k==='x')continue;n+=41};n",
+    ] {
+        check(source);
     }
 }

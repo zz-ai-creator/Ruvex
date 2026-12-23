@@ -1,6 +1,7 @@
 //! Observe descriptors in the required order. Snapshot each completed
 //! read in a private null-prototype record before another callback can run.
 use super::*;
+pub(super) mod accessors;
 mod map;
 pub(super) use map::many;
 use ruvex_heap::{Attributes, Data, Handle, LENGTH, Member, Prototype};
@@ -21,7 +22,7 @@ pub(super) fn field(
         if let Some(d) = c.heap.member(h, &units[..name.len()])? {
             return match d.value {
                 Member::Value(v) => Ok(Some(v)),
-                Member::Accessor { get: None, .. } => Ok(Some(Value::Undefined)),
+                Member::Accessor(pair) if pair.get().is_none() => Ok(Some(Value::Undefined)),
                 Member::Restricted => Err(TYPE),
                 _ => Err(UNKNOWN),
             };
@@ -203,18 +204,6 @@ pub(super) fn define(c: &mut Invocation<'_>, target: Slot) -> Step {
         }
         _ => return Err(StorageError::Kind.into()),
     };
-    if c.protected_global(h) {
-        // Only physical data properties can use the ordinary descriptor path.
-        let PropertyKey::Text(name) = &key else {
-            return Err(UNKNOWN);
-        };
-        if field(c, desc, "get")?.is_some()
-            || field(c, desc, "set")?.is_some()
-            || (c.global_own(name)?.is_some() && c.heap.own(h, name)?.is_none())
-        {
-            return Err(UNKNOWN);
-        }
-    }
     apply(c, h, desc, key)
 }
 
@@ -227,6 +216,43 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
     let set = method(c, field(c, desc, "set")?)?;
     let accessor = get.is_some() || set.is_some();
     let data = value.is_some() || writable.is_some();
+    if c.protected_global(h)
+        && let PropertyKey::Text(name) = &key
+        && c.heap.member(h, name)?.is_none()
+        && let Some(old) = c.global_own(h, name)?
+    {
+        if !old.attributes.configurable {
+            if accessor
+                || configurable == Some(true)
+                || enumerable.is_some_and(|v| v != old.attributes.enumerable)
+            {
+                return finish(c, h, false);
+            }
+            if !old.attributes.writable {
+                return finish(
+                    c,
+                    h,
+                    writable != Some(true) && value.is_none_or(|v| c.same(v, old.value)),
+                );
+            }
+            if writable == Some(false) {
+                let ok = c.lock_global_data(h, name, value)?;
+                return finish(c, h, ok);
+            }
+        }
+        if !accessor
+            && writable.is_none_or(|v| v == old.attributes.writable)
+            && configurable.is_none_or(|v| v == old.attributes.configurable)
+            && enumerable.is_none_or(|v| v == old.attributes.enumerable)
+        {
+            let ok = match value {
+                Some(v) => c.update_global_data(h, name, Some(v))?.ok_or(UNKNOWN)?,
+                None => true,
+            };
+            return finish(c, h, ok);
+        }
+        c.materialize_global(h, name)?;
+    }
     let kind = match &key {
         PropertyKey::Text(name) => c.heap.numeric_key(h, name)?,
         _ => ruvex_heap::NumericKey::Ordinary,
@@ -275,11 +301,8 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
     };
     let old = match current.map(|d| d.value) {
         Some(Member::Restricted) => {
-            let method = Some(c.heap.realm().ok_or(UNKNOWN)?.thrower);
-            Some(Member::Accessor {
-                get: method,
-                set: method,
-            })
+            let method = Some(c.heap.realm_of(h)?.ok_or(UNKNOWN)?.thrower);
+            Some(Member::accessor(method, method)?)
         }
         other => other,
     };
@@ -295,9 +318,9 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
         c.length = u64::from(n);
         return resize(c, h);
     }
-    let ok = if accessor || (!data && matches!(old, Some(Member::Accessor { .. }))) {
+    let ok = if accessor || (!data && matches!(old, Some(Member::Accessor(_)))) {
         let (g, s) = match old {
-            Some(Member::Accessor { get, set }) => (get, set),
+            Some(Member::Accessor(pair)) => pair.methods(),
             _ => (None, None),
         };
         attrs.writable = false;
@@ -308,7 +331,7 @@ fn apply(c: &mut Invocation<'_>, h: Handle, desc: Handle, key: PropertyKey) -> S
                 h,
                 id,
                 Data {
-                    value: Member::Accessor { get, set },
+                    value: Member::accessor(get, set)?,
                     attributes: attrs,
                 },
                 false,

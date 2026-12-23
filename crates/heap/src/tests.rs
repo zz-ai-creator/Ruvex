@@ -10,6 +10,13 @@ fn text_key(h: &mut Heap, n: u16) -> Handle {
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
+fn environment_hints_fit_the_existing_binding_and_entry_budget() {
+    assert!(size_of::<crate::environment::Binding>() <= 24);
+    assert!(size_of::<crate::arena::Entry>() <= 64);
+}
+
+#[test]
 fn arena_and_generation_both_matter() {
     let mut first = new_heap();
     let mut second = new_heap();
@@ -28,7 +35,7 @@ fn arena_and_generation_both_matter() {
     assert!(first.get(a).is_none());
     assert_eq!(first.collect(&[a]), Err(InvalidHandle));
     assert_eq!(first.get(c), Some([67].as_slice()));
-    first.entries[c.index as usize].generation = u32::MAX;
+    first.entries[c.index as usize].generation = core::num::NonZeroU32::MAX;
     first.collect(&[]).unwrap();
     assert_ne!(text_key(&mut first, 68).index, c.index);
 }
@@ -663,4 +670,107 @@ fn shared_weak_keys_unlock_all_values_and_cycles() {
     assert!([key, left, right].iter().all(|&k| h.check(k).is_ok()));
     h.collect(&[a, b]).unwrap();
     assert!([key, left, right].iter().all(|&k| h.check(k).is_err()));
+}
+
+#[test]
+fn byte_growth_rebases_on_live_roots_and_preserves_entry_trigger() {
+    let mut h = Heap::new(1 << 20);
+    h.set_collection_growth(core::num::NonZeroUsize::new(1024));
+    let retained = h.insert(alloc::vec![0;1024]).unwrap();
+    assert!(h.collection_due());
+    h.collect(&[retained]).unwrap();
+    assert!(!h.collection_due());
+    h.insert(alloc::vec![1;1024]).unwrap();
+    assert!(h.collection_due());
+    h.collect(&[retained]).unwrap();
+    assert!(!h.collection_due());
+    assert_eq!(h.get(retained).unwrap().len(), 1024);
+    h.set_collection_interval(core::num::NonZeroU32::new(1));
+    h.set_collection_growth(None);
+    h.insert(alloc::vec![1]).unwrap();
+    assert!(h.collection_due());
+}
+
+#[test]
+fn recycled_string_slot_rechecks_spelling_and_generation() {
+    use ruvex_value::Value::Number;
+    let mut heap = new_heap();
+    let obj = heap.object().unwrap();
+    for unit in [97, 98] {
+        heap.define_initial(obj, vec![unit], Data::ordinary(Number(0.)))
+            .unwrap();
+    }
+    let a = text_key(&mut heap, 97);
+    let mut hint = 1;
+    assert!(
+        heap.replace_dynamic(obj, a, Number(12.), &mut hint)
+            .unwrap()
+    );
+    heap.collect(&[obj]).unwrap();
+    let b = text_key(&mut heap, 98);
+    assert_eq!(a.cache_hint(), b.cache_hint());
+    assert_eq!(
+        heap.replace_dynamic(obj, a, Number(99.), &mut hint),
+        Err(InvalidHandle)
+    );
+    assert!(
+        heap.replace_dynamic(obj, b, Number(30.), &mut hint)
+            .unwrap()
+    );
+    assert_eq!(
+        heap.load_literal(obj, &[97], &mut hint, None),
+        Ok(Some(Number(12.)))
+    );
+    assert_eq!(
+        heap.load_literal(obj, &[98], &mut hint, None),
+        Ok(Some(Number(30.)))
+    );
+}
+
+#[test]
+fn accessors_share_only_the_owner_and_trace_both_methods() {
+    let mut heap = new_heap();
+    let obj = heap.object().unwrap();
+    let code = core::num::NonZeroU16::MIN;
+    let get = heap.builtin(code).unwrap();
+    let set = heap.builtin(code).unwrap();
+    let foreign = new_heap().builtin(code).unwrap();
+    assert_eq!(
+        Member::accessor(Some(get), Some(foreign)),
+        Err(InvalidHandle)
+    );
+    for g in [None, Some(get)] {
+        for s in [None, Some(set)] {
+            let Member::Accessor(pair) = Member::accessor(g, s).unwrap() else {
+                panic!()
+            };
+            assert_eq!(pair.methods(), (g, s));
+        }
+    }
+    let attrs = Attributes {
+        writable: false,
+        enumerable: true,
+        configurable: true,
+    };
+    assert!(
+        heap.define_accessor(obj, vec![97], Some(get), Some(set), attrs)
+            .unwrap()
+    );
+    heap.collect(&[obj]).unwrap();
+    assert!(heap.is_callable(get).unwrap());
+    assert!(heap.is_callable(set).unwrap());
+    assert!(
+        heap.define_accessor(obj, vec![97], None, Some(set), attrs)
+            .unwrap()
+    );
+    heap.collect(&[obj]).unwrap();
+    assert_eq!(heap.is_callable(get), Err(InvalidHandle));
+    assert!(heap.is_callable(set).unwrap());
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn accessor_storage_preserves_compact_data_fields() {
+    assert!(size_of::<Member>() <= 24);
+    assert!(ruvex_object::Properties::<Member>::field_cost(&[]).unwrap() <= 56);
 }

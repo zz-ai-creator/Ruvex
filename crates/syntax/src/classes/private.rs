@@ -86,8 +86,10 @@ impl Initializer<'_> {
 impl Parser<'_> {
     pub(crate) fn private_identifier(&mut self) -> Result<usize, Error> {
         let start = self.pos as u32;
-        let id =
-            script::identifier_prefix(&self.tail()[1..]).ok_or_else(|| self.primary_error())?;
+        let id = script::identifier_prefix(&self.tail()[1..]).ok_or_else(|| Error {
+            at: start + 1,
+            kind: ErrorKind::InvalidToken,
+        })?;
         self.pos += 1 + id.len();
         self.push(start, Form::Private)
     }

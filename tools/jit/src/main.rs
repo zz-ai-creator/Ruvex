@@ -74,11 +74,28 @@ fn main() -> Result<(), String> {
     }
     #[cfg(feature = "jit")]
     if let Some(mode) = profile {
+        if mode == "--jit-dump-regions" {
+            for stage in ["installed", "frozen"] {
+                if stage == "frozen" {
+                    task.freeze_jit();
+                }
+                task.visit_jit_images(|leaf, pc, alt, bytes| {
+                    eprint!(
+                        "{stage} leaf={leaf} pc={pc} alt={alt} size={} machine=",
+                        bytes.len()
+                    );
+                    for b in bytes {
+                        eprint!("{b:02x}");
+                    }
+                    eprintln!();
+                });
+            }
+        }
         task.visit_jit_profile(|leaf, pc, h, bytes, reason| {
             if mode == "--jit-profile-json" {
                 eprintln!(
-                    r#"{{"leaf":{leaf},"pc":{pc},"status":"{reason}","code_bytes":{bytes},"period":{},"field_write":{},"folded_rows":{},"linked":{},"instructions":{},"calls":{},"jumps":{},"side_exit":{},"integer":{},"misses":{},"attempts":{},"hits":{},"guards":{},"deopts":{},"fuel":{},"compile_ns":{},"total_ns":{}}}"#,
-                    h.periodic,h.field_write,h.folded_rows,h.linked,h.instructions,h.calls,h.jumps,h.side_exit,h.integer,h.misses,h.attempts, h.hits, h.guards, h.deopts, h.native_fuel, h.compile_ns, h.total_ns
+                    r#"{{"leaf":{leaf},"pc":{pc},"status":"{reason}","code_bytes":{bytes},"before_ns":{},"kernel_ns":{},"after_ns":{},"period":{},"field_write":{},"folded_rows":{},"linked":{},"instructions":{},"calls":{},"jumps":{},"side_exit":{},"integer":{},"misses":{},"attempts":{},"hits":{},"guards":{},"deopts":{},"fuel":{},"compile_ns":{},"total_ns":{}}}"#,
+                    h.before_ns,h.kernel_ns,h.after_ns,h.periodic,h.field_write,h.folded_rows,h.linked,h.instructions,h.calls,h.jumps,h.side_exit,h.integer,h.misses,h.attempts, h.hits, h.guards, h.deopts, h.native_fuel, h.compile_ns, h.total_ns
                 );
                 return;
             }

@@ -37,6 +37,10 @@ pub trait Kernel {
     }
     /// Executable memory, including page rounding.
     fn bytes(&self) -> usize;
+    /// Current installed entry, available only to an opt-in diagnostic visitor.
+    fn image(&self) -> &[u8] {
+        &[]
+    }
     fn compile_ns(&self) -> u64 {
         0
     }
@@ -85,9 +89,22 @@ fn math_target(
 }
 impl Disabled {
     pub fn enabled(self, phase: u32) -> bool {
-        (20..=56).contains(&phase)
-            && (!matches!(phase, 31 | 32 | 36 | 38 | 39 | 42 | 44 | 47 | 53 | 54 | 56)
-                || self.experimental & (1 << (phase - 20)) != 0)
+        (20..=80).contains(&phase)
+            && (!matches!(
+                phase,
+                31 | 32
+                    | 36
+                    | 38
+                    | 39
+                    | 42
+                    | 44
+                    | 47
+                    | 53
+                    | 54
+                    | 56
+                    | 58..=68
+                    | 75..=80
+            ) || self.experimental & (1 << (phase - 20)) != 0)
             && (self.phases & (1 << (phase - 20))) == 0
     }
 }
@@ -102,7 +119,7 @@ impl core::str::FromStr for Disabled {
                         let p = name[2..]
                             .parse::<u32>()
                             .ok()
-                            .filter(|p| (20..=56).contains(p))
+                            .filter(|p| (20..=80).contains(p))
                             .ok_or("unknown experimental phase")?;
                         flags.experimental |= 1 << (p - 20);
                     }
@@ -131,7 +148,7 @@ impl core::str::FromStr for Disabled {
                         let phase = name
                             .strip_prefix('p')
                             .and_then(|s| s.parse::<u32>().ok())
-                            .filter(|p| (20..=56).contains(p))
+                            .filter(|p| (20..=80).contains(p))
                             .ok_or("unknown JIT optimization")?;
                         flags.phases |= 1 << (phase - 20);
                     }
@@ -730,6 +747,11 @@ pub struct Stats {
     pub string_lengths: u64,
     pub widenings: u64,
     pub evictions: u64,
+    pub packed_saved: usize,
+    pub region_links: u64,
+    pub precise_exits: u64,
+    pub version_skips: u64,
+    pub trace_promotions: u64,
 }
 impl Stats {
     fn observe(&mut self, kernel: &mut dyn Kernel, n: u64, freeze: bool) {
@@ -755,6 +777,9 @@ struct Site {
 }
 #[derive(Debug, Default)]
 pub struct Hotspot {
+    pub kernel_ns: u64,
+    pub before_ns: u64,
+    pub after_ns: u64,
     pub periodic: u8,
     pub field_write: bool,
     pub folded_rows: bool,
@@ -773,7 +798,11 @@ pub struct Hotspot {
     pub compile_ns: u64,
     pub total_ns: u64,
 }
-type Profile = (fn() -> u64, BTreeMap<(bool, usize), Hotspot>);
+type Profile = (
+    fn() -> u64,
+    BTreeMap<(bool, usize), Hotspot>,
+    Option<(u64, u64)>,
+);
 pub(super) struct State {
     profile: Option<Box<Profile>>,
     disabled: Disabled,
@@ -831,7 +860,7 @@ impl Task<'_> {
         if let Some(s) = self.jit.as_mut()
             && s.disabled.enabled(20)
         {
-            s.profile = Some(Box::new((clock, BTreeMap::new())));
+            s.profile = Some(Box::new((clock, BTreeMap::new(), None)));
         }
     }
     pub fn visit_jit_profile(&self, mut f: impl FnMut(bool, usize, &Hotspot, usize, &str)) {
@@ -849,6 +878,24 @@ impl Task<'_> {
                         .map_or((0, "cold_or_evicted"), |k| (k.bytes(), "compiled")),
                 };
                 f(leaf, pc, h, bytes, reason)
+            }
+        }
+    }
+    pub fn visit_jit_images(&self, mut visit: impl FnMut(bool, usize, bool, &[u8])) {
+        if let Some(s) = &self.jit
+            && s.profile.is_some()
+            && s.disabled.enabled(57)
+        {
+            for (leaf, sites) in [(false, &s.sites), (true, &s.leaves)] {
+                for (&pc, site) in sites {
+                    if let Some(site) = site {
+                        for (alt, k) in [(false, &site.kernel), (true, &site.int_version)] {
+                            if let Some(k) = k {
+                                visit(leaf, pc, alt, k.image());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1550,6 +1597,11 @@ impl Task<'_> {
             };
             limit = n;
         }
+        let timing = s
+            .profile
+            .as_ref()
+            .filter(|_| s.disabled.enabled(57))
+            .map(|p| (p.0)());
         let (n, taken) = if converted > 0 {
             let Some(result) = kernel.run_span(values, &s.converted.as_ref().unwrap()[..converted])
             else {
@@ -1566,6 +1618,9 @@ impl Task<'_> {
         } else {
             kernel.run(values, cells, limit)
         };
+        if let (Some(begin), Some(p)) = (timing, &mut s.profile) {
+            p.2 = Some((begin, (p.0)()));
+        }
         if r.side_exit && taken && n < limit {
             side_exit = true;
         }
@@ -1727,11 +1782,17 @@ impl State {
     }
     fn record(&mut self, leaf: bool, pc: usize, before: Stats, t: u64, hit: bool) {
         let elapsed = self.tick().saturating_sub(t);
-        let map = &mut self.profile.as_mut().unwrap().1;
+        let (_, map, times) = self.profile.as_deref_mut().unwrap();
+        let span = times.take();
         if map.len() >= 2048 && !map.contains_key(&(leaf, pc)) {
             return;
         }
         let h = map.entry((leaf, pc)).or_default();
+        if let Some((begin, end)) = span {
+            h.before_ns += begin.saturating_sub(t);
+            h.kernel_ns += end.saturating_sub(begin);
+            h.after_ns += (t + elapsed).saturating_sub(end);
+        }
         if self.disabled.enabled(37) {
             h.misses += u64::from(!hit);
             if let Some(Some(site)) = (if leaf { &self.leaves } else { &self.sites }).get(&pc) {
@@ -2023,6 +2084,11 @@ impl State {
                     .all(|&a| exact_int(self.scratch[a as usize]))
             }
         });
+        let timing = self
+            .profile
+            .as_ref()
+            .filter(|_| self.disabled.enabled(57))
+            .map(|p| (p.0)());
         let int_hit = narrow.is_some_and(|k| k.run(&mut self.scratch, cells, 1) == (1, false));
         if adaptive {
             site.version_cooldown = if int_hit {
@@ -2038,7 +2104,12 @@ impl State {
         }
         // The integer backend stores only on success. Overflow can retry
         // the wide mapping without re-entering guest dispatch.
-        if !int_hit && site.kernel.as_ref()?.run(&mut self.scratch, cells, 1) != (1, false) {
+        let failed =
+            !int_hit && site.kernel.as_ref()?.run(&mut self.scratch, cells, 1) != (1, false);
+        if let (Some(begin), Some(p)) = (timing, &mut self.profile) {
+            p.2 = Some((begin, (p.0)()));
+        }
+        if failed {
             site.exits = site.exits.saturating_add(1);
             self.stats.deopts += 1;
             return None;

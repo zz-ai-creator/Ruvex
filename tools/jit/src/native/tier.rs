@@ -69,6 +69,9 @@ impl Tier {
     }
 }
 impl Kernel for Tier {
+    fn image(&self) -> &[u8] {
+        self.current.image()
+    }
     fn bytes(&self) -> usize {
         self.current.len
     }

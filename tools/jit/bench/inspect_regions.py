@@ -23,20 +23,26 @@ def main():
     normal = subprocess.run([*cmd, str(src)], capture_output=True, text=True, check=True)
     dump = subprocess.run([*cmd, '--jit-dump-ir', str(src)], capture_output=True,
                           text=True, check=True)
-    if dump.stdout != normal.stdout:
+    regions = subprocess.run([cmd[0], cmd[1], '--jit-dump-regions', *cmd[3:], str(src)],
+                             capture_output=True, text=True, check=True)
+    if dump.stdout != normal.stdout or regions.stdout != normal.stdout:
         raise ValueError('diagnostic replay returned different results')
     (args.out / 'sites.json').write_text(json.dumps(
         [json.loads(line) for line in normal.stderr.splitlines() if line.startswith('{')],
         indent=2))
     (args.out / 'ir.txt').write_text(dump.stderr)
-    for i, line in enumerate(x for x in dump.stderr.splitlines() if x.startswith('machine=')):
-        code = bytes.fromhex(line.partition('=')[2])
-        path = args.out / f'region-{i}.bin'
+    (args.out / 'regions.txt').write_text(regions.stderr)
+    images = [('region', x) for x in dump.stderr.splitlines() if x.startswith('machine=')]
+    images.extend((x.split()[0], x) for x in regions.stderr.splitlines()
+                  if x.startswith(('installed ', 'frozen ')) and 'machine=' in x)
+    for i, (stage, line) in enumerate(images):
+        code = bytes.fromhex(line.partition('machine=')[2])
+        path = args.out / f'{stage}-{i}.bin'
         path.write_bytes(code)
         asm = subprocess.check_output(['objdump', '-D', '-b', 'binary', '-m',
                                        'i386:x86-64', str(path)])
         path.with_suffix('.asm').write_bytes(asm)
-        print(i, len(code), hashlib.sha256(code).hexdigest())
+        print(stage, i, len(code), hashlib.sha256(code).hexdigest())
 
 
 if __name__ == '__main__':

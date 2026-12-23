@@ -59,6 +59,38 @@ ROUND_CASES = [
         55: 'closures/invoke probes/shared probes/packed',
         56: 'basic/call-loop basic/nested-loop properties/access',
     },
+    {
+        57: 'basic/call-loop closures/invoke',
+        58: 'closures/invoke',
+        59: 'closures/invoke probes/capture',
+        60: 'basic/call-loop probes/cse',
+        61: 'basic/nested-loop closures/invoke',
+        62: 'properties/access basic/nested-loop',
+    },
+    {
+        63: 'basic/nested-loop closures/invoke',
+        64: 'properties/access',
+        65: 'basic/nested-loop probes/xor probes/dynamic-bits',
+        66: 'basic/call-loop probes/licm',
+        67: 'basic/nested-loop probes/array',
+        68: 'basic/nested-loop probes/exit',
+    },
+    {
+        69: 'properties/access prototypes/chain',
+        70: 'properties/access probes/write probes/two-fields',
+        71: 'basic/call-loop probes/linked probes/literal-call',
+        72: 'closures/create probes/captures probes/one-capture',
+        73: 'basic/call-loop probes/views probes/narrow',
+        74: 'strings/concat strings/replace json/stringify_deep probes/length probes/text-cell',
+    },
+    {
+        75: 'basic/call-loop probes/versions',
+        76: 'closures/invoke probes/shared',
+        77: 'closures/invoke probes/packed probes/adjacent',
+        78: 'basic/nested-loop probes/linked probes/adjacent',
+        79: 'basic/nested-loop probes/exit',
+        80: 'basic/call-loop probes/branch probes/rare',
+    },
 ]
 
 

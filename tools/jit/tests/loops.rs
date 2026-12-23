@@ -910,10 +910,11 @@ fn numeric_specializations_preserve_pauses_and_fuel() {
 
 #[test]
 fn phase_switches_do_not_alias_high_bits() {
-    let flags: ruvex_vm::jit::Disabled = "p20,p52,p56,+p31,+p53".parse().unwrap();
+    let flags: ruvex_vm::jit::Disabled = "p20,p52,p56,+p31,+p53,+p80,p79".parse().unwrap();
+    assert!(flags.enabled(80) && !flags.enabled(79));
     assert!(!flags.enabled(20) && !flags.enabled(52) && !flags.enabled(56));
     assert!(flags.enabled(31) && flags.enabled(53) && flags.enabled(24));
-    assert!("p57".parse::<ruvex_vm::jit::Disabled>().is_err());
+    assert!("p81".parse::<ruvex_vm::jit::Disabled>().is_err());
 }
 
 #[test]

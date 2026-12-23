@@ -15,6 +15,7 @@ parser.add_argument('output',type=Path)
 parser.add_argument('--regressions',action='store_true',help='run the focused JIT regression matrix')
 parser.add_argument('--before',type=Path)
 parser.add_argument('--no-interpreter',action='store_true',help='repeat production comparison without the slower control')
+parser.add_argument('--policies', action='store_true', help='compare baseline A and phase 57–80 policies B/C/D')
 parser.add_argument('--production',action='store_true',help='compare default settings with the base and all new phases disabled')
 parser.add_argument('--only',nargs='+',help='case names to repeat')
 parser.add_argument('--scripts', type=Path,default=Path('target/boa/benches/scripts'))
@@ -65,6 +66,14 @@ if args.phase:
         # Keep the short methods visible to both policies.
         later.append('p23')
 
+if args.policies:
+    if args.phase or args.production or not args.only or not args.before:
+        parser.error('--policies needs --before and --only, without --phase or --production')
+    cases = {case: ['B', 'C', 'D'] for case in args.only}
+    selected = set(range(69, 75))
+    policies = {'A': set(), 'B': selected | {57, 58, 59, 61, 62, 63, 64, 66, 77},
+                'C': selected, 'D': selected | {65, 80}}
+
 def stats(line):
     return {name:int(x) for name,x in re.findall(r'(\w+): (\d+)',line)}
 
@@ -75,6 +84,8 @@ def batch(case,flags):
         configs["interpreter"]=args.driver
     if args.before:
         configs['before']=args.before
+    if args.policies:
+        configs = {'A': args.before, 'B': args.driver, 'C': args.driver, 'D': args.driver}
     with ExitStack() as stack:
         hosts={}
         results={}
@@ -84,20 +95,27 @@ def batch(case,flags):
                 env.pop('BENCH_JIT',None)
             env.pop('BENCH_PROFILE',None)
             env.pop('BENCH_DISABLE',None)
-            if key in flags:
-                excluded = [f'p{i}' for i in range(37, 57)] + ['+p36']
+            if args.policies and key != 'A':
+                env['BENCH_DISABLE'] = ','.join(
+                    ('+' if i in policies[key] else '') + f'p{i}' for i in range(57, 81))
+            elif key in flags:
+                excluded = [f'p{i}' for i in range(57, 81)]
                 env['BENCH_DISABLE'] = ','.join(excluded) if key == 'prior' else key
             if args.phase and key!='before':
                 enabled = [f'+p{args.phase}'] if args.phase >= 36 or args.phase in (31, 32) else []
                 if args.phase == 42:
                     enabled.append('+p36')
+                if args.phase == 75:
+                    enabled.extend(['+p31', '+p53'])
+                if args.phase == 76:
+                    enabled.extend(['+p32', 'p23'])
                 if args.phase == 53:
                     enabled.append('+p31')
                 if args.phase == 54:
                     enabled.extend(['+p32','p23'])
                 excluded = [key] if key in flags else []
                 env['BENCH_DISABLE'] = ','.join(later + excluded + enabled)
-                if args.phase in (20, 37):
+                if args.phase in (20, 37, 57):
                     env['BENCH_PROFILE']='1'
             p=subprocess.Popen([str(path.resolve()),str(script)],env=env,stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)

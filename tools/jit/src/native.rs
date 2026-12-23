@@ -46,6 +46,9 @@ mod tier;
 // each site in full to avoid undercounting the cache after eviction.
 struct Shared(std::rc::Rc<Mapping>, u64);
 impl Kernel for Shared {
+    fn image(&self) -> &[u8] {
+        self.0.image()
+    }
     fn bytes(&self) -> usize {
         self.0.bytes()
     }
@@ -1024,6 +1027,7 @@ impl Compiler for Backend {
                         platform::pair(&code, |entry| self.lower_linked(r, Some(entry), None))
                 {
                     return Some(Mapping {
+                        image_len: 2048 + code.len(),
                         ptr,
                         len,
                         child: None,
@@ -1061,6 +1065,7 @@ impl Compiler for Backend {
 }
 
 struct Mapping {
+    image_len: usize,
     child: Option<Box<Mapping>>,
     ptr: *mut libc::c_void,
     len: usize,
@@ -1074,6 +1079,7 @@ impl Mapping {
         }
         let (ptr, len) = platform::map(bytes)?;
         Some(Self {
+            image_len: bytes.len(),
             ptr,
             len,
             ns: 0,
@@ -1083,6 +1089,11 @@ impl Mapping {
     }
 }
 impl Kernel for Mapping {
+    fn image(&self) -> &[u8] {
+        // SAFETY: The immutable RX allocation outlives this borrow. Packed
+        // images include padding up to the aligned child and no unused tail.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast(), self.image_len) }
+    }
     fn compile_ns(&self) -> u64 {
         self.ns
     }

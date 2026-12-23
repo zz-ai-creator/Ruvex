@@ -93,7 +93,7 @@ def owners(paths):
         else:
             if path.as_posix() in {"README.md", "README.zh-CN.md", "CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md"}:
                 continue
-            if not path.parts or path.parts[0] not in {"research", "release", "docs", "tools", ".github"}:
+            if not path.parts or path.parts[0] not in {"release", "docs", "tools", ".github"}:
                 selected.update(DIRS)
     return selected
 
@@ -164,7 +164,7 @@ def commands(data, graph, paths, action, affected=False, *, unit=False):
 
 # Explicit file selection can also target the development workspaces. They
 # never become implicit consumers of a shipping edit or a default Git scan.
-AUXILIARY = ("release/ruvex", "tools/conformance/host", "tools/dispatch", "tools/measurement", "research")
+AUXILIARY = ("release/ruvex", "tools/conformance/host", "tools/dispatch", "tools/measurement")
 
 
 def auxiliary_commands(paths, action, affected):
@@ -178,51 +178,26 @@ def auxiliary_commands(paths, action, affected):
     for folder in sorted(selected):
         manifest = folder + "/Cargo.toml"
         base = ["cargo", action, *FLAGS, "--manifest-path", manifest]
-        if folder != "research":
-            # A package build does not select examples, and cargo test
-            # normally compiles examples without executing their tests.
-            paths_here = selected[folder]
-            examples = {p for p in paths_here if p.is_relative_to(folder + "/examples")}
-            if not examples:
-                yield base
-            elif paths_here != examples:
-                yield base + ["--all-targets"]
-            else:
-                info = json.loads(subprocess.check_output(
-                    ["cargo", "metadata", "--format-version", "1", "--no-deps",
-                     *FLAGS, "--manifest-path", manifest], cwd=ROOT))
-                names = {Path(t["src_path"]).resolve().relative_to(ROOT): t["name"]
-                         for pkg in info["packages"] for t in pkg["targets"]
-                         if "example" in t["kind"]}
-                if examples <= names.keys():
-                    yield base + [a for name in sorted({names[p] for p in examples})
-                                  for a in ("--example", name)]
-                else:
-                    yield base + ["--examples"]
-            continue
-        # Query only the explicitly selected study workspace. Derive the
-        # package names and reverse order from its actual locked graph.
-        info = json.loads(subprocess.check_output(
-            ["cargo", "metadata", "--format-version", "1", *FLAGS,
-             "--manifest-path", manifest], cwd=ROOT))
-        packages = {p["id"]: p for p in info["packages"] if p["id"] in info["workspace_members"]}
-        edges = {n["id"]: set(n["dependencies"]) & packages.keys()
-                 for n in info["resolve"]["nodes"] if n["id"] in packages}
-        requested = set()
-        for path in selected[folder]:
-            keys = {key for key, pkg in packages.items()
-                    if (ROOT / path).is_relative_to(Path(pkg["manifest_path"]).parent.resolve())}
-            if not keys:
-                requested = set(packages)
-                break
-            requested.update(keys)
-        if affected:
-            requested = closure(edges, requested, reverse=True)
-        if requested == set(packages):
-            yield base + ["--workspace"]
+        # A package build does not select examples, and cargo test
+        # normally compiles examples without executing their tests.
+        paths_here = selected[folder]
+        examples = {p for p in paths_here if p.is_relative_to(folder + "/examples")}
+        if not examples:
+            yield base
+        elif paths_here != examples:
+            yield base + ["--all-targets"]
         else:
-            yield base + [a for p in sorted(packages[k]["name"] for k in requested)
-                          for a in ("-p", p)]
+            info = json.loads(subprocess.check_output(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps",
+                 *FLAGS, "--manifest-path", manifest], cwd=ROOT))
+            names = {Path(t["src_path"]).resolve().relative_to(ROOT): t["name"]
+                     for pkg in info["packages"] for t in pkg["targets"]
+                     if "example" in t["kind"]}
+            if examples <= names.keys():
+                yield base + [a for name in sorted({names[p] for p in examples})
+                              for a in ("--example", name)]
+            else:
+                yield base + ["--examples"]
 
 
 def impact(data, graph, paths, *, explicit=True, affected=False, unit=False):

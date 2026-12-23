@@ -145,8 +145,51 @@ fn execute_graph<T: AsRef<[u8]>>(
     files: &[(String, T)],
     replay: Option<&mut Measurement>,
 ) -> (&'static str, usize) {
-    execute_configured(flags, source, harness, files, replay, |_| Ok(()))
+    execute_configured(
+        flags,
+        source,
+        harness,
+        files,
+        replay,
+        |_| Ok(()),
+        &mut Preflight::default(),
+    )
 }
+// Only successful standalone helper checks are reusable. The complete
+// compilation and guest execution still run for every packet.
+#[derive(Default)]
+struct Preflight {
+    limits: Option<ModuleLimits>,
+    previous: Vec<String>,
+    accepted: usize,
+}
+
+impl Preflight {
+    fn begin(&mut self, limits: ModuleLimits) {
+        if self.limits != Some(limits) {
+            self.previous.clear();
+            self.limits = Some(limits);
+        }
+        self.accepted = 0;
+    }
+
+    fn finish(&mut self, mut harness: Vec<String>) {
+        // Transfer the packet's existing buffers, never the task or program.
+        let mut remaining: usize = 256 << 10;
+        harness.truncate(self.accepted);
+        harness.retain(|source| {
+            if let Some(rest) = remaining.checked_sub(source.capacity()) {
+                remaining = rest;
+                true
+            } else {
+                false
+            }
+        });
+        self.previous = harness;
+        self.accepted = 0;
+    }
+}
+
 fn execute_configured<T: AsRef<[u8]>>(
     flags: u8,
     source: &str,
@@ -154,6 +197,7 @@ fn execute_configured<T: AsRef<[u8]>>(
     files: &[(String, T)],
     mut replay: Option<&mut Measurement>,
     configure: Configure,
+    preflight: &mut Preflight,
 ) -> (&'static str, usize) {
     let extended = replay.as_ref().is_some_and(|m| {
         matches!(
@@ -259,19 +303,23 @@ fn execute_configured<T: AsRef<[u8]>>(
         if agents.is_some() {
             parts.push(agents::MAIN);
         }
+        preflight.begin(script_limits);
         for (index, script) in harness.iter().enumerate() {
-            match script_limits.script(script) {
-                Ok(_) => {}
-                Err(Error::Invalid(err)) => return ("invalid-bytecode", err.pc),
-                Err(Error::Allocation) => return ("limit-allocation", index),
-                Err(Error::Limit(_)) => return ("limit-helper", index),
-                Err(Error::Syntax(err))
-                    if matches!(err.kind, ErrorKind::Allocation | ErrorKind::Limit) =>
-                {
-                    return ("limit-helper", index);
+            if preflight.previous.get(index) != Some(script) {
+                match script_limits.script(script) {
+                    Ok(_) => {}
+                    Err(Error::Invalid(err)) => return ("invalid-bytecode", err.pc),
+                    Err(Error::Allocation) => return ("limit-allocation", index),
+                    Err(Error::Limit(_)) => return ("limit-helper", index),
+                    Err(Error::Syntax(err))
+                        if matches!(err.kind, ErrorKind::Allocation | ErrorKind::Limit) =>
+                    {
+                        return ("limit-helper", index);
+                    }
+                    Err(_) => return ("unsupported-harness", index),
                 }
-                Err(_) => return ("unsupported-harness", index),
             }
+            preflight.accepted += 1;
             parts.push(script.as_str());
         }
         if asynchronous {
@@ -537,6 +585,7 @@ fn drive_configured(
     replay: Option<Profile>,
     configure: Configure,
 ) -> io::Result<()> {
+    let mut preflight = Preflight::default();
     let mut head = [0u8; 1];
     while input.read(&mut head)? != 0 {
         let flags = head[0];
@@ -570,7 +619,9 @@ fn drive_configured(
             &files,
             replay.map(|_| &mut stats),
             configure,
+            &mut preflight,
         );
+        preflight.finish(harness);
         if stats.profile != Profile::Resume {
             writeln!(
                 output,
@@ -1814,6 +1865,70 @@ mod tests {
     }
 
     #[test]
+    fn foreign_regexp_methods_preserve_match_state_in_both_directions() {
+        let script = r#"
+            let g = $262.createRealm().global;
+            let foreign = new g.RegExp('(x)');
+            foreign.exec = RegExp.prototype.exec;
+            if (!foreign.test('x') || RegExp.$1 !== 'x' || g.RegExp.$1 !== '') throw 1;
+            let local = /(a)/g;
+            local.exec = g.RegExp.prototype.exec;
+            if ('aa'.replace(local, 'b') !== 'bb') throw 2;
+            if (RegExp.$1 !== 'x' || g.RegExp.$1 !== 'a') throw 3;
+            if (g.RegExp.prototype[Symbol.replace].call(foreign, 'x', 'y') !== 'y') throw 4;
+            if (RegExp.$1 !== 'x' || g.RegExp.$1 !== 'a') throw 5;
+        "#;
+        assert_eq!(execute(0, script, &[]).0, "normal");
+    }
+
+    #[test]
+    fn restricted_accessors_throw_in_their_creation_realm() {
+        let script = r#"
+            let g = $262.createRealm().global;
+            let f = g.Function("'use strict';return arguments");
+            let args = f();
+            let getter = Object.getOwnPropertyDescriptor(g.Function.prototype,'caller').get;
+            if (getter !== Object.getOwnPropertyDescriptor(args,'callee').get) throw 1;
+            let desc = Object.getOwnPropertyDescriptor(args,'callee');
+            if (desc.set !== getter || !Reflect.defineProperty(args,'callee',desc)) throw 3;
+            let other = Object.getOwnPropertyDescriptor(Function.prototype,'caller').get;
+            if (Reflect.defineProperty(args,'callee',{get:other,set:other})) throw 4;
+            for (let [target, key] of [[f,'caller'], [f,'arguments'], [args,'callee']]) {
+                for (let access of [
+                    () => {target[key]=1},
+                    () => Reflect.set(target,key,1),
+                    () => target[key],
+                    () => Reflect.get(target,key),
+                    () => getter.call(target)
+                ]) {
+                    try { access(); throw 2 }
+                    catch (e) { if (!(e instanceof g.TypeError) || e instanceof TypeError) throw e }
+                }
+            }
+        "#;
+        assert_eq!(execute(0, script, &[]).0, "normal");
+    }
+
+    #[test]
+    fn regexp_test_respects_the_executor_realm() {
+        let script = r#"
+            let g = $262.createRealm().global;
+            let r = /(a)/g;
+            /(b)/.test('b');
+            r.exec = g.RegExp.prototype.exec;
+            if (!r.test('a') || r.lastIndex !== 1) throw 1;
+            if (RegExp.$1 !== 'b' || g.RegExp.$1 !== 'a') throw 2;
+            Object.freeze(r);
+            try { r.test('a'); throw 3 }
+            catch (e) { if (!(e instanceof g.TypeError)) throw e }
+            let local = /(x)/;
+            local.exec = null;
+            if (!local.test('x') || RegExp.$1 !== 'x' || g.RegExp.$1 !== 'a') throw 4;
+        "#;
+        assert_eq!(execute(0, script, &[]).0, "normal");
+    }
+
+    #[test]
     fn nested_proxy_invariants_use_the_reflect_callers_realm() {
         let script = r#"
             let g = $262.createRealm().global;
@@ -2063,6 +2178,56 @@ mod tests {
             assert_eq!(run(Profile::SourceOnly), expected);
             assert_eq!(run(Profile::SourceFunctions), "normal");
         }
+    }
+
+    #[test]
+    fn helper_preflight_revalidates_text_and_limits_and_runs_every_packet() {
+        let mut cache = Preflight::default();
+        let mut run = |helper: &str, profile| {
+            let parts = vec![helper.to_owned()];
+            let mut stats = Measurement {
+                profile,
+                ..Measurement::default()
+            };
+            let result = execute_configured::<String>(
+                0,
+                "if (x !== 42) throw 1",
+                &parts,
+                &[],
+                Some(&mut stats),
+                |_| Ok(()),
+                &mut cache,
+            );
+            cache.finish(parts);
+            (result.0, cache.previous.len())
+        };
+        for _ in 0..2 {
+            assert_eq!(run("var x=42", Profile::Resume), ("normal", 1));
+        }
+        for _ in 0..2 {
+            assert_eq!(run("var x=; ", Profile::Resume), ("unsupported-harness", 0));
+        }
+        let large = format!("{}var x=42", " ".repeat(64 << 10));
+        assert_eq!(run(&large, Profile::StandardSource), ("normal", 1));
+        assert_eq!(run(&large, Profile::Resume), ("limit-helper", 0));
+    }
+
+    #[test]
+    fn helper_preflight_keeps_only_accepted_bounded_buffers() {
+        let mut cache = Preflight::default();
+        cache.begin(ModuleLimits::embedded());
+        cache.accepted = 2;
+        let parts = vec![
+            "var x".to_owned(),
+            String::with_capacity(256 << 10),
+            "bad".to_owned(),
+        ];
+        let ptr = parts[0].as_ptr();
+        cache.finish(parts);
+        assert_eq!(cache.previous, ["var x"]);
+        assert_eq!(ptr, cache.previous[0].as_ptr());
+        cache.finish(vec!["early return".to_owned()]);
+        assert!(cache.previous.is_empty());
     }
 
     #[test]

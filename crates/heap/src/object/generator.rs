@@ -136,6 +136,13 @@ impl Heap {
         })
     }
     pub fn suspended(&self, h: Handle) -> Result<GeneratorFrame<'_>, StorageError> {
+        self.suspended_state(h).map(|(_, frame)| frame)
+    }
+    /// Read the resume mode and register window from the same activation.
+    pub fn suspended_state(
+        &self,
+        h: Handle,
+    ) -> Result<(GeneratorState, GeneratorFrame<'_>), StorageError> {
         let i = self.activation_index(h)?;
         let Some(Payload::Suspension(v)) = &self.entries[i].payload else {
             return Err(StorageError::Kind);
@@ -144,13 +151,16 @@ impl Heap {
         if frame.state == GeneratorState::Executing {
             return Err(StorageError::Kind);
         }
-        Ok(GeneratorFrame {
-            function: frame.function,
-            pc: frame.pc,
-            receiver: frame.receiver,
-            environment: frame.environment,
-            registers: &frame.registers,
-        })
+        Ok((
+            frame.state,
+            GeneratorFrame {
+                function: frame.function,
+                pc: frame.pc,
+                receiver: frame.receiver,
+                environment: frame.environment,
+                registers: &frame.registers,
+            },
+        ))
     }
     /// Commit only after the caller window and all arguments have been reserved.
     pub fn enter_generator(&mut self, h: Handle) -> Result<(), StorageError> {
@@ -163,9 +173,8 @@ impl Heap {
             return Err(StorageError::Kind);
         }
         frame.state = GeneratorState::Executing;
-        frame.environment = None;
-        frame.receiver = Value::Undefined;
-        frame.registers.fill(Value::Undefined);
+        // Executing frames expose no snapshot through suspended_state or
+        // edge. The next suspension overwrites every slot before publication.
         Ok(())
     }
     pub fn suspend_generator(
@@ -227,6 +236,7 @@ mod tests {
         assert_eq!(h.suspended(id).unwrap().registers, &r);
         h.enter_generator(id).unwrap();
         assert_eq!(h.enter_generator(id), Err(Kind));
+        assert!(matches!(h.suspended_state(id), Err(Kind)));
         assert_eq!(h.collect(&[id]).unwrap().live_entries, 3);
         assert_eq!(h.suspend_generator(id, frame), Err(InvalidHandle));
         frame.environment = None;
@@ -235,7 +245,12 @@ mod tests {
         frame.registers = &cycle;
         frame.pc = 7;
         h.suspend_generator(id, frame).unwrap();
-        assert_eq!(h.suspended(id).unwrap().pc, 7);
+        let (state, snapshot) = h.suspended_state(id).unwrap();
+        assert_eq!(state, GeneratorState::Yield);
+        assert_eq!(snapshot.pc, 7);
+        assert_eq!(snapshot.registers, &cycle);
+        assert_eq!(snapshot.environment, None);
+        assert_eq!(snapshot.receiver, Value::Undefined);
         assert_eq!(h.generator_state(id), Ok(Some(GeneratorState::Yield)));
         assert_eq!(h.collect(&[]).unwrap().live_entries, 0);
     }
@@ -258,6 +273,7 @@ mod tests {
         assert!(h.used() + size_of_val(frame.registers) < charged);
         assert_eq!(h.generator_state(id), Ok(Some(GeneratorState::Completed)));
         assert_eq!(h.enter_generator(id), Err(Kind));
+        assert!(matches!(h.suspended_state(id), Err(Kind)));
         let mut small = Heap::new(2048);
         let p = small.object().unwrap();
         assert_eq!(small.generator(p, frame), Err(Limit));

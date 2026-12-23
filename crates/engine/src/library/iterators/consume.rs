@@ -183,6 +183,15 @@ fn acquire(c: &mut Invocation<'_>, source: Slot, direct: bool) -> Step {
     Ok(None)
 }
 
+#[cfg(feature = "intl")]
+pub(in crate::library) fn strings(c: &mut Invocation<'_>, source: Slot) -> Step {
+    if c.phase == 0 {
+        standard::install_global(c.heap, &b"Symbol".map(u16::from))?;
+        c.phase = SOURCE;
+    }
+    run(c, ListFormatValue, source)
+}
+
 pub(in crate::library) fn sum(c: &mut Invocation<'_>, source: Slot) -> Step {
     if c.phase == 0 {
         standard::install_global(c.heap, &b"Symbol".map(u16::from))?;
@@ -235,7 +244,7 @@ pub(in crate::library) fn run(c: &mut Invocation<'_>, op: Method, first: Slot) -
             };
             save(c, NEXT, next.unwrap_or(Value::Undefined))?;
             match op {
-                IteratorToArray => c.output = Some(c.heap.array()?),
+                IteratorToArray | ListFormatValue => c.output = Some(c.heap.array()?),
                 SumPrecise => c.output = Some(c.heap.start_sum()?),
                 IteratorReduce if c.count > 1 => save(c, ACC, c.argument(1)?)?,
                 _ => {}
@@ -292,7 +301,7 @@ fn exhausted(c: &mut Invocation<'_>, op: Method) -> Step {
         return factory::complete(c);
     }
     Ok(Some(match op {
-        IteratorToArray | MapGroupBy | ObjectGroupBy | ObjectFromEntries => {
+        IteratorToArray | ListFormatValue | MapGroupBy | ObjectGroupBy | ObjectFromEntries => {
             Value::Object(c.output.ok_or(StorageError::Kind)?)
         }
         IteratorReduce if c.count < 2 && c.length == 0 => return Err(TYPE),
@@ -340,7 +349,12 @@ fn consume(c: &mut Invocation<'_>, owner: Handle, op: Method, first: Slot, v: Sl
                 return close(c, owner, Value::Boolean(true), NORMAL);
             }
         }
-        IteratorToArray => standard::append(c.heap, c.output.ok_or(StorageError::Kind)?, v)?,
+        ListFormatValue if !matches!(v, Value::String(_)) => {
+            return error(c, owner, Exception::TypeError);
+        }
+        IteratorToArray | ListFormatValue => {
+            standard::append(c.heap, c.output.ok_or(StorageError::Kind)?, v)?
+        }
         SumPrecise => {
             if c.length >= (1 << 53) - 1 {
                 return error(c, owner, Exception::RangeError);

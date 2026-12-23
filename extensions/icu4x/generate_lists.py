@@ -13,6 +13,7 @@ def read_tables(archive):
     formats = defaultdict(dict)
     collations = {}
     aliases = {}
+    registered = set()
     # Explicit parent exceptions differ by CLDR component.
     parents = {"numbers": {}, "collations": {}}
     for group in ET.fromstring(archive.read('common/supplemental/supplementalData.xml')).iter('parentLocales'):
@@ -25,6 +26,7 @@ def read_tables(archive):
     for key in ET.fromstring(archive.read('common/bcp47/collation.xml')).iter('key'):
         if key.get('name') == 'co':
             for item in key.iter('type'):
+                registered.add(item.attrib['name'])
                 for alias in item.get('alias', '').split():
                     aliases[alias] = item.get('name')
     for name in sorted(archive.namelist()):
@@ -52,8 +54,11 @@ def read_tables(archive):
             kinds = set()
             for element in ET.fromstring(archive.read(name)).iter('collation'):
                 kind = element.get('type', '')
-                if kind and kind not in ('standard', 'search') and not kind.startswith('private-'):
-                    kinds.add(aliases.get(kind, kind))
+                # Tailoring files also contain draft rules without a Unicode
+                # locale keyword. ICU resolves these to the default ordering.
+                kind = aliases.get(kind, kind)
+                if kind in registered and kind not in ('standard', 'search'):
+                    kinds.add(kind)
             collations[locale] = kinds
 
     def inherited(table, locale):
@@ -131,8 +136,10 @@ def emit(name, data):
     print('}')
 
 
+UNITS = frozenset("""acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year""".split())
+
 def affixes(archive, output):
-    units = set("""acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year""".split())
+    units = UNITS
     import re
     rows = {}
     def add(tag, key, value):
@@ -246,6 +253,16 @@ def print_supplements(groups):
     print("_=>return None,})}")
 
 
+def currency_codes(archive):
+    # Use the same unqualified names as DisplayNames, including historical
+    # currencies and accounting units. NumberFormat accepts these codes too.
+    data = ET.fromstring(archive.read("common/main/en.xml"))
+    return {node.attrib["type"] for node in data.findall("numbers/currencies/currency")
+            if (name := node.find("displayName")) is not None
+            and name.text and name.text not in {"↑↑↑", "∅∅∅"}
+            and not name.get("count") and not name.get("alt")}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
@@ -255,6 +272,7 @@ def main():
     args = parser.parse_args()
     with ZipFile(args.core) as archive:
         groups = list(supplements(archive))
+        currencies = currency_codes(archive)
         zone_aliases = {}
         for item in ET.fromstring(archive.read("common/bcp47/timezone.xml")).iter("type"):
             names = item.get("alias", "").split()
@@ -304,6 +322,14 @@ def main():
     for alias, primary in sorted(zone_aliases.items(), key=lambda item: item[0].lower()):
         print(f'("{alias}","{primary}"),')
     print("];")
+    for key, values in {
+        "CURRENCIES": currencies,
+        "UNITS": UNITS,
+        "ZONES": set(zone_aliases.values()) - {"Etc/Unknown", "Factory"},
+        "NUMBERING": {name for name, _ in numeric},
+        "COLLATIONS": set().union(*collations.values()) - {"default", "standard", "search"},
+    }.items():
+        print(f"pub const {key}: &[&str]=&{rust_array(sorted(values))};")
     print_supplements(groups)
     print("pub fn digits(system:&str)->Option<&'static [char;10]>{Some(match system{")
     for name, digits in numeric:

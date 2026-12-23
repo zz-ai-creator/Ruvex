@@ -299,3 +299,35 @@ fn scalar_callbacks_match_every_fuel_cut() {
         }
     }
 }
+
+#[test]
+fn dense_pop_matches_resumable_deletion() {
+    for source in [
+        "let a=[1,2,3];a.pop()+a.pop()+a.pop()+a.length",
+        "let a=[{v:6}];a.pop(99).v+a.length",
+        "let a=[6];Object.defineProperty(a,'0',{configurable:false});try{a.pop()}catch(e){}a[0]",
+        "let a=[6];Object.defineProperty(a,'length',{writable:false});try{a.pop()}catch(e){}a.length===1&&!(0 in a)?6:0",
+        "let a=[1];Object.defineProperty(a,'0',{get(){return 6}});a.pop()+a.length",
+        "let a=[1];a.pop=()=>5;a.pop()+a.length",
+    ] {
+        let program = compile_script(source).unwrap();
+        let mut reference = None;
+        for quantum in [1u64, 4, 5, 128, 100_000] {
+            let mut task = Task::start(&program, 65536).unwrap();
+            let mut spent = 0;
+            loop {
+                let mut fuel = quantum;
+                let progress = task.resume(&mut fuel);
+                spent += quantum - fuel;
+                assert!(spent < 100_000);
+                if progress == Progress::Paused {
+                    assert!(fuel < quantum);
+                    continue;
+                }
+                assert_eq!(progress, Progress::Done(Value::Number(6.)), "{source}");
+                assert_eq!(*reference.get_or_insert(spent), spent, "{source}");
+                break;
+            }
+        }
+    }
+}

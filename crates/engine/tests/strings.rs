@@ -336,6 +336,20 @@ fn html_wrappers_preserve_code_units_and_coercion_order() {
 }
 
 #[test]
+fn dense_code_points_keep_order_across_buffer_boundaries() {
+    for count in [8, 255, 256, 257] {
+        check(&format!(
+            r#"let a=new Array({count}).fill(0x10ffff);
+            a[0]=-0; a[1]=0xd800; a[2]=0xffff; a[3]=0x10000;
+            let s=String.fromCodePoint.apply(null,a);
+            s.length===2*{count}-3 && s.charCodeAt(0)===0 &&
+            s.charCodeAt(1)===0xd800 && s.charCodeAt(2)===0xffff &&
+            s.codePointAt(3)===65536 && s.codePointAt(s.length-2)===0x10ffff && 42"#
+        ));
+    }
+}
+
+#[test]
 fn invalid_dense_point_does_not_need_an_output_buffer() {
     use ruvex_engine::{Progress, Task, Value, compile_script};
     let program = compile_script(
@@ -348,4 +362,47 @@ fn invalid_dense_point_does_not_need_an_output_buffer() {
         task.resume(&mut 1_000_000),
         Progress::Done(Value::Number(42.))
     );
+}
+
+#[test]
+fn numeric_code_reads_preserve_utf16_conversion_and_overrides() {
+    check(
+        r#"let s="A\uD83D\uDE00\uD800", k=0;
+        let i={valueOf(){k++;return 1}};
+        s.charCodeAt(NaN)===65 && s.charCodeAt(-0.9)===65 &&
+        s.codePointAt(1.9)===128512 && s.codePointAt(2)===0xde00 &&
+        s.codePointAt(3)===0xd800 && s.codePointAt(Infinity)===undefined &&
+        Number.isNaN(s.charCodeAt(-1)) && s.codePointAt(i)===128512 && k===1 && 42"#,
+    );
+    check(
+        r#"let old=String.prototype.charCodeAt;
+        String.prototype.charCodeAt=function(i){return i+8};
+        "abc".charCodeAt(2)===10 && old.call("abc",1)===98 && 42"#,
+    );
+}
+
+#[test]
+fn primitive_length_counts_utf16_and_preserves_observable_reads() {
+    for src in [
+        r"let t='\u{1f642}\ud800',s=0;for(let i=0;i<14;i++)s+=t.length;s",
+        r"let t='a'+'\udfff',k='len'+'gth',s=0;for(let i=0;i<21;i++)s+=t[k];s",
+        "let hits=0,k={toString(){hits++;return 'length'}};let n='ab'[k];hits*40+n",
+        "let t='a',s=0;for(let i=0;i<21;i++){if(i===14)t={get length(){return 4}};s+=t.length}s",
+        "let t='',s=0;for(let i=0;i<6;i++){t+='ab';s+=t.length}s",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn primitive_method_reads_revalidate_prototype_and_receiver() {
+    for src in [
+        "let s='abc',n=0;String.prototype.f=1;for(let i=0;i<28;i++){if(i===14)String.prototype.f=2;n+=s.f}n",
+        "let s='abc';String.prototype.f=1;let n=s.f;Object.defineProperty(String.prototype,'f',{get(){'use strict';return this===s?41:0}});n+s.f",
+        "String.prototype[0]='x';'a'[0]==='a'&&''[0]==='x'?42:0",
+        "let s='*';s.charCodeAt(0);String.prototype.charCodeAt=()=>21;s.charCodeAt(0)*2",
+        "Object.prototype.f=42;String.prototype.f=1;let s='a';s.f;delete String.prototype.f;s.f",
+    ] {
+        check(src);
+    }
 }

@@ -32,6 +32,38 @@ fn check(src: &str) {
 }
 
 #[test]
+fn numeric_forwarding_preserves_every_budget_boundary() {
+    for source in [
+        "Math.max.apply(null,[1,2,3,4,5,6,7,42])",
+        "Object.is(Math.min.apply(null,[3,0,4,8,-0,0,5,1]),-0)&&42",
+        "Object.is(Math.max.apply(null,[-3,-0,-4,-8,0,-0,-5,-1]),0)&&42",
+        "Math.hypot.apply(null,[0,0,3,0,0,4,0,0])+37",
+        "Math.hypot.apply(null,[3,NaN,4,0,0,Infinity,0,0])===Infinity&&42",
+        "let n=0;let v={valueOf(){n++;return -1}};isNaN(Math.min.apply(null,[1,NaN,2,v,3,v,4,5]))&&40+n",
+        "Reflect.apply(String.fromCodePoint,null,[1,2,3,4,5,6,7,42]).charCodeAt(7)",
+        "let a=[1,2,3,4,5,6,{valueOf(){a[7]=0;return 0}},42];Math.max.apply(null,a)",
+        "let a=[1,2,3,4,5,6,7,8];Object.defineProperty(a,6,{get(){a[7]=42;return 7}});Reflect.apply(Math.max,null,a)",
+    ] {
+        let program = compile_script(source).unwrap();
+        let mut fuel = 10_000;
+        let done = Progress::Done(Value::Number(42.));
+        let mut full = Task::start(&program, 1 << 18).unwrap();
+        assert_eq!(full.resume(&mut fuel), done);
+        let total = 10_000 - fuel;
+        for split in 1..total {
+            let mut task = Task::start(&program, 1 << 18).unwrap();
+            let mut before = split;
+            assert_eq!(task.resume(&mut before), Progress::Paused);
+            assert_eq!(before, 0);
+            task.collect().unwrap();
+            let mut after = total - split;
+            assert_eq!(task.resume(&mut after), done, "{source} at {split}");
+            assert_eq!(after, 0);
+        }
+    }
+}
+
+#[test]
 fn list_reads_keep_snapshots_and_conversion_order() {
     for s in [
         "let a=[{valueOf(){a[1]=0;return 41}},42];String.fromCodePoint.apply(null,a).charCodeAt(1)",
@@ -359,6 +391,11 @@ fn numeric_reductions_keep_order_after_batch_boundaries() {
 #[test]
 fn restricted_function_properties_and_strict_arguments_share_the_thrower() {
     for source in [
+        "let d=Object.getOwnPropertyDescriptor(Function.prototype,'caller');d.get===d.set&&d.configurable&&!d.enumerable&&42",
+        "let d=Object.getOwnPropertyDescriptor(Function.prototype,'caller');let f=function(){'use strict';return arguments};let a=Object.getOwnPropertyDescriptor(f(),'callee');a.get===d.get&&a.set===d.set&&42",
+        "let f=function(){'use strict'};let ok=false;try{f.caller}catch(e){ok=e instanceof TypeError}ok&&42",
+        "let f=function(){};let ok=false;try{f.caller}catch(e){ok=e instanceof TypeError}ok&&42",
+        "let f=function(){'use strict';return arguments};let a=f();let ok=false;try{a.callee=1}catch(e){ok=e instanceof TypeError}ok&&42",
         "for(let k of ['caller','arguments']){let d=Object.getOwnPropertyDescriptor(Function.prototype,k);if(!d.configurable||d.enumerable||d.get!==d.set||Object.isExtensible(d.get))throw 1;for(let f of [function(){'use strict'},()=>1,(function(){}).bind(null),class X{},function*(){},async function(){}]){try{f[k];throw 1}catch(e){if(!(e instanceof TypeError))throw e}try{f[k]=1;throw 1}catch(e){if(!(e instanceof TypeError))throw e}}}42",
         "function f(){'use strict';let d=Object.getOwnPropertyDescriptor(arguments,'callee');if(d.configurable||d.enumerable||d.get!==d.set||d.get!==Object.getOwnPropertyDescriptor(Function.prototype,'caller').get)throw 1}f();42",
         "function f(){'use strict';if(Object.hasOwn(arguments,'caller'))throw 1;try{arguments.callee;throw 1}catch(e){if(!(e instanceof TypeError))throw e}}f();42",

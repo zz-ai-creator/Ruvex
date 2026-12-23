@@ -8,7 +8,10 @@ fn verify(source: &str) {
     let p = compile_script(source).unwrap();
     for fuel in [1, 10000] {
         let mut task = Task::start(&p, 1 << 18).unwrap();
+        assert!(!task.has_locale_provider());
         task.enable_intl(&Icu4x).unwrap();
+        assert!(task.has_locale_provider());
+        assert!(!task.has_temporal_provider());
         assert!(task.enable_intl(&Icu4x).is_err());
         let mut done = false;
         for _ in 0..10000 {
@@ -608,5 +611,430 @@ fn partial_dates_keep_reference_fields_private() {
  try {f.formatRange(new Temporal.ZonedDateTime(0n,"UTC"),{valueOf(){n++;return NaN}})}
  catch(e){ok=e instanceof TypeError}
  ok && n===1 && 42"#,
+    );
+}
+
+#[test]
+fn array_locale_forwards_element_arguments_across_suspensions() {
+    verify(
+        r#"let opts={minimumFractionDigits:3}, tag='th-u-nu-thai';
+        let expected=(0).toLocaleString(tag,opts);
+        [0].toLocaleString(tag,opts)===expected &&
+        new Float32Array([0]).toLocaleString(tag,opts)===expected ? 42 : 0"#,
+    );
+    verify(
+        r#"let opts={}, locales=['fr'], total=0;
+        Number.prototype.toLocaleString=function(a,b){
+            if(arguments.length===2 && a===locales && b===opts)total+=this;
+            return 'x';
+        };
+        [20,null,undefined].toLocaleString(locales,opts,0);
+        new Uint8Array([22]).toLocaleString(locales,opts,0);
+        total"#,
+    );
+    verify(
+        r#"[{toLocaleString(a,b){return arguments.length===2 &&
+        a===undefined && b===undefined ? 'ok' : 'bad'}}].toLocaleString()==='ok'?42:0"#,
+    );
+}
+
+#[test]
+fn localized_case_context_and_observable_order() {
+    verify(
+        r#"let seen='';
+        let text={toString(){seen+='t';return 'IİΣ'}};
+        let tags={get length(){seen+='l';return 2},
+          get 0(){seen+='a';return 'tr-TR'},get 1(){seen+='b';return 'en'}};
+        String.prototype.toLocaleLowerCase.call(text,tags)==='ıiς' && seen==='tlab'?42:0"#,
+    );
+    verify(
+        r#"'I\u0323\u0307I\u0301\u0307'.toLocaleLowerCase('az')==='i\u0323ı\u0301\u0307' &&
+        'i\u0323\u0307'.toLocaleUpperCase('lt')==='I\u0323' &&
+        'ÌĮ\u0301'.toLocaleLowerCase('lt')==='i\u0307\u0300į\u0307\u0301' ?42:0"#,
+    );
+    verify(
+        r#"let ok=false;try {'i'.toLocaleUpperCase(['tr','bad_tag'])}
+        catch(e){ok=e instanceof RangeError}
+        ok && 'i'.toUpperCase()==='I' && 'i'.toLocaleUpperCase(new Intl.Locale('tr'))==='İ' ?42:0"#,
+    );
+    verify(
+        r#"'I\ud800\u0307'.toLocaleLowerCase('tr')==='ı\ud800\u0307' &&
+        'i\u{101fd}\u0307'.toLocaleUpperCase('lt')==='I\u{101fd}'?42:0"#,
+    );
+}
+
+#[test]
+fn locale_compare_coerces_before_negotiation_and_keeps_operands() {
+    verify(
+        r#"let log='';
+        let a={toString(){log+='a';return 'item2'}};
+        let b={toString(){log+='b';return 'item10'}};
+        let tags={get length(){log+='l';return 1},get 0(){log+='t';return 'en'}};
+        let options={get numeric(){log+='n';return true}};
+        String.prototype.localeCompare.call(a,b,tags,options)<0 && log==='abltn'?42:0"#,
+    );
+    verify(
+        r#"let tag='de-u-kn', options={sensitivity:'base',ignorePunctuation:true};
+        let compare=new Intl.Collator(tag,options).compare;
+        Intl.Collator=function(){throw 1};
+        'a-2'.localeCompare('A10',tag,options)===compare('a-2','A10') &&
+        'é'.localeCompare('E','fr',options)===0?42:0"#,
+    );
+    verify(
+        r#"let calls=0, ok=0;
+        let opts={get numeric(){++calls;throw 7}};
+        try {'a'.localeCompare('a','bad_tag',opts)}catch(e){if(e instanceof RangeError)ok++}
+        try {'a'.localeCompare('a','en',opts)}catch(e){if(e===7)ok++}
+        try {'a'.localeCompare({toString(){throw 3}},'bad_tag',opts)}catch(e){if(e===3)ok++}
+        ok===3 && calls===1?42:0"#,
+    );
+}
+
+#[test]
+fn supported_values() {
+    use ruvex_icu4x::engine::LocaleProvider;
+    for key in [
+        "calendar",
+        "collation",
+        "currency",
+        "numberingSystem",
+        "timeZone",
+        "unit",
+    ] {
+        let list = Icu4x.supported_values(key);
+        assert!(!list.is_empty() && list.windows(2).all(|pair| pair[0] < pair[1]));
+        verify(&format!(
+            "let a=Intl.supportedValuesOf('{key}'); Array.isArray(a) && a.length==={} && a[0]==='{}' && a[a.length-1]==='{}' ? 42 : 0",
+            list.len(),
+            list[0],
+            list.last().unwrap()
+        ));
+    }
+    verify(
+        "let n=0,f=Intl.supportedValuesOf,a=f({toString(){n++;return 'unit'}});a[0]='x'; n===1 && f('unit')[0]==='acre' ? 42 : 0",
+    );
+    verify(
+        "let n=0;try{Intl.supportedValuesOf('Unit')}catch(e){if(e instanceof RangeError)n++}try{Intl.supportedValuesOf(Symbol())}catch(e){if(e instanceof TypeError)n++}n===2?42:0",
+    );
+}
+
+#[test]
+fn named_zone_rounding_and_differences() {
+    verify(
+        "let z=Temporal.ZonedDateTime.from('2024-03-10T00:00[America/New_York]');let d=Temporal.Duration.from({hours:13}).round({relativeTo:z,largestUnit:'year',smallestUnit:'hour',roundingIncrement:12,roundingMode:'ceil'});d.days===1&&d.hours===12&&42",
+    );
+    verify(
+        "let z=new Temporal.ZonedDateTime(950868000000000000n,'America/Vancouver');let d=new Temporal.Duration(0,1,0,15,11,30);d.round({smallestUnit:'month',relativeTo:z}).months===2&&d.round({smallestUnit:'month',roundingMode:'halfTrunc',relativeTo:z}).months===1&&42",
+    );
+    verify(
+        "let z=Temporal.ZonedDateTime.from('2010-03-04T23:10+08:00[Antarctica/Casey]');z.round('day').day===5&&z.round({smallestUnit:'day',roundingMode:'floor'}).day===4&&42",
+    );
+    verify(
+        "let a=Temporal.ZonedDateTime.from('2025-11-02T01:01-07:00[America/Vancouver]');let b=a.add({minutes:59});let opts={largestUnit:'day'};a.until(b,opts).minutes===59&&b.since(a,opts).minutes===59&&b.round('minute').equals(b)&&42",
+    );
+    verify(
+        "let z=Temporal.ZonedDateTime.from('1919-03-31[America/Toronto]');z.hour===0&&z.minute===30&&z.add({hours:11,minutes:45}).round('day').day===1&&42",
+    );
+    verify(
+        "let z=Temporal.ZonedDateTime.from('2024-03-10T00:00[America/New_York]');let d=Temporal.Duration.from({hours:11,minutes:30});d.round({smallestUnit:'day',relativeTo:z}).days===1&&d.round({smallestUnit:'day',roundingMode:'halfTrunc',relativeTo:z}).days===0&&42",
+    );
+}
+#[test]
+fn historical_offset_precision_is_observable() {
+    verify(
+        "let d=Temporal.Duration.from({days:1});let seconds=relativeTo=>d.total({unit:'seconds',relativeTo});seconds('1952-10-15T23:59:59-11:20[Pacific/Niue]')===86420&&seconds('1952-10-15T23:59:59-11:20:00[Pacific/Niue]')===86400&&42",
+    );
+    verify(
+        "let n=0;try{Temporal.ZonedDateTime.from({year:1970,month:1,day:1,offset:'-00:45',timeZone:'Africa/Monrovia'})}catch(e){if(e instanceof RangeError)n++}n===1&&42",
+    );
+}
+#[test]
+fn zoned_duration_uses_actual_elapsed_time() {
+    verify(
+        "let relativeTo='2024-03-10T00:00[America/New_York]';let d=Temporal.Duration.from({days:1});d.total({unit:'hours',relativeTo})===23 && Temporal.Duration.compare(d,{hours:24},{relativeTo})===-1 && d.round({largestUnit:'hours',relativeTo}).hours===23 &&42",
+    );
+    verify(
+        "let relativeTo='2025-11-02T01:01:00-07:00[America/Vancouver]';Temporal.Duration.from({minutes:59}).total({unit:'days',relativeTo})===59/1500&&42",
+    );
+    verify(
+        "let relativeTo='2024-11-04T00:00[America/New_York]';Temporal.Duration.from({hours:-12}).total({unit:'days',relativeTo})===-12/25&&42",
+    );
+}
+#[test]
+fn transition_boundaries_and_future_rules() {
+    verify(
+        "let t=Temporal.ZonedDateTime.from('2024-03-10T03:00-04:00[America/New_York]');t.subtract({nanoseconds:1}).getTimeZoneTransition('next').equals(t)&&t.add({nanoseconds:1}).getTimeZoneTransition('previous').equals(t)&&t.getTimeZoneTransition('next').month===11&&42",
+    );
+    verify(
+        "let t=Temporal.ZonedDateTime.from('2100-01-01T12:00[Australia/Sydney]');let next=t.getTimeZoneTransition('next');next.year===2100&&next.month===4&&next.getTimeZoneTransition('previous').month===10&&42",
+    );
+}
+#[test]
+fn fixed_offsets_preserve_localized_parts() {
+    verify(
+        "let z=new Temporal.ZonedDateTime(0n,'+00:00');let f=new Intl.DateTimeFormat('en',{timeZone:'+00:00',timeZoneName:'short'});let s=z.toLocaleString('en');s.includes('GMT')&&!s.includes('+')&&f.formatToParts(0).map(p=>p.value).join('')===f.format(0)&&42",
+    );
+    verify(
+        "let z=new Temporal.ZonedDateTime(0n,'+00:30');z.toLocaleString('en').includes('GMT+0:30')&&42",
+    );
+}
+#[test]
+fn legacy_date_methods_share_intl_options() {
+    verify(
+        "let d=new Date(0);let o={dateStyle:'full',timeZone:'UTC'};d.toLocaleString('ja',o)===new Temporal.PlainDate(1970,1,1).toLocaleString('ja',o)&&42",
+    );
+    verify("let d=new Date(NaN);d.toLocaleString('invalid_locale')==='Invalid Date'&&42");
+    verify(
+        "let d=new Date(0);let n=0;try{d.toLocaleTimeString('en',{dateStyle:'short'})}catch(e){if(e instanceof TypeError)n++}try{d.toLocaleDateString('en',{timeStyle:'short'})}catch(e){if(e instanceof TypeError)n++}n===2&&42",
+    );
+}
+#[test]
+fn temporal_locale_methods_use_date_time_format() {
+    verify(
+        "let z=new Temporal.ZonedDateTime(0n,'+01:00');let n=0;try{z.toLocaleString('en',{timeZone:'UTC'})}catch(e){if(e instanceof TypeError)n++}try{new Intl.DateTimeFormat('en').format(z)}catch(e){if(e instanceof TypeError)n++}n===2&&42",
+    );
+    verify(
+        "let z=new Temporal.ZonedDateTime(0n,'Europe/Vienna');z.toLocaleString('en',{hour:'numeric'})===new Intl.DateTimeFormat('en',{hour:'numeric',timeZone:'Europe/Vienna'}).format(0)&&42",
+    );
+    verify(
+        "let n=0;for(let t of [new Temporal.PlainYearMonth(2020,1),new Temporal.PlainMonthDay(1,2)]){try{t.toLocaleString('en-US')}catch(e){if(e instanceof RangeError)n++}}n===2&&42",
+    );
+    verify(
+        "let n=0;for(let t of [new Temporal.PlainYearMonth(2020,1),new Temporal.PlainMonthDay(1,2)]){try{t.toLocaleString('en-US',{timeStyle:'long'})}catch(e){if(e instanceof TypeError)n++}}n===2&&42",
+    );
+    verify(
+        "let n=0;for(let t of [new Temporal.PlainDate(2020,1,2),new Temporal.PlainTime()]){try{t.toLocaleString('en',{dateStyle:'full',timeStyle:'short'})}catch(e){if(e instanceof TypeError)n++}}n===2&&42",
+    );
+    verify(
+        "let d=Temporal.PlainDate.from('2024-05-17');d.toLocaleString('en-US')===new Intl.DateTimeFormat('en-US').format(d) && 42",
+    );
+    verify(
+        "let t=Temporal.PlainDateTime.from('2024-05-17T23:01');let count=0;let s=t.toLocaleString('en-US',{get hourCycle(){count++;return 'h23'}});count===1 && s===new Intl.DateTimeFormat('en-US',{hourCycle:'h23'}).format(t) && 42",
+    );
+    verify(
+        "let t=Temporal.PlainTime.from('16:10');t.toLocaleString('en-US')===new Intl.DateTimeFormat('en-US').format(t) && 42",
+    );
+    verify(
+        "let d=new Temporal.Instant(0n),o={timeZone:'Asia/Tokyo'};d.toLocaleString('en-US',o)===new Intl.DateTimeFormat('en-US',o).format(d) && 42",
+    );
+    verify(
+        "let n=0;try{Temporal.PlainDate.prototype.toLocaleString.call({}, {get length(){n++}})}catch(e){if(e instanceof TypeError && n===0)n=42}n",
+    );
+}
+
+#[test]
+fn instant_named_zone_output() {
+    verify(
+        "new Temporal.Instant(123n).toString({timeZone:'africa/monrovia'})==='1969-12-31T23:15:30.000000123-00:45'?42:0",
+    );
+    verify(
+        "new Temporal.Instant(-1n).toString({timeZone:'2020-07-01T12:00Z[Europe/Paris]'})==='1970-01-01T00:59:59.999999999+01:00'?42:0",
+    );
+    verify(
+        "let t=Temporal.Instant.from('2024-03-10T06:59:59.999Z');t.toString({timeZone:'America/New_York',smallestUnit:'second',roundingMode:'ceil'})==='2024-03-10T03:00:00-04:00'?42:0",
+    );
+}
+
+#[test]
+fn named_zone_arithmetic() {
+    verify(
+        "let d=Temporal.PlainDate.from('1919-03-31'),z=d.toZonedDateTime('America/Toronto'); z.hour===0 && z.minute===30 && z.hoursInDay===23.5 && z.startOfDay().equals(z) && z.withPlainTime().equals(z) && z.withPlainTime('00:00').hour===1 && 42",
+    );
+    verify(
+        "let z=Temporal.PlainDate.from('2011-12-30').toZonedDateTime('Pacific/Apia');z.day===31 && z.hour===0 && 42",
+    );
+    verify(
+        "let z=Temporal.ZonedDateTime.from('2024-03-09T12:00[America/New_York]');z.add({days:1}).hour===12&&z.add({hours:24}).hour===13&&z.add({days:1}).hoursInDay===23?42:0",
+    );
+    verify(
+        "let s='2024-11-03T01:30[America/New_York]',f=Temporal.ZonedDateTime.from;f(s,{disambiguation:'later'}).epochMilliseconds-f(s).epochMilliseconds===3600000?42:0",
+    );
+    verify(
+        "let z=new Temporal.ZonedDateTime(0n,'africa/monrovia'); z.offset==='-00:44:30'&&z.timeZoneId==='Africa/Monrovia'&&z.toString()==='1969-12-31T23:15:30-00:45[Africa/Monrovia]'?42:0",
+    );
+}
+
+#[test]
+fn localized_hours_and_short_calendar_fields() {
+    verify(
+        "let z=new Temporal.Instant(0n); z.toLocaleString('en',{hourCycle:'h24',timeZone:'UTC'}).includes('24:00:00')&&z.toLocaleString('en',{hourCycle:'h11',timeZone:'UTC'}).includes('0:00:00')&&42",
+    );
+    verify(
+        "let f=new Intl.DateTimeFormat('en',{numberingSystem:'arab',hourCycle:'h24',hour:'numeric',minute:'numeric',timeZone:'UTC'});let p=f.formatToParts(0);p[0].type==='hour'&&p[0].value==='٢٤'&&f.formatToParts(46800000)[0].value==='١٣'&&42",
+    );
+    verify(
+        "let d=new Temporal.PlainDate(1970,1,1);d.toLocaleString('en',{weekday:'short'})==='Thu'&&d.toLocaleString('en',{era:'short'}).includes('AD')&&42",
+    );
+}
+
+#[test]
+fn duration_formatter_records_and_parts() {
+    verify(
+        "let f=new Intl.DurationFormat('en',{hours:'numeric',minutesDisplay:'auto',secondsDisplay:'auto',fractionalDigits:0});f.format({hours:1,nanoseconds:1})==='1:00:00'&&f.format({hours:1})==='1'&&42",
+    );
+    verify(
+        "let f=new Intl.DurationFormat('en',{style:'digital',fractionalDigits:3});let r=f.resolvedOptions();r.minutes==='2-digit'&&r.millisecondsDisplay==='auto'&&f.format('PT1H2M3.4567S')==='1:02:03.456'&&42",
+    );
+    verify(
+        "let f=new Intl.DurationFormat('en',{style:'long'});let d=Temporal.Duration.from('P2DT3H');let p=f.formatToParts(d);p[0].unit==='day'&&p.map(x=>x.value).join('')===d.toLocaleString('en',{style:'long'})&&42",
+    );
+    verify(
+        "let f=new Intl.DurationFormat('en');let d=Temporal.Duration.from('PT1M');Object.defineProperty(Temporal.Duration.prototype,'minutes',{get(){throw 1}});f.format(d)===f.format({minutes:1})&&42",
+    );
+    verify(
+        "let a=[];try{new Intl.DurationFormat('en',{hours:'numeric',minutes:'long',get minutesDisplay(){a.push(1)},get seconds(){throw 2}})}catch(e){if(!(e instanceof RangeError))throw e}a.length===1&&42",
+    );
+}
+
+#[test]
+fn list_formatter_and_string_iterators() {
+    verify(
+        "let f=new Intl.ListFormat('en');f.format(['x','y','z'])==='x, y, and z'&&f.format('ab')==='a and b'&&f.format()===''&&42",
+    );
+    verify(
+        "let f=new Intl.ListFormat('en',{type:'disjunction'});let p=f.formatToParts(['x','y']);p.length===3&&p[0].type==='element'&&p[1].value===' or '&&p[2].value==='y'&&42",
+    );
+    verify(
+        "let log=[];function* g(){try{yield 'first';yield 3;yield 'never'}finally{log.push('closed')}}try{new Intl.ListFormat().format(g())}catch(e){if(!(e instanceof TypeError))throw e}log[0]==='closed'&&42",
+    );
+    verify("let f=new Intl.ListFormat('en');f.format(['\\uD800','x']).charCodeAt(0)===55296&&42");
+}
+
+#[test]
+fn relative_time_literals_numeric_parts_and_conversion_order() {
+    verify(
+        "let f=new Intl.RelativeTimeFormat('zh',{numeric:'auto'}); let p=f.formatToParts(-2,'days'); p.length===1&&p[0].type==='literal'&&p[0].value==='前天'&&f.format(1,'day')==='明天'&&42",
+    );
+    verify(
+        "let f=new Intl.RelativeTimeFormat('pl');f.format(2,'days')==='za 2 dni'&&f.format(-1,'day')==='1 dzień temu'&&42",
+    );
+    verify(
+        "let f=new Intl.RelativeTimeFormat('en');let p=f.formatToParts(1.25,'hours');p.map(x=>x.value).join('')===f.format(1.25,'hour')&&p[1].unit==='hour'&&f.format(-0,'second')==='0 seconds ago'&&42",
+    );
+    verify(
+        "let f=new Intl.RelativeTimeFormat('en');let a=[];let n={valueOf(){a.push(1);return 1}};let u={toString(){a.push(2);return 'day'}};f.format(n,u)==='in 1 day'&&a.join('')==='12'&&42",
+    );
+}
+
+#[test]
+fn localized_names_and_code_fallbacks() {
+    verify(
+        "let n=new Intl.DisplayNames('zh-CN',{type:'region'});n.of('cn')==='中国'&&n.of('US')==='美国'&&42",
+    );
+    verify(
+        "let n=new Intl.DisplayNames('en',{type:'language'});let s=new Intl.DisplayNames('en',{type:'language',languageDisplay:'standard'});n.of('en-gb')==='British English'&&s.of('en-GB')==='English (United Kingdom)'&&42",
+    );
+    verify(
+        "let f=(type,code)=>new Intl.DisplayNames('en',{type}).of(code);f('script','latn')==='Latin'&&f('currency','usd')==='US Dollar'&&f('calendar','GREGORY')==='Gregorian'&&f('dateTimeField','month')==='month'&&42",
+    );
+    verify(
+        "let n=new Intl.DisplayNames('en',{type:'region',fallback:'none'});n.of('QZ')===undefined&&new Intl.DisplayNames('en',{type:'region'}).of('qz')==='QZ'&&42",
+    );
+    verify(
+        "let a=[];let n=new Intl.DisplayNames('en',{get type(){a.push(1);return 'region'}});n.of({toString(){a.push(2);return 'CA'}})==='Canada'&&a.join('')==='12'&&42",
+    );
+}
+
+#[test]
+fn segment_views_and_cursors_remain_independent() {
+    verify(
+        r#"class Custom extends Intl.Segmenter {}
+        const s = new Custom("de").segment("a\u0301\u{1f600}\ud800");
+        const all = [...s];
+        const a = s[Symbol.iterator](), b = s[Symbol.iterator]();
+        all.length === 3 && all[2].index === 4 && all[2].segment === "\ud800" &&
+        a.next().value.index === 0 && s.containing(3).index === 2 &&
+        s.containing(1).index === 0 && b.next().value.index === 0 &&
+        a.next().value.index === 2 && s.containing(5) === undefined && 42"#,
+    );
+    verify(
+        r#"const v = [...new Intl.Segmenter("en",{granularity:"word"}).segment("hi!")];
+        v[0].isWordLike && !v[1].isWordLike && v[1].input === "hi!" && 42"#,
+    );
+}
+
+#[test]
+fn two_digit_years_outside_the_default_century() {
+    verify(
+        r#"
+        const date = Date.UTC(1807, 4, 1);
+        const short = new Intl.DateTimeFormat("en-US", { dateStyle: "short", timeZone: "UTC" });
+        const arab = new Intl.DateTimeFormat("en-US-u-nu-arab", { year: "2-digit", timeZone: "UTC" });
+        const full = new Intl.DateTimeFormat("en-US", { year: "numeric", timeZone: "UTC" });
+        short.format(date) === "5/1/07" &&
+        arab.formatToParts(date).find(p => p.type === "year").value === "٠٧" &&
+        full.format(date) === "1807" && 42
+        "#,
+    );
+}
+
+#[test]
+fn localized_range_boundaries_and_sources() {
+    verify(
+        r#"
+        const fmt = new Intl.DateTimeFormat("en-US-u-nu-arab", {
+            month: "long", day: "numeric", year: "numeric", timeZone: "UTC"
+        });
+        const start = Date.UTC(2025, 1, 2);
+        function check(end, months, years) {
+            const parts = fmt.formatRangeToParts(start, end);
+            return parts.map(p => p.value).join("") === fmt.formatRange(start, end)
+                && parts.filter(p => p.type === "month").map(p => p.source).join() === months
+                && parts.filter(p => p.type === "year").map(p => p.source).join() === years;
+        }
+        const pair = "startRange,endRange";
+        check(Date.UTC(2025, 1, 17), "shared", "shared") &&
+        check(Date.UTC(2025, 2, 17), pair, "shared") &&
+        check(Date.UTC(2026, 1, 17), pair, pair) && 42
+        "#,
+    );
+}
+
+#[test]
+fn date_field_width_and_numbering_system() {
+    verify(
+        r#"
+        const instant = Date.UTC(2025, 0, 1, 9, 14, 3, 127);
+        const day = new Intl.DateTimeFormat("de-DE", {
+            weekday: "short", month: "long", day: "numeric", timeZone: "UTC"
+        });
+        const time = new Intl.DateTimeFormat("en-US-u-nu-arab", {
+            hour: "numeric", minute: "numeric", second: "numeric",
+            fractionalSecondDigits: 3, timeZone: "UTC"
+        });
+        const parts = time.formatToParts(instant);
+        day.formatToParts(instant).find(p => p.type === "weekday").value === "Mi." &&
+        time.format(instant).includes("٠٣٫١٢٧ AM") &&
+        parts.map(p => p.value).join("") === time.format(instant) &&
+        parts.find(p => p.type === "fractionalSecond").value === "١٢٧" && 42
+        "#,
+    );
+}
+
+#[test]
+fn currency_inventory_includes_historical_display_names() {
+    verify(
+        r#"
+        const codes = Intl.supportedValuesOf("currency");
+        const display = new Intl.DisplayNames("en", {type: "currency", fallback: "none"});
+        codes.includes("DEM") && codes.includes("XAU") &&
+        codes.every(code => typeof display.of(code) === "string") &&
+        new Intl.NumberFormat("en", {style: "currency", currency: "DEM"})
+            .resolvedOptions().currency === "DEM" && 42
+        "#,
+    );
+}
+
+#[test]
+fn collations_require_registered_unicode_keywords() {
+    verify(
+        r#"
+        const types = Intl.supportedValuesOf("collation");
+        const cs = new Intl.Collator("cs", {collation: "digits-after"});
+        const es = new Intl.Collator("es", {collation: "trad"});
+        !types.includes("digits-after") && types.includes("trad") &&
+        cs.resolvedOptions().collation === "default" &&
+        cs.compare("1", "a") < 0 && es.resolvedOptions().collation === "trad" && 42
+        "#,
     );
 }

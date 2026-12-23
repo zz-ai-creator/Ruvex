@@ -4,13 +4,7 @@ use super::*;
 use ruvex_heap::{Data, Handle, Iteration, PayloadKey};
 
 pub(super) fn result(c: &mut Invocation<'_>, value: Slot, done: bool) -> Step {
-    let out = c.heap.object()?;
-    for (key, v) in [("value", value), ("done", Value::Boolean(done))] {
-        let mut name = c.heap.buffer(key.len())?;
-        name.extend(key.encode_utf16());
-        c.heap.define_initial(out, name, Data::ordinary(v))?;
-    }
-    Ok(Some(Value::Object(out)))
+    Ok(Some(Value::Object(c.heap.iterator_result(value, done)?)))
 }
 pub(super) fn resume(c: &mut Invocation<'_>, method: Method, value: Slot) -> Step {
     use ruvex_heap::GeneratorState::*;
@@ -53,13 +47,21 @@ pub(super) fn resume(c: &mut Invocation<'_>, method: Method, value: Slot) -> Ste
 }
 
 fn done(c: &mut Invocation<'_>, iterator: Handle) -> Step {
+    let reply = result(c, Value::Undefined, true)?;
     c.heap.advance_iterator(iterator, None)?;
-    result(c, Value::Undefined, true)
+    Ok(reply)
 }
 fn next(c: &mut Invocation<'_>, text: bool) -> Step {
     let Value::Object(iterator) = c.receiver else {
         return Err(TYPE);
     };
+    if !text
+        && c.phase == 0
+        && c.output.is_none()
+        && let Some(result) = c.heap.try_array_iterator_step(iterator)?
+    {
+        return Ok(Some(Value::Object(result)));
+    }
     let (kind, owner, index) = c.heap.iterator_state(iterator)?.ok_or(TYPE)?;
     if matches!(
         kind,

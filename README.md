@@ -30,20 +30,19 @@ cargo rv "let price = 14; price * 3"  # 42
 
 ## Performance
 
-Median **nanoseconds per warm script execution** on Windows x86-64, lower is faster. Each engine reuses a compiled script and execution context. The Ruvex benchmark uses a development snapshot with changes after the Test262 revision above.
+QuickJS-NG 0.18.0 · V8 15.8.62.23-rusty · Boa 0.22.0
 
-| Script | Ruvex | V8 | QuickJS-NG | Boa |
-| --- | ---: | ---: | ---: | ---: |
-| 6 × 7 | 50 | 85 | 172 | 169 |
-| Arithmetic × 64 | 3,428 | 500 | 2,895 | 42,242 |
-| Function calls × 32 | 1,968 | 475 | 2,682 | 78,874 |
-| Property updates × 32 | 4,454 | 453 | 2,298 | 22,708 |
-| String appends × 16 | 3,031 | 484 | 1,424 | 12,817 |
-| Sum loop × 100 | 1,502 | 239 | 4,053 | 14,971 |
+Warm execution on Windows x86-64, 16 rounds per script. The table records the development baseline before the targeted changes in the linked report. Each cell shows the number of scripts with a lower Ruvex median and the median of per-script Ruvex/reference time ratios. Below 1× favors Ruvex.
 
-Ruvex recorded a lower median than QuickJS-NG in 3 of 6 scripts, V8 in 1 of 6 and Boa in 6 of 6. String appends took 2.13 times as long as QuickJS-NG. The scalar row includes host entry and result checks. These six microbenchmarks do not predict application throughput.
+| Group | QuickJS-NG | V8 | Boa |
+|---|---:|---:|---:|
+| Basic scripts | 5/24 · 3.19× | 2/24 · 15.92× | 15/24 · 0.86× |
+| Composite scripts | 1/12 · 4.68× | 0/12 · 28.32× | 7/12 · 0.94× |
+| Scaled Boa workloads | 0/3 · 3.78× | 0/3 · 13.98× | 1/3 · 1.07× |
 
-[Exact scripts, versions, fresh-task costs and measurement method](docs/performance.md)
+A separate 16-pair rerun reduced median paired time for arithmetic by 65.7%, calls by 50.0%, UTF-16 reads by 18.9% and sorting by 20.8%. Shared host load limits precision.
+
+[All 39 results, versions, limitations and reproduction](docs/performance.md)
 
 ## How it runs
 

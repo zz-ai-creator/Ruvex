@@ -1450,7 +1450,8 @@ impl Emitter<'_> {
                         let register = self.operand(expr, width + 1)?;
                         self.control.end_post_test(&mut self.words, register)?;
                     } else {
-                        self.control.end_pre_test(&mut self.words)?;
+                        self.control
+                            .end_pre_test(&mut self.words, &mut self.region)?;
                     }
                     completion = function.is_none();
                 }

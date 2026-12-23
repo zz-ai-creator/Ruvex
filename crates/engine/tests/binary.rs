@@ -508,3 +508,26 @@ fn super_indexed_writes_distinguish_target_and_receiver() {
         check(src);
     }
 }
+
+#[test]
+fn typed_spread_before_symbol_lookup() {
+    for ctor in [
+        "Int8Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float16Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array",
+        "BigUint64Array",
+    ] {
+        let n = if ctor.starts_with("Big") { "42n" } else { "42" };
+        check(&format!(
+            "let a=new {ctor}(1);a[0]={n};[...a][0]==={n}&&((x)=>x)(...a)==={n}&&42"
+        ));
+    }
+}

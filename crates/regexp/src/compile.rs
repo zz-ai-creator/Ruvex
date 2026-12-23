@@ -704,6 +704,19 @@ impl Builder<'_> {
                 }
                 test = Predicate(Test::Range(a, b), false);
             }
+            // Union overlapping intervals while parsing, before growing storage.
+            // Restrict the lookback to this class and preserve class escapes.
+            if self.p.members.len() - start >= 32
+                && let Predicate(Test::Range(lo, hi), false) = test
+                && let Some(Predicate(Test::Range(a, b), false)) =
+                    self.p.members[start..].last_mut()
+                && lo <= *b
+                && *a <= hi
+            {
+                *a = (*a).min(lo);
+                *b = (*b).max(hi);
+                continue;
+            }
             push(&mut self.p.members, test)?;
         }
         // Only plain disjoint intervals admit a numeric lookup. Scoped

@@ -2,6 +2,42 @@
 mod stepped;
 use stepped::check;
 #[test]
+fn indexed_loops_refresh_lengths_after_callback_and_receiver_changes() {
+    check(
+        r#"let a=Array(64).fill(1),hits=0,s=0;
+        Object.defineProperty(a,8,{get(){hits++;a.length=42;return 1}});
+        for(let i=0;i<a.length;i++)s+=a[i];
+        hits===1&&s"#,
+    );
+    check(
+        r#"let a=[Array(2),Array(5)],s=0;
+        for(let i=0;i<12;i++){let b=a[i&1];s+=b.length}
+        s"#,
+    );
+    check(
+        r#"let hits=0,a={get length(){hits++;return 41}};
+        for(let i=0;i<a.length;i++){}
+        hits"#,
+    );
+}
+
+#[test]
+fn indexed_loop_exits_at_the_first_changed_element() {
+    check(
+        r#"function first(a,b){for(let i=0;i<b.length;i++){if(a[i]!==b[i]) return i}return -1}
+    let a=Array(64).fill(0),b=Array(64).fill(0),calls=0;
+    Object.defineProperty(a,42,{get(){calls++;return 1}});
+    Object.defineProperty(b,43,{get(){throw 1}});
+    let result=first(a,b);calls===1&&result"#,
+    );
+    check(
+        r#"function scan(a,b){for(let i=0;i<b.length;i++){if(a[i]!==b[i]) return i}return -1}
+    let a=Array(64).fill(0),b=Array(64).fill(0);
+    a[42]=NaN;b[42]=NaN;scan(a,b)"#,
+    );
+}
+
+#[test]
 fn clamp() {
     check(
         r#"let a=new Uint8ClampedArray([-1,2.5,3.5,255.9,NaN]);a[0]===0&&a[1]===2&&a[2]===4&&a[3]===255&&a[4]===0?42:0"#,
@@ -680,6 +716,15 @@ fn from_mapper_check() {
 }
 
 #[test]
+fn locale_without_provider_uses_no_arguments() {
+    check(
+        r#"Number.prototype.toLocaleString=function(){return arguments.length};
+        [1].toLocaleString('fr',{})==='0' &&
+        new Uint8Array([2]).toLocaleString('fr',{})==='0' ? 42 : 0"#,
+    );
+}
+
+#[test]
 fn locale_number() {
     check(r#"new Int16Array([-1,42]).toLocaleString()==='-1,42'?42:0"#);
 }
@@ -761,5 +806,37 @@ fn dense_search_resumes_and_preserves_observable_lookups() {
         r#"let a=[0,1,2,3], n=0;
  let p=new Proxy(a,{get(t,k){n++;return t[k]}});
  Array.prototype.includes.call(p,2)&&n===4?42:0"#,
+    );
+}
+
+#[test]
+fn dense_search_mixed_payloads_stop_at_observable_reads() {
+    check(
+        r#"let s=Symbol("x"),a=[];for(let i=0;i<75;i++)a.push({});
+ a[30]=Symbol("x");a[31]=s;a[32]="a"+"b";a[64]=123456789012345678901n;
+ a.includes(s)&&a.indexOf(s)===31&&a.lastIndexOf("ab")===32&&
+ a.indexOf(123456789012345678901n)===64&&!a.includes(Symbol("x"))?42:0"#,
+    );
+    check(
+        r#"let key="z".repeat(100),a=[null,0,1,2,3,4,5,6,key],n=0;
+ Object.defineProperty(a,3,{get(){n++;a[5]=key;return "other"}});
+ a.indexOf("z".repeat(100))===5&&n===1&&a.lastIndexOf(key)===8&&
+ a.lastIndexOf(key,7)===5&&n===1?42:0"#,
+    );
+}
+
+#[test]
+fn numeric_sort_comparators_preserve_stability_and_effects() {
+    check(
+        r#"let a=[4,1,3,2,-0,0,1],b=a.toSorted((x,y)=>x-y);
+        let c=b.toSorted((x,y)=>y-x);
+        Object.is(b[0],-0)&&Object.is(b[1],0)&&c.join()==="4,3,2,1,1,0,0"&&
+        a.sort((x,y)=>NaN).join()==="4,1,3,2,0,0,1"&&42"#,
+    );
+    check(
+        r#"let a=[5,2,3,1],hits=0;
+        try{a.sort((x,y)=>{if(++hits===2)throw 42;return x-y})}
+        catch(e){if(e!==42)throw e}
+        hits===2&&a.join()==="5,2,3,1"&&42"#,
     );
 }

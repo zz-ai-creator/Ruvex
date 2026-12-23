@@ -20,19 +20,27 @@ extern crate alloc;
 mod affixes;
 mod aliases;
 #[cfg(feature = "intl-bundled")]
+mod breaks;
+#[cfg(feature = "intl-bundled")]
 mod dates;
 #[cfg(feature = "intl-bundled")]
 mod digits;
 #[cfg(feature = "intl-bundled")]
+mod joins;
+#[cfg(feature = "intl-bundled")]
 mod lists;
 #[cfg(feature = "intl-bundled")]
 mod lookup;
+#[cfg(feature = "intl-bundled")]
+mod names;
 #[cfg(feature = "intl-bundled")]
 mod parts;
 #[cfg(feature = "intl-bundled")]
 mod precision;
 #[cfg(feature = "intl-bundled")]
 mod regions;
+#[cfg(feature = "intl-bundled")]
+mod relative;
 #[cfg(feature = "intl-bundled")]
 mod zones;
 use alloc::string::{String, ToString};
@@ -45,6 +53,83 @@ pub struct Icu4x;
 
 #[cfg(feature = "intl-bundled")]
 impl engine::LocaleProvider for Icu4x {
+    fn supported_values(&self, key: &str) -> &[&str] {
+        match key {
+            "calendar" => &[
+                "buddhist",
+                "chinese",
+                "coptic",
+                "dangi",
+                "ethioaa",
+                "ethiopic",
+                "gregory",
+                "hebrew",
+                "indian",
+                "islamic-civil",
+                "islamic-tbla",
+                "islamic-umalqura",
+                "iso8601",
+                "japanese",
+                "persian",
+                "roc",
+            ],
+            "collation" => lists::COLLATIONS,
+            "currency" => lists::CURRENCIES,
+            "numberingSystem" => lists::NUMBERING,
+            "timeZone" => lists::ZONES,
+            "unit" => lists::UNITS,
+            _ => &[],
+        }
+    }
+    fn relative_pattern(
+        &self,
+        locale: &str,
+        unit: &str,
+        style: &str,
+        value: f64,
+        category: Option<&str>,
+    ) -> Option<&'static str> {
+        relative::pattern(locale, unit, style, value, category)
+    }
+    fn display_name(
+        &self,
+        locale: &str,
+        kind: &str,
+        code: &str,
+        style: &str,
+        dialect: bool,
+    ) -> Option<alloc::borrow::Cow<'static, str>> {
+        names::display(locale, kind, code, style, dialect)
+    }
+    fn next_segment(
+        &self,
+        _locale: &str,
+        granularity: &str,
+        input: &[u16],
+        work: &mut u64,
+    ) -> Option<(usize, bool)> {
+        breaks::next(input, granularity, work)
+    }
+    fn list_patterns(
+        &self,
+        locale: &str,
+        kind: &str,
+        style: &str,
+    ) -> Option<&'static [(&'static str, &'static str); 4]> {
+        let index = match kind {
+            "conjunction" => 0,
+            "disjunction" => 3,
+            "unit" => 6,
+            _ => return None,
+        };
+        let width = match style {
+            "long" => 0,
+            "short" => 1,
+            "narrow" => 2,
+            _ => return None,
+        };
+        Some(&joins::lookup(locale.split("-u-").next()?)[index + width])
+    }
     fn lookup<'a>(&self, base: &'a str) -> Option<&'a str> {
         lookup::prefix(base)
     }
@@ -329,6 +414,12 @@ impl engine::LocaleProvider for Icu4x {
     }
     fn time_zone_offset(&self, name: &str, unix_seconds: i64) -> Option<i32> {
         zones::offset(name, unix_seconds)
+    }
+    fn time_zone_transition(&self, name: &str, second: i64, forward: bool) -> Option<i64> {
+        zones::transition(name, second, forward)
+    }
+    fn zone_identifiers(&self) -> &'static [(&'static str, &'static str)] {
+        lists::ZONE_NAMES
     }
     fn time_zones(&self, region: &str) -> &[&str] {
         lists::time_zones(region)

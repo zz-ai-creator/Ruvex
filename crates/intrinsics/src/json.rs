@@ -18,15 +18,35 @@ fn escape(units: &[u16], index: usize) -> Option<u8> {
     })
 }
 
+// Reduce independent lanes so the compiler can vectorize the common case.
+// Surrogate pairs crossing a block boundary go through the scalar encoder.
+fn plain_text(units: &[u16]) -> bool {
+    fn special(ch: u16) -> bool {
+        (ch < 32) | (ch == 34) | (ch == 92) | ((ch & 0xf800) == 0xd800)
+    }
+    let mut blocks = units.chunks_exact(8);
+    for block in &mut blocks {
+        if block.iter().fold(false, |any, &ch| any | special(ch)) {
+            return false;
+        }
+    }
+    !blocks.remainder().iter().copied().any(special)
+}
+
 pub fn quote_json(units: &[u16], available: usize) -> Result<Vec<u16>, StorageError> {
+    let plain = units.len() >= 16 && plain_text(units);
     let mut size = 2usize;
-    for i in 0..units.len() {
-        let width = match escape(units, i) {
-            None => 1,
-            Some(b'u') => 6,
-            Some(_) => 2,
-        };
-        size = size.checked_add(width).ok_or(StorageError::Limit)?;
+    if plain {
+        size = size.checked_add(units.len()).ok_or(StorageError::Limit)?;
+    } else {
+        for i in 0..units.len() {
+            let width = match escape(units, i) {
+                None => 1,
+                Some(b'u') => 6,
+                Some(_) => 2,
+            };
+            size = size.checked_add(width).ok_or(StorageError::Limit)?;
+        }
     }
     if text_charge(size)? > available {
         return Err(StorageError::Limit);
@@ -35,24 +55,61 @@ pub fn quote_json(units: &[u16], available: usize) -> Result<Vec<u16>, StorageEr
     output
         .try_reserve_exact(size)
         .map_err(|_| StorageError::Allocation)?;
-    output.push(34);
+    if plain {
+        output.push(34);
+        output.extend_from_slice(units);
+        output.push(34);
+        return Ok(output);
+    }
+    write_quoted(units, |unit| {
+        output.push(unit);
+        Some(())
+    })
+    .ok_or(StorageError::Kind)?;
+    debug_assert_eq!(output.len(), size);
+    Ok(output)
+}
+
+/// Write into private scratch space. Only a successful prefix may be
+/// published. Insufficient space leaves the destination unspecified.
+pub fn quote_json_into(units: &[u16], dst: &mut [u16]) -> Option<usize> {
+    if units.len() > dst.len().checked_sub(2)? {
+        return None;
+    }
+    if units.len() >= 16 && plain_text(units) {
+        let end = units.len() + 1;
+        dst[0] = 34;
+        dst[1..end].copy_from_slice(units);
+        dst[end] = 34;
+        return Some(end + 1);
+    }
+    let mut used = 0;
+    write_quoted(units, |unit| {
+        *dst.get_mut(used)? = unit;
+        used += 1;
+        Some(())
+    })?;
+    Some(used)
+}
+
+fn write_quoted(units: &[u16], mut put: impl FnMut(u16) -> Option<()>) -> Option<()> {
+    put(34)?;
     for (i, &ch) in units.iter().enumerate() {
         if let Some(code) = escape(units, i) {
-            output.push(92);
-            output.push(u16::from(code));
+            put(92)?;
+            put(u16::from(code))?;
             if code == b'u' {
                 for shift in [12, 8, 4, 0] {
                     let digit = (ch >> shift) & 15;
-                    output.push(b"0123456789abcdef"[digit as usize].into());
+                    put(b"0123456789abcdef"[digit as usize].into())?;
                 }
             }
         } else {
-            output.push(ch);
+            put(ch)?;
         }
     }
-    output.push(34);
-    debug_assert_eq!(output.len(), size);
-    Ok(output)
+    put(34)?;
+    Some(())
 }
 
 /// Validate one JSON primitive without converting the number or decoding
@@ -168,6 +225,35 @@ mod tests {
     }
 
     #[test]
+    fn plain_blocks_match_scalar_quoting_at_boundaries() {
+        for len in [15, 16, 17, 23, 24, 25, 65] {
+            for i in 0..len {
+                for ch in [
+                    0, 31, 32, 34, 92, 0x4e00, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0xffff,
+                ] {
+                    let mut input = alloc::vec![97; len];
+                    input[i] = ch;
+                    let mut expected = Vec::new();
+                    write_quoted(&input, |u| {
+                        expected.push(u);
+                        Some(())
+                    })
+                    .unwrap();
+                    let size = expected.len();
+                    let budget = text_charge(size).unwrap();
+                    let mut dst = alloc::vec![42; size + 1];
+                    assert_eq!(quote_json_into(&input, &mut dst), Some(size));
+                    assert_eq!(dst[size], 42);
+                    assert_eq!(&dst[..size], expected);
+                    assert_eq!(quote_json_into(&input, &mut dst[..size - 1]), None);
+                    assert_eq!(quote_json(&input, budget), Ok(expected));
+                    assert_eq!(quote_json(&input, budget - 1), Err(StorageError::Limit));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn string_controls_and_surrogates_fit_exactly() {
         for (units, want) in [
             (
@@ -182,6 +268,11 @@ mod tests {
         ] {
             let expected = want.encode_utf16().collect::<Vec<_>>();
             let space = text_charge(expected.len()).unwrap();
+            let mut scratch = alloc::vec![0; expected.len()];
+            assert_eq!(quote_json_into(units, &mut scratch), Some(expected.len()));
+            assert_eq!(scratch, expected);
+            scratch.pop();
+            assert_eq!(quote_json_into(units, &mut scratch), None);
             assert_eq!(quote_json(units, space), Ok(expected));
             assert_eq!(quote_json(units, space - 1), Err(StorageError::Limit));
         }

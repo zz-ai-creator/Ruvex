@@ -27,11 +27,26 @@ fn field(c: &mut Invocation<'_>, h: Handle, name: &str, value: Slot) -> Result<(
     Ok(())
 }
 
+// Only inline the current realm's intrinsic. A foreign executor must
+// update its own match statics and create exceptions in its own realm.
+fn needs_exec_call(c: &Invocation<'_>, f: Handle) -> Result<bool, Failure> {
+    Ok(c.heap.is_callable(f)?
+        && (c.heap.native(f)?.and_then(Method::resolve) != Some(Method::RegExpExec)
+            || !c.heap.created_in_current_realm(f)?))
+}
+
 pub(super) fn call(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
     let Value::Object(h) = c.receiver else {
         return Err(TYPE);
     };
     let test = method == Method::RegExpTest;
+    // exec requires a RegExp before ToString. Generic test must instead
+    // coerce the input and consult the receiver's potentially custom exec.
+    let direct = if test {
+        None
+    } else {
+        Some(c.heap.regexp_source(h)?.ok_or(TYPE)?)
+    };
     let input = if let Some(v) = c.saved {
         v
     } else {
@@ -54,8 +69,7 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step 
                 return Ok(None);
             };
             if let Some(Value::Object(f)) = exec
-                && c.heap.is_callable(f)?
-                && c.heap.native(f)?.and_then(Method::resolve) != Some(Method::RegExpExec)
+                && needs_exec_call(c, f)?
             {
                 c.phase = 1;
                 c.call_one(f, c.receiver, input);
@@ -64,20 +78,32 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step 
             c.phase = 2;
         }
     }
-    let Some(source) = c.heap.regexp_source(h)? else {
-        return Err(TYPE);
+    let source = match direct {
+        Some(source) => source,
+        None => c.heap.regexp_source(h)?.ok_or(TYPE)?,
     };
     let key = &[108, 97, 115, 116, 73, 110, 100, 101, 120];
-    let last = c.heap.own(h, key)?.ok_or(StorageError::Kind)?.value;
+    // ToLength may suspend while a getter or conversion hook overwrites
+    // lastIndex. Keep the original object rooted until conversion completes.
+    let last = if let Some(original) = c.prototype {
+        Value::Object(original)
+    } else {
+        let value = c.heap.own(h, key)?.ok_or(StorageError::Kind)?.value;
+        if let Value::Object(original) = value {
+            c.prototype = Some(original);
+        }
+        value
+    };
     let Some(number) = c.number_step(last)? else {
         return Ok(None);
     };
+    c.prototype = None;
     let metered_hits = c.metered_literal_hits();
     let Search {
         stateful,
         found,
         indices,
-        groups,
+        mut groups,
         names,
     } = c.with_literal_work(
         source,
@@ -117,29 +143,28 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step 
             }
         }
     }
-    if test {
-        return Ok(Some(Value::Boolean(found.is_some())));
+    let result = if test {
+        Ok(Some(Value::Boolean(found.is_some())))
+    } else {
+        materialize(c, input, found, indices, &mut groups, names)
+    };
+    if groups.capacity() != 0 {
+        c.literal_cache::<LiteralCache>()?.scratch.recycle(groups);
     }
-    materialize(
-        c,
-        input,
-        Search {
-            stateful,
-            found,
-            indices,
-            groups,
-            names,
-        },
-    )
+    result
 }
-fn materialize(c: &mut Invocation<'_>, input: Slot, result: Search) -> Step {
-    let Search {
-        found,
-        indices,
-        groups,
-        names,
-        ..
-    } = result;
+
+type Captures = alloc::vec::Vec<Option<core::ops::Range<usize>>>;
+type Labels = alloc::vec::Vec<(usize, alloc::vec::Vec<u16>)>;
+
+fn materialize(
+    c: &mut Invocation<'_>,
+    input: Slot,
+    found: Option<core::ops::Range<usize>>,
+    indices: bool,
+    groups: &mut Captures,
+    names: Labels,
+) -> Step {
     let Some(range) = found else {
         return Ok(Some(Value::Null));
     };
@@ -158,7 +183,10 @@ fn materialize(c: &mut Invocation<'_>, input: Slot, result: Search) -> Step {
     let mut labels = names.into_iter().peekable();
     let array = c.heap.array()?;
     let positions = if indices { Some(c.heap.array()?) } else { None };
-    for (i, span) in core::iter::once(Some(range)).chain(groups).enumerate() {
+    for (i, span) in core::iter::once(Some(range))
+        .chain(groups.drain(..))
+        .enumerate()
+    {
         let mut part = Value::Undefined;
         let mut pair = Value::Undefined;
         if let Some(span) = span {
@@ -396,7 +424,28 @@ struct LiteralCache {
     // properties survive a call, even if the original object is collected.
     dynamic: VecDeque<(alloc::vec::Vec<u16>, Compiled)>,
     dynamic_bytes: usize,
-    scratch: ruvex_regexp::Scratch,
+    scratch: MatchScratch,
+}
+
+#[derive(Default)]
+struct MatchScratch {
+    matcher: ruvex_regexp::Scratch,
+    groups: Captures,
+}
+
+impl MatchScratch {
+    fn reserved_bytes(&self) -> usize {
+        self.matcher.reserved_bytes()
+            + self.groups.capacity() * core::mem::size_of::<Option<core::ops::Range<usize>>>()
+    }
+
+    fn recycle(&mut self, mut groups: Captures) {
+        groups.clear();
+        self.groups = groups;
+        if self.reserved_bytes() > 128 * 1024 {
+            self.groups = Captures::new();
+        }
+    }
 }
 struct Compiled {
     index: u16,
@@ -602,22 +651,23 @@ impl LiteralCache {
         number: f64,
         test: bool,
         work: &mut u64,
-        scratch: &mut ruvex_regexp::Scratch,
+        scratch: &mut MatchScratch,
     ) -> Result<Search, Failure> {
         let start = if compiled.stateful {
             number as usize
         } else {
             0
         };
-        let mut groups = alloc::vec::Vec::new();
+        let mut groups = Captures::new();
         let found = if !compiled.pattern.has_captures() {
             compiled
                 .pattern
-                .find_with_scratch(text, start, work, scratch)
+                .find_with_scratch(text, start, work, &mut scratch.matcher)
         } else {
+            groups = core::mem::take(&mut scratch.groups);
             compiled
                 .pattern
-                .find_captures(text, start, work, scratch, &mut groups)
+                .find_captures(text, start, work, &mut scratch.matcher, &mut groups)
         };
         if scratch.reserved_bytes() > 128 * 1024 {
             *scratch = Default::default();
@@ -651,6 +701,31 @@ impl LiteralCache {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+    #[test]
+    fn capture_storage_reuses_capacity_without_reusing_values_or_work() {
+        let mut cache = LiteralCache::default();
+        let raw: Vec<_> = "/(a)|(b)/".encode_utf16().collect();
+        let mut work = 10000;
+        let first = cache.search(0, &raw, &[97], 0., true, &mut work).unwrap();
+        let ptr = first.groups.as_ptr();
+        assert_eq!(first.groups, [Some(0..1), None]);
+        cache.scratch.recycle(first.groups);
+        let mut fresh = LiteralCache::default();
+        let mut control = work;
+        let second = cache.dynamic(&raw, &[98], 0., false, &mut work).unwrap();
+        assert_eq!(second.groups.as_ptr(), ptr);
+        assert_eq!(second.groups, [None, Some(0..1)]);
+        assert_eq!(
+            second,
+            fresh.dynamic(&raw, &[98], 0., false, &mut control).unwrap()
+        );
+        assert_eq!(work, control);
+        cache.scratch.recycle(Vec::with_capacity(
+            128 * 1024 / core::mem::size_of::<Option<core::ops::Range<usize>>>() + 1,
+        ));
+        assert_eq!(cache.scratch.groups.capacity(), 0);
+    }
+
     #[test]
     fn dynamic_keys_include_flags_and_preserve_fuel() {
         let mut cache = LiteralCache::default();
@@ -808,6 +883,24 @@ mod tests {
         cache.dynamic(&raw, &[97], 0., true, &mut exact).unwrap();
         assert_eq!(exact, 0);
     }
+    #[test]
+    fn literal_keys_remain_distinct_across_repeated_evictions() {
+        let mut cache = LiteralCache::default();
+        let mut work = 2_000_000;
+        for i in 0u16..300 {
+            for key in [i, i.saturating_sub(4), i] {
+                let raw = alloc::format!("/^{key}$/")
+                    .encode_utf16()
+                    .collect::<Vec<_>>();
+                let text = alloc::format!("{key}").encode_utf16().collect::<Vec<_>>();
+                let result = cache
+                    .search(key * 2, &raw, &text, 0., true, &mut work)
+                    .unwrap();
+                assert_eq!(result.found, Some(0..text.len()));
+            }
+        }
+    }
+
     #[test]
     fn literal_indices_share_capacity_without_aliasing() {
         let mut cache = LiteralCache::default();

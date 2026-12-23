@@ -94,6 +94,9 @@ pub fn binary_constructor(
         return Ok((ctor, proto));
     }
     if method == TypedArray {
+        // Install the intrinsic iterator key before any concrete view escapes.
+        // Array and argument spread need it even without a global Symbol read.
+        symbols::install_family(heap)?;
         let base = callable(heap, "TypedArray", 0, TypedArray)?;
         let common = heap.namespace(Namespace::TypedArray)?;
         heap.defer_methods(base, &tables::TYPED_FACTORIES)?;

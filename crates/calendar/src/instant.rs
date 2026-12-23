@@ -101,12 +101,22 @@ impl Instant {
         precision: Option<i8>,
         offset: Option<i16>,
     ) -> fmt::Result {
+        self.write_iso_seconds(f, precision, offset.map(|v| i32::from(v) * 60))
+    }
+
+    /// Apply historical offsets at second precision, rounding only the displayed suffix.
+    pub fn write_iso_seconds(
+        &self,
+        f: &mut impl fmt::Write,
+        precision: Option<i8>,
+        offset: Option<i32>,
+    ) -> fmt::Result {
         if precision.is_some_and(|p| !(-1..=9).contains(&p))
-            || offset.is_some_and(|v| v.unsigned_abs() >= 1440)
+            || offset.is_some_and(|v| v.unsigned_abs() >= 86400)
         {
             return Err(fmt::Error);
         }
-        let local = self.milliseconds() + i64::from(offset.unwrap_or(0)) * 60_000;
+        let local = self.milliseconds() + i64::from(offset.unwrap_or(0)) * 1000;
         let [y, m, d, h, min, s, _, _] = super::fields(local).ok_or(fmt::Error)?;
         if (0..=9999).contains(&y) {
             write!(f, "{y:04}")?
@@ -132,7 +142,8 @@ impl Instant {
             }
             write!(f, ".{fraction:0width$}")?;
         }
-        if let Some(v) = offset {
+        if let Some(seconds) = offset {
+            let v = (seconds + seconds.signum() * 30) / 60;
             let sign = if v < 0 { '-' } else { '+' };
             write!(f, "{sign}{:02}:{:02}", v.abs() / 60, v.abs() % 60)
         } else {

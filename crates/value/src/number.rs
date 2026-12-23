@@ -202,38 +202,64 @@ impl Decimal {
     }
     pub fn render(n: f64) -> Self {
         let mut out = Self::default();
-        // Safe integers have one exact fixed-point spelling. Larger values
-        // can require a shorter decimal than the integer represented by f64.
-        let integer = n as i64;
-        let magnitude = integer.unsigned_abs();
-        if magnitude < (1 << 53) && integer as f64 == n {
-            let sign = usize::from(integer < 0);
-            if sign != 0 {
-                out.buf[0] = b'-';
-            }
-            if magnitude <= u64::from(u32::MAX) {
-                let mut value = magnitude as u32;
-                out.len = sign + value.checked_ilog10().unwrap_or(0) as usize + 1;
-                for digit in out.buf[sign..out.len].iter_mut().rev() {
-                    // ceil(2^35 / 10) gives the exact quotient for u32.
-                    let q = ((u64::from(value) * 0xcccc_cccd) >> 35) as u32;
-                    *digit = b'0' + (value - q * 10) as u8;
-                    value = q;
-                }
-            } else {
-                let mut value = magnitude;
-                out.len = sign + value.ilog10() as usize + 1;
-                for digit in out.buf[sign..out.len].iter_mut().rev() {
-                    let q = ((u128::from(value) * 0xcccc_cccc_cccc_cccd) >> 67) as u64;
-                    *digit = b'0' + (value - q * 10) as u8;
-                    value = q;
-                }
-            }
+        if let Some(len) = Self::write_integer(n, &mut out.buf) {
+            out.len = len;
         } else {
             out.format(n).expect("decimal digits and exponent fit");
         }
         out
     }
+
+    /// Write the same decimal spelling directly into a UTF-16 scratch buffer.
+    #[inline]
+    pub fn write_utf16(n: f64, dst: &mut [u16; 32]) -> usize {
+        if let Some(len) = Self::write_integer(n, dst) {
+            return len;
+        }
+        let mut out = Self::default();
+        out.format(n).expect("decimal digits and exponent fit");
+        for (unit, byte) in dst.iter_mut().zip(out.as_bytes()) {
+            *unit = u16::from(*byte);
+        }
+        out.len
+    }
+
+    #[inline]
+    fn write_integer<T: From<u8>>(n: f64, dst: &mut [T; 32]) -> Option<usize> {
+        // Safe integers have one exact fixed-point spelling. Larger values
+        // can require a shorter decimal than the integer represented by f64.
+        let integer = n as i64;
+        let magnitude = integer.unsigned_abs();
+        if magnitude < (1 << 53) && integer as f64 == n {
+            let len;
+            let sign = usize::from(integer < 0);
+            if sign != 0 {
+                dst[0] = T::from(b'-');
+            }
+            if magnitude <= u64::from(u32::MAX) {
+                let mut value = magnitude as u32;
+                len = sign + value.checked_ilog10().unwrap_or(0) as usize + 1;
+                for digit in dst[sign..len].iter_mut().rev() {
+                    // ceil(2^35 / 10) gives the exact quotient for u32.
+                    let q = ((u64::from(value) * 0xcccc_cccd) >> 35) as u32;
+                    *digit = T::from(b'0' + (value - q * 10) as u8);
+                    value = q;
+                }
+            } else {
+                let mut value = magnitude;
+                len = sign + value.ilog10() as usize + 1;
+                for digit in dst[sign..len].iter_mut().rev() {
+                    let q = ((u128::from(value) * 0xcccc_cccc_cccc_cccd) >> 67) as u64;
+                    *digit = T::from(b'0' + (value - q * 10) as u8);
+                    value = q;
+                }
+            }
+            Some(len)
+        } else {
+            None
+        }
+    }
+
     fn format(&mut self, n: f64) -> fmt::Result {
         if n.is_nan() {
             return self.write_str("NaN");
@@ -456,6 +482,15 @@ mod tests {
                 let mut general = Decimal::default();
                 general.format(n).unwrap();
                 assert_eq!(Decimal::render(n).as_str(), general.as_str(), "{n}");
+                let mut units = [0; 32];
+                let len = Decimal::write_utf16(n, &mut units);
+                assert!(
+                    units[..len]
+                        .iter()
+                        .copied()
+                        .eq(general.as_str().encode_utf16()),
+                    "{n}"
+                );
             }
         }
     }
@@ -474,7 +509,10 @@ mod tests {
             (-f64::INFINITY, "-Infinity"),
             (0.30000000000000004, "0.30000000000000004"),
         ] {
-            assert_eq!(Decimal::render(n).as_str(), s)
+            assert_eq!(Decimal::render(n).as_str(), s);
+            let mut units = [0; 32];
+            let len = Decimal::write_utf16(n, &mut units);
+            assert!(units[..len].iter().copied().eq(s.encode_utf16()));
         }
     }
 }

@@ -80,3 +80,46 @@ fn unbounded_loop_can_be_stopped_repeatedly() {
     assert_eq!(task.resume(&mut budget), Progress::Paused);
     assert_eq!(budget, 0);
 }
+
+#[test]
+fn completed_result_paths_survive_collection_without_observable_reads() {
+    let program = compile_script(
+        "let x=Object.create({z:1});x.a=[{v:'A'+String.fromCharCode(0,55296)}];Object.defineProperty(x,'g',{get(){x.a=null}});x",
+    ).unwrap();
+    let mut task = Task::start(&program, 65536).unwrap();
+    assert!(task.inspect_result(&[], |_| ()).is_err());
+    assert_eq!(task.resume(&mut 10000), Progress::Object);
+    task.collect().unwrap();
+    assert!(task.inspect_result(&[&[103]], |_| ()).is_err());
+    assert_eq!(task.inspect_result(&[&[122]], |_| ()).unwrap(), None);
+    assert_eq!(
+        task.inspect_result(&[&[97], &[48], &[118]], |value| {
+            value == Progress::Done(Value::String(&[65, 0, 55296]))
+        })
+        .unwrap(),
+        Some(true)
+    );
+    assert_eq!(task.resume(&mut 0), Progress::Object);
+}
+
+#[test]
+fn snapshot_children_outlive_parents_and_keep_their_payloads() {
+    let program = compile_script("({a:{v:'x'+String(42)},b:[42n]})").unwrap();
+    let mut task = Task::start(&program, 65536).unwrap();
+    assert_eq!(task.resume(&mut 10000), Progress::Object);
+    let root = task.into_snapshot().unwrap();
+    let a = root.select(&[&[97]]).unwrap().unwrap();
+    let b = root.select(&[&[98], &[48]]).unwrap().unwrap();
+    drop(root);
+    let s = a.select(&[&[118]]).unwrap().unwrap();
+    drop(a);
+    assert_eq!(s.value(), Progress::Done(Value::String(&[120, 52, 50])));
+    assert_eq!(
+        b.value(),
+        Progress::Done(Value::BigInt {
+            negative: false,
+            words: &[42]
+        })
+    );
+    assert!(b.select(&[&[48]]).is_err());
+}

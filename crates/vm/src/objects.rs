@@ -127,15 +127,22 @@ pub(super) fn canonical_index(n: f64) -> bool {
 
 /// A task-local, direct-mapped cache of candidate field positions.
 /// Entries contain no heap references and grant no access on their own.
-#[derive(Clone, Copy)]
-pub(super) struct FieldHints([u16; 64], u32);
+pub(super) struct FieldHints {
+    offsets: [u16; 64],
+    cursor: u32,
+    pub(super) plans: alloc::vec::Vec<super::initialization::LiteralPlan>,
+}
 
 impl FieldHints {
-    pub(super) const EMPTY: Self = Self([0; 64], 0);
+    pub(super) const EMPTY: Self = Self {
+        offsets: [0; 64],
+        cursor: 0,
+        plans: alloc::vec::Vec::new(),
+    };
 
     #[inline]
     pub(super) fn index_cursor(&mut self) -> &mut u32 {
-        &mut self.1
+        &mut self.cursor
     }
 
     // Reconstructed short names should hit the same slot across allocations.
@@ -155,9 +162,13 @@ impl FieldHints {
     }
 
     #[inline]
+    pub(super) fn offset(&self, literal: u16) -> &u16 {
+        &self.offsets[usize::from(literal) % self.offsets.len()]
+    }
+    #[inline]
     pub(super) fn at(&mut self, literal: u16) -> &mut u16 {
-        let index = usize::from(literal) % self.0.len();
-        &mut self.0[index]
+        let index = usize::from(literal) % self.offsets.len();
+        &mut self.offsets[index]
     }
 }
 
@@ -188,19 +199,27 @@ pub(super) fn store_direct(
         return Ok(false);
     }
     Ok(match key {
-        Value::String(Key::Literal(k)) => heap.replace_hint(
-            h,
-            program.text(k).expect("verified property name"),
-            value,
-            hints.at(k),
-        )?,
+        Value::String(Key::Literal(k)) => {
+            let slot = usize::from(*hints.at(k));
+            if let Some(layout) = hints.plans.first().and_then(|p| p.guard(k, slot))
+                && heap.store_shared_slot(h, layout, slot, value)?
+            {
+                return Ok(true);
+            }
+            heap.replace_hint(
+                h,
+                program.text(k).expect("verified property name"),
+                value,
+                hints.at(k),
+            )?
+        }
         Value::String(k) => {
             if heap.is_realm_global(h)? {
                 return Ok(false);
             }
             match k {
                 Key::Dynamic(id) => {
-                    heap.replace_dynamic_with(h, id, value, |key| hints.dynamic(k, key))?
+                    heap.assign_dynamic_with(h, id, value, |key| hints.dynamic(k, key))?
                 }
                 Key::Empty => heap.replace_hint(h, &[], value, hints.at(0))?,
                 Key::Unit(..) => {
@@ -233,6 +252,24 @@ pub(super) fn read_direct(
     base: Slot,
     index: Slot,
 ) -> Result<Option<Slot>, Failure> {
+    // Primitive string length is an own, non-configurable data property.
+    // Do not coerce computed keys or bypass exotic behavior on wrappers.
+    if let (Value::String(value), Value::String(key)) = (base, index) {
+        let name = text::string(key, program, heap);
+        if name == ruvex_heap::LENGTH {
+            return Ok(Some(Value::Number(
+                text::string(value, program, heap).len() as f64,
+            )));
+        }
+        // A non-index name cannot shadow a UTF-16 element. Revalidate the
+        // descriptor on the active realm's prototype, never the method name.
+        if let Key::Literal(id) = key
+            && !matches!(name.first(), Some(48..=57))
+            && let Some(realm) = heap.realm()
+        {
+            return Ok(heap.load_literal(realm.string, name, hints.at(id), global)?);
+        }
+    }
     let Value::Object(h) = base else {
         return Ok(None);
     };
@@ -733,10 +770,13 @@ impl Access<'_> {
     }
     #[cold]
     fn proxy_chain(&mut self, h: Handle, index: Slot, own_only: bool) -> Result<bool, Failure> {
-        if own_only || self.heap.is_proxy(h)? {
-            return Ok(self.heap.is_proxy(h)?);
+        let proxy = self.heap.is_proxy(h)?;
+        if own_only || proxy {
+            return Ok(proxy);
         }
-        if let Value::Symbol(id) = index {
+        if let Value::String(key) = index {
+            self.proxy_lookup(h, text::string(key, self.program, self.heap), None)
+        } else if let Value::Symbol(id) = index {
             self.proxy_lookup(h, &[], Some(id))
         } else {
             let name = self.key(index)?;

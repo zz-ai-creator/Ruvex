@@ -5,6 +5,8 @@ use stepped::check;
 #[test]
 fn keyed_collections_preserve_identity_order_and_close() {
     for src in [
+        "[...new Set().add(42)][0]",
+        "[...new Map().set('key',42)][0][1]",
         "new Map().set('a',42).get('a')",
         "new Set([1,1,2]).size+40",
         "let k={};let m=new Map([[k,42]]);!m.has({})&&m.get(k)",
@@ -75,4 +77,18 @@ fn weak_keys_survive_suspensions_without_becoming_enumerable() {
     ] {
         check(src)
     }
+}
+
+#[test]
+fn numeric_keys_survive_growth_deletion_and_reinsertion() {
+    check(
+        r#"let m=new Map(),s=new Set();
+        for(let i=-32;i<32;i++){m.set(i,i+1);s.add(i)}
+        m.set(-0,42);m.set(0/0,1);m.set(Math.sqrt(-1),2);
+        s.add(-0);s.add(NaN);s.add(0/0);
+        let ok=m.size===65&&s.size===65&&m.get(NaN)===2&&m.get(0)===42;
+        for(let i=1;i<32;i++)ok=ok&&m.delete(i)&&s.delete(-i);
+        for(let i=1;i<32;i++){m.set(i,i);s.add(-i)}
+        ok&&m.get(30)===30&&s.has(-30)&&m.size===65&&s.size===65&&42"#,
+    );
 }

@@ -59,6 +59,10 @@ impl<V> Properties<V> {
         {
             return Ok(false);
         }
+        // Bulk appends bypass individual insertion.
+        if self.entries.flags().length_writable.is_none() {
+            self.entries.set_length(0);
+        }
         let entries = self.entries.reserve_full(layout.count())?;
         for (key, item) in layout.0 {
             entries.push(Field {
@@ -70,11 +74,310 @@ impl<V> Properties<V> {
     }
 }
 
+/// Bounded, reusable construction metadata. No guest references or values.
+#[derive(Default)]
+pub struct LiteralLayout {
+    keys: [([u16; 7], u8); 12],
+    count: u8,
+    bytes: usize,
+}
+
+impl LiteralLayout {
+    pub fn push(&mut self, name: &[u16]) -> bool {
+        let n = self.len();
+        if n == self.keys.len()
+            || name.len() > 7
+            || matches!(name.first(), Some(48..=57))
+            || self.keys[..n]
+                .iter()
+                .any(|(k, l)| &k[..usize::from(*l)] == name)
+        {
+            return false;
+        }
+        self.keys[n].0[..name.len()].copy_from_slice(name);
+        self.keys[n].1 = name.len() as u8;
+        self.bytes += size_of_val(name);
+        self.count += 1;
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.count)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    pub fn cost<V>(&self) -> usize {
+        self.bytes + self.len() * size_of::<Field<V>>()
+    }
+}
+
+#[cfg(not(target_has_atomic = "ptr"))]
+use alloc::rc::Rc as Owner;
+#[cfg(target_has_atomic = "ptr")]
+use alloc::sync::Arc as Owner;
+
+/// A sealed layout has no guest handles. Individual instances own only
+/// descriptors and a bit mask of removed slots.
+#[derive(Clone)]
+pub struct SharedLayout(Owner<LiteralLayout>);
+
+impl LiteralLayout {
+    pub fn seal(self) -> SharedLayout {
+        SharedLayout(Owner::new(self))
+    }
+}
+
+impl SharedLayout {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn cost<V>(&self) -> usize {
+        self.0.cost::<V>()
+    }
+    #[inline]
+    pub(super) fn key(&self, slot: usize) -> Option<&[u16]> {
+        if slot >= self.len() {
+            return None;
+        }
+        let (units, n) = &self.0.keys[slot];
+        Some(&units[..usize::from(*n)])
+    }
+    #[inline]
+    pub(super) fn slot(&self, removed: u16, i: usize) -> Option<usize> {
+        if i >= self.len() {
+            return None;
+        }
+        if removed == 0 {
+            return Some(i);
+        }
+        let mut active = (!removed) & ((1u16 << self.len()) - 1);
+        for _ in 0..i {
+            active &= active.wrapping_sub(1);
+        }
+        (active != 0).then_some(active.trailing_zeros() as usize)
+    }
+    pub(super) fn position(&self, removed: u16, name: &[u16]) -> Option<usize> {
+        let slot = self.0.keys[..self.len()]
+            .iter()
+            .position(|(units, len)| &units[..usize::from(*len)] == name)?;
+        let bit = 1u16 << slot;
+        if removed & bit != 0 {
+            return None;
+        }
+        Some(slot - (removed & (bit - 1)).count_ones() as usize)
+    }
+}
+
+impl<V> Properties<V> {
+    pub fn has_shared_layout(&self) -> bool {
+        matches!(self.entries, super::Entries::Shared(_, _, 0, _))
+    }
+
+    /// Reuse only a complete, ordered set of text keys. Descriptors and
+    /// deletion masks always belong to the individual receiver.
+    pub fn matching_layout(&self, names: &[&[u16]]) -> Option<SharedLayout> {
+        if self.physical_count() != names.len() || names.is_empty() {
+            return None;
+        }
+        if let super::Entries::Shared(_, layout, 0, _) = &self.entries {
+            return names
+                .iter()
+                .enumerate()
+                .all(|(i, name)| layout.key(i) == Some(*name))
+                .then(|| layout.clone());
+        }
+        let mut layout = LiteralLayout::default();
+        for (i, &name) in names.iter().enumerate() {
+            if !self.entries.matches(i, name) || !layout.push(name) {
+                return None;
+            }
+        }
+        Some(layout.seal())
+    }
+
+    /// Physical slots keep their key across deletion. An absent slot or
+    /// different owner must go through normal lookup, including prototypes.
+    #[inline]
+    pub fn shared_slots(&self, layout: &SharedLayout) -> Option<&[Option<Data<V>>]> {
+        let super::Entries::Shared(data, owner, ..) = &self.entries else {
+            return None;
+        };
+        Owner::ptr_eq(&owner.0, &layout.0).then_some(data)
+    }
+
+    #[inline]
+    pub fn shared_writable(&mut self, layout: &SharedLayout, slot: usize) -> Option<&mut V> {
+        let super::Entries::Shared(data, owner, ..) = &mut self.entries else {
+            return None;
+        };
+        if !Owner::ptr_eq(&owner.0, &layout.0) {
+            return None;
+        }
+        let field = data.get_mut(slot)?.as_mut()?;
+        field.attributes.writable.then_some(&mut field.value)
+    }
+
+    pub fn initialize_layout(
+        &mut self,
+        layout: &SharedLayout,
+        mut value: impl FnMut(usize) -> V,
+    ) -> Result<bool, TryReserveError> {
+        self.try_initialize_layout(layout, |i| Some(value(i)))
+    }
+
+    /// Publish a layout only after every field is available. A missing
+    /// source discards the unpublished buffer without touching the receiver.
+    pub fn try_initialize_layout(
+        &mut self,
+        layout: &SharedLayout,
+        mut value: impl FnMut(usize) -> Option<V>,
+    ) -> Result<bool, TryReserveError> {
+        let flags = self.entries.flags();
+        if self.physical_count() != 0
+            || !flags.extensible
+            || flags.lexical()
+            || flags.length_writable.is_some()
+        {
+            return Ok(false);
+        }
+        let mut data = alloc::vec::Vec::new();
+        data.try_reserve_exact(layout.len())?;
+        for i in 0..layout.len() {
+            let Some(field) = value(i) else {
+                return Ok(false);
+            };
+            data.push(Some(Data::ordinary(field)));
+        }
+        self.entries = super::Entries::Shared(data.into_boxed_slice(), layout.clone(), 0, flags);
+        self.key_bytes = layout.0.bytes;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
     const LAYOUT: StaticLayout<u32> = StaticLayout::checked(&[(&[97], 1), (&[98], 2)]).unwrap();
+
+    #[test]
+    fn matching_records_reuse_only_complete_ordered_keys() {
+        let names: &[&[u16]] = &[&[97], &[98], &[99], &[100]];
+        let mut source = Properties::default();
+        for (i, name) in names.iter().enumerate() {
+            source
+                .define_literal_checked(name, i, |_| Ok::<_, TryReserveError>(()))
+                .unwrap();
+        }
+        let layout = source.matching_layout(names).unwrap();
+        let mut next = Properties::default();
+        assert!(next.initialize_layout(&layout, |i| i + 4).unwrap());
+        let shared = next.matching_layout(names).unwrap();
+        assert!(Owner::ptr_eq(&layout.0, &shared.0));
+        assert!(
+            next.matching_layout(&[&[98], &[97], &[99], &[100]])
+                .is_none()
+        );
+        assert!(next.delete(&[97]));
+        assert!(!next.has_shared_layout());
+        assert!(next.matching_layout(names).is_none());
+    }
+
+    #[test]
+    fn shared_names_survive_independent_deletions_and_promotion() {
+        let mut builder = LiteralLayout::default();
+        for i in 0..12 {
+            assert!(builder.push(&[97 + i]));
+        }
+        let layout = builder.seal();
+        let mut original = Properties::default();
+        assert!(original.initialize_layout(&layout, |i| i).unwrap());
+        for removed in 0..4096u16 {
+            let mut p = Properties::default();
+            assert!(p.initialize_layout(&layout, |i| 100 + i).unwrap());
+            assert!(core::ptr::eq(
+                p.lexical_key(0).unwrap(),
+                original.lexical_key(0).unwrap()
+            ));
+            for i in 0..12 {
+                if removed & (1 << i) != 0 {
+                    assert!(p.delete(&[97 + i]));
+                }
+            }
+            assert!(p.entries.reserve_full(usize::MAX).is_err());
+            let mut pos = 0;
+            for i in 0..12 {
+                let k = [97 + i];
+                let present = removed & (1 << i) == 0;
+                assert_eq!(p.position(&k), present.then_some(pos));
+                for mut hint in [0, pos as u16, u16::MAX] {
+                    assert_eq!(p.hinted(&k, &mut hint), p.get(&k));
+                    if present {
+                        assert_eq!(usize::from(hint), pos);
+                    }
+                }
+                if present {
+                    assert_eq!(p.get(&k).unwrap().value, 100 + usize::from(i));
+                    assert_eq!(p.lexical_key(pos), Some(k.as_slice()));
+                    pos += 1;
+                }
+            }
+            assert_eq!(p.physical_count(), pos);
+            assert!(
+                p.define(vec![49], Data::ordinary(42), |_, _| false)
+                    .unwrap()
+            );
+            assert_eq!(p.indexed(1).unwrap().value, 42);
+            assert_eq!(p.keys().count(), pos + 1);
+            assert_eq!(original.get(&[97]).unwrap().value, 0);
+        }
+        drop(layout);
+        assert_eq!(original.get(&[108]).unwrap().value, 11);
+    }
+
+    #[test]
+    fn name_filter_survives_collisions_deletion_and_bulk_append() {
+        for mut table in [Properties::default(), Properties::array()] {
+            let array = table.length().is_some();
+            for i in 0..10u16 {
+                let name = vec![0xd800, 120 + 32 * i];
+                table
+                    .define(name, Data::ordinary(u32::from(i)), |_, _| false)
+                    .unwrap();
+            }
+            for i in 0..10u16 {
+                assert_eq!(
+                    table.get(&[0xd800, 120 + 32 * i]).unwrap().value,
+                    u32::from(i)
+                );
+            }
+            for i in 4..10u16 {
+                assert!(table.delete(&[0xd800, 120 + 32 * i]));
+            }
+            for i in 0..4u16 {
+                table
+                    .define(vec![100 + i], Data::ordinary(3), |_, _| false)
+                    .unwrap();
+            }
+            assert!(
+                table
+                    .append_static(&LAYOUT, |n| Data::ordinary(*n))
+                    .unwrap()
+            );
+            table
+                .define(vec![49], Data::ordinary(4), |_, _| false)
+                .unwrap();
+            assert_eq!(table.get(&[97]).unwrap().value, 1);
+            assert_eq!(table.get(&[98]).unwrap().value, 2);
+            assert_eq!(table.get(&[101]).unwrap().value, 3);
+            assert!(table.get(&[0xd800, 120 + 32 * 8]).is_none());
+            assert_eq!(table.length().map(|d| d.value), array.then_some(2));
+        }
+    }
 
     #[test]
     fn fixed_names_exclude_duplicates_and_exotic_keys() {

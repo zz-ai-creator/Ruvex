@@ -29,20 +29,28 @@ fn gap(c: &mut Invocation<'_>) -> Result<Option<Slot>, Failure> {
     } else {
         value
     };
-    let mut units = c.heap.buffer(10)?;
-    match value {
-        Value::Number(n) => units.resize((n as usize).min(10), u16::from(b' ')),
-        Value::String(_) => {
-            let s = c.string_units(value).ok_or(StorageError::Kind)?;
-            units.extend_from_slice(&s[..10.min(s.len())])
+    let units = match value {
+        Value::Number(n) if n >= 1. => {
+            let len = (n as usize).min(10);
+            let mut units = c.heap.buffer(len)?;
+            units.resize(len, u16::from(b' '));
+            units
         }
-        _ => (),
-    }
-    Ok(Some(if units.is_empty() {
-        EMPTY
-    } else {
-        Value::String(PayloadKey::Dynamic(c.heap.insert(units)?))
-    }))
+        Value::String(_) => {
+            match c.string_units(value).ok_or(StorageError::Kind)?.len() {
+                0 => return Ok(Some(EMPTY)),
+                1..=10 => return Ok(Some(value)),
+                _ => {}
+            }
+            let mut units = c.heap.buffer(10)?;
+            units.extend_from_slice(&c.string_units(value).ok_or(StorageError::Kind)?[..10]);
+            units
+        }
+        _ => return Ok(Some(EMPTY)),
+    };
+    Ok(Some(Value::String(PayloadKey::Dynamic(
+        c.heap.insert(units)?,
+    ))))
 }
 
 pub(super) fn step(c: &mut Invocation<'_>, first: Slot) -> Step {
@@ -128,7 +136,6 @@ pub(super) fn step(c: &mut Invocation<'_>, first: Slot) -> Step {
             };
             save(c, GAP, space)?;
             save(c, ITEM, first)?;
-            c.output = Some(c.heap.start_sequence(frame(c)?, Vec::new())?);
             c.cursor = HOOK;
         }
         _ => return Err(StorageError::Kind.into()),

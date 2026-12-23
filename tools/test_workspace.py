@@ -96,7 +96,7 @@ class Graph(unittest.TestCase):
 
     def test_files(self):
         self.assertEqual(ws.owners(["crates/vm/src/lib.rs", "docs/build.md"]), {"vm"})
-        self.assertEqual(ws.owners(["research/measure/Cargo.toml"]), set())
+        self.assertEqual(ws.owners(["tools/measurement/Cargo.toml"]), set())
         self.assertEqual(ws.owners(["release/ruvex/Cargo.toml"]), set())
         self.assertEqual(ws.owners([".cargo/config.toml"]), set(ws.DIRS))
         self.assertEqual(ws.owners(["Cargo.lock"]), set(ws.DIRS))
@@ -192,11 +192,6 @@ class Graph(unittest.TestCase):
                              [base + ["tools/dispatch/Cargo.toml"]])
             self.assertEqual(select(["release/ruvex/src/lib.rs"], True),
                              [base + ["release/ruvex/Cargo.toml"]])
-            study = base + ["research/Cargo.toml"]
-            self.assertEqual(select(["research/layout/src/lib.rs"]), [study + ["-p", "study-layout"]])
-            self.assertEqual(select(["research/layout/src/lib.rs"], True), [study + [
-                "-p", "study-dispatch", "-p", "study-layout", "-p", "study-measure", "-p", "study-planning"]])
-            self.assertEqual(select(["research/Cargo.lock"]), [study + ["--workspace"]])
 
     def test_standalone_parser_does_not_pull_in_engine_consumers(self):
         edits = ["release/ruvex/src/lib.rs", "release/ruvex/Cargo.lock"]

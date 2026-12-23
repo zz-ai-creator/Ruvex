@@ -271,3 +271,78 @@ fn iterator_setters_respect_global_and_proxy_own_descriptors() {
         }
     }
 }
+
+#[test]
+fn fresh_iterator_results_keep_key_order_and_own_descriptors() {
+    for source in ["[o,2].values()", "(function*(){yield o;yield 2})()"] {
+        let js = r#"let o={n:40},it=SOURCE;
+        Object.defineProperty(Object.prototype,"done",{set(){throw 1},configurable:true});
+        let a=it.next(),b=it.next(),c=it.next(),d=it.next();
+        delete Object.prototype.done;
+        let ok=a!==b&&c!==d&&a.value===o&&b.value===2&&c.done&&d.done;
+        for(let r of [a,b,c,d]){
+          ok=ok&&Reflect.ownKeys(r).join()==="value,done"&&Object.getPrototypeOf(r)===Object.prototype;
+          for(let k of ["value","done"]){
+            let desc=Object.getOwnPropertyDescriptor(r,k);
+            ok=ok&&desc.configurable&&desc.enumerable&&desc.writable;
+          }
+        }
+        a.done=true;delete c.value;ok&&!b.done&&("value" in d)&&a.value.n+b.value"#;
+        check(&js.replace("SOURCE", source));
+    }
+}
+
+#[test]
+fn array_iteration_observes_growth_holes_reentry_and_exhaustion() {
+    check(
+        r#"let a=[1,,3],it=a.values(),n=it.next().value;
+        let proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,1,{get(){return it.next().value+2}});
+        Object.setPrototypeOf(a,proto);
+        n+=it.next().value;a.push(36);n+=it.next().value;
+        a.length=0;let end=it.next();a.push(7);
+        end.done&&it.next().done&&n"#,
+    );
+    check(
+        r#"let a=[7],it=a.keys(),k=it.next();a.push(9);
+        k.value===0&&it.next().value===1&&it.next().done&&42"#,
+    );
+}
+
+#[test]
+fn array_next_uses_native_identity_and_commits_before_a_throwing_getter() {
+    check(
+        r#"let it=[40].values(),next=it.next;
+        it.next=()=>({value:2});
+        it.next().value+next.call(it).value"#,
+    );
+    check(
+        r#"let a=[1,42],it=a.values();
+        Object.defineProperty(a,0,{get(){throw 7}});
+        try{it.next()}catch(e){e===7&&it.next().value}"#,
+    );
+    check(
+        r#"let o={next:[].values().next};
+        try{o.next()}catch(e){e instanceof TypeError&&42}"#,
+    );
+}
+
+#[test]
+fn direct_generator_resume_preserves_completion_and_abrupt_paths() {
+    check(
+        r#"function* g(){let a=yield 1;let b=yield a+1;return b}
+        let it=g(),first=it.next(99),second=it.next(40,0),end=it.next(42);
+        first.value===1&&second.value===41&&end.done&&it.next(3).done&&end.value"#,
+    );
+    check(
+        r#"function* g(){try{it.next()}catch(e){if(e instanceof TypeError)yield 40}
+        finally{yield 2}}
+        let it=g(),a=it.next().value,b=it.return(9);
+        !b.done&&it.next().value===9&&a+b.value"#,
+    );
+    check(
+        r#"function* g(){try{yield 0}catch(e){return e}}
+        let it=g(),next=it.next;next.call(it);let r=it.throw(42);
+        r.done&&it.next().done&&r.value"#,
+    );
+}

@@ -97,17 +97,14 @@ fn probe(c: &mut Invocation<'_>, op: Method, owner: Handle, first: Slot) -> Step
     };
     // The first lookup consumes any pending getter reply. Batch only cheap
     // comparisons of own data, never crossing an observable property read.
-    if field.is_some()
-        && next < c.length
-        && matches!(
-            first,
-            Value::Object(_)
-                | Value::Number(_)
-                | Value::Boolean(_)
-                | Value::Null
-                | Value::Undefined
-        )
-    {
+    if field.is_some() && next < c.length {
+        // Bound the extra payload examined in one dispatch. Long strings and
+        // big integers may still skip unrelated types without conversion.
+        let slow_payload = match first {
+            Value::String(_) => c.string_length(first).is_none_or(|len| len > 16),
+            Value::BigInt { .. } => true,
+            _ => false,
+        };
         let stop = (distance + 32).min(c.length);
         let range = if reverse {
             c.length - stop..c.length - next
@@ -122,6 +119,11 @@ fn probe(c: &mut Invocation<'_>, op: Method, owner: Handle, first: Slot) -> Step
             } else {
                 values.next()
             } {
+                if slow_payload
+                    && core::mem::discriminant(&first) == core::mem::discriminant(&value)
+                {
+                    break;
+                }
                 if same(c, op, first, value) {
                     let i = if reverse { c.length - 1 - next } else { next };
                     return Ok(Some(if op == ArrayIncludes {

@@ -12,16 +12,18 @@ mod collect;
 mod environment;
 mod object;
 mod private;
+mod requests;
 mod waiters;
 pub use private::PrivateElement;
+pub use requests::HostRequest;
 mod roots;
 pub use object::{
     Accessors, CallTarget, Callable, CollectionKind, EnumerationStep, FieldName, FieldView,
     GeneratorFrame, GeneratorState, Iteration, Job, Member, MemoryRead, Namespace, NumericKey,
     PayloadKey, PropertyValue, Prototype, Realm, Scalar, Settlement,
 };
-pub use object::{MethodTable, PropertyKey};
-pub use ruvex_object::{Attributes, Data, LENGTH, Resize};
+pub use object::{MethodTable, PropertyKey, SharedValues};
+pub use ruvex_object::{Attributes, Data, LENGTH, LiteralLayout, Resize, SharedLayout};
 pub use ruvex_value::Symbol;
 mod dense;
 mod sequence;

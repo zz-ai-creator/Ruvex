@@ -53,8 +53,8 @@ pub(super) enum Identity {
     Namespace(Namespace),
     // Store nanoseconds without imposing i64 alignment on every object.
     PlainTime([u8; 8]),
-    PlainYearMonth(ruvex_calendar::Civil),
-    PlainMonthDay(ruvex_calendar::Civil),
+    PlainYearMonth(ruvex_calendar::Civil, u8),
+    PlainMonthDay(ruvex_calendar::Civil, u8),
     PlainDate(ruvex_calendar::PlainDate),
     PlainDateTime(ruvex_calendar::PlainDateTime),
     ZonedDateTime(ruvex_calendar::ZonedDateTime),
@@ -110,21 +110,28 @@ impl Identity {
 }
 
 impl Heap {
+    pub fn partial_calendar(&self, h: Handle) -> Result<Option<u8>, StorageError> {
+        Ok(match self.header(h)?.identity {
+            Identity::PlainYearMonth(_, k) | Identity::PlainMonthDay(_, k) => Some(k),
+            _ => None,
+        })
+    }
     pub fn year_month_object(
         &mut self,
         parent: Handle,
         date: ruvex_calendar::Civil,
+        calendar: u8,
     ) -> Result<Handle, StorageError> {
         let h = self.object()?;
         if !self.set_prototype(h, crate::Prototype::Link(parent))? {
             return Err(StorageError::Kind);
         }
-        self.header_mut(h)?.identity = Identity::PlainYearMonth(date);
+        self.header_mut(h)?.identity = Identity::PlainYearMonth(date, calendar);
         Ok(h)
     }
     pub fn year_month(&self, h: Handle) -> Result<Option<ruvex_calendar::Civil>, StorageError> {
         Ok(match self.header(h)?.identity {
-            Identity::PlainYearMonth(d) => Some(d),
+            Identity::PlainYearMonth(d, _) => Some(d),
             _ => None,
         })
     }
@@ -132,17 +139,18 @@ impl Heap {
         &mut self,
         parent: Handle,
         date: ruvex_calendar::Civil,
+        calendar: u8,
     ) -> Result<Handle, StorageError> {
         let h = self.object()?;
         if !self.set_prototype(h, crate::Prototype::Link(parent))? {
             return Err(StorageError::Kind);
         }
-        self.header_mut(h)?.identity = Identity::PlainMonthDay(date);
+        self.header_mut(h)?.identity = Identity::PlainMonthDay(date, calendar);
         Ok(h)
     }
     pub fn month_day(&self, h: Handle) -> Result<Option<ruvex_calendar::Civil>, StorageError> {
         Ok(match self.header(h)?.identity {
-            Identity::PlainMonthDay(d) => Some(d),
+            Identity::PlainMonthDay(d, _) => Some(d),
             _ => None,
         })
     }

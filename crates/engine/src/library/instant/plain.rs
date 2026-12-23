@@ -21,29 +21,30 @@ pub(super) fn text(c: &mut Invocation<'_>, args: core::fmt::Arguments<'_>) -> St
     ))))
 }
 
+pub(super) fn annotation(units: &[u16]) -> Option<&[u16]> {
+    units.split(|&x| x == 91).skip(1).find_map(|a| {
+        let part = a.strip_prefix(&[33]).unwrap_or(a);
+        part.strip_prefix(&b"u-ca=".map(u16::from))?
+            .split(|&v| v == 93)
+            .next()
+    })
+}
 pub(super) fn calendar_support(units: &[u16]) -> Result<(), Failure> {
-    let name = units
-        .split(|&x| x == 91)
-        .skip(1)
-        .find_map(|a| {
-            let part = a.strip_prefix(&[33]).unwrap_or(a);
-            part.strip_prefix(&b"u-ca=".map(u16::from))?
-                .split(|&v| v == 93)
-                .next()
-        })
-        .unwrap_or(units);
+    let name = annotation(units).unwrap_or(units);
     if [
         "buddhist",
         "chinese",
         "coptic",
         "dangi",
         "ethioaa",
+        "ethiopic-amete-alem",
         "ethiopic",
         "gregory",
         "hebrew",
         "indian",
         "islamic",
         "islamic-civil",
+        "islamicc",
         "islamic-tbla",
         "islamic-umalqura",
         "japanese",
@@ -77,6 +78,8 @@ pub(super) fn calendar_like(c: &Invocation<'_>, v: Slot) -> Result<(), Failure> 
     Day::iso_calendar(name).then_some(()).ok_or(RANGE)
 }
 
+#[cfg(feature = "temporal-provider")]
+pub(super) mod projection;
 fn parse(c: &Invocation<'_>, value: Slot) -> Result<Day, Failure> {
     if let Value::Object(h) = value {
         return c
@@ -90,6 +93,10 @@ fn parse(c: &Invocation<'_>, value: Slot) -> Result<Day, Failure> {
             .ok_or(PENDING);
     }
     let units = c.string_units(value).ok_or(TYPE)?;
+    #[cfg(feature = "temporal-provider")]
+    if c.temporal_provider.is_some() && calendar_support(units).is_err() {
+        return projection::parse(c, units);
+    }
     calendar_support(units)?;
     #[cfg(feature = "temporal-provider")]
     if let Some(p) = c.temporal_provider {
@@ -117,10 +124,24 @@ fn construct(c: &mut Invocation<'_>) -> Step {
         c.cursor += 1;
     }
     let calendar = c.argument(3)?;
+    #[cfg(feature = "temporal-provider")]
+    let mut key = 0;
     if calendar != Value::Undefined {
         let s = c.string_units(calendar).ok_or(TYPE)?;
+        #[cfg(feature = "temporal-provider")]
+        if c.temporal_provider.is_some() {
+            key = projection::key(s)?;
+        } else {
+            calendar_support(s)?;
+        }
+        #[cfg(not(feature = "temporal-provider"))]
         calendar_support(s)?;
         if !Day::iso_id(s) {
+            #[cfg(feature = "temporal-provider")]
+            if key == 0 {
+                return Err(RANGE);
+            }
+            #[cfg(not(feature = "temporal-provider"))]
             return Err(RANGE);
         }
     }
@@ -132,15 +153,15 @@ fn construct(c: &mut Invocation<'_>) -> Step {
         *v = n as i32;
     }
     let [year, m, d] = fields;
-    make(
-        c,
-        Day::new(Civil {
-            year,
-            month: m.try_into().map_err(|_| RANGE)?,
-            day: d.try_into().map_err(|_| RANGE)?,
-        })
-        .ok_or(RANGE)?,
-    )
+    let date = Day::new(Civil {
+        year,
+        month: m.try_into().map_err(|_| RANGE)?,
+        day: d.try_into().map_err(|_| RANGE)?,
+    })
+    .ok_or(RANGE)?;
+    #[cfg(feature = "temporal-provider")]
+    let date = date.with_calendar_key(key);
+    make(c, date)
 }
 
 fn shifted(d: Day, s: Span, negative: bool, reject: bool) -> Result<Day, Failure> {
@@ -232,6 +253,12 @@ fn fields(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FieldSet {
+    #[cfg(feature = "temporal-provider")]
+    Replacement(u8),
+    #[cfg(feature = "temporal-provider")]
+    ZonedReplacement(u8),
+    #[cfg(feature = "temporal-provider")]
+    PartialReplacement(bool, u8),
     Date,
     Relative,
     Zoned,
@@ -251,7 +278,21 @@ pub(super) fn bag(
     let Some((date, time)) = civil_fields(c, h, options, base, clock, zone_field)? else {
         return Ok(None);
     };
-    Ok(Some((Day::new(date).ok_or(RANGE)?, time)))
+    let date = Day::new(date).ok_or(RANGE)?;
+    #[cfg(feature = "temporal-provider")]
+    if let Value::Number(k) = scratch::slot(c, 1)?
+        && matches!(
+            zone_field,
+            FieldSet::Date
+                | FieldSet::Zoned
+                | FieldSet::Relative
+                | FieldSet::Replacement(_)
+                | FieldSet::ZonedReplacement(_)
+        )
+    {
+        return Ok(Some((date.with_calendar_key(k as u8), time)));
+    }
+    Ok(Some((date, time)))
 }
 pub(super) fn civil_fields(
     c: &mut Invocation<'_>,
@@ -262,7 +303,23 @@ pub(super) fn civil_fields(
     zone_field: FieldSet,
 ) -> Result<Option<(Civil, ruvex_calendar::PlainTime)>, Failure> {
     use ruvex_calendar::PlainTime;
+    #[cfg(feature = "temporal-provider")]
+    let replacing = matches!(
+        zone_field,
+        FieldSet::Replacement(_) | FieldSet::ZonedReplacement(_) | FieldSet::PartialReplacement(..)
+    );
+    #[cfg(not(feature = "temporal-provider"))]
+    let replacing = false;
+    #[cfg(feature = "temporal-provider")]
+    let partial = match zone_field {
+        FieldSet::YearMonth => Some(true),
+        FieldSet::MonthDay => Some(false),
+        FieldSet::PartialReplacement(ym, _) => Some(ym),
+        _ => None,
+    };
     let zoned = matches!(zone_field, FieldSet::Zoned | FieldSet::Relative);
+    #[cfg(feature = "temporal-provider")]
+    let zoned = zoned || matches!(zone_field, FieldSet::ZonedReplacement(_));
     if base.is_some()
         && (c.heap.year_month(h)?.is_some()
             || c.heap.month_day(h)?.is_some()
@@ -272,6 +329,27 @@ pub(super) fn civil_fields(
     }
     if c.saved.is_none() {
         scratch::begin(c, h)?
+    }
+    fn read_clock(
+        c: &Invocation<'_>,
+        clock: Option<PlainTime>,
+        reject: bool,
+    ) -> Result<PlainTime, Failure> {
+        let mut time = clock.unwrap_or_else(|| PlainTime::wrapping(0));
+        if clock.is_some() {
+            let mut fields = time.fields();
+            for (i, value) in fields.iter_mut().enumerate() {
+                if let Value::Number(n) = scratch::slot(c, 7 + i as u8)? {
+                    *value = if reject {
+                        n as i64
+                    } else {
+                        (n as i64).clamp(0, PlainTime::LIMIT[i] - 1)
+                    };
+                }
+            }
+            time = PlainTime::new(fields).ok_or(RANGE)?;
+        }
+        Ok(time)
     }
     let keys = [
         "calendar",
@@ -290,17 +368,23 @@ pub(super) fn civil_fields(
         "timeZone",
         "disambiguation",
         "offset",
+        "era",
+        "eraYear",
     ];
-    let order: &[usize] = if zone_field == FieldSet::YearMonth {
-        &[0, 2, 3, 4, 5]
+    #[cfg(not(feature = "temporal-provider"))]
+    let year_month = zone_field == FieldSet::YearMonth;
+    #[cfg(feature = "temporal-provider")]
+    let year_month = partial == Some(true);
+    let order: &[usize] = if year_month {
+        &[0, 16, 17, 2, 3, 4, 5]
     } else if zoned && base.is_some() {
-        &[0, 1, 6, 10, 9, 7, 2, 3, 11, 12, 8, 4, 14, 15, 5]
+        &[0, 1, 16, 17, 6, 10, 9, 7, 2, 3, 11, 12, 8, 4, 14, 15, 5]
     } else if zoned {
-        &[0, 1, 6, 10, 9, 7, 2, 3, 11, 12, 8, 13, 4, 14, 15, 5]
+        &[0, 1, 16, 17, 6, 10, 9, 7, 2, 3, 11, 12, 8, 13, 4, 14, 15, 5]
     } else if clock.is_some() {
-        &[0, 1, 6, 10, 9, 7, 2, 3, 11, 8, 4, 5]
+        &[0, 1, 16, 17, 6, 10, 9, 7, 2, 3, 11, 8, 4, 5]
     } else {
-        &[0, 1, 2, 3, 4, 5]
+        &[0, 1, 16, 17, 2, 3, 4, 5]
     };
     let count = if options {
         order.len()
@@ -309,7 +393,21 @@ pub(super) fn civil_fields(
     };
     while c.cursor < count {
         let i = order[c.cursor];
-        let slot = i as u8 + 1;
+        // Zoned records keep era fields beyond the time zone and option slots.
+        let slot = if matches!(i, 16 | 17) {
+            #[cfg(feature = "temporal-provider")]
+            let read =
+                matches!(scratch::slot(c,1)?,Value::Number(k) if projection::has_era(k as u8));
+            #[cfg(not(feature = "temporal-provider"))]
+            let read = false;
+            if !read {
+                c.cursor += 1;
+                continue;
+            }
+            if zoned { i as u8 + 1 } else { (i - 3) as u8 }
+        } else {
+            i as u8 + 1
+        };
         if i == if zoned { 14 } else { 5 }
             && let Some(old) = base
             && c.phase == 0
@@ -317,19 +415,22 @@ pub(super) fn civil_fields(
             if c.length == 0 {
                 return Err(TYPE);
             }
-            // A supplied month or monthCode replaces both original month fields.
-            for (index, n) in [
-                (2, i32::from(old.day)),
-                (5, old.year),
-                (3, i32::from(old.month)),
-            ] {
-                if index == 2 && zone_field == FieldSet::YearMonth {
-                    continue;
-                }
-                if scratch::slot(c, index)? == Value::Undefined
-                    && (index != 3 || scratch::slot(c, 4)? == Value::Undefined)
-                {
-                    scratch::save(c, index, Value::Number(n.into()))?;
+            // The provider merges calendar fields after option conversion.
+            if !replacing {
+                // A supplied month or monthCode replaces both original month fields.
+                for (index, n) in [
+                    (2, i32::from(old.day)),
+                    (5, old.year),
+                    (3, i32::from(old.month)),
+                ] {
+                    if index == 2 && zone_field == FieldSet::YearMonth {
+                        continue;
+                    }
+                    if scratch::slot(c, index)? == Value::Undefined
+                        && (index != 3 || scratch::slot(c, 4)? == Value::Undefined)
+                    {
+                        scratch::save(c, index, Value::Number(n.into()))?;
+                    }
                 }
             }
         }
@@ -365,16 +466,42 @@ pub(super) fn civil_fields(
                 return Err(TYPE);
             }
         }
+        #[cfg(feature = "temporal-provider")]
+        if i == 0
+            && let FieldSet::Replacement(key)
+            | FieldSet::ZonedReplacement(key)
+            | FieldSet::PartialReplacement(_, key) = zone_field
+        {
+            scratch::save(c, slot, Value::Number(key.into()))?;
+            c.phase = 0;
+            c.cursor += 1;
+            continue;
+        }
         let v = scratch::slot(c, slot)?;
         if i == 13 && zone_field == FieldSet::Zoned && v == Value::Undefined {
             return Err(TYPE);
         }
         if v != Value::Undefined {
-            if (1..=12).contains(&i) && i != 5 {
+            if ((1..=12).contains(&i) && i != 5) || i >= 16 {
                 c.length = 1;
             }
             match i {
                 0 => {
+                    #[cfg(feature = "temporal-provider")]
+                    if (matches!(
+                        zone_field,
+                        FieldSet::Date | FieldSet::Zoned | FieldSet::Relative
+                    ) || partial.is_some())
+                        && c.temporal_provider.is_some()
+                        && let Some(s) = c.string_units(v)
+                        && calendar_support(s).is_err()
+                    {
+                        let k = projection::calendar_key(c, s)?;
+                        scratch::save(c, slot, Value::Number(k.into()))?;
+                    } else {
+                        calendar_like(c, v)?;
+                    }
+                    #[cfg(not(feature = "temporal-provider"))]
                     calendar_like(c, v)?;
                 }
                 3 => {
@@ -416,7 +543,7 @@ pub(super) fn civil_fields(
                         scratch::save(c, slot, Value::Number(index as f64))?;
                     }
                 }
-                5 => {
+                5 | 16 => {
                     let Some(text) = c.string_step(v)? else {
                         return Ok(None);
                     };
@@ -431,7 +558,10 @@ pub(super) fn civil_fields(
                     }
                     // A month-day uses the supplied year only for leap-day
                     // regulation. Reduce before narrowing even for large Numbers.
-                    let n = if i == 4 && zone_field == FieldSet::MonthDay {
+                    let n = if i == 4
+                        && zone_field == FieldSet::MonthDay
+                        && !matches!(scratch::slot(c, 1)?, Value::Number(_))
+                    {
                         n % 400.0
                     } else {
                         n
@@ -455,6 +585,17 @@ pub(super) fn civil_fields(
     } else {
         false
     };
+    #[cfg(feature = "temporal-provider")]
+    if (matches!(
+        zone_field,
+        FieldSet::Date | FieldSet::Zoned | FieldSet::Relative
+    ) || partial.is_some()
+        || replacing)
+        && let Value::Number(k) = scratch::slot(c, 1)?
+    {
+        let date = projection::bag_date(c, k as u8, base, reject, zoned, partial)?;
+        return Ok(Some((date, read_clock(c, clock, reject)?)));
+    }
     let y = match scratch::slot(c, 5)? {
         Value::Number(n) => n,
         _ if zone_field == FieldSet::MonthDay => 1972.,
@@ -498,20 +639,7 @@ pub(super) fn civil_fields(
         month,
         day: (day as u8).min(last),
     };
-    let mut time = clock.unwrap_or_else(|| PlainTime::wrapping(0));
-    if clock.is_some() {
-        let mut fields = time.fields();
-        for (i, value) in fields.iter_mut().enumerate() {
-            if let Value::Number(n) = scratch::slot(c, 7 + i as u8)? {
-                *value = if reject {
-                    n as i64
-                } else {
-                    (n as i64).clamp(0, PlainTime::LIMIT[i] - 1)
-                };
-            }
-        }
-        time = PlainTime::new(fields).ok_or(RANGE)?;
-    }
+    let time = read_clock(c, clock, reject)?;
     Ok(Some((date, time)))
 }
 
@@ -568,7 +696,9 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
             let Some(b) = input(c, c.argument(1)?, false)? else {
                 return Ok(None);
             };
-            return Ok(Some(Value::Number(a.cmp(&b) as i8 as f64)));
+            return Ok(Some(Value::Number(
+                a.epoch_day().cmp(&b.epoch_day()) as i8 as f64
+            )));
         }
         _ => {}
     }
@@ -580,6 +710,14 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
 }
 pub(super) fn date_method(c: &mut Invocation<'_>, d: Day, method: Method, arg: Slot) -> Step {
     use Method::*;
+    #[cfg(feature = "temporal-provider")]
+    if (d.calendar_key() != 0 && !matches!(method, PlainUntil | PlainSince | PlainZone))
+        || (method == PlainWithCalendar
+            && c.temporal_provider.is_some()
+            && c.string_units(arg).is_some())
+    {
+        return projection::invoke(c, d, method, arg);
+    }
     let Civil { year, month, day } = d.civil();
     let n = match method {
         PlainEra | PlainEraYear => return Ok(Some(Value::Undefined)),
@@ -642,6 +780,10 @@ pub(super) fn date_method(c: &mut Invocation<'_>, d: Day, method: Method, arg: S
             let Some(other) = first_date(c, arg)? else {
                 return Ok(None);
             };
+            #[cfg(feature = "temporal-provider")]
+            if d.calendar_key() != other.calendar_key() {
+                return Err(RANGE);
+            }
             if c.saved.is_none() {
                 scratch::begin(c, c.callee)?;
                 scratch::save(c, 1, Value::Undefined)?;
@@ -658,6 +800,31 @@ pub(super) fn date_method(c: &mut Invocation<'_>, d: Day, method: Method, arg: S
                 largest
             };
             let mut fields = [0; 10];
+            #[cfg(feature = "temporal-provider")]
+            if d.calendar_key() != 0 {
+                const UNITS: [&str; 4] = ["year", "month", "week", "day"];
+                let options = crate::DateDifference {
+                    largest: UNITS.get(largest).ok_or(RANGE)?,
+                    smallest: UNITS.get(smallest).ok_or(RANGE)?,
+                    increment: inc as u32,
+                    rounding: MODES[mode].0,
+                    since: method == PlainSince,
+                };
+                let iso = |date: Day| {
+                    let v = date.civil();
+                    (v.year, v.month, v.day)
+                };
+                let id = projection::IDS
+                    .get(d.calendar_key() as usize)
+                    .ok_or(PENDING)?;
+                let result = c
+                    .temporal_provider
+                    .ok_or(PENDING)?
+                    .date_difference(iso(d), iso(other), id, options)
+                    .ok_or(RANGE)?;
+                fields[..4].copy_from_slice(&result);
+                return span::make(c, Span::new(fields).ok_or(RANGE)?);
+            }
             fields[..4].copy_from_slice(
                 &d.difference(
                     other,

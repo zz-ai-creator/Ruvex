@@ -33,8 +33,7 @@ def plan(level, paths):
     for profile in ([], ["--release"]):
         commands += [["cargo", "test", *ws.FLAGS, "--workspace", *profile],
                      ["cargo", "host-memory", *profile]]
-    for manifest in ("research", "release/ruvex"):
-        commands.append(["cargo","test",*ws.FLAGS,"--workspace","--manifest-path",manifest+"/Cargo.toml"])
+    commands.append(["cargo", "test", *ws.FLAGS, "--workspace", "--manifest-path", "release/ruvex/Cargo.toml"])
     for target in ("conformance/host", "dispatch", "measurement"):
         commands.append(["cargo", "test", *ws.FLAGS, "--manifest-path",
                          f"tools/{target}/Cargo.toml", "--all-targets"])

@@ -426,3 +426,79 @@ fn nullish_checks_preserve_receivers_effects_and_resume_points() {
         every_word(src);
     }
 }
+
+#[test]
+fn literal_loop_bounds_are_loaded_once_and_survive_resumption() {
+    use ruvex_bytecode::Op;
+    for condition in ["i<43", "43>i", "i!==43", "43!==i"] {
+        let source = format!("function f(){{let i=0;while({condition})i++;return i-1}}f()");
+        let p = compile_script(&source).unwrap();
+        let loads = (0..p.words().len())
+            .filter_map(|pc| p.at(pc))
+            .filter(|d| d.op == Op::Constant && p.constant(d.bc()) == Some(43.0))
+            .count();
+        assert_eq!(loads, 1, "{source}");
+        let mut task = Task::start(&p, SPACE).unwrap();
+        for _ in 0..1000 {
+            match task.resume(&mut 1) {
+                Progress::Paused => task.collect().unwrap(),
+                Progress::Done(Value::Number(42.)) => break,
+                other => panic!("{source}: {other:?}"),
+            };
+        }
+        assert_eq!(task.resume(&mut 0), Progress::Done(Value::Number(42.)));
+    }
+}
+
+#[test]
+fn literal_loop_bounds_preserve_nested_and_observable_tests() {
+    for source in [
+        "function f(){let n=0;for(let i=0;i<6;i++)for(let j=0;j<7;j++)n++;return n}f()",
+        "function f(){let a=[];for(let i=0;i<43;i++)a[i]=i;return a[42]}f()",
+        "function f(){let i=0,n=0;while(i<8){i++;if(i===3)continue;n+=i}while(i<17)i++;return n+i-8}f()",
+        "function f(){let n=0,x={valueOf(){return n++}};while(x<41){}return n}f()",
+        "function f(){let i=0;while(i>0)i++;return 42-i}f()",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut task = Task::start(&p, SPACE).unwrap();
+        assert_eq!(
+            task.resume(&mut 10000),
+            Progress::Done(Value::Number(42.)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn scalar_loops_preserve_strict_equality_and_resume_on_type_changes() {
+    for (body, expected) in [
+        ("x=!x; s+=x===true?1:0", 48.),
+        ("x=i&1?null:undefined; s+=x===null?1:0", 48.),
+        ("x=i<48?false:'text'; s+=!x?1:0", 48.),
+        ("x=i<48?undefined:0; s+=x!==undefined?1:0", 48.),
+        ("x=i<48?null:3; s+=x??1", 192.),
+        ("x=i<48?0/0:-0; s+=!x?1:0", 96.),
+    ] {
+        let src =
+            format!("(function(){{let x=false,s=0;for(let i=0;i<96;i++){{{body}}}return s}})()");
+        let program = compile_script(&src).unwrap();
+        let mut reference = None;
+        for quantum in [1u64, 129, 257, 100_000] {
+            let mut task = Task::start(&program, SPACE).unwrap();
+            let mut spent = 0;
+            loop {
+                let mut fuel = quantum;
+                let progress = task.resume(&mut fuel);
+                spent += quantum - fuel;
+                assert!(spent < 100_000);
+                if progress == Progress::Paused {
+                    assert!(fuel < quantum);
+                    continue;
+                }
+                assert_eq!(progress, Progress::Done(Value::Number(expected)), "{src}");
+                assert_eq!(*reference.get_or_insert(spent), spent, "{src}");
+                break;
+            }
+        }
+    }
+}

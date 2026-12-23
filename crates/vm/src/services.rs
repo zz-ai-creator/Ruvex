@@ -35,6 +35,9 @@ pub type GeneratorFamily = fn(&mut Heap, bool) -> Result<(Handle, Handle), Stora
 pub struct Library {
     pub resource_namespace:
         fn(&mut Heap, usize, &ResourceModule<'_>, bool) -> Result<Slot, Failure>,
+    pub generator_next: NonZeroU16,
+    pub array_next: NonZeroU16,
+    pub array_pop: NonZeroU16,
     pub array_push: NonZeroU16,
     pub script_entry: NonZeroU16,
     pub async_entry: NonZeroU16,
@@ -70,7 +73,7 @@ pub struct Library {
     pub constructor: fn(NonZeroU16) -> bool,
     pub synchronous: fn(NonZeroU16) -> bool,
     /// Pure one-step operations on a direct numeric argument.
-    pub unary_number: fn(NonZeroU16, f64) -> Option<Slot>,
+    pub unary_number: fn(NonZeroU16, f64, Option<&[u16]>) -> Option<Slot>,
     /// Optional result for a resolved, effect-free native getter.
     pub read_native: fn(&Heap, NonZeroU16, Slot) -> Option<Result<Slot, Failure>>,
     pub step: fn(&mut Invocation<'_>) -> Result<Option<PropertyValue>, Failure>,
@@ -118,6 +121,7 @@ pub struct Invocation<'a> {
     registers: &'a [Slot],
     forward: Option<Forward>,
     async_body: bool,
+    resume_forward: bool,
     resume: Option<(Handle, Resume, Slot)>,
     literal_state: &'a mut LiteralState,
     work: &'a mut u64,
@@ -397,6 +401,13 @@ impl Invocation<'_> {
         });
     }
 
+    /// Invoke a callback using the existing traced arguments after the first.
+    /// Unlike tail forwarding, resume this service with the callback result.
+    pub fn call_rest(&mut self, target: Handle, receiver: Slot) {
+        self.forward_rest(target, receiver);
+        self.resume_forward = true;
+    }
+
     /// Copy starts on a paid range step. Reverse starts after a complete
     /// pair and borrows six further steps per pair, including both reads.
     pub fn move_array_prefix<const SWAP: bool>(
@@ -431,6 +442,52 @@ impl Invocation<'_> {
             done.saturating_sub(1) as u16
         };
         u64::from(done)
+    }
+
+    /// Additional non-observable steps available before the next yield.
+    pub fn private_allowance(&self) -> usize {
+        if self.heap.collection_due() {
+            0
+        } else {
+            usize::from(*self.native_steps)
+        }
+    }
+
+    /// Execute one additional native step that cannot invoke guest code.
+    /// On a heap limit, publish earlier progress before the VM retries the
+    /// uncharged step. The closure must leave its cursor unchanged on limit.
+    #[inline]
+    pub fn private_step<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<Option<T>, Failure> {
+        if self.private_allowance() == 0 {
+            return Ok(None);
+        }
+        *self.native_steps -= 1;
+        match step(self) {
+            Err(Failure::Storage(StorageError::Limit)) => {
+                *self.native_steps += 1;
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    /// Charge additional elements only after output publication succeeds.
+    /// A failed reservation can retry without spending the same fuel twice.
+    pub fn append_private_batch(
+        &mut self,
+        units: &[u16],
+        additional: usize,
+    ) -> Result<(), Failure> {
+        if additional > self.private_allowance() {
+            return Err(StorageError::Kind.into());
+        }
+        self.heap
+            .push_fragments(self.output.ok_or(StorageError::Kind)?, &[units])?;
+        *self.native_steps -= additional as u16;
+        Ok(())
     }
 
     /// Pay for additional native steps that cannot call guest code.
@@ -481,12 +538,14 @@ impl Invocation<'_> {
             return;
         };
         if let Some(values) = self.heap.dense_numbers(h, start..end) {
+            let mut consumed = 0;
             for value in values {
                 let Some(x) = value else { break };
                 consume(x);
-                self.cursor += 1;
-                *self.native_steps -= 1;
+                consumed += 1;
             }
+            self.cursor += consumed;
+            *self.native_steps -= consumed as u16;
         }
     }
 
@@ -863,6 +922,14 @@ impl Invocation<'_> {
             )?),
         }
     }
+    pub fn observed_literal(
+        &mut self,
+        target: Handle,
+        index: u16,
+    ) -> Result<Option<ruvex_heap::Data<ruvex_heap::Member>>, Failure> {
+        let name = self.program.text(index).ok_or(StorageError::Kind)?;
+        Ok(self.heap.observed_member(target, name)?)
+    }
     pub fn literal_units(&self, index: u16) -> Result<&[u16], Failure> {
         self.program.text(index).ok_or(StorageError::Kind.into())
     }
@@ -883,6 +950,13 @@ impl Invocation<'_> {
     }
     pub fn metered_literal_hits(&self) -> bool {
         self.literal_state.metered_hits
+    }
+    /// Reuse per-program scratch after consuming a literal operation's output.
+    /// The state must not retain guest handles or references into the heap.
+    pub fn literal_cache<S: Default + Send + Sync + 'static>(
+        &mut self,
+    ) -> Result<&mut S, StorageError> {
+        self.literal_state.get()
     }
     pub fn with_literal_work<T, S: Default + Send + Sync + 'static>(
         &mut self,
@@ -1125,7 +1199,7 @@ impl Invocation<'_> {
         receiver: Handle,
         name: &str,
     ) -> Result<Option<Option<Slot>>, Failure> {
-        self.property_field(receiver, &calls::word(name)?)
+        self.receiver_field(receiver, Value::Object(receiver), name)
     }
     /// A getter can delete or replace its own property. Consume the pending
     /// reply before looking at the current property or its prototype.
@@ -1136,6 +1210,15 @@ impl Invocation<'_> {
         receiver: Slot,
         name: &str,
     ) -> Result<Option<Option<Slot>>, Failure> {
+        // Short intrinsic names are borrowed only for the synchronous lookup.
+        // Pending proxy calls copy their arguments into managed storage.
+        let mut units = [0u16; 32];
+        if name.len() <= units.len() && name.is_ascii() {
+            for (unit, byte) in units.iter_mut().zip(name.bytes()) {
+                *unit = u16::from(byte);
+            }
+            return self.lookup_field(base, receiver, &units[..name.len()]);
+        }
         self.lookup_field(base, receiver, &calls::word(name)?)
     }
     pub fn property_field(
@@ -1212,6 +1295,18 @@ impl Invocation<'_> {
         name: &[u16],
         argument: Slot,
     ) -> Result<Option<Slot>, Failure> {
+        self.transform_step_with(base, receiver, name, |_| Ok(argument))
+    }
+
+    /// Materialize the argument only when a callable hook will observe it.
+    /// The callback must root any new guest value before returning it.
+    pub fn transform_step_with(
+        &mut self,
+        base: Handle,
+        receiver: Slot,
+        name: &[u16],
+        argument: impl FnOnce(&mut Self) -> Result<Slot, Failure>,
+    ) -> Result<Option<Slot>, Failure> {
         if self.phase == 1 {
             self.phase = 0;
             return Ok(Some(self.reply.take().ok_or(StorageError::Kind)?));
@@ -1222,6 +1317,7 @@ impl Invocation<'_> {
         if let Some(Value::Object(method)) = field
             && self.heap.is_callable(method)?
         {
+            let argument = argument(self)?;
             self.phase = 1;
             self.pending = Some(objects::Invoke {
                 method,
@@ -1704,7 +1800,10 @@ impl Invocation<'_> {
     /// Resume this invocation on a guest throw from the pending call.
     /// Host failures and budget exits always bypass this mechanism.
     pub fn catch_callback(&mut self) {
-        debug_assert!(self.pending.is_some() && self.catch == objects::Catch::Off);
+        debug_assert!(
+            (self.pending.is_some() || (self.resume_forward && self.forward.is_some()))
+                && self.catch == objects::Catch::Off
+        );
         self.catch = objects::Catch::Armed;
     }
 
@@ -2053,6 +2152,7 @@ impl Task<'_> {
             registers,
             forward: None,
             async_body: false,
+            resume_forward: false,
             resume: None,
             output: None,
             cursor: 0,
@@ -2139,19 +2239,85 @@ impl Task<'_> {
         Ok(true)
     }
 
+    fn try_register_resume(&mut self, ins: Decoded) -> Result<bool, Failure> {
+        use ruvex_heap::GeneratorState;
+        if ins.op != Op::Call
+            || self.calls.forwarded().is_some()
+            || self.calls.in_callback()
+            || self.strings.has_realms()
+            || self.calls.current_effects().native_phase != 0
+            || self.calls.current_effects().saved.is_some()
+            || self.calls.current_effects().keys.is_some()
+            || self.strings.collection_due()
+        {
+            return Ok(false);
+        }
+        let receiver = usize::from(ins.b) + 1;
+        let Value::Object(it) = self.frame.slots()[receiver] else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.strings.generator_state(it)?,
+            Some(GeneratorState::Start | GeneratorState::Yield)
+        ) {
+            return Ok(false);
+        }
+        let input = if ins.c == 0 {
+            Value::Undefined
+        } else {
+            self.frame.slots()[receiver + 1]
+        };
+        self.resume_generator(ins, it, Resume::Next, input)?;
+        Ok(true)
+    }
+
     pub(super) fn service(&mut self, ins: Decoded, code: NonZeroU16) -> Result<(), Failure> {
         let library = self.library.ok_or(UNSUPPORTED)?;
         // Direct register calls need no Invocation until an observable
         // boundary. Match the registered native identity, never a key name.
-        if code == library.array_push
+        if (code == library.array_push || code == library.array_pop || code == library.array_next)
             && ins.op == Op::Call
             && self.calls.forwarded().is_none()
             && !self.calls.in_callback()
             && !self.strings.has_realms()
             && self.calls.current_effects().native_phase == 0
             && self.calls.current_effects().saved.is_none()
-            && self.try_register_push(ins, code)?
         {
+            if code == library.array_push {
+                if self.try_register_push(ins, code)? {
+                    return Ok(());
+                }
+            } else if code == library.array_pop {
+                // Reserve all phases before mutating. A hole or accessor needs
+                // ordinary Get, and a failed deletion must leave length intact.
+                if self.native_steps >= 4
+                    && !self.strings.collection_due()
+                    && let Value::Object(h) = self.frame.slots()[usize::from(ins.b) + 1]
+                    && let Some(length) = self.strings.length(h)?
+                    && length.attributes.writable
+                    && let Some(last) = length.value.checked_sub(1)
+                    && let Some(value) = self
+                        .strings
+                        .dense_elements(h, last as usize..length.value as usize)
+                        .and_then(|mut tail| tail.next().flatten())
+                    && self.strings.remove_index_tail(h, last, 1)? == 1
+                {
+                    self.native_steps -= 4;
+                    self.calls.finish_route();
+                    self.frame.slots()[usize::from(ins.a)] = value;
+                    return Ok(());
+                }
+            } else if self.calls.current_effects().keys.is_none()
+                && !self.strings.collection_due()
+                && let Value::Object(it) = self.frame.slots()[usize::from(ins.b) + 1]
+                && let Some(result) = self.strings.try_array_iterator_step(it)?
+            {
+                self.calls.finish_route();
+                self.frame.slots()[usize::from(ins.a)] = Value::Object(result);
+                return Ok(());
+            }
+        }
+        if code == library.generator_next && self.try_register_resume(ins)? {
             return Ok(());
         }
         let (receiver, input) = if let Some(route) = self.calls.forwarded() {
@@ -2223,6 +2389,7 @@ impl Task<'_> {
             receiver,
             count: input.count,
             async_body: false,
+            resume_forward: false,
             registers: slots,
             forward: None,
             resume: None,
@@ -2276,7 +2443,7 @@ impl Task<'_> {
             }
             return self.resume_generator(ins, h, kind, value);
         }
-        if let Some(next) = request.forward {
+        if let Some(next) = request.forward.filter(|_| !request.resume_forward) {
             if request.pending.is_some() || (request.construct && next.new_target.is_none()) {
                 return Err(StorageError::Kind.into());
             }
@@ -2301,21 +2468,31 @@ impl Task<'_> {
         state.saved = request.saved;
         state.cursor = request.cursor;
         let pending = request.pending;
+        let callback_route = request.forward;
         let start_body = request.async_body;
         if let Some((program, key)) = request.compiled.pop() {
             self.program.install(program, key)?;
         }
         *self.calls.effects() = state;
+        if let Some(route) = callback_route {
+            if pending.is_some() || start_body || route.new_target.is_some() {
+                return Err(StorageError::Kind.into());
+            }
+            return self.route_service_call(route, false);
+        }
         if start_body {
             if code != library.async_entry {
                 return Err(StorageError::Kind.into());
             }
-            return self.route_async_body(Forward {
-                target: callee,
-                new_target: None,
-                receiver,
-                args: input,
-            });
+            return self.route_service_call(
+                Forward {
+                    target: callee,
+                    new_target: None,
+                    receiver,
+                    args: input,
+                },
+                true,
+            );
         }
         if let Some(invoke) = pending {
             if let Some(value) = self.scalar_service_reply(&invoke) {

@@ -10,7 +10,7 @@ fn result(c: &mut Invocation<'_>, units: Vec<u16>) -> Step {
         c.heap.insert(units)?,
     ))))
 }
-fn copy(c: &mut Invocation<'_>, v: Slot, start: usize, end: usize) -> Step {
+pub(super) fn copy(c: &mut Invocation<'_>, v: Slot, start: usize, end: usize) -> Step {
     if end == start {
         return Ok(Some(Value::String(PayloadKey::Empty)));
     }
@@ -50,6 +50,29 @@ fn dense_codes(c: &Invocation<'_>, points: bool) -> Result<Option<Vec<u16>>, Fai
     let Some(values) = c.dense_argument_numbers() else {
         return Ok(None);
     };
+    // Encode small argument lists while validating, before charging the
+    // exact output. A non-number still resumes ordinary coercion in order.
+    const LOCAL: usize = 256;
+    if points && c.count <= LOCAL as u32 {
+        let mut scratch = [0u16; LOCAL * 2];
+        let mut len = 0;
+        for value in values {
+            let Some(n) = value else { return Ok(None) };
+            let cp = code(n, true)?;
+            if cp < 0x10000 {
+                scratch[len] = cp as u16;
+                len += 1;
+            } else {
+                let offset = cp - 0x10000;
+                scratch[len] = 0xd800 + (offset >> 10) as u16;
+                scratch[len + 1] = 0xdc00 + (offset & 1023) as u16;
+                len += 2;
+            }
+        }
+        let mut out = c.heap.buffer(len)?;
+        out.extend_from_slice(&scratch[..len]);
+        return Ok(Some(out));
+    }
     let mut units = c.count as usize;
     for value in values.clone() {
         let Some(n) = value else { return Ok(None) };
@@ -176,6 +199,14 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
     }
     if matches!(c.receiver, Value::Null | Value::Undefined) {
         return Err(TYPE);
+    }
+    #[cfg(feature = "intl")]
+    if method == LocaleCompare && c.locale_provider.is_some() {
+        return intl::services::dispatch(c, method, c.argument(1)?);
+    }
+    #[cfg(feature = "intl")]
+    if matches!(method, LocaleLower | LocaleUpper) && c.locale_provider.is_some() {
+        return casing::localized(c, method == LocaleUpper);
     }
     if method == Split && c.saved.is_none() {
         if c.phase == 9 {
@@ -330,25 +361,37 @@ fn indexed(c: &mut Invocation<'_>, value: Slot, method: Method) -> Step {
     } else {
         first
     };
+    if matches!(method, CharCodeAt | CodePointAt) {
+        return Ok(Some(code_at(method, units(c, value)?, pos)));
+    }
     if !(0..len as i64).contains(&pos) {
-        return match method {
-            CharCodeAt => Ok(Some(Value::Number(f64::NAN))),
-            CharAt => Ok(Some(Value::String(PayloadKey::Empty))),
-            _ => Ok(Some(Value::Undefined)),
+        return Ok(Some(if method == CharAt {
+            Value::String(PayloadKey::Empty)
+        } else {
+            Value::Undefined
+        }));
+    }
+    let i = pos as usize;
+    copy(c, value, i, i + 1)
+}
+
+pub(super) fn code_at(method: Method, s: &[u16], pos: i64) -> Slot {
+    use Method::*;
+    if !(0..s.len() as i64).contains(&pos) {
+        return if method == CharCodeAt {
+            Value::Number(f64::NAN)
+        } else {
+            Value::Undefined
         };
     }
     let i = pos as usize;
-    if matches!(method, CharAt | At) {
-        return copy(c, value, i, i + 1);
-    }
-    let s = units(c, value)?;
     let a = s[i];
     if method == CodePointAt
         && (0xd800..=0xdbff).contains(&a)
         && let Some(&b @ 0xdc00..=0xdfff) = s.get(i + 1)
     {
         let cp = 0x10000 + (u32::from(a - 0xd800) << 10) + u32::from(b - 0xdc00);
-        return Ok(Some(Value::Number(f64::from(cp))));
+        return Value::Number(f64::from(cp));
     }
-    Ok(Some(Value::Number(f64::from(a))))
+    Value::Number(f64::from(a))
 }

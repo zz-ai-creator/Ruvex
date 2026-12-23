@@ -13,7 +13,11 @@ name = "ruvex-icu4x-conformance"
 path = "main.rs"
 test = false
 
+[features]
+temporal-provider = ["dep:ruvex-temporal"]
+
 [dependencies]
+ruvex-temporal = { path = "../../temporal", optional = true }
 ruvex-icu4x = { path = "..", features = ["intl-bundled"] }
 ruvex-heap = { path = "../../../crates/heap", default-features = false }
 ruvex-engine = { path = "../../../crates/engine", default-features = false, features = ["host-memory"] }

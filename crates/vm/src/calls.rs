@@ -6,6 +6,7 @@ use ruvex_bytecode::Decoded;
 use ruvex_heap::{Attributes, CallTarget, Callable, Data};
 mod bound;
 mod generator;
+mod nested;
 pub(crate) use generator::create_generator;
 mod heritage;
 use heritage::Construction;
@@ -500,7 +501,8 @@ impl Task<'_> {
             &mut registers,
             *budget,
             Some(&mut pending),
-        )?;
+        )
+        .or_else(|| self.nested_scalar(ins, handle, environment, function.index, *budget))?;
         // All guards must precede the only guest mutation. On rejection
         // ordinary entry still sees the original caller and bindings.
         if let Some(store) = pending {
@@ -519,6 +521,109 @@ impl Task<'_> {
         Some(())
     }
 
+    // Read the live descriptor, never a cached function. No conversion,
+    // proxy trap, or inherited lookup is eligible for this shortcut.
+    #[inline(never)]
+    pub(super) fn direct_getter(
+        &mut self,
+        ins: Decoded,
+        receiver: Handle,
+        budget: &mut u64,
+    ) -> Result<bool, Failure> {
+        if self.calls.global == Some(receiver)
+            || self.calls.current_effects().converting_key
+            || self.calls.current_effects().value.is_some()
+            || self.calls.forwarded().is_some()
+            || self.strings.has_realms()
+            || !self.strings.has_getters(receiver)?
+            || !self.strings.plain_record(receiver)?
+        {
+            return Ok(false);
+        }
+        let key = self
+            .program
+            .text(self.program.literal(self.pc - 1, ins.c))
+            .expect("verified key");
+        let Some(ruvex_heap::Data {
+            value: ruvex_heap::Member::Accessor(pair),
+            ..
+        }) = self.strings.member(receiver, key)?
+        else {
+            return Ok(false);
+        };
+        let Some(method) = pair.get() else {
+            return Ok(false);
+        };
+        if let Some(result) = self.scalar_getter(method, receiver, budget) {
+            self.complete_call(ins.op, ins.a, false, false, result);
+        } else {
+            // No effect was committed. Enter exactly once with the already
+            // resolved getter and the original receiver.
+            self.callback(
+                ins,
+                objects::Invoke {
+                    method,
+                    argument: objects::Argument::Get(Value::Object(receiver)),
+                },
+            )?;
+        }
+        Ok(true)
+    }
+
+    // A getter on an object has an unboxed receiver in both strict and
+    // sloppy code. Do not publish speculative registers before Return.
+    #[inline(never)]
+    pub(super) fn scalar_getter(
+        &mut self,
+        method: Handle,
+        receiver: Handle,
+        budget: &mut u64,
+    ) -> Option<Slot> {
+        if *budget == 0
+            || self.calls.global == Some(receiver)
+            || !self.strings.plain_record(receiver).ok()?
+        {
+            return None;
+        }
+        let (start, _, environment) = self.calls.scalar_callback_body(
+            &self.strings,
+            &self.program,
+            method,
+            self.frame.payload_bytes(),
+        )?;
+        let mut registers = [Value::Undefined; 16];
+        registers[0] = Value::Object(method);
+        registers[1] = Value::Object(receiver);
+        let mut pending = None;
+        let (value, spent) = Self::scalar_registers::<true>(
+            &self.program,
+            &self.strings,
+            start,
+            environment,
+            &mut registers,
+            *budget,
+            Some(&mut pending),
+        )?;
+        // No continuation can fail after this single observable store.
+        if let Some(store) = pending {
+            let (Value::Object(h), Value::String(Key::Literal(k)), Value::Number(n)) = (
+                registers[usize::from(store.a)],
+                registers[usize::from(store.b)],
+                registers[usize::from(store.c)],
+            ) else {
+                return None;
+            };
+            if h != receiver {
+                return None;
+            }
+            *self
+                .strings
+                .writable_number(h, self.program.text(k)?, self.hints.at(k))? = n;
+        }
+        *budget -= spent;
+        Some(value)
+    }
+
     #[inline(always)]
     pub(super) fn scalar_body(
         program: &crate::Code<'_>,
@@ -529,6 +634,32 @@ impl Task<'_> {
         budget: u64,
         pending: Option<&mut Option<Decoded>>,
     ) -> Option<(Slot, u64)> {
+        Self::scalar_registers::<false>(
+            program,
+            heap,
+            start,
+            environment,
+            registers,
+            budget,
+            pending,
+        )
+    }
+
+    #[inline(always)]
+    fn scalar_registers<const GETTER: bool>(
+        program: &crate::Code<'_>,
+        heap: &Heap,
+        start: usize,
+        environment: Option<Handle>,
+        registers: &mut [Slot],
+        budget: u64,
+        pending: Option<&mut Option<Decoded>>,
+    ) -> Option<(Slot, u64)> {
+        let receiver = if GETTER {
+            registers[1]
+        } else {
+            Value::Undefined
+        };
         let mut pc = start;
         for offset in 0..budget.min(32) {
             let word = program.at(pc)?;
@@ -553,9 +684,15 @@ impl Task<'_> {
             if word.op == Op::Return {
                 return Some((registers[dst], offset + 1));
             }
-            // Only ordinary calls can commit a final store. Callback scans
-            // can still decline a result and must stay side-effect free.
-            if pending.is_some() && word.op == Op::StoreCell {
+            // Only a terminal store can be deferred until the caller
+            // has verified all source operands and the destination.
+            if pending.is_some()
+                && if GETTER {
+                    matches!(word.op, Op::Set | Op::StrictSet)
+                } else {
+                    word.op == Op::StoreCell
+                }
+            {
                 let spent = offset + 2;
                 if spent > budget.min(32) {
                     return None;
@@ -567,7 +704,25 @@ impl Task<'_> {
                 *pending? = Some(word);
                 return Some((registers[usize::from(ret.a)], spent));
             }
-            let value = if word.op == Op::LoadCell {
+            let value = if GETTER && word.op == Op::Receiver {
+                receiver
+            } else if GETTER && matches!(word.op, Op::GetLiteral | Op::Get) {
+                let Value::Object(h) = registers[usize::from(word.b)] else {
+                    return None;
+                };
+                if !matches!(receiver,Value::Object(r) if r==h) {
+                    return None;
+                }
+                let id = if word.op == Op::GetLiteral {
+                    program.literal(pc - 1, word.c)
+                } else {
+                    let Value::String(Key::Literal(id)) = registers[usize::from(word.c)] else {
+                        return None;
+                    };
+                    id
+                };
+                heap.ordinary_data(h, program.text(id)?).ok()??
+            } else if word.op == Op::LoadCell {
                 heap.cell(environment?, word.b, word.c).ok()??
             } else {
                 scalar::evaluate(word, registers, program, heap)?
@@ -628,7 +783,16 @@ impl Task<'_> {
                         && self.calls.current_effects().saved.is_none()
                         && let Value::Number(x) = self.frame.slots()[usize::from(ins.b) + 2]
                         && let Some(lib) = self.library
-                        && let Some(value) = (lib.unary_number)(code, x)
+                        && let Some(value) = (lib.unary_number)(
+                            code,
+                            x,
+                            match self.frame.slots()[usize::from(ins.b) + 1] {
+                                Value::String(key) => {
+                                    Some(text::string(key, &self.program, &self.strings))
+                                }
+                                _ => None,
+                            },
+                        )
                     {
                         self.calls.finish_route();
                         self.frame.slots()[usize::from(ins.a)] = value;

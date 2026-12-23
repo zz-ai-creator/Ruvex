@@ -6,7 +6,7 @@ pub mod math;
 pub mod octets;
 mod ordinary;
 pub mod utf16;
-pub use json::{quote_json, valid_raw_json};
+pub use json::{quote_json, quote_json_into, valid_raw_json};
 mod realm;
 pub use ordinary::{append, copy_key, decimal, has_own, is_array, string_index};
 #[cfg(feature = "intl")]

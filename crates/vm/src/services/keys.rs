@@ -18,6 +18,18 @@ impl Hasher for Mixer {
 }
 
 fn hash(k: Slot, p: &crate::Code<'_>, h: &Heap) -> u64 {
+    // SameValueZero identifies both signs of zero and all NaN payloads.
+    // Mix a numeric key as one word instead of hashing each byte separately.
+    if let Value::Number(n) = k {
+        let bits = if n == 0. {
+            0
+        } else if n.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            n.to_bits()
+        };
+        return Mixer(bits ^ 0x9e3779b97f4a7c15).finish();
+    }
     let mut s = Mixer(0xcbf29ce484222325);
     core::mem::discriminant(&k).hash(&mut s);
     if let Value::Object(id) = k {
@@ -25,15 +37,7 @@ fn hash(k: Slot, p: &crate::Code<'_>, h: &Heap) -> u64 {
     } else {
         match view(&k, p, h) {
             Value::Boolean(b) => b.hash(&mut s),
-            Value::Number(n) => if n.is_nan() {
-                f64::NAN
-            } else if n == 0. {
-                0.
-            } else {
-                n
-            }
-            .to_bits()
-            .hash(&mut s),
+            Value::Number(_) => unreachable!(),
             Value::BigInt { negative, words } => {
                 negative.hash(&mut s);
                 words.hash(&mut s);

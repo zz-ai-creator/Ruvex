@@ -202,8 +202,40 @@ fn capability(c: &mut Invocation<'_>, op: Method, first: Slot) -> Step {
         }
         c.output = Some(p);
         if op == PromiseTry {
-            c.prototype = Some(c.heap.array()?);
-            c.phase = 3;
+            // The capability already exists. Short calls fit the traced
+            // invocation payload without constructing a temporary array.
+            if let Value::Object(f) = first
+                && c.heap.is_callable(f)?
+            {
+                let receiver = Value::Undefined;
+                match c.count {
+                    1 => c.call_zero(f, receiver),
+                    2 => c.call_one(f, receiver, c.argument(1)?),
+                    3 => c.call_two(f, receiver, [c.argument(1)?, c.argument(2)?]),
+                    4 => c.call_three(
+                        f,
+                        receiver,
+                        [c.argument(1)?, c.argument(2)?, c.argument(3)?],
+                    ),
+                    5 => c.call_four(
+                        f,
+                        receiver,
+                        [
+                            c.argument(1)?,
+                            c.argument(2)?,
+                            c.argument(3)?,
+                            c.argument(4)?,
+                        ],
+                    ),
+                    _ => c.call_rest(f, receiver),
+                }
+                c.phase = 4;
+                c.catch_callback();
+            } else {
+                let error = reason(c, Err(Exception::TypeError))?;
+                c.phase = 2;
+                c.call_one(no, Value::Undefined, error);
+            }
             return Ok(None);
         }
         c.phase = 2;
@@ -212,26 +244,6 @@ fn capability(c: &mut Invocation<'_>, op: Method, first: Slot) -> Step {
             Value::Undefined,
             first,
         );
-        return Ok(None);
-    }
-    if c.phase == 3 {
-        // Capture one argument per paid step. ReflectApply is an intrinsic,
-        // never obtained from a mutable guest binding.
-        let list = c.prototype.ok_or(UNKNOWN)?;
-        if c.cursor + 1 < c.count as usize {
-            let item = c.argument(c.cursor as u32 + 1)?;
-            standard::append(c.heap, list, item)?;
-            c.cursor += 1;
-            return Ok(None);
-        }
-        let apply = standard::internal_method(c.heap, ReflectApply)?;
-        c.phase = 4;
-        c.call_three(
-            apply,
-            Value::Undefined,
-            [first, Value::Undefined, Value::Object(list)],
-        );
-        c.catch_callback();
         return Ok(None);
     }
     if c.phase == 4 {

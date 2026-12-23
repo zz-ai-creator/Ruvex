@@ -86,3 +86,17 @@ fn version_uses_the_build_counter_only_when_supplied_at_compile_time() {
         assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
     }
 }
+
+#[test]
+fn report_external_providers() {
+    let result = Command::new(env!("CARGO_BIN_EXE_ruvex"))
+        .arg("--providers")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let (intl, temporal) = (false, false);
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        format!(r#"{{"intl":{intl},"temporal":{temporal}}}"#)
+    );
+}

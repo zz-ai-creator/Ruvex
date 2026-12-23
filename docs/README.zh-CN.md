@@ -19,6 +19,6 @@
 | 查阅内置对象 | [内置能力](intrinsics.md) · [数组和二进制数据](arrays.md) · [迭代](iteration.md) |
 | 了解特定操作 | [Proxy](proxy.md) · [JSON](json.md) · [模板字符串](templates.md) |
 | 构建与评估 | [模块化构建](build.md) · [评估方法](evaluation.md) · [工具](../tools/README.md) |
-| 核对实现范围 | [实现状态](roadmap.md) · [原生编译候选方案](native-tier.md) · [实验](../research/README.md) |
+| 核对实现范围 | [实现状态](roadmap.md) · [原生编译候选方案](native-tier.md) |
 
 [参与开发](../CONTRIBUTING.md) · [许可](../LICENSE)

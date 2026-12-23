@@ -721,3 +721,21 @@ fn nested_invariants_survive_outer_revocation() {
         ));
     }
 }
+
+#[test]
+fn retained_keys_survive_trap_mutation_and_revoke() {
+    check(
+        r#"let t={x:1}, h={get(t,k){h.get=()=>41;return t[k]}};
+        let p=new Proxy(t,h);p.x+p.x"#,
+    );
+    check(
+        r#"let k='long-'+'key',seen='',r=Proxy.revocable({},{
+        get get(){r.revoke();return (t,key)=>{seen=key;return 42}}
+    }); let v=r.proxy[k];seen===k&&v"#,
+    );
+    check(
+        r#"let t={},p=new Proxy(t,{get(t,k){
+        Object.defineProperty(t,k,{value:1});return 2}});
+        let n=0;try{p.x}catch(e){if(e instanceof TypeError)n=42}n"#,
+    );
+}

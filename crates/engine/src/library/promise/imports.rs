@@ -225,6 +225,17 @@ fn resolve_module(c: &mut Invocation<'_>, first: Slot) -> Step {
                 ExportValue::Number(n) => Value::Number(n),
                 ExportValue::Boolean(b) => Value::Boolean(b),
                 ExportValue::Text(s) => text(c, s)?,
+                ExportValue::Function { arity, .. } | ExportValue::AsyncFunction { arity, .. } => {
+                    let code =
+                        crate::library::HOST_BASE | ((c.length as u16) << 6) | c.cursor as u16;
+                    let mut label = c.heap.buffer(name.len())?;
+                    label.extend(name.encode_utf16());
+                    Value::Object(c.heap.named_builtin(
+                        core::num::NonZeroU16::new(code).ok_or(UNKNOWN)?,
+                        label,
+                        arity,
+                    )?)
+                }
             };
             let mut key = c.heap.buffer(name.len())?;
             key.extend(name.encode_utf16());

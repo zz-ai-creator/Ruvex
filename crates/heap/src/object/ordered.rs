@@ -199,7 +199,10 @@ impl Heap {
         self.check(id)
     }
     fn ordered(&self, h: Handle) -> Result<&Ordered, StorageError> {
-        let Some(Payload::Ordered(data)) = &self.entries[self.ordered_id(h)?].payload else {
+        self.ordered_at(self.ordered_id(h)?)
+    }
+    fn ordered_at(&self, id: usize) -> Result<&Ordered, StorageError> {
+        let Some(Payload::Ordered(data)) = &self.entries[id].payload else {
             return Err(StorageError::Kind);
         };
         Ok(&data[0])
@@ -208,10 +211,10 @@ impl Heap {
         &self,
         h: Handle,
     ) -> Result<Option<(CollectionKind, u32)>, StorageError> {
-        if !matches!(self.header(h)?.identity, Identity::Collection(_)) {
+        let Identity::Collection(id) = self.header(h)?.identity else {
             return Ok(None);
-        }
-        let t = self.ordered(h)?;
+        };
+        let t = self.ordered_at(self.check(id)?)?;
         Ok(Some((t.kind, t.live as u32)))
     }
     /// The VM supplies equality and hashing because literals live in its program.
@@ -234,7 +237,8 @@ impl Heap {
         matches: impl Fn(&Heap, PropertyValue) -> bool,
     ) -> Result<bool, StorageError> {
         self.validate_member(key)?;
-        let table = self.ordered(h)?;
+        let id = self.ordered_id(h)?;
+        let table = self.ordered_at(id)?;
         if table.kind.weak() && !matches!(key, Value::Object(_) | Value::Symbol(_)) {
             return Err(StorageError::Kind);
         }
@@ -245,7 +249,7 @@ impl Heap {
             value
         };
         let found = table.find(self, hash, matches);
-        let (entry, admit) = self.entry_with_budget(self.ordered_id(h)?);
+        let (entry, admit) = self.entry_with_budget(id);
         let Some(Payload::Ordered(data)) = &mut entry.payload else {
             return Err(StorageError::Kind);
         };
@@ -279,10 +283,10 @@ impl Heap {
         hash: u64,
         matches: impl Fn(&Heap, PropertyValue) -> bool,
     ) -> Result<bool, StorageError> {
-        let Some((i, prev)) = self.ordered(h)?.find(self, hash, matches) else {
+        let id = self.ordered_id(h)?;
+        let Some((i, prev)) = self.ordered_at(id)?.find(self, hash, matches) else {
             return Ok(false);
         };
-        let id = self.ordered_id(h)?;
         let Some(Payload::Ordered(data)) = &mut self.entries[id].payload else {
             return Err(StorageError::Kind);
         };

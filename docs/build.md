@@ -67,15 +67,56 @@
 | Time a package against the whole build | `python -B tools/build_probe.py <new-output-folder> --package object` | paired fresh, unchanged and incremental builds |
 | Check the standalone parser | `python -B tools/workspace.py check release/ruvex` | explicit selection of the standalone workspace and its lockfile |
 | Check one independent test host | `python -B tools/workspace.py check tools/conformance/host` | only the selected host manifest and its direct and transitive dependencies |
-| Run one research package | `python -B tools/workspace.py test research/layout` | research lockfile and cache only |
 | Verify each crate independently | `python -B tools/workspace.py isolated` | one check per package with no default features |
 | Integration gate | `cargo verify` | whole shipping workspace with doc and CLI tests |
 | Run a saved register program | `cargo rv run main.rvbc` | CLI and linked engine, using a previously [compiled file](bytecode-files.md) |
 | Product build | `cargo build --locked --release -p ruvex-cli` | release executable |
 
-A local check or test accepts one or more repository-relative paths in place of Git discovery. Omit `--affected` for only the packages owning the edits. Workspace-level changes and unknown paths select the full shipping graph. A Git-based scan excludes research, distribution, tools, documentation and workflows. Explicit paths under `release/ruvex`, `research`, `tools/conformance/host`, `tools/dispatch` and `tools/measurement` select the corresponding independent workspaces, with one Cargo command per manifest. An explicit example source in a standalone package selects the named example from Cargo metadata. A shared example helper selects all examples. An example and an ordinary source in one package select all targets together. A single research package can include its own consumers via `--affected`. Mixed paths select both graphs. A shipping change alone never pulls in an independent workspace. A standalone parser build uses the files in its own package without syncing them or publishing anything. The short library aliases also include `cargo source`, `cargo ir`, `cargo value` and `cargo builtins`. Use `cargo vm-all` for all VM tests. The selector runs all package tests on a source edit and groups selected consumers in one Cargo process. A direct integration target edit selects that test only. Changes to shared helpers under a tests directory select package tests without rebuilding consumers. Use the full gate before integration. There is no build script running Git or Python in the normal Cargo path. The optional tooling uses Python 3.10+.
+A local check or test accepts one or more repository-relative paths in place of Git discovery. Omit `--affected` for only the packages owning the edits. Workspace-level changes and unknown paths select the full shipping graph. A Git-based scan excludes distribution, tools, documentation and workflows. Explicit paths under `release/ruvex`, `tools/conformance/host`, `tools/dispatch` and `tools/measurement` select the corresponding independent workspaces, with one Cargo command per manifest. An explicit example source in a standalone package selects the named example from Cargo metadata. A shared example helper selects all examples. An example and an ordinary source in one package select all targets together. Mixed paths select both graphs. A shipping change alone never pulls in an independent workspace. A standalone parser build uses the files in its own package without syncing them or publishing anything. The short library aliases also include `cargo source`, `cargo ir`, `cargo value` and `cargo builtins`. Use `cargo vm-all` for all VM tests. The selector runs all package tests on a source edit and groups selected consumers in one Cargo process. A direct integration target edit selects that test only. Changes to shared helpers under a tests directory select package tests without rebuilding consumers. Use the full gate before integration. There is no build script running Git or Python in the normal Cargo path. The optional tooling uses Python 3.10+.
 
 The toolchain file requests a minimal installation to keep initial setup small. Use `rustup component add rustfmt clippy` for formatting and linting. Install cross targets separately. A compatible newer toolchain can be checked with an explicit Cargo toolchain override. Changing the compiler invalidates its affected artifacts.
+
+## Optional CLI providers
+
+The workspace CLI includes core Temporal and has no dependency on the
+optional provider packages. The provider CLI shares its command parser,
+source compiler and RVBC decoder. It has a separate Cargo workspace and
+lockfile. Use a distinct target directory so both executables can coexist.
+
+```sh
+cargo build --release --locked --offline -p ruvex-cli
+cargo fetch --locked --manifest-path extensions/cli/Cargo.toml
+cargo build --locked --offline --release --manifest-path extensions/cli/Cargo.toml --features full --target-dir target/providers
+target/providers/release/ruvex "new Intl.DateTimeFormat('en',{year:'numeric'}).format(Temporal.PlainDate.from('2024-01-01'))"
+```
+
+| Provider CLI feature | Services configured before execution |
+| --- | --- |
+| `default` | Core behavior |
+| `intl` | [ICU4X locale services](../extensions/icu4x/README.md) |
+| `temporal` | [Temporal provider](../extensions/temporal/README.md) |
+| `full` | Both providers |
+
+Run `ruvex --providers` to inspect the external providers selected by
+the executable without running guest code. When retaining multiple profiles,
+give each one a separate target directory. If `CARGO_BUILD_BUILD_DIR` is set,
+use a distinct build directory for each profile as well. They share the same executable
+name, so switching profiles in one directory can leave a different binary
+at the expected path even after a successful incremental build. The core CLI prints
+`{"intl":false,"temporal":false}`. The second field refers to the optional
+Temporal provider. Core Temporal operations remain available without it.
+Embedding hosts can query `Task::has_locale_provider()` and
+`Task::has_temporal_provider()` for each task independently. Compiling a
+provider feature alone does not attach it to a task.
+
+The CLI supplies its wall clock to each profile. Provider selection is a
+build choice. Scripts, standard input and `run` use the same selection.
+Compilation and disassembly do not install services or embed provider data
+in the image. A script using optional APIs needs a host that provides them
+at execution time. An existing RVBC file can run unchanged across capable
+hosts. Use `cargo test --locked --offline --manifest-path extensions/cli/Cargo.toml --features full --test providers --target-dir target/providers`
+to check execution with both providers, including stripped images and fuel
+exhaustion.
 
 ## Select a short unit test cycle
 
@@ -105,7 +146,7 @@ These are conservative package sets under unchanged toolchain, feature and profi
 
 ## Physical layout
 
-The repository uses a virtual Cargo workspace for the engine and CLI. The [standalone expression parser](../release/ruvex/README.md) under `release/ruvex` has its own workspace and lockfile. Default builds leave it untouched. The research workspace has its own lockfile and target directory. It is excluded from production resolution. CI checks the shipping and research workspaces separately. Infrastructure with a large dependency tree (including Test262, external engines, benchmark data, visualization and fuzzers) lives outside the runtime graph. See [Cargo workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html), [resolver behavior](https://doc.rust-lang.org/cargo/reference/resolver.html) and [profiles](https://doc.rust-lang.org/cargo/reference/profiles.html).
+The repository uses a virtual Cargo workspace for the engine and CLI. The [standalone expression parser](../release/ruvex/README.md) under `release/ruvex` has its own workspace and lockfile. Default builds leave it untouched. Infrastructure with a large dependency tree (including Test262, external engines, benchmark data, visualization and fuzzers) lives outside the runtime graph. See [Cargo workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html), [resolver behavior](https://doc.rust-lang.org/cargo/reference/resolver.html) and [profiles](https://doc.rust-lang.org/cargo/reference/profiles.html).
 
 ```text
 Cargo.toml, Cargo.lock            shipping workspace, explicit members
@@ -132,7 +173,6 @@ release/ruvex/                   independent distribution workspace
 apps/cli/                        command-line host
 tools/                           dependency checks and external evaluation
   dispatch/                      separate workspace for register cost and timing
-research/                        isolated disposable architecture experiments
 docs/                            architecture, build and measurement guides
 ```
 
@@ -168,7 +208,7 @@ The arrows below point from a consumer to a dependency. This high-level view omi
 ```mermaid
 flowchart TD
     Cli[CLI] --> E[Engine]
-    C[Planned C ABI] -.-> E
+    C[Optional C ABI] --> E
     W[Planned WASM host] -.-> E
     E --> Compiler
     E --> VM
@@ -193,7 +233,6 @@ flowchart TD
     Cli --> Image
     Image --> Bytecode
     subgraph Independent
-        Study[Research workspace]
         QA[Black-box tools]
     end
 ```
@@ -203,7 +242,7 @@ First-party packages use the ruvex prefix. Bytecode constants are portable descr
 ## Fast edit loop
 
 - Plain cargo check and cargo test at the root select VM and bytecode. Change to the matching crate directory to focus on one member. Use package-specific commands for parsing, GC and other leaf work. Integration and release commands always specify the workspace or an explicit product.
-- A standalone build of the VM must not compile syntax, compiler, intrinsics, engine, C, WebAssembly, CLI, research or benchmarking code. A parser-only build must not compile bytecode, VM, heap, engine or shipping binaries. An edit confined to intrinsics must not invalidate VM code.
+- A standalone build of the VM must not compile syntax, compiler, intrinsics, engine, C, WebAssembly, CLI or benchmarking code. A parser-only build must not compile bytecode, VM, heap, engine or shipping binaries. An edit confined to intrinsics must not invalidate VM code.
 - Use the pinned Rust toolchain, resolver 3, an explicit lockfile and no network during repeatable offline builds once dependencies are fetched. Share a target directory per workspace for a given toolchain, profile and flags. Cross-target artifacts are automatically separated. Isolate instrumentation, PGO and destructive clean-build experiments. Never clean the daily cache to time a build.
 - Incremental, unoptimized development and tests with reduced debug information. Provide a separate full-debug profile. Do not set global target CPU, linker, linker plugin, rustflags or build-script environment changes. Default Release has no explicit cross-crate LTO or PGO overrides. Tune an isolated profile only after measurements.
 - Avoid public generics over the entire interpreter and heap. Use concrete slice APIs and opaque IDs at stable seams. Keep cold diagnostics out of generic paths. Evaluate small inline helpers with code size and rebuild data. No mandatory procedural macros, build scripts, code generators, generated timestamps or C toolchain dependencies in leaf packages.
@@ -211,7 +250,7 @@ First-party packages use the ruvex prefix. Bytecode constants are portable descr
 - CI runs forced package selection, workspace checks, per-package feature isolation, full tests, documentation tests, lints and target builds. A green default build is not the workspace gate. Check the actual Cargo metadata graph and compile traces, including unexpected feature fan-out. Measure fresh target, no edit, leaf body edit, public interface change, unrelated edit and final link time. Count dirty packages, compiler processes, wall time and artifact bytes. Report checkout and dependency-fetch time separately.
 - Regressions that pull a forbidden crate into a daily command are blockers independent of elapsed time. Keep package edits local to their reverse dependency cone. Investigate repeatable increases over 10% in median incremental wall time on the same machine, reporting the absolute cost too. This is a triage threshold, not a guarantee for all systems.
 
-The [study](../research/README.md) demonstrates isolation and invalidation with real code. Every new production package must repeat the graph and incremental tests as its code arrives.
+Every new production package must repeat the graph and incremental tests as its code arrives.
 
 ## Selecting a method table edit
 
@@ -240,7 +279,7 @@ Place the pinned tests.tar.gz and matching cases.jsonl under target/work/test262
 | L3 | `python -B tools/validate.py 3` | Local workspace matrix, isolated checks, auxiliary tests, CLI and documentation. Run the CI checks for differential suites, lint and target checks as well. |
 | L4 | Check workflow on mainline, weekly schedule, manual dispatch and release | Full matrix including native and WASI execution, frozen suites and build audits |
 
-Use `python -B tools/workspace.py impact --affected crates/calendar/src/lib.rs` to inspect the graph. For a single familiar target use its Cargo alias directly. Avoid repeating the same target through both entry points. Pull requests confined to the independent research tree or shipping Rust files select their workspace. Mixed and unknown changes run both. Superseded pull requests are cancelled.
+Use `python -B tools/workspace.py impact --affected crates/calendar/src/lib.rs` to inspect the graph. For a single familiar target use its Cargo alias directly. Avoid repeating the same target through both entry points. Every pull request runs the shipping checks, full inventory and image execution jobs. Superseded pull requests are cancelled.
 
 ## Acceptance and cost
 
@@ -260,13 +299,15 @@ For exhaustive input sweeps still paused after 64 slices, the host accepts `--lo
 
 For a pinned run, `python -B tools/conformance/resume.py ARCHIVE INVENTORY CANDIDATE HOST OUTPUT --fuel-only` checks the first paused instruction against the primary ledger. It writes `fuel-only.jsonl` and `fuel-only.json` separately from the eight-slice continuation report.
 
+The provider comparison records one coverage path per test mode in `coverage_paths`. A failure shared by the core and bundled hosts still fails verification unless the bundled host demonstrates a match in the corresponding source or fuel replay. Only an explicit locale request with an unavailable host can defer to the separate locale inventory. Deferred modes do not count as matches. The locale job must negotiate every requested tag and verify every tagged mode. Primary results remain unchanged.
+
 Use `--standard-source` to replay with the engine's standard compilation budgets, including helper preflight. This profile keeps the original heap and single execution slice. Report its results separately from the compact reference ledger.
 
 Use the host's `--source-only` option to diagnose scripts and module graphs with units exceeding 64 KiB. It allows 256 KiB per source unit while keeping the 64 KiB limit on each retained function or class source span. Aggregate module graph limits, heap size, collection settings and the single fuel slice stay unchanged. The output has the same eight fields as `--fuel-only`.
 
 Compare with `--source-functions` to additionally allow retained function and class spans up to 256 KiB each. The aggregate retained text limit remains 1 MiB. Both source profiles preserve the primary heap, work and scheduling budgets.
 
-In the **Check** workflow, enable **Replay resource-limited ECMAScript modes after the primary run** on a manual dispatch to diagnose the merged ledger. Eight parallel partitions reuse the same host, input archive and index. The replay runs even if the subsequent trend gate rejects the primary results. The separate `conformance-diagnostics` artifact contains the verified replay ledger and summary. Supplemental matches never replace primary results or clear an acceptance failure.
+On a push to `master_dev`, the **Check** workflow automatically replays the full edition limit cohort when the trend gate finds a new edition limit, including a previously passing mode that hit a limit. For other investigations, enable **Replay resource-limited ECMAScript modes after the primary run** on a manual dispatch to diagnose the merged ledger. Eight parallel partitions reuse the same host, input archive and index. The replay runs even if the subsequent trend gate rejects the primary results. The separate `conformance-diagnostics` artifact contains the verified replay ledger and summary. Supplemental matches never replace primary results or clear an acceptance failure.
 
 Replay historical resource limits from a complete merged baseline with a fresh host.
 
@@ -311,6 +352,33 @@ Use `--extended-lookup` to compare against `--extended` with the same 64 million
 
 For separate large-input experiments, `--extended` permits up to 64 slices, a 64 MiB managed heap and 256 KiB per standalone script without a module graph. It requests tracing after 8 MiB of net heap growth. Use `--extended-entries` for an otherwise identical run with a 256-entry collection interval instead. Both append peak charged heap bytes and collection count. Charged bytes exclude native process overhead. Supply complete packets followed by EOF. Keep these measurements separate from the primary ledger and the eight-slice replay.
 
+### Separate input construction from regular expression execution
+
+Run an independent diagnostic on a range of Unicode code points with
+
+```sh
+python -B tools/conformance/range_cost.py HOST --points 1000000
+```
+
+Each stage starts a fresh task. The first fills a dense array in chunks, the
+second also converts those chunks to UTF-16, and the third tests the resulting
+string with a Unicode regular expression. The diagnostic validates output
+length and match success. Use values from 1 through 1114112, including 65537
+to exercise a partial chunk and a supplementary character.
+
+`used` counts cumulative VM fuel. `delta` subtracts the previous stage's
+fuel. It includes any differences in generated instructions and does not
+measure native matcher work or elapsed time. `peak` is charged heap bytes.
+These runs use `--fuel-only` and never contribute to acceptance totals.
+
+For a timing series, add `--trials 16 --matches 8`. Trials rotate the three
+stages and keep the same input packet hash for each stage. Only the last
+stage repeats the test against the constructed string. Each `process_ns`
+sample includes process startup, compilation, execution and packet exchange.
+The median is cumulative per stage. Subtracting independent process times
+cannot isolate a single match. Compare identical stages, counts and hashes
+across builds. A changed diagnostic counter within a series stops the run.
+
 ## Reuse and evidence
 
 Cargo owns incremental reuse in a single checkout. CI distributes one Linux release executable within the same workflow run. The build identity includes the checked-out tree and lockfiles, toolchain, runner OS and architecture, profile, features, build flags and environment. Do not reuse native artifacts across worktrees or runners with unverified identity. Re-run tests even when the build is fresh. Source paths, native linkers and ambient environment make cross-worktree target sharing unreliable. Avoid persistent pass-result caches.
@@ -320,3 +388,12 @@ For daily image iteration append `--cache target/work/images-cache` to the porta
 For the pinned conformance runner append `--partition 0 2` and `--partition 1 2` to separate invocations with distinct output directories. Use identical binaries and inputs. Each partition checks all source hashes and includes all modes of its selected scripts. Combine with `python -B tools/conformance/merge.py INDEX OUTPUT PART_A PART_B`. The normal incomplete-conformance exit codes apply. Check summary counts for timeouts and unrun scripts. For incomplete partitions run `python -B tools/conformance/retry.py ARCHIVE INDEX HOST PART_A RETRIED_A` and supply the new directory to the merger. Only timed out and unrun records are eligible within the same validation run. Keep original evidence. Changes to the inventory, runner, host or input ledger invalidate reuse. CI uses eight parallel partitions, retries incomplete partitions once and retains the validated aggregate. Semantic differences are reported separately from infrastructure errors. Compare the merged ledger with the unpartitioned baseline.
 
 Keep build probes isolated. The workflow retains raw observations and audit JSON for 30 days. Compare matching platforms, toolchains and scenarios, separating fresh, unchanged and edited builds. Use repeated paired measurements for performance claims. A single CI sweep checks invalidation only.
+
+### Host request lifecycle measurement
+
+Run `cargo run --release --offline --locked -p ruvex-heap --example host_requests`
+on an idle machine. Each CSV row measures 32,768 Promise allocations, request
+registrations and out-of-order settlements after a 1,024-request warmup.
+Collection runs between batches outside the timer. Divide elapsed nanoseconds
+by the request count. The retained byte count covers the reusable request
+table only. This probe excludes JS execution, C callbacks, I/O and scheduling.

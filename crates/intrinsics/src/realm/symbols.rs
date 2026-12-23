@@ -483,6 +483,37 @@ pub fn generator_family(
     Ok((function, generator))
 }
 
+#[cfg(feature = "intl")]
+pub(super) fn segments(heap: &mut Heap, registry: Handle) -> Result<(), StorageError> {
+    // Spread can request @@iterator before script ever reads the Symbol binding.
+    install_family(heap)?;
+    let collection = heap.object()?;
+    declare(heap, collection, "containing", 1, Method::SegmentContaining)?;
+    let key = identity(heap, registry, "iterator")?;
+    let f = callable(heap, "[Symbol.iterator]", 0, Method::SegmentIterate)?;
+    method(heap, collection, key, f, METHOD)?;
+    let cursor = cursor_prototype(heap, "Segmenter String Iterator", Method::SegmentNext)?;
+    let primary = heap.primary_realm().ok_or(StorageError::Kind)?.registry;
+    for (id, proto) in [
+        (Method::SegmentContaining, collection),
+        (Method::SegmentNext, cursor),
+    ] {
+        let brand = if registry == primary {
+            Value::Symbol(heap.new_symbol(None)?)
+        } else {
+            heap.own(primary, &[0, id as u16, 0])?
+                .ok_or(StorageError::Kind)?
+                .value
+        };
+        for (index, value) in [brand, Value::Object(proto)].into_iter().enumerate() {
+            let mut key = heap.buffer(3)?;
+            key.extend([0, id as u16, index as u16]);
+            heap.define_initial(registry, key, Data::ordinary(value))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn iterator_prototype(heap: &mut Heap, string: bool) -> Result<Handle, StorageError> {
     if string {
         cursor_prototype(heap, "String Iterator", Method::StringNext)

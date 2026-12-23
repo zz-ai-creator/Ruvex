@@ -139,7 +139,7 @@ task.configure_imports(Some(&modules)).unwrap();
 let progress = task.resume(&mut 4096);
 ```
 
-The borrowed map supports null, boolean, number and UTF-8 string exports.
+The borrowed map supports null, boolean, number, UTF-8 string and synchronous or asynchronous function exports.
 A task accepts up to 256 modules and 64 exports per module. Names are
 limited to 256 bytes and text values to 4,096 bytes. Duplicate specifiers
 or duplicate names within a module fail registration. The VM copies exports
@@ -147,6 +147,70 @@ into managed storage one at a time on first use. The null-prototype object
 has fixed enumerable properties and a Module tag. It is not extensible.
 Each import creates a new promise and reuses the namespace within the task.
 An RVBC image carries no host data map or host exports.
+
+### Synchronous host functions
+
+Register a borrowed, thread-safe callback in a task's import map. The same
+program can run with a different grant in another task. A callback receives
+the actual argument count and reads primitive values without coercion.
+
+```rust
+use ruvex_engine::{compile_script, DataModule, Exception, ExportValue, HostArgument,
+                   HostArguments, HostReturn, Task};
+
+let twice = |args: HostArguments<'_, '_>| match args.get(0)? {
+    HostArgument::Number(n) => Ok(HostReturn::Number(n * 2.0)),
+    _ => Err(Exception::TypeError),
+};
+let modules = [DataModule {
+    specifier: "math",
+    exports: &[("twice", ExportValue::Function { arity: 1, call: &twice })],
+}];
+let program = compile_script("import('math').then(m => m.twice(21))").unwrap();
+let mut task = Task::start(&program, 65536).unwrap();
+task.configure_imports(Some(&modules)).unwrap();
+let progress = task.resume(&mut 10000);
+```
+
+Text arguments borrow UTF-16 units for the callback duration. Objects,
+symbols and BigInts appear as opaque values. A function can return a number,
+boolean, null, undefined or an unchanged argument by index. The last option
+preserves identity without exporting a heap handle. Missing arguments are
+undefined. Returning an exception raises a catchable guest error. The function
+is callable but cannot be used as a constructor.
+
+The callback runs synchronously within a VM step. Keep its work bounded and
+avoid panics. VM fuel does not interrupt host code. The table and captured
+state must outlive the task and any retained result snapshots.
+
+### Asynchronous Rust exports
+
+`ExportValue::AsyncFunction { arity, call }` returns a guest Promise. The
+callback receives an opaque `HostRequest` and borrowed `HostArguments`. Copy
+only the inputs needed after dispatch. Submit work to the host scheduler
+and return `Ok(())` promptly. If dispatch fails, return an exception before
+publishing the ticket. The guest call throws synchronously and the task does
+not wait for a completion. The engine supplies no thread pool or I/O.
+
+Send the ticket and any owned result data back to the task owner. Call
+`task.complete_host_call(ticket, Ok(HostValue::Number(42.0)))` to fulfill,
+or pass `Err(HostValue::Null)` to reject. Both outcomes support undefined,
+null, booleans, numbers and `HostValue::Text(&units)`. The completion call
+copies UTF-16 into the task heap, preserving embedded zeroes and unpaired
+surrogates. The host can reuse the buffer immediately. An allocation failure
+leaves the ticket pending, so the caller can collect and retry or return a
+smaller result. The method returns `Ok(false)` for a duplicate
+or foreign ticket. It queues reactions without entering guest code.
+
+Drain the task with `resume`. When `waiting_for_host()` is true, wait for
+completion instead of replenishing fuel. Also observe `waiting_ms()` when
+timer waits are enabled. A completion can wake a timed wait. Outstanding
+requests keep promises alive across collections, even when the guest drops
+its last reference. The limit is 256 concurrent requests per task, subject
+to heap limits. Dropping the task discards tickets. Cancel external work
+separately in the host.
+
+### Import evaluation
 
 Argument evaluation can throw synchronously. Specifier conversion and
 attribute inspection happen inside the rejection boundary. Data modules

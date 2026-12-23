@@ -102,7 +102,32 @@ impl<V> Short<V> {
     }
 }
 
+// Full ordinary records reuse the otherwise unused array length word as
+// a negative name filter. Zero disables it. Hits still compare all UTF-16
+// units, so collisions and stale bits from deletion are harmless.
+#[inline]
+pub(super) fn name_bit(key: &[u16]) -> u32 {
+    let (last, prev) = match key {
+        [.., a, b] => (*b, *a),
+        [b] => (*b, 0),
+        [] => (0, 0),
+    };
+    1u32.wrapping_shl(
+        (u32::from(last) + 11 * u32::from(prev)).wrapping_add((key.len() as u32).wrapping_mul(13)),
+    )
+}
+
+mod directory;
+use directory::Directory;
+
 pub(super) enum Entries<V> {
+    Shared(
+        alloc::boxed::Box<[Option<Data<V>>]>,
+        super::SharedLayout,
+        u16,
+        Flags,
+    ),
+    Indexed(Vec<Directory<V>>, u32, Flags),
     Short(Vec<Short<V>>, u32, Flags),
     Numeric(Vec<Numeric<V>>, u32, Flags),
     Full(Vec<Field<V>>, u32, Flags),
@@ -111,75 +136,112 @@ pub(super) enum Entries<V> {
 impl<V> Entries<V> {
     pub fn flags(&self) -> Flags {
         match self {
-            Self::Short(_, _, f) | Self::Full(_, _, f) | Self::Numeric(_, _, f) => *f,
+            Self::Shared(_, _, _, f)
+            | Self::Indexed(_, _, f)
+            | Self::Short(_, _, f)
+            | Self::Full(_, _, f)
+            | Self::Numeric(_, _, f) => *f,
         }
     }
     pub fn flags_mut(&mut self) -> &mut Flags {
         match self {
-            Self::Short(_, _, f) | Self::Full(_, _, f) | Self::Numeric(_, _, f) => f,
+            Self::Shared(_, _, _, f)
+            | Self::Indexed(_, _, f)
+            | Self::Short(_, _, f)
+            | Self::Full(_, _, f)
+            | Self::Numeric(_, _, f) => f,
         }
     }
     pub fn length(&self) -> u32 {
         match self {
-            Self::Short(_, n, _) | Self::Full(_, n, _) | Self::Numeric(_, n, _) => *n,
+            Self::Shared(..) => 0,
+            Self::Indexed(_, n, _)
+            | Self::Short(_, n, _)
+            | Self::Full(_, n, _)
+            | Self::Numeric(_, n, _) => *n,
         }
     }
     pub fn set_length(&mut self, value: u32) {
         match self {
-            Self::Short(_, n, _) | Self::Full(_, n, _) | Self::Numeric(_, n, _) => *n = value,
+            Self::Shared(..) => debug_assert_eq!(value, 0),
+            Self::Indexed(_, n, _)
+            | Self::Short(_, n, _)
+            | Self::Full(_, n, _)
+            | Self::Numeric(_, n, _) => *n = value,
         }
     }
     pub fn full(&self) -> &[Field<V>] {
         match self {
+            Self::Shared(..) => &[],
+            Self::Indexed(v, ..) => &v[0].fields,
             Self::Full(v, ..) => v,
             Self::Short(..) | Self::Numeric(..) => &[],
         }
     }
     pub fn len(&self) -> usize {
         match self {
+            Self::Shared(v, _, mask, _) => v.len() - mask.count_ones() as usize,
             Self::Short(v, ..) => v.len(),
+            Self::Indexed(v, ..) => v[0].fields.len(),
             Self::Full(v, ..) => v.len(),
             Self::Numeric(v, ..) => v.len(),
         }
     }
     pub fn capacity_bytes(&self) -> usize {
         match self {
+            Self::Shared(v, ..) => size_of_val(v.as_ref()),
             Self::Short(v, ..) => v.capacity() * size_of::<Short<V>>(),
+            Self::Indexed(v, ..) => v[0].capacity_bytes(),
             Self::Full(v, ..) => v.capacity() * size_of::<Field<V>>(),
             Self::Numeric(v, ..) => v.capacity() * size_of::<Numeric<V>>(),
         }
     }
     pub fn data(&self, i: usize) -> Option<&Data<V>> {
         match self {
+            Self::Shared(v, l, m, _) => v[l.slot(*m, i)?].as_ref(),
             Self::Short(v, ..) => Some(&v.get(i)?.data),
+            Self::Indexed(v, ..) => Some(&v[0].fields.get(i)?.data),
             Self::Full(v, ..) => Some(&v.get(i)?.data),
             Self::Numeric(v, ..) => Some(&v.get(i)?.data),
         }
     }
     pub fn data_mut(&mut self, i: usize) -> Option<&mut Data<V>> {
         match self {
+            Self::Shared(v, l, m, _) => v[l.slot(*m, i)?].as_mut(),
             Self::Short(v, ..) => Some(&mut v.get_mut(i)?.data),
+            Self::Indexed(v, ..) => Some(&mut v[0].fields.get_mut(i)?.data),
             Self::Full(v, ..) => Some(&mut v.get_mut(i)?.data),
             Self::Numeric(v, ..) => Some(&mut v.get_mut(i)?.data),
         }
     }
     pub fn index(&self, i: usize) -> Option<u32> {
         match self {
+            Self::Shared(..) => None,
             Self::Short(..) => None,
+            Self::Indexed(v, ..) => v[0].fields.get(i)?.key.index(),
             Self::Full(v, ..) => v.get(i)?.key.index(),
             Self::Numeric(v, ..) => Some(v.get(i)?.index),
         }
     }
     pub fn text(&self, i: usize) -> Option<super::FieldName<'_>> {
         match self {
+            Self::Shared(_, l, m, _) => l.key(l.slot(*m, i)?).map(super::FieldName::borrowed),
             Self::Short(v, ..) => Some(super::FieldName::borrowed(v.get(i)?.name())),
+            Self::Indexed(v, ..) => v[0]
+                .fields
+                .get(i)?
+                .key
+                .text()
+                .map(super::FieldName::borrowed),
             Self::Full(v, ..) => v.get(i)?.key.text().map(super::FieldName::borrowed),
             Self::Numeric(v, ..) => Some(super::FieldName::index(v.get(i)?.index)),
         }
     }
     pub fn matches(&self, i: usize, name: &[u16]) -> bool {
         match self {
+            Self::Shared(_, l, m, _) => l.slot(*m, i).and_then(|slot| l.key(slot)) == Some(name),
             Self::Short(v, ..) => v.get(i).is_some_and(|f| f.matches(name)),
+            Self::Indexed(v, ..) => v[0].fields.get(i).is_some_and(|f| f.key.matches(name)),
             Self::Full(v, ..) => v.get(i).is_some_and(|f| f.key.matches(name)),
             Self::Numeric(v, ..) => v
                 .get(i)
@@ -188,7 +250,9 @@ impl<V> Entries<V> {
     }
     pub fn bound(&self, end: usize, n: u32) -> usize {
         match self {
+            Self::Shared(..) => 0,
             Self::Short(..) => 0,
+            Self::Indexed(..) => 0,
             Self::Full(v, ..) => v[..end].partition_point(|e| e.key.index().is_some_and(|k| k < n)),
             Self::Numeric(v, ..) => v[..end].partition_point(|e| e.index < n),
         }
@@ -215,14 +279,65 @@ impl<V> Entries<V> {
             );
             return Ok(());
         }
+        if let Self::Indexed(v, ..) = self
+            && key.index().is_none()
+            && v[0].prepare_append()?
+        {
+            v[0].append(Field { key, data });
+            return Ok(());
+        }
         self.reserve_full(1)?.insert(at, Field { key, data });
+        if let Self::Full(fields, _, flags) = self
+            && fields.len() == directory::THRESHOLD
+            && flags.length_writable.is_none()
+            && !flags.lexical()
+            && let Some(index) = Directory::promote(fields)
+        {
+            *self = Self::Indexed(index, 0, *flags);
+            return Ok(());
+        }
+        if let Self::Full(fields, bits, flags) = self
+            && fields.len() >= 5
+            && flags.length_writable.is_none()
+            && !flags.lexical()
+        {
+            if *bits == 0 {
+                for field in fields.iter() {
+                    if let Some(text) = field.key.text() {
+                        *bits |= name_bit(text);
+                    }
+                }
+            } else if *bits != u32::MAX {
+                *bits |= name_bit(fields[at].key.text().expect("text insertion"));
+            }
+        }
         Ok(())
     }
     pub fn reserve_full(
         &mut self,
         additional: usize,
     ) -> Result<&mut Vec<Field<V>>, TryReserveError> {
+        self.drop_index();
         match self {
+            Self::Shared(v, l, mask, flags) => {
+                let mut fields = Vec::new();
+                fields.try_reserve_exact(
+                    additional.saturating_add(v.len() - mask.count_ones() as usize),
+                )?;
+                for (i, entry) in v.iter_mut().enumerate() {
+                    if let Some(data) = entry.take() {
+                        let key = l.key(i).expect("layout key");
+                        let mut units = [0; super::INLINE_UNITS];
+                        units[..key.len()].copy_from_slice(key);
+                        fields.push(Field {
+                            key: Name::Inline(units, key.len() as u8),
+                            data,
+                        });
+                    }
+                }
+                *self = Self::Full(fields, 0, *flags);
+            }
+            Self::Indexed(..) => unreachable!(),
             Self::Full(v, ..) => {
                 v.try_reserve(additional)?;
                 return Ok(v);
@@ -245,8 +360,31 @@ impl<V> Entries<V> {
         };
         Ok(v)
     }
+    fn drop_index(&mut self) {
+        if let Self::Indexed(v, _, flags) = self {
+            *self = Self::Full(core::mem::take(&mut v[0].fields), 0, *flags);
+        }
+    }
     pub fn remove(&mut self, i: usize) -> usize {
+        // Keep a margin below the promotion threshold for repeated
+        // deletion and reinsertion near the boundary.
+        if let Self::Indexed(v, ..) = self
+            && v[0].fields.len() > directory::THRESHOLD / 2
+        {
+            return match v[0].remove(i).key {
+                Name::Borrowed(_) => 0,
+                key => size_of_val(key.text().expect("named field")),
+            };
+        }
+        self.drop_index();
         match self {
+            Self::Shared(v, l, m, _) => {
+                let slot = l.slot(*m, i).expect("existing key");
+                *m |= 1 << slot;
+                v[slot] = None;
+                size_of_val(l.key(slot).expect("layout key"))
+            }
+            Self::Indexed(..) => unreachable!(),
             Self::Short(v, ..) => size_of_val(v.remove(i).name()),
             Self::Numeric(v, ..) => super::array::index_bytes(v.remove(i).index),
             Self::Full(v, ..) => match v.remove(i).key {
@@ -257,6 +395,7 @@ impl<V> Entries<V> {
     }
     pub fn remove_range(&mut self, start: usize, end: usize) {
         match self {
+            Self::Shared(..) => unreachable!("array only"),
             Self::Short(v, ..) => {
                 v.drain(start..end);
             }
@@ -267,6 +406,7 @@ impl<V> Entries<V> {
             Self::Full(v, ..) => {
                 v.drain(start..end);
             }
+            Self::Indexed(..) => unreachable!("array only"),
         }
     }
 }

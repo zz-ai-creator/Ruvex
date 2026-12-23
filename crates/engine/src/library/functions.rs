@@ -143,6 +143,19 @@ fn list_call(
                 && c.heap.index_count(h)? as u64 == c.length
             {
                 c.output = Some(h);
+                // Spend the same steps as the resumable scan and forward.
+                // Stop before the first observable read or conversion.
+                let end = c.private_allowance().min(c.length as usize);
+                if end != 0 {
+                    let count = c
+                        .heap
+                        .dense_numbers(h, 0..end)
+                        .map_or(0, |values| values.take_while(Option::is_some).count());
+                    c.cursor = c.debit_private_chunks(count);
+                    if c.cursor as u64 == c.length && c.debit_private_chunks(1) != 0 {
+                        c.forward_list(target, this_arg, Some(h))?;
+                    }
+                }
             } else {
                 c.output = Some(c.heap.array()?);
             }

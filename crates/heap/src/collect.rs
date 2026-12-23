@@ -185,6 +185,19 @@ impl Heap {
                     Some(Payload::Enumeration(s)) if cursor == 0 => s[0].owner,
                     Some(Payload::Enumeration(s)) if cursor == 1 => s[0].global,
                     Some(Payload::Shared(v)) if cursor == 0 => super::environment::root(*v),
+                    Some(Payload::NumericTail(prefix, numbers)) if cursor == prefix.len() => {
+                        t.spend(numbers.len())?;
+                        break;
+                    }
+                    Some(Payload::NumericTail(prefix, _)) => {
+                        if let Some(h) = super::environment::root(Some(prefix[cursor])) {
+                            Some(h)
+                        } else {
+                            t.spend(1)?;
+                            cursor += 1;
+                            continue;
+                        }
+                    }
                     Some(Payload::Dense(values)) => {
                         let Some(value) = values.get(cursor) else {
                             break;
@@ -266,6 +279,18 @@ impl Heap {
             let i = self.check(h)?;
             self.shade(i, t);
         }
+        let mut pending = self.active_requests;
+        for i in 0..self.requests.len() {
+            t.spend(1)?;
+            if let Some(promise) = self.requests[i].promise() {
+                let index = self.check(promise)?;
+                self.shade(index, t);
+                pending -= 1;
+                if pending == 0 {
+                    break;
+                }
+            }
+        }
         for i in 0..self.waiters.len() {
             let waiter = &self.waiters[i];
             t.spend(2)?;
@@ -284,6 +309,7 @@ impl Heap {
                         | Payload::Prefix(..)
                         | Payload::Sequence(_)
                         | Payload::Dense(_)
+                        | Payload::NumericTail(..)
                         | Payload::Sum(_)
                         | Payload::Integer(_)
                         | Payload::Object(_)

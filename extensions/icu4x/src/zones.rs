@@ -65,9 +65,140 @@ pub(super) fn offset(name: &str, unix_seconds: i64) -> Option<i32> {
     Some(zone.find_local_time_type(unix_seconds).ok()?.ut_offset())
 }
 
+fn transition_day(year: i32, rule: &tz::timezone::RuleDay) -> Option<i64> {
+    use ruvex_calendar::{Civil, days_in_month, leap};
+    use tz::timezone::RuleDay;
+    let first = |month| {
+        Civil {
+            year,
+            month,
+            day: 1,
+        }
+        .epoch_day()
+    };
+    match rule {
+        RuleDay::Julian1WithoutLeap(day) => {
+            Some(first(1)? + i64::from(day.get()) - 1 + i64::from(leap(year) && day.get() >= 60))
+        }
+        RuleDay::Julian0WithLeap(day) => Some(first(1)? + i64::from(day.get())),
+        RuleDay::MonthWeekDay(day) => {
+            let month = day.month();
+            let start = first(month)?;
+            let weekday = (start + 4).rem_euclid(7);
+            let mut offset =
+                (i64::from(day.week_day()) - weekday).rem_euclid(7) + 7 * i64::from(day.week() - 1);
+            if offset >= i64::from(days_in_month(year, month)) {
+                offset -= 7;
+            }
+            Some(start + offset)
+        }
+    }
+}
+
+pub(super) fn transition(name: &str, bound: i64, forward: bool) -> Option<i64> {
+    let zone = tzdb_data::find_tz(named(name)?.as_bytes())?;
+    let table = zone.transitions();
+    let last = table.last().map(|t| t.unix_leap_time());
+    let changes = |at: i64| -> Option<bool> {
+        let offset = |t| zone.find_local_time_type(t).ok().map(|v| v.ut_offset());
+        Some(offset(at.checked_sub(1)?)? != offset(at)?)
+    };
+    if forward {
+        let i = table.partition_point(|t| t.unix_leap_time() < bound);
+        for transition in &table[i..] {
+            let at = transition.unix_leap_time();
+            if changes(at)? {
+                return Some(at);
+            }
+        }
+    }
+    // The POSIX tail applies only after the last explicit TZif entry.
+    // Include adjacent years for southern-hemisphere and out-of-day rules.
+    if let Some(tz::timezone::TransitionRule::Alternate(rule)) = zone.extra_rule()
+        && (forward || last.is_none_or(|t| bound > t))
+    {
+        let pivot = if forward {
+            last.map_or(bound, |t| bound.max(t))
+        } else {
+            bound
+        };
+        let y = ruvex_calendar::Civil::from_day(pivot.div_euclid(86400))?.year;
+        let mut best = None;
+        for year in y.checked_sub(1)?..=y.checked_add(1)? {
+            for (day, seconds, offset) in [
+                (
+                    rule.dst_start(),
+                    rule.dst_start_time(),
+                    rule.std().ut_offset(),
+                ),
+                (rule.dst_end(), rule.dst_end_time(), rule.dst().ut_offset()),
+            ] {
+                let at =
+                    transition_day(year, day)? * 86400 + i64::from(seconds) - i64::from(offset);
+                if last.is_some_and(|t| at <= t) || (if forward { at < bound } else { at > bound })
+                {
+                    continue;
+                }
+                if best.is_none_or(|b| if forward { at < b } else { at > b }) && changes(at)? {
+                    best = Some(at)
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    if !forward {
+        let i = table.partition_point(|t| t.unix_leap_time() <= bound);
+        for transition in table[..i].iter().rev() {
+            let at = transition.unix_leap_time();
+            if changes(at)? {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transition_queries_skip_metadata_only_changes() {
+        let mut offsets = 0;
+        let mut metadata = 0;
+        for &(name, primary) in ZONE_NAMES {
+            if name != primary {
+                continue;
+            }
+            let Some(zone) = tzdb_data::find_tz(primary.as_bytes()) else {
+                continue;
+            };
+            for row in zone.transitions() {
+                let t = row.unix_leap_time();
+                if !(-8640000000000..=8640000000000).contains(&t) {
+                    continue;
+                }
+                let before = zone.find_local_time_type(t - 1).unwrap().ut_offset();
+                let after = zone.find_local_time_type(t).unwrap().ut_offset();
+                let changed = before != after;
+                if changed {
+                    offsets += 1
+                } else {
+                    metadata += 1
+                }
+                for forward in [false, true] {
+                    assert_eq!(
+                        transition(name, t, forward) == Some(t),
+                        changed,
+                        "{name} at {t}"
+                    );
+                }
+            }
+        }
+        assert!(offsets > 0 && metadata > 0);
+    }
+
     #[test]
     fn known_names_round_trip() {
         assert_eq!(tzdb_data::VERSION, "2025b");
@@ -120,6 +251,13 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn supported_values_are_primary() {
+        for &zone in crate::lists::ZONES {
+            assert_eq!(super::canonical(zone).as_deref(), Some(zone));
+        }
+    }
+
     #[test]
     fn canonical_names_and_transitions() {
         for (input, want) in [

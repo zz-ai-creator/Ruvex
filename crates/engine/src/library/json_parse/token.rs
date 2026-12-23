@@ -1,7 +1,7 @@
 //! Strict JSON tokens over the original UTF-16 input. Keep the source
 //! offsets independent of decoded length, including surrogate escapes.
 use super::*;
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 
 pub(super) fn skip(s: &[u16], p: &mut usize) {
     while matches!(s.get(*p), Some(9 | 10 | 13 | 32)) {
@@ -18,18 +18,39 @@ fn hex(u: u16) -> Result<u16, Failure> {
     }
 }
 
-pub(super) fn string(s: &[u16], p: &mut usize, available: usize) -> Result<Vec<u16>, Failure> {
+pub(super) const SHORT_NAME: usize = 32;
+
+/// Validate a bounded, unescaped key without allocating a temporary string.
+/// The saved input remains rooted while the value is parsed.
+pub(super) fn short_name(s: &[u16], start: usize) -> Option<&[u16]> {
+    let [34, tail @ ..] = s.get(start..)? else {
+        return None;
+    };
+    let end = tail
+        .iter()
+        .take(SHORT_NAME + 1)
+        .position(|u| matches!(*u, 0..=31 | 34 | 92))?;
+    (tail[end] == 34).then_some(&tail[..end])
+}
+
+pub(super) fn string<'a>(
+    s: &'a [u16],
+    p: &mut usize,
+    available: usize,
+) -> Result<Cow<'a, [u16]>, Failure> {
     if s.get(*p) != Some(&34) {
         return Err(SYNTAX);
     }
     *p += 1;
     let begin = *p;
+    let mut escaped = false;
     loop {
         let unit = *s.get(*p).ok_or(SYNTAX)?;
         *p += 1;
         match unit {
             34 => break,
             92 => {
+                escaped = true;
                 s.get(*p).ok_or(SYNTAX)?;
                 *p += 1;
             }
@@ -40,6 +61,9 @@ pub(super) fn string(s: &[u16], p: &mut usize, available: usize) -> Result<Vec<u
     let raw = &s[begin..*p - 1];
     if raw.len() > available / 2 {
         return Err(StorageError::Limit.into());
+    }
+    if !escaped {
+        return Ok(Cow::Borrowed(raw));
     }
     let mut out = Vec::new();
     out.try_reserve_exact(raw.len())
@@ -68,15 +92,41 @@ pub(super) fn string(s: &[u16], p: &mut usize, available: usize) -> Result<Vec<u
         };
         out.push(v);
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
+}
+
+fn delimiter(unit: Option<&u16>) -> bool {
+    matches!(unit, None | Some(9 | 10 | 13 | 32 | 44 | 93 | 125))
 }
 
 pub(super) fn primitive(s: &[u16], p: &mut usize, available: usize) -> Result<Slot, Failure> {
     let start = *p;
-    while s
-        .get(*p)
-        .is_some_and(|u| !matches!(u, 9 | 10 | 13 | 32 | 44 | 93 | 125))
-    {
+    // Up to fifteen decimal digits fit exactly in binary64. Leave longer
+    // numbers, fractions and exponents to the correctly rounded parser.
+    let negative = s.get(start) == Some(&45);
+    let digits = start + usize::from(negative);
+    if let Some(&first @ 48..=57) = s.get(digits) {
+        let mut n = u64::from(first - 48);
+        *p = digits + 1;
+        while let Some(&ch @ 48..=57) = s.get(*p) {
+            if first == 48 {
+                return Err(SYNTAX);
+            }
+            if *p - digits == 15 {
+                break;
+            }
+            n = n * 10 + u64::from(ch - 48);
+            *p += 1;
+        }
+        if delimiter(s.get(*p)) {
+            if *p - start > available {
+                return Err(StorageError::Limit.into());
+            }
+            let value = n as f64;
+            return Ok(Value::Number(if negative { -value } else { value }));
+        }
+    }
+    while !delimiter(s.get(*p)) {
         *p += 1;
     }
     let token = &s[start..*p];
@@ -87,6 +137,13 @@ pub(super) fn primitive(s: &[u16], p: &mut usize, available: usize) -> Result<Sl
         [45 | 48..=57, ..] if standard::valid_raw_json(token) => {
             if token.len() > available {
                 return Err(StorageError::Limit.into());
+            }
+            if token.len() <= 64 {
+                let mut scratch = [0; 64];
+                return Ok(Value::Number(
+                    ruvex_value::parse_number(token, &mut scratch[..token.len()])
+                        .ok_or(StorageError::Kind)?,
+                ));
             }
             let mut scratch = Vec::new();
             scratch

@@ -850,6 +850,14 @@ impl Task<'_> {
         let output = value?;
         if let Some(request) = invoke {
             *self.calls.effects() = effects;
+            if ins.op == GetLiteral
+                && !effects.converting_key
+                && let objects::Argument::Get(Value::Object(receiver)) = request.argument
+                && let Some(result) = self.scalar_getter(request.method, receiver, budget)
+            {
+                self.complete_call(ins.op, ins.a, false, false, result);
+                return Ok(());
+            }
             self.callback(ins, request)?;
             return Ok(());
         }

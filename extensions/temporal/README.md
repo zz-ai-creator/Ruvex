@@ -1,4 +1,4 @@
-# Optional Temporal parser
+# Optional Temporal provider
 
 This adapter uses [temporal 1.0](https://github.com/boa-dev/temporal)
 without its default system clock and local time zone features. It needs
@@ -17,10 +17,21 @@ assert!(matches!(task.resume(&mut 10000), Progress::Done(Value::Number(42.0))));
 
 Configure each task once before execution. The adapter reads borrowed UTF-16
 for Instant, PlainDate, PlainDateTime and PlainTime. Ruvex checks bracketed
-annotations and resolves ambiguous compact time forms. Object conversion,
-range validation, arithmetic and storage remain in Ruvex. The adapter exposes
-ISO dates only. It does not install Intl, load a zone database or enable
-wall-clock access. Native parser calls are synchronous and their internal
+annotations and resolves ambiguous compact time forms. For PlainDate and
+PlainDateTime the provider also projects ISO dates into calendar fields, including eras,
+month codes and leap months. It accepts annotated dates and numeric date
+fields with calendar identifiers, era and eraYear. Non-ISO calendar
+addition and subtraction use calendar-specific month and year rules.
+The provider also merges partial field updates and computes calendar
+differences with the requested units, increment and rounding direction.
+ZonedDateTime preserves calendar identifiers through time zone changes,
+plain date projections, string round trips and calendar arithmetic.
+PlainYearMonth and PlainMonthDay retain both an ISO reference date and a
+calendar identifier. The provider handles field construction and replacement,
+conversion to and from complete dates, and year-month arithmetic. Named-zone
+differences, partial date error ordering and localized formatting still have
+coverage gaps. The provider
+does not install Intl, load a zone database or enable wall-clock access. Native parser calls are synchronous and their internal
 allocations are outside the guest heap budget.
 
 ## Verification

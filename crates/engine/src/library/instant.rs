@@ -10,7 +10,7 @@ pub(super) fn now(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step {
         return plain::text(c, format_args!("UTC"));
     }
     let zone = if method == NowInstant || matches!(arg, Value::Undefined) {
-        None
+        zoned::Id::Fixed(None)
     } else {
         zoned::zone(c, arg)?
     };
@@ -21,7 +21,7 @@ pub(super) fn now(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step {
     if method == NowInstant {
         return create(c, instant);
     }
-    let z = ruvex_calendar::ZonedDateTime::new(instant, zone).ok_or(RANGE)?;
+    let z = zone.at(c, instant)?;
     match method {
         NowDate => plain::make(c, z.local().date()),
         NowTime => clock::make(c, z.local().time()),
@@ -285,17 +285,50 @@ fn round_options(
     }
 }
 
-fn render(c: &mut Invocation<'_>, t: Time, precision: Option<i8>, offset: Option<i16>) -> Step {
+fn render(c: &mut Invocation<'_>, t: Time, precision: Option<i8>, offset: Option<i32>) -> Step {
     let mut text = alloc::string::String::new();
     text.try_reserve_exact(40)
         .map_err(|_| StorageError::Allocation)?;
-    t.write_iso(&mut text, precision, offset)
+    t.write_iso_seconds(&mut text, precision, offset)
         .map_err(|_| StorageError::Kind)?;
     let mut units = c.heap.buffer(text.len())?;
     units.extend(text.encode_utf16());
     Ok(Some(Value::String(PayloadKey::Dynamic(
         c.heap.insert(units)?,
     ))))
+}
+
+fn display_offset(c: &Invocation<'_>, value: Slot, instant: Time) -> Result<i32, Failure> {
+    if let Value::Object(h) = value {
+        let z = c.heap.zoned_date_time(h)?.ok_or(TYPE)?;
+        return Ok((zoned::Id::of(z).at(c, instant)?.offset_ns() / 1_000_000_000) as i32);
+    }
+    let text = c.string_units(value).ok_or(TYPE)?;
+    if let Ok(minutes) = offset_minutes(text) {
+        return Ok(i32::from(minutes) * 60);
+    }
+    #[cfg(feature = "intl")]
+    if let Some(provider) = c.locale_provider {
+        let name = ruvex_calendar::iso_zone(text).unwrap_or(text);
+        let mut bytes = [0u8; 64];
+        let id = bytes.get_mut(..name.len()).ok_or(RANGE)?;
+        for (dst, &unit) in id.iter_mut().zip(name) {
+            *dst = u8::try_from(unit).map_err(|_| RANGE)?;
+            if !dst.is_ascii() {
+                return Err(RANGE);
+            }
+        }
+        return provider
+            .time_zone_offset(
+                core::str::from_utf8(id).map_err(|_| RANGE)?,
+                instant.milliseconds().div_euclid(1000),
+            )
+            .filter(|seconds| seconds.unsigned_abs() < 86400)
+            .ok_or(RANGE);
+    }
+    #[cfg(not(feature = "intl"))]
+    let _ = instant;
+    Err(RANGE)
 }
 
 fn offset_minutes(text: &[u16]) -> Result<i16, Failure> {
@@ -344,7 +377,7 @@ fn stringify(c: &mut Invocation<'_>, t: Time, arg: Slot) -> Step {
     format_options(c, IsoTarget::Point(t), arg)
 }
 enum IsoTarget<'a> {
-    Civil(ruvex_calendar::PlainDateTime, &'static str),
+    Civil(ruvex_calendar::PlainDateTime, civil::Annotation),
     Point(Time),
     Clock(ruvex_calendar::PlainTime),
     Span(&'a ruvex_calendar::duration::Duration),
@@ -387,7 +420,7 @@ fn format_options(c: &mut Invocation<'_>, target: IsoTarget<'_>, arg: Slot) -> S
                     (
                         None,
                         ruvex_calendar::PlainTime::wrapping(rounded.nanoseconds()),
-                        "",
+                        civil::Annotation::NONE,
                     )
                 }
                 IsoTarget::Civil(t, annotation) => {
@@ -472,11 +505,6 @@ fn format_options(c: &mut Invocation<'_>, target: IsoTarget<'_>, arg: Slot) -> S
             }
             2 => {}
             _ => {
-                let offset = if v == Value::Undefined {
-                    None
-                } else {
-                    Some(offset_minutes(c.string_units(v).ok_or(TYPE)?)?)
-                };
                 let (precision, step) = match c.length {
                     INVALID => return Err(RANGE),
                     AUTO => (None, 1),
@@ -487,6 +515,11 @@ fn format_options(c: &mut Invocation<'_>, target: IsoTarget<'_>, arg: Slot) -> S
                     return Err(TYPE);
                 };
                 let rounded = t.round(step, MODES[c.cursor].1).ok_or(RANGE)?;
+                let offset = if v == Value::Undefined {
+                    None
+                } else {
+                    Some(display_offset(c, v, rounded)?)
+                };
                 return render(c, rounded, precision, offset);
             }
         }
@@ -499,8 +532,16 @@ pub(super) mod civil;
 pub(super) mod clock;
 pub(super) mod partial;
 pub(super) mod plain;
+#[cfg(all(feature = "temporal-provider", feature = "intl"))]
+pub(super) fn calendar_id(d: ruvex_calendar::PlainDate) -> &'static str {
+    calendar_name(d.calendar_key())
+}
+#[cfg(all(feature = "temporal-provider", feature = "intl"))]
+pub(super) fn calendar_name(key: u8) -> &'static str {
+    plain::projection::IDS[key as usize]
+}
 pub(super) mod span;
-fn duration(
+pub(super) fn duration(
     c: &mut Invocation<'_>,
     arg: Slot,
 ) -> Result<Option<ruvex_calendar::duration::Duration>, Failure> {

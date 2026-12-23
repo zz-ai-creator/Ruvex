@@ -216,3 +216,40 @@ fn indexed_sequences_stop_at_inherited_elements_and_receiver_changes() {
         check(src);
     }
 }
+
+#[test]
+fn indexed_updates_preserve_partial_exits_and_fuel() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    for source in [
+        "function f(){let a=[],i=0;while(i<100)a[i++]=i;i=100;while(i>0)a[i--]=i;return a[43]}f()",
+        "function f(){let a=[],i=0;while(i<100)a[i++]=i;i=0;while(i<100)a[i++]=i;return a[41]}f()",
+        "function f(){'use strict';let a=[],i=0;while(i<90)a[i++]=0;Object.defineProperty(a,'41',{writable:false});i=0;try{while(i<90)a[i++]=i}catch(e){return e instanceof TypeError&&a[41]===0&&i}}f()",
+        "function f(){let a=[],i=0,n=0;while(i<90)a[i++]=0;Object.defineProperty(a,'41',{set(v){n=v}});i=0;while(i<90)a[i++]=i;return n}f()",
+        "function f(){let a=[],i=0,n=0;while(i<90)a[i++]=0;delete a[41];Object.defineProperty(Array.prototype,'41',{set(v){n=v},configurable:true});i=0;while(i<90)a[i++]=i;delete Array.prototype[41];return n}f()",
+        "function f(){let a=[],i=0;while(i<200){a[i++]=i;if(i===42)break}return a[41]}f()",
+        "function f(){let a=[],i=100;while(i>0){a[i--]=i;if(i===42)break}return a[43]}f()",
+        "function f(){let a=[],i=0,n=0;while(i<160){a[i++]=i;if(i===42)n=a[41]}return n}f()",
+        "function f(){let a=[],i=0;Object.defineProperty(a,'41',{set(x){if(x!==42)throw 1}});while(i<42)a[i++]=i;return i}f()",
+    ] {
+        let program = compile_script(source).unwrap();
+        let mut cost = None;
+        for slice in [1u64, 128, 137, 263, 10000] {
+            let mut task = Task::start(&program, 1 << 18).unwrap();
+            let mut used = 0;
+            loop {
+                let mut fuel = slice;
+                let state = task.resume(&mut fuel);
+                used += slice - fuel;
+                match state {
+                    Progress::Paused => {
+                        assert!(used < 10000 && fuel < slice);
+                        task.collect().unwrap();
+                    }
+                    Progress::Done(Value::Number(42.)) => break,
+                    other => panic!("{source}: {other:?}"),
+                }
+            }
+            assert_eq!(*cost.get_or_insert(used), used, "{source} at {slice}");
+        }
+    }
+}

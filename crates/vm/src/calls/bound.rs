@@ -138,9 +138,13 @@ impl Task<'_> {
         Ok(())
     }
 
-    /// Re-enter the original function with its original arguments. Only this
-    /// internal route may bypass the promise-producing entry point.
-    pub(crate) fn route_async_body(&mut self, next: Forward) -> Result<(), Failure> {
+    /// Save the service continuation while borrowing its traced arguments.
+    /// Only async body re-entry bypasses the promise-producing entry point.
+    pub(crate) fn route_service_call(
+        &mut self,
+        next: Forward,
+        async_body: bool,
+    ) -> Result<(), Failure> {
         if self.calls.interrupted.len() >= MAX_CALLERS {
             return Err(StorageError::Limit.into());
         }
@@ -158,7 +162,7 @@ impl Task<'_> {
             service: true,
             reply: true,
             construct: false,
-            async_body: true,
+            async_body,
         });
         self.calls.active.pending_callbacks += 1;
         self.calls.routes.push((depth, next));

@@ -39,6 +39,9 @@ mod weak;
 mod wrappers;
 static LIBRARY: Library = Library {
     resource_namespace: promise::imports::resource_namespace,
+    generator_next: core::num::NonZeroU16::new(Method::GeneratorNext as u16).unwrap(),
+    array_next: core::num::NonZeroU16::new(Method::ArrayNext as u16).unwrap(),
+    array_pop: core::num::NonZeroU16::new(Method::Pop as u16).unwrap(),
     array_push: core::num::NonZeroU16::new(Method::Push as u16).unwrap(),
     script_entry: core::num::NonZeroU16::new(Method::RunScript as u16).unwrap(),
     async_entry: core::num::NonZeroU16::new(Method::AsyncEntry as u16).unwrap(),
@@ -189,7 +192,15 @@ static LIBRARY: Library = Library {
         _ => None,
     },
     constructor: |code| Method::resolve(code).is_some_and(is_constructor),
-    unary_number: |code, x| math::unary(Method::resolve(code)?, x),
+    unary_number: |code, x, units| {
+        let method = Method::resolve(code)?;
+        match method {
+            Method::CharCodeAt | Method::CodePointAt => {
+                Some(strings::code_at(method, units?, x as i64))
+            }
+            _ => math::unary(method, x),
+        }
+    },
     read_native: |heap, code, receiver| {
         let method = Method::resolve(code)?;
         binary::is_getter(method).then(|| binary::property(heap, receiver, method))
@@ -227,6 +238,23 @@ static LIBRARY: Library = Library {
 };
 pub struct Task<'p>(ruvex_vm::Task<'p>);
 impl<'p> Task<'p> {
+    /// Retain the result of a completed task for independent read-only selection.
+    pub fn into_snapshot(self) -> Result<crate::ResultSnapshot<'p>, StorageError> {
+        self.0.into_snapshot()
+    }
+
+    /// Whether this task has an external locale provider configured.
+    #[must_use]
+    pub fn has_locale_provider(&self) -> bool {
+        self.0.has_locale_provider()
+    }
+
+    /// Whether this task has an external temporal provider configured.
+    #[must_use]
+    pub fn has_temporal_provider(&self) -> bool {
+        self.0.has_temporal_provider()
+    }
+
     /// Select the Temporal parser before the first resume.
     #[cfg(feature = "temporal-provider")]
     pub fn enable_temporal(
@@ -299,7 +327,7 @@ impl<'p> Task<'p> {
         heap_limit: usize,
         namespace: &'p crate::MemoryNamespace<'p>,
     ) -> Result<Self, StorageError> {
-        const _: () = assert!((Method::RegExpCompile as u16) < ruvex_vm::memory::FIRST_CODE);
+        const _: () = assert!((Method::SupportedValuesOf as u16) < ruvex_vm::memory::FIRST_CODE);
         ruvex_vm::Task::configured_with_memory(
             program,
             frame_limit,
@@ -373,6 +401,11 @@ fn is_constructor(method: Method) -> bool {
             | Method::String
             | Method::PromiseCtor
             | Method::NumberFormatCtor
+            | Method::SegmenterCtor
+            | Method::DisplayNamesCtor
+            | Method::RelativeCtor
+            | Method::ListFormatCtor
+            | Method::DurationFormatCtor
             | Method::PluralCtor
             | Method::DateTimeCtor
             | Method::CollatorCtor
@@ -419,7 +452,50 @@ fn in_target_realm<T>(
     Ok(result?)
 }
 
+// The private 0x8000..0xc000 range identifies up to 256 modules of
+// 64 exports each. The image contains no pointers or dispatch entries.
+const HOST_BASE: u16 = 0x8000;
+
+fn host_call(c: &mut Invocation<'_>, slot: u16) -> Step {
+    use ruvex_vm::{ExportValue, HostArguments, HostReturn};
+    if c.construct {
+        return Err(TYPE);
+    }
+    let module = c
+        .imports
+        .and_then(|table| table.get(usize::from(slot >> 6)))
+        .ok_or(UNKNOWN)?;
+    let call = match module.exports.get(usize::from(slot & 63)) {
+        Some((_, ExportValue::AsyncFunction { call, .. })) => {
+            let proto = standard::promise_family(c.heap)?.1;
+            let request = c.heap.start_host_request(proto)?;
+            let promise = c.heap.request_promise(request).ok_or(UNKNOWN)?;
+            if let Err(error) = call(request, HostArguments::from_invocation(c)) {
+                c.heap.finish_host_request(
+                    request,
+                    ruvex_heap::Settlement::Rejected(Value::Undefined),
+                )?;
+                return Err(Failure::Thrown(error));
+            }
+            return Ok(Some(Value::Object(promise)));
+        }
+        Some((_, ExportValue::Function { call, .. })) => call,
+        _ => return Err(UNKNOWN),
+    };
+    let result = call(HostArguments::from_invocation(c)).map_err(Failure::Thrown)?;
+    Ok(Some(match result {
+        HostReturn::Null => Value::Null,
+        HostReturn::Boolean(v) => Value::Boolean(v),
+        HostReturn::Number(v) => Value::Number(v),
+        HostReturn::Argument(i) if i < c.count => c.argument(i)?,
+        HostReturn::Argument(_) | HostReturn::Undefined => Value::Undefined,
+    }))
+}
+
 fn step(c: &mut Invocation<'_>) -> Step {
+    if (HOST_BASE..0xc000).contains(&c.code.get()) {
+        return host_call(c, c.code.get() - HOST_BASE);
+    }
     let method = Method::resolve(c.code).ok_or(UNKNOWN)?;
     // Proxy internal methods execute in the caller's realm.
     if c.heap.has_realms()
@@ -475,7 +551,15 @@ fn step_in_realm(c: &mut Invocation<'_>, method: Method) -> Step {
     #[cfg(feature = "intl")]
     if matches!(
         method,
-        Method::NumberFormatCtor | Method::DateTimeCtor | Method::PluralCtor | Method::CollatorCtor
+        Method::NumberFormatCtor
+            | Method::DateTimeCtor
+            | Method::SegmenterCtor
+            | Method::DisplayNamesCtor
+            | Method::RelativeCtor
+            | Method::ListFormatCtor
+            | Method::DurationFormatCtor
+            | Method::PluralCtor
+            | Method::CollatorCtor
     ) {
         return intl::services::dispatch(c, method, first);
     }
@@ -531,6 +615,25 @@ fn step_in_realm(c: &mut Invocation<'_>, method: Method) -> Step {
 }
 
 fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
+    #[cfg(feature = "intl")]
+    if c.locale_provider.is_some()
+        && matches!(
+            method,
+            Method::DateLocale
+                | Method::DateLocaleDate
+                | Method::DateLocaleTime
+                | Method::DurationLocale
+                | Method::InstantLocale
+                | Method::PlainToLocaleString
+                | Method::CivilToLocaleString
+                | Method::ClockToLocaleString
+                | Method::YmToLocaleString
+                | Method::MdToLocaleString
+                | Method::ZoneToLocaleString
+        )
+    {
+        return intl::services::dispatch(c, method, first);
+    }
     match method {
         Method::RegExpHasIndices
         | Method::RegExpGlobal
@@ -1033,11 +1136,39 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         #[cfg(feature = "intl")]
         Method::GetCanonicalLocales => intl::canonical(c, first),
         #[cfg(feature = "intl")]
+        Method::SupportedValuesOf => intl::supported_values(c, first),
+        #[cfg(feature = "intl")]
         Method::NumberFormatCtor
         | Method::CollatorCtor
         | Method::NumberSupported
         | Method::CollatorSupported
+        | Method::SegmenterCtor
+        | Method::DisplayNamesCtor
+        | Method::RelativeCtor
+        | Method::ListFormatCtor
+        | Method::DurationFormatCtor
         | Method::PluralCtor
+        | Method::SegmenterSupported
+        | Method::SegmenterResolved
+        | Method::SegmentText
+        | Method::SegmentContaining
+        | Method::SegmentIterate
+        | Method::SegmentNext
+        | Method::DisplayNamesSupported
+        | Method::DisplayNamesResolved
+        | Method::DisplayNamesOf
+        | Method::RelativeSupported
+        | Method::RelativeResolved
+        | Method::RelativeValue
+        | Method::RelativeParts
+        | Method::ListSupported
+        | Method::ListResolved
+        | Method::ListFormatValue
+        | Method::ListParts
+        | Method::DurationSupported
+        | Method::DurationResolved
+        | Method::DurationFormatValue
+        | Method::DurationParts
         | Method::PluralSupported
         | Method::DateTimeCtor
         | Method::DateTimeSupported
@@ -1085,11 +1216,38 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
         | Method::LocaleNumberingSystem => intl::get(c, method),
         #[cfg(not(feature = "intl"))]
         Method::GetCanonicalLocales
+        | Method::SupportedValuesOf
         | Method::NumberFormatCtor
         | Method::CollatorCtor
         | Method::NumberSupported
         | Method::CollatorSupported
+        | Method::SegmenterCtor
+        | Method::DisplayNamesCtor
+        | Method::RelativeCtor
+        | Method::ListFormatCtor
+        | Method::DurationFormatCtor
         | Method::PluralCtor
+        | Method::SegmenterSupported
+        | Method::SegmenterResolved
+        | Method::SegmentText
+        | Method::SegmentContaining
+        | Method::SegmentIterate
+        | Method::SegmentNext
+        | Method::DisplayNamesSupported
+        | Method::DisplayNamesResolved
+        | Method::DisplayNamesOf
+        | Method::RelativeSupported
+        | Method::RelativeResolved
+        | Method::RelativeValue
+        | Method::RelativeParts
+        | Method::ListSupported
+        | Method::ListResolved
+        | Method::ListFormatValue
+        | Method::ListParts
+        | Method::DurationSupported
+        | Method::DurationResolved
+        | Method::DurationFormatValue
+        | Method::DurationParts
         | Method::PluralSupported
         | Method::DateTimeCtor
         | Method::DateTimeSupported

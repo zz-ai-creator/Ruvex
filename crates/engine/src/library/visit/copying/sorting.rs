@@ -93,6 +93,10 @@ pub(in crate::library) fn sort(c: &mut Invocation<'_>, op: Method, compare: Slot
                 return Err(Failure::Thrown(Exception::RangeError));
             }
             if op == ArraySort {
+                // Bound the work needed to promote a late mixed snapshot.
+                if (32..=4096).contains(&c.length) {
+                    c.heap.numeric_tail(buffer(c)?)?;
+                }
                 put(c, RESULT, u64::from(PREFIX))?;
             } else {
                 let a = c.heap.array()?;
@@ -135,8 +139,39 @@ pub(in crate::library) fn sort(c: &mut Invocation<'_>, op: Method, compare: Slot
                         return Err(StorageError::Kind.into());
                     }
                     store(c, RESULT, count, field.unwrap_or(Value::Undefined))?;
-                    put(c, COUNT, count + 1)?;
-                    put(c, POSITION, i + 1)?;
+                    let mut next = i + 1;
+                    let mut stored = count + 1;
+                    if op == ArraySort
+                        && next < c.length
+                        && c.private_allowance() != 0
+                        && !c.protected_global(owner)
+                        && !c.heap.has_proxies()
+                    {
+                        let key = buffer(c)?;
+                        while next < c.length
+                            && next < u64::from(u32::MAX)
+                            && c.private_allowance() != 0
+                        {
+                            let index = next as usize;
+                            let Some(value) = c
+                                .heap
+                                .dense_elements(owner, index..index + 1)
+                                .and_then(|mut it| it.next().flatten())
+                            else {
+                                break;
+                            };
+                            let dest = usize::from(PREFIX) + stored as usize;
+                            if c.private_step(|c| Ok(c.heap.dense_store(key, dest, value)?))?
+                                .is_none()
+                            {
+                                break;
+                            }
+                            next += 1;
+                            stored += 1;
+                        }
+                    }
+                    put(c, COUNT, stored)?;
+                    put(c, POSITION, next)?;
                 }
             }
         }
@@ -165,8 +200,24 @@ pub(in crate::library) fn sort(c: &mut Invocation<'_>, op: Method, compare: Slot
         }
         PUBLISH => {
             let i = get(c, POSITION)?;
-            if i == get(c, COUNT)? {
+            let count = get(c, COUNT)?;
+            if i == count {
                 c.phase = DELETE
+            } else if c.receiver == Value::Object(owner)
+                && !c.protected_global(owner)
+                && !c.heap.has_proxies()
+                && let Value::Number(base) = slot(c, RESULT)?
+                && let done = c.heap.publish_dense_prefix(
+                    owner,
+                    i as u32,
+                    buffer(c)?,
+                    offset(base, i)?,
+                    (count - i).min(1 + c.private_allowance() as u64) as u32,
+                )
+                && done != 0
+            {
+                c.debit_private_chunks(done as usize - 1);
+                put(c, POSITION, i + u64::from(done))?;
             } else if splice::write(c, owner, i, item(c, i)?)? {
                 put(c, POSITION, i + 1)?;
             }
@@ -189,25 +240,57 @@ pub(in crate::library) fn sort(c: &mut Invocation<'_>, op: Method, compare: Slot
 }
 
 fn merge(c: &mut Invocation<'_>, compare: Slot) -> Result<(), Failure> {
-    let left = get(c, START)?;
-    let right = get(c, RIGHT)?;
+    let header = c.heap.dense_prefix(buffer(c)?)?;
+    let read = |key: u8| match header.get(usize::from(key)) {
+        Some(Value::Number(n)) => Ok(*n as u64),
+        _ => Err(StorageError::Kind),
+    };
+    let left = read(START)?;
+    let right = read(RIGHT)?;
     // Width doubles each pass. Recover both run bounds from the
     // destination offset without storing two more heap properties.
     let i = c.cursor as u64;
-    let width = get(c, WIDTH)?;
-    let n = get(c, COUNT)?;
+    let width = read(WIDTH)?;
+    let n = read(COUNT)?;
     let base = i & !(2 * width - 1);
     let end = n.min(base + 2 * width);
+    // Width two materializes the second run. Later passes can borrow
+    // both initialized halves without allocating or invoking guest code.
+    if c.phase == MERGE
+        && width >= 4
+        && c.private_allowance() != 0
+        && let Value::Number(source) = header[usize::from(RESULT)]
+        && let Value::Object(callback) = compare
+        && merge_numbers(
+            c,
+            callback,
+            source,
+            (left, right),
+            n.min(base + width),
+            end,
+            n,
+        )?
+    {
+        return Ok(());
+    }
+    let mut pair = None;
     let take_left = match c.phase {
         MERGE if left == n.min(base + width) => false,
         MERGE if right == end => true,
         MERGE => {
             let a = item(c, left)?;
             let b = item(c, right)?;
+            pair = Some((a, b));
             if b == Value::Undefined {
                 true
             } else if a == Value::Undefined {
                 false
+            } else if let (Value::Object(f), Value::Number(x), Value::Number(y)) = (compare, a, b)
+                && let Some(order) = c.numeric_pairs(f).and_then(|(_, mut apply)| apply(x, y))
+            {
+                // A pure comparator can consume its paid callback and reply
+                // here. NaN and signed zeros are stable ties.
+                order.is_nan() || order <= 0.
             } else {
                 if let Value::Object(f) = compare {
                     c.call_two(f, Value::Undefined, [a, b]);
@@ -253,8 +336,10 @@ fn merge(c: &mut Invocation<'_>, compare: Slot) -> Result<(), Failure> {
     // writes finish without suspending or exposing a partial swap.
     if width == 1 {
         if !take_left {
-            let a = item(c, left)?;
-            let b = item(c, right)?;
+            let (a, b) = match pair {
+                Some(values) => values,
+                None => (item(c, left)?, item(c, right)?),
+            };
             store(c, RESULT, left, b)?;
             store(c, RESULT, right, a)?;
         }
@@ -267,10 +352,88 @@ fn merge(c: &mut Invocation<'_>, compare: Slot) -> Result<(), Failure> {
     } else {
         (RIGHT, right)
     };
-    let v = item(c, index)?;
+    let v = match pair {
+        Some((a, b)) => {
+            if take_left {
+                a
+            } else {
+                b
+            }
+        }
+        None => item(c, index)?,
+    };
     store(c, OTHER, i, v)?;
     put(c, field, index + 1)?;
     c.cursor += 1;
     c.phase = if i + 1 == end { PREPARE } else { MERGE };
     Ok(())
+}
+
+/// Resume a private numeric run. An incomplete callback consumes no steps
+/// and leaves its pair for ordinary dispatch. Each unpaired copy still
+/// costs one service step, including when the caller paused inside a tail.
+fn merge_numbers(
+    c: &mut Invocation<'_>,
+    callback: Handle,
+    source: f64,
+    (mut left, mut right): (u64, u64),
+    mid: u64,
+    end: u64,
+    n: u64,
+) -> Result<bool, Failure> {
+    let key = buffer(c)?;
+    let initial = c.cursor;
+    let mut pos = initial;
+    let n = n as usize;
+    let src = source as usize - usize::from(PREFIX);
+    let dst = n - src;
+    if left < mid && right < end {
+        let Some((heap, mut apply)) = c.numeric_pairs(callback) else {
+            return Ok(false);
+        };
+        let mut slots = heap
+            .dense_slots(key, usize::from(PREFIX))
+            .ok_or(StorageError::Kind)?;
+        while left < mid && right < end {
+            let l = src + left as usize;
+            let r = src + right as usize;
+            // Stop before ToNumber, getters, or an undefined element.
+            // The ordinary path owns the first nonnumeric pair.
+            let (Some(x), Some(y)) = (slots.number(l), slots.number(r)) else {
+                break;
+            };
+            let Some(order) = apply(x, y) else { break };
+            let from = if order > 0.0 {
+                right += 1;
+                r
+            } else {
+                left += 1;
+                l
+            };
+            slots.copy_within(from..from + 1, dst + pos);
+            pos += 1;
+        }
+        if pos == initial {
+            return Ok(false);
+        }
+    }
+    if left == mid || right == end {
+        let at = if left == mid { &mut right } else { &mut left };
+        let free = usize::from(pos == initial);
+        let count = free + c.debit_private_chunks(end as usize - pos - free);
+        let from = src + *at as usize;
+        c.heap
+            .dense_slots(key, usize::from(PREFIX))
+            .ok_or(StorageError::Kind)?
+            .copy_within(from..from + count, dst + pos);
+        *at += count as u64;
+        pos += count;
+    }
+    put(c, START, left)?;
+    put(c, RIGHT, right)?;
+    c.cursor = pos;
+    if pos == end as usize {
+        c.phase = PREPARE;
+    }
+    Ok(true)
 }

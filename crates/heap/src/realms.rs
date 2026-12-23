@@ -132,6 +132,12 @@ impl Heap {
         result
     }
 
+    /// Check the allocation realm without copying either intrinsic table.
+    /// This does not unwrap proxies or bound functions.
+    pub fn created_in_current_realm(&self, object: Handle) -> Result<bool, StorageError> {
+        Ok(self.creation_realm(object)? == self.current_realm)
+    }
+
     /// Enter the realm that allocated an object. Returning the old
     /// bindings handle lets a caller restore the selection after a call.
     pub fn enter_realm_of(&mut self, object: Handle) -> Result<Handle, StorageError> {

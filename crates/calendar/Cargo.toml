@@ -6,5 +6,8 @@ version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+calendars = []
+
 [lints]
 workspace = true

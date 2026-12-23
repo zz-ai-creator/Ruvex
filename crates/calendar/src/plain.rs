@@ -3,16 +3,26 @@ use super::{Civil, days_in_month, year_start};
 use core::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PlainDate(i32);
+pub struct PlainDate(i32, #[cfg(feature = "calendars")] u8);
 
 impl PlainDate {
     pub fn from_day(day: i64) -> Option<Self> {
-        (-100_000_001..=100_000_000)
-            .contains(&day)
-            .then_some(Self(day as i32))
+        (-100_000_001..=100_000_000).contains(&day).then_some(Self(
+            day as i32,
+            #[cfg(feature = "calendars")]
+            0,
+        ))
     }
     pub fn new(c: Civil) -> Option<Self> {
         Self::from_day(c.epoch_day()?)
+    }
+    #[cfg(feature = "calendars")]
+    pub fn calendar_key(self) -> u8 {
+        self.1
+    }
+    #[cfg(feature = "calendars")]
+    pub fn with_calendar_key(self, key: u8) -> Self {
+        Self(self.0, key)
     }
     pub fn epoch_day(self) -> i32 {
         self.0
@@ -41,7 +51,10 @@ impl PlainDate {
         if reject && day != c.day {
             return None;
         }
-        Self::from_day(Civil { year, month, day }.epoch_day()?.checked_add(days)?)
+        let d = Self::from_day(Civil { year, month, day }.epoch_day()?.checked_add(days)?)?;
+        #[cfg(feature = "calendars")]
+        let d = d.with_calendar_key(self.calendar_key());
+        Some(d)
     }
     /// Round relative to the receiver. Calendar intervals are measured
     /// between actual adjacent anchors, including short months and leap days.

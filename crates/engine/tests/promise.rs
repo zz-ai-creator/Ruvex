@@ -110,3 +110,54 @@ fn try_uses_private_argument_list_and_rejects_non_callable() {
         check(source);
     }
 }
+
+#[test]
+fn promise_try_preserves_callback_arguments_and_abrupt_completions() {
+    for n in 0..=5 {
+        let args = ",item".repeat(n);
+        check(&format!(
+            r#"
+            let out=0,item={{}},order='';
+            function C(exec){{order+='c'; exec(v=>{{order+='r';out=v}},()=>{{throw 1}})}}
+            function callback(){{'use strict';order+='f';
+                if(this!==undefined||arguments.length!=={n})throw 1;
+                for(let i=0;i<{n};i++)if(arguments[i]!==item)throw 2;
+                return 42;
+            }}
+            let p=Promise.try.call(C,callback{args});
+            p instanceof C && order==='cfr' && out
+        "#
+        ));
+        check(&format!(
+            r#"
+            let out=0,item={{}};
+            function C(exec){{exec(()=>{{throw 1}},e=>{{if(e===item)out=42}})}}
+            Promise.try.call(C,()=>{{throw item}}{args});
+            out
+        "#
+        ));
+    }
+    for src in [
+        "function C(f){f(v=>out=v,()=>{})}let out;Promise.try.call(C,Math.max,1,42,3);out",
+        "function C(f){f(v=>out=v,()=>{})}let out;let f=((a,b)=>a+b).bind(null,40);Promise.try.call(C,f,2);out",
+        "function C(f){f(v=>out=v,()=>{})}let out;let p=new Proxy(()=>0,{apply(t,r,a){return r===undefined&&a.length===2?42:0}});Promise.try.call(C,p,1,2);out",
+        "let out=0;function C(f){f(()=>{},e=>out=e instanceof TypeError?42:0)}class X{}Promise.try.call(C,X);out",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn promise_try_borrows_traced_argument_ranges() {
+    for src in [
+        "let out;function C(f){f(v=>out=v,()=>{})}Promise.try.call(C,Math.max,...[1,2,3,4,42,5]);out",
+        "let out;function C(f){f(v=>out=v,()=>{})}function f(...x){return x.length===7&&x[0]+x[6]}Promise.try.call(C,f.bind(null,40),1,2,3,4,5,2);out",
+        "let out;function C(f){f(v=>out=v,()=>{})}let f=new Proxy(()=>0,{apply(t,r,a){return r===undefined&&a.length===5&&a[4]}});Promise.try.call(C,f,1,2,3,4,42);out",
+        "let out;function C(f){f(v=>out=v,e=>out=e)}let cb=(a,b,c,d,e)=>{throw e};Reflect.apply(Promise.try,C,[cb,1,2,3,4,42]);out",
+        "let out;function C(f){f(v=>out=v,()=>{})}function f(a,b,c,d,e){Promise.try.call(C,Math.max,1,2,3,4,e);return arguments[0]+out}Promise.try.call(C,f,2,2,3,4,40);out",
+        "let out;function C(f){f(v=>out=v,e=>out=e instanceof TypeError?42:0)}let p=Proxy.revocable(()=>0,{});p.revoke();Promise.try.call(C,p.proxy,1,2,3,4,5);out",
+        "let out;function C(f){f(v=>out=v,e=>out=e instanceof TypeError?42:0)}Promise.try.call(C,0,1,2,3,4,5);out",
+    ] {
+        check(src);
+    }
+}

@@ -10,7 +10,7 @@ MATCHES = {"parse-match", "resolution-match", "execution-match"}
 FAULTS = {"storage-error", "harness-error", "mismatch", "invalid-bytecode", "timeout", "driver-error", "limit", "unrun"}
 
 
-def load(directory):
+def load(directory, *, scopes=None):
     summary = json.loads((directory / "summary.json").read_bytes())
     if "partition" in summary:
         raise ValueError("merge partitions before comparison")
@@ -20,6 +20,7 @@ def load(directory):
         raise ValueError("pin or ledger changed")
     rows = {}
     details = {}
+    by_scope = {}
     with ledger.open(encoding="utf8") as data:
         for line in data:
             entry = json.loads(line)
@@ -28,10 +29,15 @@ def load(directory):
                 raise ValueError(f"duplicate entry {key}")
             rows[key] = entry["outcome"]
             details[key] = entry["status"]
+            if scopes is not None:
+                scopes[key] = entry["scope"]
+                by_scope.setdefault(entry["scope"], Counter())[entry["outcome"]] += 1
     if len(rows) != summary["total"] or Counter(rows.values()) != summary["results"]:
         raise ValueError("incomplete ledger")
     if Counter(details.values()) != summary["details"]:
         raise ValueError("invalid detail counts")
+    if scopes is not None and by_scope != summary["scopes"]:
+        raise ValueError("invalid scope counts")
     return rows, details
 
 

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ruvex-c-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../../LICENSE"
+
+[lib]
+name = "ruvex_c"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+ruvex-engine = { path = "../../crates/engine" }
+ruvex-image = { path = "../../crates/image" }

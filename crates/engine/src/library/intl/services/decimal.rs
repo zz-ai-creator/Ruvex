@@ -545,6 +545,38 @@ fn pieces<'a>(
     Ok(out)
 }
 
+pub(super) fn unit_parts(
+    c: &mut Invocation<'_>,
+    array: Handle,
+    text: &str,
+    parts: &[(&str, usize)],
+    unit: &str,
+) -> Result<(), Failure> {
+    let mut start = 0;
+    let label = locale::text(c, unit)?;
+    for &(kind, end) in parts {
+        let piece = text
+            .get(start..end)
+            .filter(|v| !v.is_empty())
+            .ok_or(UNKNOWN)?;
+        let obj = c.heap.object()?;
+        for (key, value) in [
+            ("type", locale::text(c, kind)?),
+            ("value", locale::text(c, piece)?),
+            ("unit", label),
+        ] {
+            let mut k = c.heap.buffer(key.len())?;
+            k.extend(key.encode_utf16());
+            c.heap.define_initial(obj, k, Data::ordinary(value))?;
+        }
+        standard::append(c.heap, array, Value::Object(obj))?;
+        start = end;
+    }
+    if start != text.len() {
+        return Err(UNKNOWN);
+    }
+    Ok(())
+}
 pub(super) fn add_part(
     c: &mut Invocation<'_>,
     array: Handle,

@@ -37,6 +37,28 @@ fn matches_atom(atom: Op, scope: &Scoped<'_>, cp: u32, fuel: &mut u64) -> Result
     })
 }
 
+// Beyond the largest possible member, a sequential class has a constant
+// result and a constant number of predicate probes. A negated member
+// short-circuits the suffix. Keep the bound local to this scan.
+fn class_tail(members: &[Predicate]) -> Option<(u32, bool, u64)> {
+    let mut end = 0;
+    for (i, &Predicate(test, inverted)) in members.iter().enumerate() {
+        let last = match test {
+            Test::Range(_, last) => last,
+            Test::Digit => 57,
+            Test::Word => 122,
+            Test::Space => 0xfeff,
+            Test::Dot => 0x2029,
+            _ => return None,
+        };
+        end = end.max(last);
+        if matches!(test, Test::Dot) != inverted {
+            return Some((end, true, (i + 1) as u64));
+        }
+    }
+    Some((end, false, members.len() as u64))
+}
+
 pub(super) fn consuming(op: Op) -> bool {
     matches!(op, Op::Consume(_) | Op::Class(..) | Op::Set(..))
 }
@@ -856,31 +878,52 @@ impl Pattern {
                     Ok((a..=b).contains(&cp) != inv)
                 })
             }
+            Op::Class(lo, hi, inv, false)
+                if !scope.ignore_case
+                    && hi - lo <= 16
+                    && input.len().saturating_sub(pos) >= 32
+                    && let Some((end, hit, cost)) = class_tail(&scope.members[lo..hi]) =>
+            {
+                self.scan_run(&run, input, pos, fuel, |cp, fuel| {
+                    if cp > end {
+                        charge(fuel, cost)?;
+                        return Ok(hit != inv);
+                    }
+                    Ok(scope.class_member(lo, hi, false, cp, fuel)? != inv)
+                })
+            }
             Op::Consume(Predicate(Test::Property(lo, hi, negative), invert))
                 if !scope.ignore_case && hi - lo > 4 =>
             {
                 let ranges = &sets::RANGES[lo as usize..hi as usize];
                 let negative = negative ^ invert;
-                // Cache one matching interval (or gap) only for this run.
-                let mut interval = u32::MAX..=u32::MAX;
+                // Retain two successful spans for alternating scripts.
+                // Each entry covers a positive range or a gap in a negated
+                // property. Misses never become successful cache entries.
+                let mut recent = (u32::MAX, u32::MAX);
+                let mut previous = recent;
                 self.scan_run(&run, input, pos, fuel, |cp, _| {
-                    if !interval.contains(&cp) {
-                        let i = ranges.partition_point(|&(_, end)| end < cp);
-                        if let Some(&(lo, hi)) = ranges.get(i)
-                            && lo <= cp
-                        {
-                            if negative {
-                                return Ok(false);
-                            }
-                            interval = lo..=hi;
-                        } else {
-                            if !negative {
-                                return Ok(false);
-                            }
-                            let lo = if i == 0 { 0 } else { ranges[i - 1].1 + 1 };
-                            interval = lo..=ranges.get(i).map_or(0x10ffff, |&(next, _)| next - 1);
-                        }
+                    if (recent.0 <= cp && cp <= recent.1) || (previous.0 <= cp && cp <= previous.1)
+                    {
+                        return Ok(true);
                     }
+                    let i = ranges.partition_point(|&(_, end)| end < cp);
+                    let span = if let Some(&(lo, hi)) = ranges.get(i)
+                        && lo <= cp
+                    {
+                        if negative {
+                            return Ok(false);
+                        }
+                        (lo, hi)
+                    } else {
+                        if !negative {
+                            return Ok(false);
+                        }
+                        let lo = if i == 0 { 0 } else { ranges[i - 1].1 + 1 };
+                        (lo, ranges.get(i).map_or(0x10ffff, |&(next, _)| next - 1))
+                    };
+                    previous = recent;
+                    recent = span;
                     Ok(true)
                 })
             }
@@ -1531,7 +1574,8 @@ mod tests {
     fn property_intervals_preserve_boundaries_and_fuel() {
         let input = [
             0, 65, 90, 91, 96, 97, 122, 123, 0xd800, 0x4e00, 0x4eff, 0xd801, 0xdc00, 0xdfff,
-            0xdbff, 0xdfff, 0x41,
+            0xdbff, 0xdfff, 0x41, 0x4e00, 0x42, 0x4e01, 0x43, 0x4e02, 0x20, 0x3000, 0x21, 0x3000,
+            0x22, 0x41, 0x3000,
         ];
         for expr in [
             r"^\p{Letter}+$",
@@ -1561,6 +1605,39 @@ mod tests {
                             matches_atom(fast.code[usize::from(plan.atom)], &scope, cp, f)
                         });
                         assert_eq!((fast.find(&input, start, &mut a), a), (plain, b));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn class_tails_keep_short_circuit_costs_and_unicode_boundaries() {
+        let mut input = alloc::vec![0xd801, 0xdc01].repeat(25);
+        input.extend([0xfeff, 0xff00, 32, 57, 58, 122, 123, 0xd800, 0x2029, 0xdc00]);
+        for source in [
+            r"[\w\s]+",
+            r"[^\dA-Z]+$",
+            r"[\s\S]*",
+            r"[\D\w]+",
+            r"[\s\da-z]*$",
+        ] {
+            for flags in ["", "u", "uy", "iu"] {
+                let pattern = Pattern::compile(source, flags).unwrap();
+                let run = pattern.run_plan().unwrap();
+                let scope = pattern.scoped(0);
+                for start in [0, 2, 24, 34] {
+                    for limit in 0..=256 {
+                        let (mut a, mut b) = (limit, limit);
+                        let expected = pattern.scan_run(&run, &input, start, &mut a, |cp, fuel| {
+                            matches_atom(pattern.code[usize::from(run.atom)], &scope, cp, fuel)
+                        });
+                        let actual = pattern.dispatch_run(run, &input, start, &mut b);
+                        assert_eq!(
+                            (expected, a),
+                            (actual, b),
+                            "{source} {flags} {start} {limit}"
+                        );
                     }
                 }
             }
@@ -1613,4 +1690,46 @@ fn ordered_classes_match_linear_membership() {
             }
         }
     }
+}
+
+#[test]
+fn class_unions_stay_local_and_preserve_folding() {
+    for flags in ["", "i", "u", "iu"] {
+        for (a, b) in [
+            ("[m-za-lla-f]", "[a-z]"),
+            ("[^a-mg-zz]", "[^a-z]"),
+            ("[ab][cd]", "[a-b][c-d]"),
+            (r"[ab\Dcd]", r"[a-b\Dc-d]"),
+            ("[a-cx-z]", "[abcxyz]"),
+        ] {
+            // Keep the first 32 members disjoint so the suffix reaches
+            // the compaction threshold, including in negated classes.
+            let prefix = "ab".repeat(16);
+            let expand = |expr: &str| {
+                let at = if expr.starts_with("[^") { 2 } else { 1 };
+                alloc::format!("{}{}{}", &expr[..at], prefix, &expr[at..])
+            };
+            let joined = Pattern::compile(&expand(a), flags).unwrap();
+            let reference = Pattern::compile(&expand(b), flags).unwrap();
+            for cp in (0..128).chain([0x017f, 0x212a, 0xd800, 0xdc00]) {
+                let input = [cp, 99];
+                assert_eq!(
+                    joined.find(&input, 0, &mut 10000),
+                    reference.find(&input, 0, &mut 10000),
+                    "{a} {flags} {cp}"
+                );
+            }
+        }
+    }
+    let large = alloc::format!("[{}]", "a-mm-z".repeat(1024));
+    let joined = Pattern::compile(&large, "").unwrap();
+    assert_eq!(joined.members.len(), 32);
+    assert!(joined.reserved_bytes() < 4096);
+    for cp in 0..128u16 {
+        assert_eq!(
+            joined.find(&[cp], 0, &mut 10000).unwrap().is_some(),
+            (97..=122).contains(&cp)
+        );
+    }
+    assert!(Pattern::compile("[a-cz-a]", "").is_err());
 }

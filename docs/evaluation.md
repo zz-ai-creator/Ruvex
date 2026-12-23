@@ -2,9 +2,27 @@
 
 ## Reproducibility
 
-Freeze before running. Identify source and dirty inputs by content, toolchain, flags, lockfile, artifact SHA-256, target, allocator, machine and OS class, engine versions, configuration, locale, seed, harness, fixtures, expected results, metrics and stopping rules. An independent process launches each external reference. No external engine is a library, compiler, source of implementation details or fallback. Programs under test get equivalent work and host boundaries.
+Freeze before running. Identify source and dirty inputs by content, toolchain, flags, lockfile, artifact SHA-256, target, allocator, machine and OS class, engine versions, configuration, locale, seed, harness, fixtures, expected results, metrics and stopping rules. An independent process launches each external reference. The published Boa and QuickJS-NG algorithms may be studied to explain differences. Ruvex implements its own algorithms independently. No reference engine supplies runtime code, compilation or fallback execution. Programs under test get equivalent work and host boundaries.
 
 Use seven separate levels. L0 covers representation size, lookup, allocation and collection. L1 covers single operations and fuel. L2 combines calls, loops and lifetimes. L3 exercises JS semantics. L4 measures general-purpose JavaScript, mixed operations and separate holdout cases. L5 measures algorithms, built-ins and long runs. L6 replays representative applications. Never infer JS or frame throughput from lower levels. No literal, identifier, fixture fingerprint or source-shape exceptions for benchmark cases.
+
+## Performance targets
+
+1. **Boa** is the first per-case target. Aim to beat it on every workload.
+   Rank slower cases by time ratio and absolute time spent. A faster aggregate
+   never offsets a slower case.
+2. **QuickJS-NG** is the next target across every group. Track the share at
+   parity or faster, the median time ratio and the remaining gaps. The interim
+   target is at least 80% faster cases and a median ratio at most 1.0.
+3. **V8** is the long-term reference. Publish the gap under default JIT
+   settings. Outperforming V8 on every workload is optional.
+
+Compare the same engine revision and workload in at least 16 rotating pairs.
+Count a stable win only with a median paired time ratio below 1 and at least
+12 faster pairs out of 16. Keep raw median wins separate. Report basic,
+composite, external, mixed, holdout and application groups independently.
+Keep failed or incomplete cases visible. No performance target overrides
+correctness, isolation or resource limits.
 
 ## Hot path design
 

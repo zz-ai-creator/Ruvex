@@ -22,25 +22,7 @@ permissions:
   actions: read
 
 jobs:
-  scope:
-    runs-on: ubuntu-latest
-    outputs:
-      shipping: ${{ steps.plan.outputs.shipping }}
-      research: ${{ steps.plan.outputs.research }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: plan
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          python -B tools/validation.py >> "$GITHUB_OUTPUT"
-
   shipping:
-    needs: scope
-    if: needs.scope.outputs.shipping == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -60,6 +42,29 @@ jobs:
       - run: cargo test --locked --offline --workspace --release
       - run: cargo host-memory
       - run: cargo host-memory --release
+      - name: Build the C embedding library and stripped image
+        shell: bash
+        run: |
+          manifest=extensions/c-api/Cargo.toml
+          cargo test --manifest-path "$manifest" --locked --offline
+          cargo fmt --manifest-path "$manifest" --check
+          cargo clippy --manifest-path "$manifest" --locked --offline --all-targets -- -D warnings
+          cargo build --manifest-path "$manifest" --locked --offline
+          printf '6 * 7' > target/answer.js
+          cargo run --locked --offline -p ruvex-cli -- compile --strip-source target/answer.js -o target/answer.rvbc
+      - name: Run C host on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror extensions/c-api/check.c -Ltarget/debug -lruvex_c -Wl,-rpath,"$PWD/target/debug" -o target/check-c
+          target/check-c target/answer.rvbc
+      - name: Run C host on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          cl /nologo /std:c11 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /Fo:target/check.obj /Fe:target/debug/check.exe extensions/c-api/check.c target/debug/ruvex_c.dll.lib /link /STACK:8388608 || exit /b 1
+          target\debug\check.exe target\answer.rvbc
       - run: python -B tools/build_probe.py "$RUNNER_TEMP/ruvex-build" --rounds 1 --all-edits
         shell: bash
       - run: python -B tools/build_audit.py "$RUNNER_TEMP/ruvex-build" > "$RUNNER_TEMP/ruvex-build/audit.json"
@@ -242,8 +247,6 @@ jobs:
           python -B tools/object_gate.py "$RUNNER_TEMP" --matrix target/release/ruvex
 
   linux-cli:
-    needs: scope
-    if: needs.scope.outputs.shipping == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -318,23 +321,148 @@ jobs:
           cargo build --offline --locked --release --target wasm32-wasip1 -p ruvex-cli
           python -B tools/portable.py wasi target/wasm32-wasip1/release/ruvex.wasm "${{ runner.temp }}/programs"
 
-  research:
-    needs: scope
-    if: needs.scope.outputs.research == 'true'
+  providers:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: research
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/providers
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup show active-toolchain
-      - run: cargo test --offline --locked --workspace
+      - run: |
+          mkdir -p "$CARGO_TARGET_DIR/tmp"
+          echo "TMPDIR=$CARGO_TARGET_DIR/tmp" >> "$GITHUB_ENV"
+      - run: rustup component add rustfmt clippy
+      - run: rustup target add wasm32-unknown-unknown
+      - name: Fetch locked provider dependencies
+        run: |
+          for package in cli icu4x temporal icu4x/conformance; do
+            cargo fetch --locked --manifest-path "extensions/$package/Cargo.toml"
+          done
+      - name: Validate isolated CLI profiles
+        run: |
+          manifest=extensions/cli/Cargo.toml
+          cargo fmt --manifest-path "$manifest" --check
+          cargo clippy --locked --offline --manifest-path "$manifest" --features full --all-targets -- -D warnings
+          for profile in default intl temporal full; do
+            out="$CARGO_TARGET_DIR/cli-$profile"
+            CARGO_BUILD_BUILD_DIR="$out" cargo test --locked --offline --manifest-path "$manifest" --features "$profile" --test providers --target-dir "$out"
+          done
+          for profile in default intl temporal full; do
+            "$CARGO_TARGET_DIR/cli-$profile/debug/ruvex" --providers | jq -e --arg p "$profile" '
+              .intl == ($p == "intl" or $p == "full") and
+              .temporal == ($p == "temporal" or $p == "full")'
+          done
+      - name: Check host adapters and cross-realm behavior
+        run: |
+          cargo test --locked --offline --manifest-path extensions/temporal/Cargo.toml
+          cargo test --locked --offline --manifest-path extensions/icu4x/Cargo.toml --features intl-bundled
+          cargo test --locked --offline --manifest-path extensions/icu4x/conformance/Cargo.toml --features temporal-provider --test realm
+          cargo check --locked --offline --target wasm32-unknown-unknown --manifest-path extensions/temporal/Cargo.toml
+          cargo check --locked --offline --target wasm32-unknown-unknown --manifest-path extensions/icu4x/Cargo.toml --features intl-bundled
+
+      - name: Build the full provider host
+        run: cargo build --release --locked --offline --manifest-path extensions/icu4x/conformance/Cargo.toml --features temporal-provider
+      - uses: actions/upload-artifact@v4
+        with:
+          name: provider-host
+          path: target/providers/release/ruvex-icu4x-conformance
+          if-no-files-found: error
+          retention-days: 1
+
+  provider-comparison:
+    needs: [providers, conformance-inputs]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: provider-host
+          path: target/work/input
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input
+      - name: Compare the same packets with and without providers
+        run: |
+          base=target/work/input
+          chmod +x "$base/ruvex-conformance" "$base/ruvex-icu4x-conformance"
+          mkdir -p target/work/providers
+          cp "$base/index/cases.jsonl" "$base/cases.jsonl"
+          python -B extensions/icu4x/conformance/probe.py "$base/ruvex-icu4x-conformance" "$base" --compare-core "$base/ruvex-conformance" --providers ${{ matrix.part }} 4 > target/work/providers/ledger.jsonl 2> target/work/providers/summary.json || { cat target/work/providers/summary.json; exit 1; }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: provider-part-${{ matrix.part }}
+          path: target/work/providers
+          if-no-files-found: error
+          retention-days: 7
+
+  provider-report:
+    needs: provider-comparison
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: provider-part-*
+          path: target/work/parts
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input
+      - uses: actions/download-artifact@v4
+        with:
+          name: provider-host
+          path: target/work/input
+      - name: Verify the complete provider inventory
+        run: |
+          base=target/work/input
+          parts=(target/work/parts/provider-part-*)
+          test "${#parts[@]}" -eq 4
+          python -B -m unittest discover -s extensions/icu4x/conformance -p 'test_*.py'
+          python -B extensions/icu4x/conformance/merge_providers.py "$base/index/cases.jsonl" "$base/ruvex-conformance" "$base/ruvex-icu4x-conformance" "${parts[@]}" > target/work/provider-summary.json
+          echo '### Provider comparison (standard-source replays counted separately)' >> "$GITHUB_STEP_SUMMARY"
+          jq . target/work/provider-summary.json >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - name: Verify explicit locales and bounded fuel resumes
+        shell: bash
+        run: |
+          base=target/work/input
+          chmod +x "$base/ruvex-icu4x-conformance"
+          cp "$base/index/cases.jsonl" "$base/cases.jsonl"
+          python -B extensions/icu4x/conformance/locale_inventory.py "$base/ruvex-icu4x-conformance" "$base" target/work/locale-modes.jsonl --provider-parts target/work/parts/provider-part-* > target/work/locale-summary.json
+      - if: always() && hashFiles('target/work/locale-summary.json') != ''
+        shell: bash
+        run: |
+          echo '### Explicit locales (resumed matches reported separately)' >> "$GITHUB_STEP_SUMMARY"
+          jq . target/work/locale-summary.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: provider-summary
+          path: |
+            target/work/provider-summary.json
+            target/work/locale-summary.json
+            target/work/locale-modes.jsonl
+          if-no-files-found: error
+          retention-days: 30
 
   conformance-inputs:
-    needs: scope
-    if: needs.scope.outputs.shipping == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -392,6 +520,7 @@ jobs:
   inventory:
     outputs:
       merged: ${{ steps.merge.outputs.ready }}
+      edition_limit: ${{ steps.diagnose.outputs.edition_limit }}
     needs: [conformance, linux-cli]
     runs-on: ubuntu-latest
     steps:
@@ -441,6 +570,19 @@ jobs:
           chmod +x target/release/ruvex
           python -B tools/conformance/trend.py target/work/previous target/work/merged target/work/jobs.json "${{ steps.baseline.outputs.id }}" --cli target/release/ruvex | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
+      - name: Detect new edition limits after the trend gate
+        id: diagnose
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/master_dev' && steps.merge.outputs.ready == 'true' }}
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          report = Path("target/work/merged/trend.json")
+          if report.is_file():
+              groups = json.loads(report.read_bytes())["delta"]["regression_groups"]
+              replay = any(g["scope"] == "edition-review" and g["after"] == "limit" for g in groups)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("edition_limit=" + str(replay).lower(), file=output)
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -451,7 +593,7 @@ jobs:
 
   limit-replay:
     needs: inventory
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.replay_limits && needs.inventory.outputs.merged == 'true' }}
+    if: ${{ !cancelled() && needs.inventory.outputs.merged == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.replay_limits) || needs.inventory.outputs.edition_limit == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -532,7 +674,7 @@ jobs:
 
   acceptance:
     if: always()
-    needs: [scope, shipping, checks, research, inventory, execute-images]
+    needs: [shipping, checks, inventory, execute-images, providers, provider-report]
     runs-on: ubuntu-latest
     steps:
       - name: Report required checks
@@ -540,7 +682,4 @@ jobs:
           JOBS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "- " + .key + " — " + .value.result' <<< "$JOBS" >> "$GITHUB_STEP_SUMMARY"
-          jq -e '.scope.result=="success" and
-            (.scope.outputs.shipping=="false" or
-              ([.shipping.result,.checks.result,.inventory.result,."execute-images".result] | all(.=="success"))) and
-            (.scope.outputs.research=="false" or .research.result=="success")' <<< "$JOBS"
+          jq -e 'all(.[]; .result == "success")' <<< "$JOBS"

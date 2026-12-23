@@ -208,7 +208,9 @@ impl core::fmt::Display for Duration {
 }
 
 impl super::Rounding {
-    pub(crate) fn away(self, positive: bool, q: i128, rest: i128, step: i128) -> bool {
+    /// Whether a nonnegative remainder rounds away from zero.
+    /// The caller supplies the sign and magnitude of the truncated quotient.
+    pub fn away(self, positive: bool, q: i128, rest: i128, step: i128) -> bool {
         use super::Rounding::*;
         let mode = self;
         rest != 0

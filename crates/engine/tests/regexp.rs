@@ -372,3 +372,74 @@ fn recompile_keeps_identity_and_orders_observable_updates() {
         stepped::check(src);
     }
 }
+
+#[test]
+fn repeated_captures_preserve_prior_results_and_update_statics() {
+    let src = r#"
+        let r = /(?<left>a)|(?<right>b)/d;
+        let first = r.exec("a");
+        let second = r.exec("xb");
+        let miss = r.test("x");
+        let saved = !miss && RegExp.$1 === "" && RegExp.$2 === "b";
+        saved && r.test("a") && RegExp.$1 === "a" && RegExp.$2 === "" &&
+        first.groups.left === "a" && first.groups.right === undefined &&
+        first.indices.groups.left[0] === 0 && first.indices.groups.right === undefined &&
+        second.groups.left === undefined && second.groups.right === "b" &&
+        second.indices.groups.right[0] === 1 && second.indices.groups.right[1] === 2
+    "#;
+    assert_eq!(evaluate_script(src, 100000, 8192), Ok(Value::Boolean(true)));
+}
+
+#[test]
+fn regexp_exec_and_test_observable_order() {
+    for src in [
+        "let r=/a/;r.exec({toString(){r.compile('b');return 'b'}})[0]==='b'",
+        "let n=0,ok=false;try{RegExp.prototype.exec.call({},{toString(){n++;throw 42}})}catch(e){ok=e instanceof TypeError}ok&&n===0",
+        "let n=0,ok=false;try{RegExp.prototype.exec.call(new Proxy(/a/,{}),{toString(){n++;return 'a'}})}catch(e){ok=e instanceof TypeError}ok&&n===0",
+        "let s='',r={get exec(){s+='g';delete this.exec;return function(x){s+='c';return this===r&&x==='42'?{}:null}}};RegExp.prototype.test.call(r,{toString(){s+='s';return '42'}})&&s==='sgc'",
+        "let n=0,r={get exec(){n++;throw 42}},ok=false;try{RegExp.prototype.test.call(r,{toString(){throw 23}})}catch(e){ok=e===23}ok&&n===0",
+        "let r=/x/g;r.exec=0;r.test('ax')&&r.lastIndex===2",
+        "let r={exec(){return false}},ok=false;try{RegExp.prototype.test.call(r,'x')}catch(e){ok=e instanceof TypeError}ok",
+        "let r=/x/g,n=0;r.lastIndex={valueOf(){n++;return 1}};r.test('xx')&&n===1&&r.lastIndex===2",
+    ] {
+        assert_eq!(
+            evaluate_script(src, 100000, 8192),
+            Ok(Value::Boolean(true)),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn last_index_conversion_survives_mutation_and_collection() {
+    use ruvex_engine::{Progress, Task, compile_script};
+    for src in [
+        "let r=/a/g;r.lastIndex={valueOf(){r.lastIndex=7;return 1}};let m=r.exec('aa');m!==null&&m.index===1&&r.lastIndex===2",
+        "let r=/a/g;r.lastIndex={valueOf(){r.lastIndex=0;return {}},toString(){return '1'}};r.test('aa')&&r.lastIndex===2",
+        "let r=/a/y;r.lastIndex={get valueOf(){r.lastIndex={valueOf(){throw 123}};return function(){return this.n}},n:1};r.test('ba')&&r.lastIndex===2",
+        "let r=/a/g;r.lastIndex={valueOf(){r.lastIndex=2;throw 42}};let ok=false;try{r.exec('aa')}catch(e){ok=e===42}ok&&r.lastIndex===2",
+        "let r=/a/;r.lastIndex={valueOf(){r.lastIndex=7;return 9}};r.test('a')&&r.lastIndex===7",
+        "let r=/./uy;r.lastIndex=1;let m=r.exec('🚀');m.index===0&&m[0]==='🚀'&&r.lastIndex===2",
+        "let r=/./ug;r.lastIndex=Infinity;r.exec('🚀')===null&&r.lastIndex===0",
+        "let r=/./y;r.lastIndex=1.9;let m=r.exec('🚀');m.index===1&&m[0].length===1&&r.lastIndex===2",
+        "let r=/a/y;r.exec=null;r.lastIndex={valueOf(){r.lastIndex=0;return 1}};'aa'.replace(r,'b')==='ab'&&r.lastIndex===2",
+        "let r=/a/y;r.exec=null;r.lastIndex={valueOf(){r.lastIndex=0;return 1}};'aa'.match(r).index===1&&r.lastIndex===2",
+        "let r=/a/g;r.exec=null;let old={valueOf(){throw 42}};r.lastIndex=old;'ba'.search(r)===1&&r.lastIndex===old",
+        "let r=/a/g;r.exec=null;'aaa'.replace(r,'b')==='bbb'&&r.lastIndex===0",
+        "let r=/a/g;r.exec=null;'aaa'.match(r).length===3&&r.lastIndex===0",
+    ] {
+        let program = compile_script(src).unwrap();
+        let mut task = Task::start(&program, 8192).unwrap();
+        let mut remaining = 2048;
+        loop {
+            assert!(remaining > 0, "{src}");
+            remaining -= 1;
+            task.collect().unwrap();
+            match task.resume(&mut 1) {
+                Progress::Paused => continue,
+                Progress::Done(Value::Boolean(true)) => break,
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+    }
+}

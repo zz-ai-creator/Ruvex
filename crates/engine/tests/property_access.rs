@@ -4,6 +4,58 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn dynamic_assignment_checks_inherited_and_own_descriptors_after_growth() {
+    check(
+        r#"
+        let o = {}, seen = 0;
+        function put(k, v) { o[k] = v; }
+        for (let i = 0; i < 48; ++i) put("field" + i, i);
+        Object.defineProperty(Object.prototype, "sink", {
+            configurable: true, set(v) { if (this === o) seen = v; }
+        });
+        put("sink", 7);
+        if (seen !== 7 || Object.hasOwn(o, "sink")) throw 1;
+        delete Object.prototype.sink;
+        put("sink", 9);
+        Object.defineProperty(o, "field8", { writable: false });
+        put("field8", 11);
+        if (o.field8 !== 8 || o.sink !== 9) throw 2;
+        Object.preventExtensions(o);
+        put("field9", 42);
+        put("late", 3);
+        if (Object.hasOwn(o, "late") || Object.keys(o).length !== 49) throw 3;
+        o.field9
+    "#,
+    );
+}
+
+#[test]
+fn delete_and_reinsert_preserve_hints_prototypes_and_key_order() {
+    check(
+        r#"
+        let proto = { k17: 21 };
+        let o = Object.create(proto);
+        for (let i = 0; i < 65; i++) o['k' + i] = i;
+        function read() { return o.k17 + o.k64; }
+        if (read() !== 81) throw 1;
+        delete o.k17;
+        if (read() !== 85 || Object.hasOwn(o, 'k17')) throw 2;
+        o.k17 = 42;
+        if (read() !== 106 || Object.keys(o)[64] !== 'k17') throw 3;
+        Object.defineProperty(o, 'k18', { configurable: false });
+        if (delete o.k18) throw 4;
+        delete o.k0;
+        let k = Symbol();
+        o[k] = 1;
+        o[0] = 2;
+        let keys = Reflect.ownKeys(o);
+        if (keys[0] !== '0' || keys[1] !== 'k1' || keys[64] !== 'k17' || keys[65] !== k) throw 5;
+        o.k17
+    "#,
+    );
+}
+
+#[test]
 fn insert_before() {
     check(r#"let p={label:20};let r=p.label;p[4]=1;p.label+=2;r+p.label"#);
 }

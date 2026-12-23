@@ -68,11 +68,14 @@ impl Task<'_> {
                     }
                     d.b = dest as u8;
                 }
+                // A forward branch can skip an early return. Stop before
+                // executing it so normal dispatch handles unwinding.
+                Return if branch.op == Jump => {}
                 Get | Text | Set | StrictSet => fields = true,
                 Increment | Decrement | Copy | Negate | Positive | ToNumeric | Plus | Minus
                 | Times | Quotient | Rem | BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight
                 | LogicalRight | Less | Greater | AtMost | AtLeast | Equal | NotEqual
-                | StrictEq | StrictNe => {}
+                | StrictEq | StrictNe | Empty | Null | True | False | IsNullish | Not => {}
                 _ => return false,
             }
             *word = d;
@@ -109,6 +112,15 @@ impl Task<'_> {
                     .text(immediates[i] as u16)
                     .expect("verified key");
                 code[i].c = field_bucket(key) as u8;
+                // This region cannot install another layout. Keep the
+                // literal ID intact for receivers that miss the guard.
+                let id = immediates[i] as u16;
+                let slot = usize::from(*self.hints.offset(id));
+                if let Some(plan) = self.hints.plans.first()
+                    && plan.guard(id, slot).is_some()
+                {
+                    immediates[i] |= ((slot + 1) as u64) << 16;
+                }
             } else if code[i].op == Op::Get
                 && i + 3 < code.len()
                 && update_shape(code[i], code[i + 1], code[i + 2], code[i + 3])
@@ -130,7 +142,7 @@ impl Task<'_> {
         use Value::{Boolean, Number};
         let start = self.pc;
         let slots = self.frame.slots();
-        // Scalar words can only produce numbers and booleans. If no
+        // Scalar words never produce strings. If no
         // destination holds recyclable text on entry, none can acquire it.
         // Ordinary dispatch only recycles overwritten strings at root.
         if !FIELDS
@@ -169,6 +181,9 @@ impl Task<'_> {
                 left -= 1;
             }
             let d = code[ip];
+            if d.op == Return {
+                break;
+            }
             let a = usize::from(d.a);
             let b = usize::from(d.b);
             let value = if FIELDS
@@ -177,10 +192,73 @@ impl Task<'_> {
                 match d.op {
                     Text => Value::String(Key::Literal(d.bc())),
                     Copy => slots[b],
+                    Get | GetLiteral if matches!(slots[b], Value::String(_)) => {
+                        let key = if d.op == GetLiteral {
+                            Value::String(Key::Literal(immediates[ip] as u16))
+                        } else {
+                            slots[usize::from(d.c)]
+                        };
+                        let Ok(Some(value)) = objects::read_direct(
+                            &self.strings,
+                            &mut self.hints,
+                            &self.program,
+                            self.calls.global,
+                            slots[b],
+                            key,
+                        ) else {
+                            break;
+                        };
+                        value
+                    }
                     Get | GetLiteral => {
                         let Value::Object(h) = slots[b] else { break };
                         if self.calls.global == Some(h) {
                             break;
+                        }
+                        if d.op == GetLiteral
+                            && immediates[ip] >> 16 != 0
+                            && let Some(plan) = self.hints.plans.first()
+                            && let Ok(Some(fields)) = self.strings.shared_slots(h, plan.layout())
+                        {
+                            let begin = ip;
+                            // Keys use physical slots, even after deletion.
+                            // A missing data descriptor or new receiver
+                            // leaves that word for the ordinary region path.
+                            while left != 0 && ip < code.len() {
+                                let op = code[ip];
+                                let dst = usize::from(op.a);
+                                let value = match op.op {
+                                    GetLiteral
+                                        if immediates[ip] >> 16 != 0
+                                            && matches!(slots[usize::from(op.b)],Value::Object(r) if r==h) =>
+                                    {
+                                        let Some(value) =
+                                            fields.get((immediates[ip] >> 16) as usize - 1)
+                                        else {
+                                            break;
+                                        };
+                                        value
+                                    }
+                                    Plus | Minus | Times | Quotient | Rem => {
+                                        let (Number(x), Number(y)) =
+                                            (slots[usize::from(op.b)], slots[usize::from(op.c)])
+                                        else {
+                                            break;
+                                        };
+                                        Number(super::scalar::arithmetic(op.op, x, y))
+                                    }
+                                    _ => break,
+                                };
+                                if matches!(slots[dst], Value::String(Key::Dynamic(_))) {
+                                    break;
+                                }
+                                slots[dst] = value;
+                                left -= 1;
+                                ip += 1;
+                            }
+                            if ip != begin {
+                                continue;
+                            }
                         }
                         let id = if d.op == GetLiteral {
                             immediates[ip] as u16
@@ -255,14 +333,28 @@ impl Task<'_> {
                         {
                             Number(n)
                         } else {
-                            let Ok(Some(value)) = self.strings.load_hint(
-                                h,
-                                self.program.text(id).expect("verified key"),
-                                self.hints.at(id),
-                            ) else {
-                                break;
-                            };
-                            value
+                            let key = self.program.text(id).expect("verified key");
+                            // Region writes can only update existing number
+                            // fields on non-arrays. A real array length is
+                            // stable until a guard exit, yield or callback.
+                            if d.op == GetLiteral
+                                && key == ruvex_heap::LENGTH
+                                && let Ok(Some(length)) = self.strings.length(h)
+                            {
+                                let n = f64::from(length.value);
+                                writes[usize::from(d.c)] = Some((h, id, n));
+                                Number(n)
+                            } else {
+                                let Ok(Some(value)) = self.strings.load_literal(
+                                    h,
+                                    key,
+                                    self.hints.at(id),
+                                    self.calls.global,
+                                ) else {
+                                    break;
+                                };
+                                value
+                            }
                         }
                     }
                     Set | StrictSet => {
@@ -295,10 +387,37 @@ impl Task<'_> {
                         continue;
                     }
                     IfTrue | IfFalse => {
-                        let Boolean(flag) = slots[a] else { break };
+                        let flag = match slots[a] {
+                            Boolean(flag) => flag,
+                            Number(n) => n != 0.0 && !n.is_nan(),
+                            _ => break,
+                        };
                         ip = if flag == (d.op == IfTrue) { b } else { ip + 1 };
                         left -= 1;
                         continue;
+                    }
+                    Empty => Value::Undefined,
+                    Null => Value::Null,
+                    True | False => Boolean(d.op == True),
+                    IsNullish => Boolean(matches!(slots[b], Value::Null | Value::Undefined)),
+                    Not => Boolean(match slots[b] {
+                        Boolean(x) => !x,
+                        Number(x) => x == 0. || x.is_nan(),
+                        Value::Null | Value::Undefined => true,
+                        _ => break,
+                    }),
+                    Copy if matches!(slots[b], Boolean(_) | Value::Null | Value::Undefined) => {
+                        slots[b]
+                    }
+                    StrictEq | StrictNe if !matches!(slots[b], Number(_)) => {
+                        let rhs = slots[usize::from(d.c)];
+                        let same = match slots[b] {
+                            Boolean(x) => matches!(rhs, Boolean(y) if x == y),
+                            Value::Null => matches!(rhs, Value::Null),
+                            Value::Undefined => matches!(rhs, Value::Undefined),
+                            _ => break,
+                        };
+                        Boolean(same == (d.op == StrictEq))
                     }
                     Constant => Number(f64::from_bits(immediates[ip])),
                     _ => {
@@ -324,8 +443,12 @@ impl Task<'_> {
                                             .expect("comparison");
                                         // Commit both words only when the branch consumes this
                                         // register. Other incoming edges still see the branch.
-                                        if !FIELDS
-                                            && left >= 2
+                                        if left >= 2
+                                            && (!FIELDS
+                                                || !matches!(
+                                                    slots[a],
+                                                    Value::String(Key::Dynamic(_))
+                                                ))
                                             && let Some(next) = code.get(ip + 1)
                                             && next.a == d.a
                                             && matches!(next.op, IfTrue | IfFalse)
@@ -568,6 +691,34 @@ impl Task<'_> {
                 values[dst] = k;
                 continue;
             }
+            // Numeric proof above rules out user conversions and BigInt.
+            // A postfix update writes both the old value and the new one.
+            // No exit is possible between these two paid words.
+            if matches!(ins.op, ToNumeric | Copy | Positive)
+                && let Some(&(next, _, _)) = trace.get(index)
+                && matches!(next.op, Increment | Decrement)
+                && next.b == ins.a
+            {
+                // The store is the first observable exit. Keep its own
+                // offset for setter fallback, collection and failure.
+                if let Some(&(store, _, _)) = trace.get(index + 1)
+                    && matches!(store.op, Set | StrictSet)
+                    && store.b == ins.a
+                    && next.a == ins.b
+                    && next.a != ins.a
+                {
+                    steps[count] = (store, offset + 2, Some(next.op == Increment));
+                    count += 1;
+                    index += 2;
+                    continue;
+                }
+                let mut update = ins;
+                update.c = next.a;
+                steps[count] = (update, offset, Some(next.op == Increment));
+                count += 1;
+                index += 1;
+                continue;
+            }
             let mut guard = None;
             if matches!(
                 ins.op,
@@ -595,6 +746,17 @@ impl Task<'_> {
                 let b = values[usize::from(ins.c)];
                 match ins.op {
                     Set | StrictSet => {
+                        // Read the RHS after the update: it can alias
+                        // either the old index or the incremented binding.
+                        let (a, b) = if let Some(increase) = guard {
+                            let source = usize::from(trace[offset - 1].0.a);
+                            let old = values[source];
+                            values[usize::from(ins.b)] = old;
+                            values[source] = if increase { old + 1. } else { old - 1. };
+                            (old, values[usize::from(ins.c)])
+                        } else {
+                            (a, b)
+                        };
                         let Value::Object(h) = slots[d] else {
                             unreachable!()
                         };
@@ -617,6 +779,12 @@ impl Task<'_> {
                         *budget -= limit as u64;
                         self.pc = trace[offset].1 + paid;
                         break 'iterations;
+                    }
+                    ToNumeric | Copy | Positive => {
+                        values[d] = a;
+                        if let Some(increase) = guard {
+                            values[usize::from(ins.c)] = if increase { a + 1. } else { a - 1. };
+                        }
                     }
                     IfTrue | IfFalse => {
                         if (values[d] != 0.) != (ins.op == IfTrue) {
@@ -647,7 +815,6 @@ impl Task<'_> {
                     _ => {
                         values[d] = match ins.op {
                             Constant => trace[offset].2,
-                            Copy | ToNumeric | Positive => a,
                             Negate => -a,
                             Increment => a + 1.,
                             Decrement => a - 1.,
@@ -899,6 +1066,45 @@ mod tests {
     }
 
     #[test]
+    fn top_tested_regions_preserve_early_return_and_every_cut() {
+        use Op::*;
+        let p = Program::verify(
+            4,
+            vec![
+                Constant.indexed(0, 0),
+                Constant.indexed(1, 1),
+                Constant.indexed(2, 2),
+                Less.abc(3, 0, 1),
+                IfFalse.branch(3, 5).unwrap(),
+                StrictEq.abc(3, 0, 2),
+                IfFalse.branch(3, 1).unwrap(),
+                Return.abc(0, 0, 0),
+                Increment.abc(0, 0, 0),
+                Jump.branch(0, -7).unwrap(),
+                Return.abc(1, 0, 0),
+            ],
+            vec![0., 60., 42.],
+        )
+        .unwrap();
+        let mut slow = Task::start(&p, 4096).unwrap();
+        for cut in 1..=260 {
+            let mut fast = Task::start(&p, 4096).unwrap();
+            let mut fuel = cut;
+            let result = slow.resume(&mut 1);
+            assert_eq!(fast.resume(&mut fuel), result);
+            assert_eq!(fuel, 0);
+            if result != Progress::Paused {
+                assert_eq!(result, Progress::Done(Value::Number(42.)));
+                assert_eq!(cut, 260);
+                return;
+            }
+            assert_eq!(fast.position(), slow.position());
+            assert_eq!(fast.frame.slots(), slow.frame.slots());
+        }
+        panic!("missing early return");
+    }
+
+    #[test]
     fn adjacent_branch_uses_its_own_condition_at_every_cut() {
         // The first scalar is truthy, the final comparison is false.
         for (condition, expected, steps) in [(0, 42., 6), (2, 1., 5)] {
@@ -1128,6 +1334,48 @@ mod tests {
     }
 
     #[test]
+    fn shared_layout_region_matches_single_steps_at_every_cut() {
+        let mut words = vec![Constant.indexed(3, 0), NewObject.abc(0, 0, 0)];
+        let mut names = vec![];
+        for k in 0..4u8 {
+            names.push(vec![97 + u16::from(k)]);
+            words.extend([
+                Text.indexed(1, u16::from(k)),
+                Copy.abc(2, 3, 0),
+                Define.abc(0, 1, 2),
+            ]);
+        }
+        words.extend([
+            Constant.indexed(4, 1),
+            Constant.indexed(5, 1),
+            Constant.indexed(6, 2),
+            GetLiteral.abc(1, 0, 0),
+            GetLiteral.abc(2, 0, 3),
+            Plus.abc(1, 1, 2),
+            Plus.abc(4, 4, 1),
+            Increment.abc(5, 5, 0),
+            Less.abc(7, 5, 6),
+            IfTrue.branch(7, -7).unwrap(),
+            Return.abc(4, 0, 0),
+        ]);
+        let p = Program::verify_literals(8, words, vec![1., 0., 32.], names).unwrap();
+        let mut slow = Task::start(&p, 65536).unwrap();
+        let total = 17 + 7 * 32 + 1;
+        for cut in 1..total {
+            let mut fast = Task::start(&p, 65536).unwrap();
+            let mut fuel = cut;
+            assert_eq!(slow.resume(&mut 1), Progress::Paused);
+            assert_eq!(fast.resume(&mut fuel), Progress::Paused);
+            assert_eq!(fuel, 0);
+            assert_eq!(fast.position(), slow.position());
+            assert_eq!(&fast.frame.slots()[1..], &slow.frame.slots()[1..]);
+            let mut rest = total - cut;
+            assert_eq!(fast.resume(&mut rest), Progress::Done(Value::Number(64.)));
+            assert_eq!(rest, 0);
+        }
+    }
+
+    #[test]
     fn record_region_preserves_stores_and_fuel_at_every_cut() {
         for store in [Set, StrictSet] {
             let p = Program::verify_literals(
@@ -1175,6 +1423,56 @@ mod tests {
                 let mut rest = 262 - cut;
                 assert_eq!(fast.resume(&mut rest), Progress::Done(Value::Number(32.)));
                 assert_eq!(rest, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn number_conditions_in_regions_keep_both_zero_signs_and_nan_falsy() {
+        for n in [
+            0.,
+            -0.,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.,
+            f64::from_bits(1),
+        ] {
+            for op in [IfTrue, IfFalse] {
+                let p = Program::verify(
+                    5,
+                    vec![
+                        Constant.indexed(0, 0),
+                        Constant.indexed(1, 1),
+                        Constant.indexed(2, 2),
+                        Constant.indexed(3, 1),
+                        op.branch(0, 1).unwrap(),
+                        Increment.abc(3, 3, 0),
+                        Increment.abc(1, 1, 0),
+                        Less.abc(4, 1, 2),
+                        IfTrue.branch(4, -5).unwrap(),
+                        Return.abc(3, 0, 0),
+                    ],
+                    vec![n, 0., 64.],
+                )
+                .unwrap();
+                let mut slow = Task::start(&p, 65536).unwrap();
+                let mut fast = Task::start(&p, 65536).unwrap();
+                let mut fuel = 500;
+                let mut steps = 0;
+                while slow.resume(&mut 1) == Progress::Paused {
+                    steps += 1;
+                }
+                let expected = if (op == IfTrue) == (n != 0. && !n.is_nan()) {
+                    0.
+                } else {
+                    64.
+                };
+                assert_eq!(
+                    fast.resume(&mut fuel),
+                    Progress::Done(Value::Number(expected))
+                );
+                assert_eq!(500 - fuel, steps + 1);
             }
         }
     }

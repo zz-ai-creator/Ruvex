@@ -336,13 +336,13 @@ methods! {
     RegExpExec, StringMatch, RegExpMatch, StringSearch, StringReplace, StringReplaceAll, RegExpSearch, RegExpReplace, RegExpSplit, RegExpMatchAll, RegExpNext, StringMatchAll,
     AsyncDisposableStack, AsyncStackUse, AsyncStackAdopt, AsyncStackDefer, AsyncStackDispose, AsyncStackDisposed, AsyncStackMove, StackFulfilled, StackRejected,
     DisposableStack, StackUse, StackAdopt, StackDefer, StackDispose, StackDisposed, StackMove,
-    RegisterResource, ReleaseResource, AwaitResource, GetCanonicalLocales, NumberFormatCtor, DateTimeCtor, DateTimeSupported, DateTimeGetter, DateTimeValue, DateTimeParts, DateTimeRange, DateTimeRangeParts, DateTimeResolved, PluralCtor, PluralSupported, PluralResolved, PluralSelect, PluralRange, CollatorCtor, NumberSupported, CollatorSupported, NumberResolved, CollatorResolved, CollatorGetter, CollatorCompare, NumberGetter, NumberFormatValue, NumberParts, NumberRange, NumberRangeParts, LocaleCtor, LocaleCollations, LocaleNumbers, LocaleZones, LocaleCalendars, LocaleHourCycles, LocaleWeekInfo, LocaleTextInfo, LocaleMaximize, LocaleMinimize, LocaleToString, LocaleBaseName, LocaleLanguage, LocaleScript, LocaleRegion, LocaleVariants, LocaleFirstDay, LocaleCalendar, LocaleCollation, LocaleHourCycle, LocaleCaseFirst, LocaleNumeric, LocaleNumberingSystem,
+    RegisterResource, ReleaseResource, AwaitResource, GetCanonicalLocales, NumberFormatCtor, DateTimeCtor, DateTimeSupported, DateTimeGetter, DateTimeValue, DateTimeParts, DateTimeRange, DateTimeRangeParts, DateTimeResolved, SegmenterCtor, SegmenterSupported, SegmenterResolved, SegmentText, SegmentContaining, SegmentIterate, SegmentNext, DisplayNamesCtor, DisplayNamesSupported, DisplayNamesResolved, DisplayNamesOf, RelativeCtor, RelativeSupported, RelativeResolved, RelativeValue, RelativeParts, ListFormatCtor, ListSupported, ListResolved, ListFormatValue, ListParts, DurationFormatCtor, DurationSupported, DurationResolved, DurationFormatValue, DurationParts, PluralCtor, PluralSupported, PluralResolved, PluralSelect, PluralRange, CollatorCtor, NumberSupported, CollatorSupported, NumberResolved, CollatorResolved, CollatorGetter, CollatorCompare, NumberGetter, NumberFormatValue, NumberParts, NumberRange, NumberRangeParts, LocaleCtor, LocaleCollations, LocaleNumbers, LocaleZones, LocaleCalendars, LocaleHourCycles, LocaleWeekInfo, LocaleTextInfo, LocaleMaximize, LocaleMinimize, LocaleToString, LocaleBaseName, LocaleLanguage, LocaleScript, LocaleRegion, LocaleVariants, LocaleFirstDay, LocaleCalendar, LocaleCollation, LocaleHourCycle, LocaleCaseFirst, LocaleNumeric, LocaleNumberingSystem,
     EncodeUri, EncodeComponent, DecodeUri, DecodeComponent, Escape, Unescape,
     ErrorDisplay,
     SuppressedError,
     HtmlAnchor, HtmlBig, HtmlBlink, HtmlBold, HtmlFontcolor, HtmlFontsize, HtmlFixed, HtmlItalics, HtmlLink, HtmlSmall, HtmlStrike, HtmlSub, HtmlSup,
     DateGetYear, DateSetYear,
-    RegExpCompile,
+    RegExpCompile, SupportedValuesOf,
 }
 
 mod binary;
@@ -788,6 +788,13 @@ pub fn install_intl(heap: &mut Heap, global: Handle) -> Result<(), StorageError>
         1,
         Method::GetCanonicalLocales,
     )?;
+    declare(
+        heap,
+        intl,
+        "supportedValuesOf",
+        1,
+        Method::SupportedValuesOf,
+    )?;
     symbols::tag(
         heap,
         heap.realm().ok_or(StorageError::Kind)?.registry,
@@ -812,6 +819,41 @@ pub fn install_intl(heap: &mut Heap, global: Handle) -> Result<(), StorageError>
             Method::DateTimeResolved,
         ),
         (
+            "Segmenter",
+            "Intl.Segmenter",
+            Method::SegmenterCtor,
+            Method::SegmenterSupported,
+            Method::SegmenterResolved,
+        ),
+        (
+            "DisplayNames",
+            "Intl.DisplayNames",
+            Method::DisplayNamesCtor,
+            Method::DisplayNamesSupported,
+            Method::DisplayNamesResolved,
+        ),
+        (
+            "RelativeTimeFormat",
+            "Intl.RelativeTimeFormat",
+            Method::RelativeCtor,
+            Method::RelativeSupported,
+            Method::RelativeResolved,
+        ),
+        (
+            "ListFormat",
+            "Intl.ListFormat",
+            Method::ListFormatCtor,
+            Method::ListSupported,
+            Method::ListResolved,
+        ),
+        (
+            "DurationFormat",
+            "Intl.DurationFormat",
+            Method::DurationFormatCtor,
+            Method::DurationSupported,
+            Method::DurationResolved,
+        ),
+        (
             "PluralRules",
             "Intl.PluralRules",
             Method::PluralCtor,
@@ -826,7 +868,12 @@ pub fn install_intl(heap: &mut Heap, global: Handle) -> Result<(), StorageError>
             Method::CollatorResolved,
         ),
     ] {
-        let constructor = function(heap, intl, name, 0, method)?;
+        let arity = if method == Method::DisplayNamesCtor {
+            2
+        } else {
+            0
+        };
+        let constructor = function(heap, intl, name, arity, method)?;
         let prototype = heap.object()?;
         put(
             heap,
@@ -843,7 +890,21 @@ pub fn install_intl(heap: &mut Heap, global: Handle) -> Result<(), StorageError>
             METHOD,
         )?;
         symbols::tag(heap, registry, prototype, label)?;
-        if method == Method::PluralCtor {
+        if method == Method::SegmenterCtor {
+            declare(heap, prototype, "segment", 1, Method::SegmentText)?;
+            symbols::segments(heap, registry)?;
+        } else if method == Method::DisplayNamesCtor {
+            declare(heap, prototype, "of", 1, Method::DisplayNamesOf)?;
+        } else if method == Method::RelativeCtor {
+            declare(heap, prototype, "format", 2, Method::RelativeValue)?;
+            declare(heap, prototype, "formatToParts", 2, Method::RelativeParts)?;
+        } else if method == Method::ListFormatCtor {
+            declare(heap, prototype, "format", 1, Method::ListFormatValue)?;
+            declare(heap, prototype, "formatToParts", 1, Method::ListParts)?;
+        } else if method == Method::DurationFormatCtor {
+            declare(heap, prototype, "format", 1, Method::DurationFormatValue)?;
+            declare(heap, prototype, "formatToParts", 1, Method::DurationParts)?;
+        } else if method == Method::PluralCtor {
             declare(heap, prototype, "select", 1, Method::PluralSelect)?;
             declare(heap, prototype, "selectRange", 2, Method::PluralRange)?;
         } else {

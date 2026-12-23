@@ -44,6 +44,62 @@ fn unpack(b: [u8; 7]) -> (Iteration, u64) {
 }
 
 impl Heap {
+    /// Advance only when neither length nor element access can call guest code.
+    /// Commit the cursor after allocation so a collection retry is safe.
+    pub fn try_array_iterator_step(&mut self, it: Handle) -> Result<Option<Handle>, StorageError> {
+        let Some((kind @ (Iteration::Keys | Iteration::Values), owner, index)) =
+            self.iterator_state(it)?
+        else {
+            return Ok(None);
+        };
+        if let Some(owner) = owner {
+            let Some(length) = self.length(owner)? else {
+                return Ok(None);
+            };
+            if index < u64::from(length.value) {
+                let value = if kind == Iteration::Keys {
+                    Value::Number(index as f64)
+                } else if let Some(value) = self.direct_index(owner, index as u32)? {
+                    value
+                } else {
+                    return Ok(None);
+                };
+                let result = self.iterator_result(value, false)?;
+                self.advance_iterator(it, Some(index + 1))?;
+                return Ok(Some(result));
+            }
+        }
+        let result = self.iterator_result(Value::Undefined, true)?;
+        if owner.is_some() {
+            self.advance_iterator(it, None)?;
+        }
+        Ok(Some(result))
+    }
+
+    /// Create a fresh, ordinary iterator result with the specified key order.
+    /// Reserve both short fields together and never share a mutable result.
+    pub fn iterator_result(
+        &mut self,
+        value: PropertyValue,
+        done: bool,
+    ) -> Result<Handle, StorageError> {
+        self.validate_member(value)?;
+        let keys: [&[u16]; 2] = [&b"value".map(u16::from), &b"done".map(u16::from)];
+        let mut bytes = size_of::<Entry>() + size_of::<Header>();
+        for key in keys {
+            bytes += Properties::<Member>::field_cost(key).ok_or(StorageError::Limit)?;
+        }
+        // No partial result escapes into the arena if either field fails.
+        self.preflight(bytes)?;
+        let mut object = self.prepare_object(Properties::default())?;
+        let fields = &mut object.0[0].fields;
+        self.reservation()?;
+        self.reservation()?;
+        *fields = core::mem::take(fields)
+            .into_iterator_result(Member::Value(value), Member::Value(Value::Boolean(done)))?;
+        self.publish(Payload::Object(object), false)
+    }
+
     /// This iterator stores a matcher record, not a numeric collection cursor.
     pub fn regexp_iterator(
         &mut self,
@@ -127,6 +183,33 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn iterator_result_is_atomic_at_each_reservation_and_quota_boundary() {
+        let mut control = Heap::new(8192);
+        let value = Value::Number(42.);
+        control.iterator_result(value, false).unwrap();
+        let cost = control.used();
+        let mut short = Heap::new(cost - 1);
+        assert_eq!(
+            short.iterator_result(value, false),
+            Err(StorageError::Limit)
+        );
+        assert_eq!(short.used(), 0);
+        for reservation in 0..4 {
+            let mut heap = Heap::new(cost);
+            heap.fail_at = Some(reservation);
+            assert_eq!(
+                heap.iterator_result(value, false),
+                Err(StorageError::Allocation)
+            );
+            assert_eq!(heap.used(), 0);
+            heap.fail_at = None;
+            let result = heap.iterator_result(value, true).unwrap();
+            assert_eq!(heap.used(), cost);
+            assert_eq!(heap.collect(&[result]).unwrap().live_entries, 1);
+        }
+    }
+
     #[test]
     fn regexp_cursor_keeps_its_brand_after_releasing_the_matcher() {
         let mut heap = Heap::new(8192);

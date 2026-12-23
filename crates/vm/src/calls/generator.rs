@@ -58,13 +58,7 @@ impl Task<'_> {
     }
 
     fn iteration_result(&mut self, value: Slot, done: bool) -> Result<Slot, Failure> {
-        let obj = self.strings.object()?;
-        for (name, value) in [("value", value), ("done", Value::Boolean(done))] {
-            let mut k = self.strings.buffer(name.len())?;
-            k.extend(name.encode_utf16());
-            self.strings.define_initial(obj, k, Data::ordinary(value))?;
-        }
-        Ok(Value::Object(obj))
+        Ok(Value::Object(self.strings.iterator_result(value, done)?))
     }
     pub(super) fn close_active_generator(&mut self) {
         let g = self.calls.generators.pop().expect("running generator");
@@ -181,12 +175,11 @@ impl Task<'_> {
         mode: Resume,
         value: Slot,
     ) -> Result<(), Failure> {
-        let state = self.strings.generator_state(h)?.ok_or(StorageError::Kind)?;
         if self.calls.depth() >= MAX_CALLERS {
             return Err(StorageError::Limit.into());
         }
         let saved = self.frame_bytes();
-        let frame = self.strings.suspended(h)?;
+        let (state, frame) = self.strings.suspended_state(h)?;
         let body = self
             .program
             .functions()

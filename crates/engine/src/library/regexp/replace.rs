@@ -113,16 +113,14 @@ pub(in crate::library) fn call_replace(c: &mut Invocation<'_>, first: Slot) -> S
                 // The built-in executor can use the existing continuation. Resolve
                 // exec on every iteration so getters and overrides remain observable.
                 if let Some(Value::Object(f)) = exec
-                    && c.heap.is_callable(f)?
-                    && (c.heap.native(f)?.and_then(Method::resolve) != Some(Method::RegExpExec)
-                        || c.heap.realm_of(f)?.map(|r| r.registry)
-                            != c.heap.realm().map(|r| r.registry))
+                    && needs_exec_call(c, f)?
                 {
                     c.phase = 6;
                     c.call_one(f, c.receiver, input);
                     return Ok(None);
                 }
                 c.saved = Some(input);
+                c.prototype = None;
                 c.phase = 7;
             }
             6 | 7 => {

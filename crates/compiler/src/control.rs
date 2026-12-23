@@ -63,6 +63,47 @@ pub(super) struct Control {
     nesting: u16,
 }
 
+// The first test dominates every entry into the body. Reserve a scratch
+// register above the loop's actual operands, so sequential loops reuse
+// storage. Reject implicit register ranges and unbounded scan costs.
+fn invariant_bound(
+    test: &[u32],
+    body: &[u32],
+    base: u16,
+) -> Option<(ruvex_bytecode::Decoded, ruvex_bytecode::Decoded, u16)> {
+    use ruvex_bytecode::{Decoded, Op::*};
+    let &[load, compare] = test else { return None };
+    let load = Decoded::decode(load)?;
+    let cmp = Decoded::decode(compare)?;
+    if load.op != Constant
+        || !matches!(
+            cmp.op,
+            Less | Greater | AtMost | AtLeast | StrictEq | StrictNe
+        )
+        || (cmp.b == load.a) == (cmp.c == load.a)
+        || cmp.a != load.a
+        || u16::from(load.a) <= base
+        || body.len() > 64
+    {
+        return None;
+    }
+    let mut high = cmp.a.max(cmp.b).max(cmp.c);
+    for &word in body {
+        let i = Decoded::decode(word)?;
+        high = high.max(match i.op {
+            Constant | Text | Empty | Null | True | False | IfTrue | IfFalse => i.a,
+            Copy | Negate | Positive | Not | ToNumeric | Increment | Decrement | BitNot => {
+                i.a.max(i.b)
+            }
+            Plus | Minus | Times | Quotient | Rem | Less | Greater | AtMost | AtLeast
+            | StrictEq | StrictNe | Equal | NotEqual | BitAnd | BitOr | BitXor | ShiftLeft
+            | ShiftRight | LogicalRight | Set | StrictSet | Get => i.a.max(i.b).max(i.c),
+            _ => return None,
+        });
+    }
+    Some((load, cmp, u16::from(high) + 1))
+}
+
 pub(super) fn marker(words: &mut Vec<u32>) -> usize {
     let pos = words.len();
     words.push(0);
@@ -444,7 +485,7 @@ impl Control {
     // Keep the first test in place, so a zero-trip loop or early return
     // never pays for an extra jump. Only duplicate short straight-line
     // tests whose operands are valid at the original loop header.
-    pub fn end_pre_test(&mut self, words: &mut Vec<u32>) -> Result<(), Error> {
+    pub fn end_pre_test(&mut self, words: &mut Vec<u32>, region: &mut Region) -> Result<(), Error> {
         let state = self.loops.last().expect("loop");
         if let Some((stop, test, Op::IfFalse)) = state.stop {
             let code = &words[state.header..stop];
@@ -473,7 +514,21 @@ impl Control {
                 words
                     .try_reserve(stop - state.header + 1)
                     .map_err(|_| Error::Allocation)?;
-                words.extend_from_within(state.header..stop);
+                let mut repeat = state.header;
+                if let Some((literal, comparison, slot)) =
+                    invariant_bound(&words[state.header..stop], &words[stop + 1..], self.width)
+                    && let Some(place) = region.name(slot, self.area)
+                {
+                    words[repeat] = Op::Constant.indexed(place.register, literal.bc());
+                    repeat += 1;
+                    let operand = |r| if r == literal.a { place.register } else { r };
+                    words[repeat] = comparison.op.abc(
+                        comparison.a,
+                        operand(comparison.b),
+                        operand(comparison.c),
+                    );
+                }
+                words.extend_from_within(repeat..stop);
                 self.branch_back(words, stop + 1, test)?;
                 return self.exit_loop(words);
             }

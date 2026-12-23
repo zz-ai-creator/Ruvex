@@ -17,7 +17,7 @@ pub(super) fn make(c: &mut Invocation<'_>, d: Span) -> Step {
     Ok(Some(Value::Object(c.heap.duration_object(parent, record)?)))
 }
 
-pub(super) fn read(c: &Invocation<'_>, h: Handle) -> Result<Option<Span>, Failure> {
+pub(in crate::library) fn read(c: &Invocation<'_>, h: Handle) -> Result<Option<Span>, Failure> {
     let Some(key) = c.heap.duration_record(h)? else {
         return Ok(None);
     };
@@ -128,7 +128,7 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
         {
             fixed(first)?.cmp(&fixed(second)?) as i8 as f64
         } else if let Some(a) = anchor {
-            a.elapsed(first)?.cmp(&a.elapsed(second)?) as i8 as f64
+            a.elapsed(c, first)?.cmp(&a.elapsed(c, second)?) as i8 as f64
         } else {
             fixed(first)?.cmp(&fixed(second)?) as i8 as f64
         };
@@ -477,7 +477,7 @@ fn measure(c: &mut Invocation<'_>, d: Span, arg: Slot, total: bool) -> Step {
             }
             0.
         } else if let Some(a) = anchor {
-            a.total(d, smallest)?
+            a.total(c, d, smallest)?
         } else {
             if smallest < 3 {
                 return Err(RANGE);
@@ -506,28 +506,40 @@ fn measure(c: &mut Invocation<'_>, d: Span, arg: Slot, total: bool) -> Step {
         if d.fields().iter().all(|&n| n == 0) && (largest >= 4 || (smallest == 9 && inc == 1)) {
             return make(c, d);
         }
-        let end = a.end(d)?;
-        if let Some(z) = a.zone
-            && largest <= 3
-            && !(smallest == 9 && inc == 1)
+        if largest < 4
+            && let Some(z) = a
+                .zone
+                .filter(|z| z.name_key().is_some() && (smallest >= 3 || iso_date(z.local().date())))
         {
-            let target = Zone::from_local(end, z.zone()).ok_or(RANGE)?;
-            if target == z {
-                z.day_bounds().ok_or(RANGE)?;
-            } else {
-                z.rounding_bounds(target, largest, smallest, inc as u32)
-                    .ok_or(RANGE)?;
+            let target = zoned::shift_named(c, z, d, false, false)?;
+            return named_difference(c, z, target, [largest, inc, mode, smallest], false);
+        }
+        if largest >= 4 && a.zone.is_some_and(|z| z.name_key().is_some()) {
+            elapsed = Some(a.elapsed(c, d)?);
+        } else {
+            let end = a.end(d)?;
+            if let Some(z) = a.zone
+                && largest <= 3
+                && !(smallest == 9 && inc == 1)
+            {
+                let target = Zone::from_local(end, z.zone()).ok_or(RANGE)?;
+                if target == z {
+                    z.day_bounds().ok_or(RANGE)?;
+                } else {
+                    z.rounding_bounds(target, largest, smallest, inc as u32)
+                        .ok_or(RANGE)?;
+                }
             }
+            if a.zone.is_some() || largest < 3 {
+                let result = a
+                    .start
+                    .ok_or(RANGE)?
+                    .difference(end, largest, smallest, inc as u32, MODES[mode].1, false)
+                    .ok_or(RANGE)?;
+                return make(c, result);
+            }
+            elapsed = Some(distance(a.start.ok_or(RANGE)?, end));
         }
-        if a.zone.is_some() || largest < 3 {
-            let result = a
-                .start
-                .ok_or(RANGE)?
-                .difference(end, largest, smallest, inc as u32, MODES[mode].1, false)
-                .ok_or(RANGE)?;
-            return make(c, result);
-        }
-        elapsed = Some(distance(a.start.ok_or(RANGE)?, end));
     }
     if largest < 3 {
         return Err(RANGE);
@@ -647,8 +659,8 @@ fn prepare_relative(c: &mut Invocation<'_>, v: Slot) -> Step {
                 _ => ruvex_calendar::ExplicitOffset::Wall,
             };
             let stamp = Stamp::new(date, time).ok_or(RANGE)?;
-            let z = zoned::resolve(stamp, zoned::zone(c, zone)?, offset, 0)?.ok_or(RANGE)?;
-            zoned::make(c, z)?
+            let z = zoned::resolve(c, stamp, zoned::zone(c, zone)?, offset, 0)?.ok_or(RANGE)?;
+            zoned::make(c, z.inherit_calendar(date))?
         }
     } else {
         None
@@ -714,10 +726,21 @@ impl Anchor {
         }
         Ok(end)
     }
-    fn elapsed(&self, d: Span) -> Result<i128, Failure> {
+    fn elapsed(&self, c: &Invocation<'_>, d: Span) -> Result<i128, Failure> {
+        if let Some(z) = self.zone.filter(|z| z.name_key().is_some()) {
+            let end = zoned::shift_named(c, z, d, false, false)?;
+            return Ok(end.instant().nanoseconds() - z.instant().nanoseconds());
+        }
         Ok(distance(self.start.ok_or(RANGE)?, self.end(d)?))
     }
-    fn total(&self, d: Span, unit: usize) -> Result<f64, Failure> {
+    fn total(&self, c: &Invocation<'_>, d: Span, unit: usize) -> Result<f64, Failure> {
+        if let Some(z) = self.zone.filter(|z| z.name_key().is_some()) {
+            if unit >= 4 {
+                return Ok(quotient(self.elapsed(c, d)?, FIXED_SCALE[unit - 3]));
+            }
+            let target = zoned::shift_named(c, z, d, false, false)?;
+            return zoned_total(c, z, target, unit);
+        }
         let end = self.end(d)?;
         let ns = distance(self.start.ok_or(RANGE)?, end);
         if unit >= 3 {
@@ -746,4 +769,231 @@ impl Anchor {
         let width = distance(lower, boundary(whole + ns.signum())?).abs();
         Ok(quotient(whole * width + tail, width))
     }
+}
+
+fn zoned_total(c: &Invocation<'_>, z: Zone, target: Zone, unit: usize) -> Result<f64, Failure> {
+    let start = z.instant().nanoseconds();
+    let end = target.instant().nanoseconds();
+    let sign = (end - start).signum();
+    if sign == 0 {
+        return Ok(0.);
+    }
+    let local = z.local();
+    let stop = target.local();
+    let mut n = if unit >= 2 {
+        let days = i128::from(stop.date().epoch_day() - local.date().epoch_day());
+        if unit == 2 { days / 7 } else { days }
+    } else {
+        local
+            .difference(stop, unit, unit, 1, Trunc, false)
+            .ok_or(RANGE)?
+            .fields()[unit]
+    };
+    if n.signum() != sign {
+        n = 0
+    }
+    let boundary = |n: i128| -> Result<i128, Failure> {
+        if n == 0 {
+            return Ok(start);
+        }
+        let mut fields = [0; 10];
+        fields[unit] = n;
+        Ok(
+            zoned::shift_named(c, z, Span::new(fields).ok_or(RANGE)?, false, false)?
+                .instant()
+                .nanoseconds(),
+        )
+    };
+    // Local offsets differ by less than two days. Bound corrections even
+    // for a skipped civil day, without scanning the entire duration.
+    for _ in 0..5 {
+        let anchor = boundary(n)?;
+        let tail = end - anchor;
+        if tail == 0 {
+            return Ok(n as f64);
+        }
+        if tail.signum() != sign {
+            n -= sign;
+            continue;
+        }
+        let next = boundary(n + sign)?;
+        if (end - next).signum() == sign || next == anchor {
+            n += sign;
+            continue;
+        }
+        let width = (next - anchor).abs();
+        return Ok(quotient(n * width + tail, width));
+    }
+    Err(RANGE)
+}
+
+pub(super) fn iso_date(_date: ruvex_calendar::PlainDate) -> bool {
+    #[cfg(feature = "temporal-provider")]
+    {
+        _date.calendar_key() == 0
+    }
+    #[cfg(not(feature = "temporal-provider"))]
+    {
+        true
+    }
+}
+
+/// Count whole local days first, then round the residual on the instant
+/// timeline. A repeated hour can reverse the order of the wall clocks.
+pub(super) fn named_difference(
+    c: &mut Invocation<'_>,
+    start: Zone,
+    end: Zone,
+    [largest, inc, mode, smallest]: [usize; 4],
+    since: bool,
+) -> Step {
+    if largest > smallest
+        || smallest > 9
+        || inc == 0
+        || (smallest <= 3 && inc > 1 && largest != smallest)
+    {
+        return Err(RANGE);
+    }
+    if smallest > 3 {
+        let max = Clock::LIMIT[smallest - 4] as usize;
+        if inc >= max || !max.is_multiple_of(inc) {
+            return Err(RANGE);
+        }
+    }
+    let rounding = MODES[mode].1;
+    let sign = if since { -1 } else { 1 };
+    let ns = start.instant().nanoseconds();
+    let target = end.instant().nanoseconds();
+    let direction = (target - ns).signum();
+    if direction == 0 {
+        return make(c, Span::new([0; 10]).ok_or(RANGE)?);
+    }
+    let base = start.local().date();
+    let boundary = |days: i128| -> Result<i128, Failure> {
+        if days == 0 {
+            return Ok(ns);
+        }
+        let mut fields = [0; 10];
+        fields[3] = days;
+        Ok(
+            zoned::shift_named(c, start, Span::new(fields).ok_or(RANGE)?, false, false)?
+                .instant()
+                .nanoseconds(),
+        )
+    };
+    let stride = if smallest == 3 { inc as i128 } else { 1 };
+    let mut days = i128::from(end.local().date().epoch_day() - base.epoch_day());
+    // A backwards difference must not borrow the skipped wall hour.
+    if direction < 0 && days < 0 && end.local().time().nanos() > start.local().time().nanos() {
+        days += 1;
+    }
+    days = days / stride * stride;
+    if days.signum() != direction {
+        days = 0
+    }
+    let mut clock = [0; 10];
+    for _ in 0..5 {
+        let anchor = match boundary(days) {
+            Err(RANGE)
+                if days != 0
+                    && days == i128::from(end.local().date().epoch_day() - base.epoch_day()) =>
+            {
+                days -= direction * stride;
+                continue;
+            }
+            result => result?,
+        };
+        let tail = target - anchor;
+        if tail != 0 && tail.signum() != direction {
+            days -= direction * stride;
+            continue;
+        }
+        if smallest < 3 {
+            let day = base
+                .shift(0, days.try_into().map_err(|_| RANGE)?, false)
+                .ok_or(RANGE)?;
+            let mut fields = [0; 10];
+            fields[..4].copy_from_slice(
+                &base
+                    .difference(
+                        day,
+                        largest,
+                        smallest,
+                        inc.try_into().map_err(|_| RANGE)?,
+                        Trunc,
+                        false,
+                    )
+                    .ok_or(RANGE)?,
+            );
+            let at = |parts| -> Result<i128, Failure> {
+                if parts == [0; 10] {
+                    return Ok(ns);
+                }
+                Ok(
+                    zoned::shift_named(c, start, Span::new(parts).ok_or(RANGE)?, false, false)?
+                        .instant()
+                        .nanoseconds(),
+                )
+            };
+            let lower = at(fields)?;
+            if target != lower {
+                let mut upper = fields;
+                upper[smallest] += direction * inc as i128;
+                let width = (at(upper)? - lower).abs();
+                if rounding.away(
+                    direction * sign > 0,
+                    fields[smallest].abs() / inc as i128,
+                    (target - lower).abs(),
+                    width,
+                ) {
+                    fields = upper;
+                    if largest == 0 && fields[1].abs() == 12 {
+                        fields[0] += direction;
+                        fields[1] = 0;
+                    }
+                }
+            }
+            return make(c, Span::new(fields.map(|x| x * sign)).ok_or(RANGE)?);
+        }
+        if smallest == 9 && inc == 1 {
+            clock = *Span::elapsed(tail * sign, 4, 1, rounding)
+                .ok_or(RANGE)?
+                .fields();
+        } else if tail != 0 {
+            let next = boundary(days + direction * stride)?;
+            let width = (next - anchor).abs();
+            if tail.abs() >= width {
+                days += direction * stride;
+                continue;
+            }
+            if smallest == 3 {
+                if rounding.away(direction * sign > 0, days.abs() / stride, tail.abs(), width) {
+                    days += direction * stride;
+                }
+            } else {
+                let step = FIXED_SCALE[smallest - 3] * inc as i128;
+                let rounded = Span::elapsed(tail * sign, 4, step, rounding).ok_or(RANGE)?;
+                let rounded_ns = rounded.time_ns().ok_or(RANGE)?;
+                if rounded_ns.abs() >= width {
+                    days += direction;
+                    clock =
+                        *Span::elapsed(rounded_ns - direction * sign * width, 4, step, rounding)
+                            .ok_or(RANGE)?
+                            .fields();
+                } else {
+                    clock = *rounded.fields()
+                }
+            }
+        }
+        let day = base
+            .shift(0, days.try_into().map_err(|_| RANGE)?, false)
+            .ok_or(RANGE)?;
+        clock[..4].copy_from_slice(
+            &base
+                .difference(day, largest, 3, 1, Trunc, since)
+                .ok_or(RANGE)?,
+        );
+        return make(c, Span::new(clock).ok_or(RANGE)?);
+    }
+    Err(RANGE)
 }

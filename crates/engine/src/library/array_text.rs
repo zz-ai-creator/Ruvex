@@ -139,8 +139,15 @@ pub(super) fn join(c: &mut Invocation<'_>, separator: Slot, locale: bool) -> Ste
         LOOKUP => {
             let value = c.saved.ok_or(StorageError::Kind)?;
             if let Some(f) = method(c, value, "toLocaleString")? {
-                c.call_zero(f, value);
                 c.cursor = CALLED;
+                // ECMA-402 passes both arguments, including omitted values.
+                // The base language calls each element with no arguments.
+                #[cfg(feature = "intl")]
+                if c.locale_provider.is_some() {
+                    c.call_two(f, value, [c.argument(0)?, c.argument(1)?]);
+                    return Ok(None);
+                }
+                c.call_zero(f, value);
             }
         }
         CALLED => {

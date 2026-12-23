@@ -36,8 +36,14 @@ def package_paths():
 
 
 def package_issues(page, text, packages):
+    if page.parent == ROOT / "extensions/c-api":
+        header = (page.parent / "ruvex.h").read_text(encoding="utf8")
+        declarations = set(re.findall(r"^int32_t (ruvex_\w+)\(", header, re.MULTILINE))
+        declarations.update(re.findall(r"^\} (ruvex_\w+);", header, re.MULTILINE))
+    else:
+        declarations = set()
     for name in sorted(set(re.findall(r"\bruvex[-_][\w-]+\b", text))):
-        if name.replace("_", "-") not in packages:
+        if name not in declarations and name.replace("_", "-") not in packages:
             yield f"{page.name}: unknown package {name}"
     for command in re.findall(r"(?:^|`)cargo [^`\n]+", text, re.MULTILINE):
         package = re.search(r"(?:-p |--package[= ])([\w-]+)", command)
@@ -80,7 +86,7 @@ def issues(page, text, aliases):
         if not any(p.is_relative_to(ROOT) and p.is_file() for p in candidates):
             yield f"{page.name}: missing command input {path}"
     for command in re.findall(r"(?:^`?|`)cargo ([a-z][-a-z0-9_]*)", text, flags=re.MULTILINE):
-        if command not in aliases and command not in {"check", "build", "test", "clippy", "fmt",
+        if command not in aliases and command not in {"check", "build", "test", "clippy", "fmt", "fetch",
                                                       "metadata", "run", "doc", "tree", "bench"}:
             yield f"{page.name}: unknown cargo command {command}"
 

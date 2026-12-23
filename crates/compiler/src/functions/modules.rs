@@ -37,7 +37,7 @@ fn allocation(_: alloc::collections::TryReserveError) -> ModuleError {
 }
 
 /// UTF-8 source, retained function and aggregate budgets for up to 256 units.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModuleLimits {
     source: usize,
     function: usize,

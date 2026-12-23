@@ -98,9 +98,12 @@ pub struct Task<'p> {
     calls: calls::Calls,
     library: Option<&'static services::Library>,
     strings: Heap,
-    // Only offsets, never guest objects. Entries survive GC and suspension
-    // because every hit checks the spelling and current descriptor.
+    // No guest objects. Layout identity or spelling and the current
+    // descriptor are checked on every hit, including after suspension.
     hints: objects::FieldHints,
+    // Failed speculation can recur at each deeper call. Suppress retries
+    // in that depth range without retaining guest values or changing fuel.
+    nested_skip: Option<(u16, u16, u16)>,
     recycle: bool,
     previous: Option<ruvex_heap::Handle>,
     reused: u64,
@@ -136,6 +139,7 @@ pub struct Task<'p> {
 
     wait_for_timers: bool,
     waiting_ms: Option<f64>,
+    waiting_host: bool,
     terminal_collected: bool,
     reentered: bool,
     result: Option<Result<Slot, Failure>>,
@@ -145,6 +149,29 @@ pub struct Task<'p> {
     native_steps: u16,
     next_service: Option<core::num::NonZeroU16>,
 }
+/// An immutable result rooted in a completed task. Clones share the same
+/// task and retain the complete heap until the last snapshot is dropped.
+#[derive(Clone)]
+pub struct ResultSnapshot<'p> {
+    owner: alloc::rc::Rc<Task<'p>>,
+    slot: Slot,
+}
+
+impl ResultSnapshot<'_> {
+    /// Borrow the selected value without exposing a heap identity.
+    pub fn value(&self) -> Progress<'_> {
+        self.owner.slot_progress(&self.slot)
+    }
+
+    /// Select a descendant without copying the keys or traversed payloads.
+    pub fn select(&self, path: &[&[u16]]) -> Result<Option<Self>, StorageError> {
+        Ok(self.owner.result_path(self.slot, path)?.map(|slot| Self {
+            owner: self.owner.clone(),
+            slot,
+        }))
+    }
+}
+
 impl<'p> Task<'p> {
     /// Supply UTC milliseconds since the Unix epoch. No ambient clock is read.
     pub fn set_wall_clock(&mut self, source: Option<fn() -> i64>) {
@@ -188,6 +215,7 @@ impl<'p> Task<'p> {
             hints: objects::FieldHints::EMPTY,
             calls,
             library,
+            nested_skip: None,
             recycle: true,
             previous: None,
             reused: 0,
@@ -223,6 +251,7 @@ impl<'p> Task<'p> {
 
             wait_for_timers: false,
             waiting_ms: None,
+            waiting_host: false,
             terminal_collected: false,
             reentered: false,
             result: None,
@@ -278,6 +307,32 @@ impl<'p> Task<'p> {
         self.imports = imports;
         Ok(())
     }
+    /// Whether this task has an external locale provider configured.
+    #[must_use]
+    pub fn has_locale_provider(&self) -> bool {
+        #[cfg(feature = "intl")]
+        {
+            self.locale_provider.is_some()
+        }
+        #[cfg(not(feature = "intl"))]
+        {
+            false
+        }
+    }
+
+    /// Whether this task has an external temporal provider configured.
+    #[must_use]
+    pub fn has_temporal_provider(&self) -> bool {
+        #[cfg(feature = "temporal-provider")]
+        {
+            self.temporal_provider.is_some()
+        }
+        #[cfg(not(feature = "temporal-provider"))]
+        {
+            false
+        }
+    }
+
     #[cfg(feature = "temporal-provider")]
     pub fn configure_temporal(
         &mut self,
@@ -419,6 +474,48 @@ impl<'p> Task<'p> {
         }
         Ok(count)
     }
+    /// True when execution is parked and requires a host completion.
+    pub fn waiting_for_host(&self) -> bool {
+        self.waiting_host
+    }
+
+    /// Settle without running guest code. A stale or foreign ticket returns false.
+    /// Text allocation failures leave the request pending for a retry.
+    pub fn complete_host_call(
+        &mut self,
+        ticket: HostRequest,
+        result: Result<HostValue<'_>, HostValue<'_>>,
+    ) -> Result<bool, StorageError> {
+        use ruvex_heap::Settlement;
+        // Check ownership before reading or allocating a potentially large payload.
+        if self.strings.request_promise(ticket).is_none() {
+            return Ok(false);
+        }
+        let (Ok(value) | Err(value)) = result;
+        let value = match value {
+            HostValue::Undefined => Value::Undefined,
+            HostValue::Null => Value::Null,
+            HostValue::Boolean(b) => Value::Boolean(b),
+            HostValue::Number(n) => Value::Number(n),
+            HostValue::Text([]) => Value::String(Key::Empty),
+            HostValue::Text(units) => {
+                let text = self.strings.copied_text(units)?;
+                Value::String(Key::Dynamic(text.publish(&mut self.strings)?))
+            }
+        };
+        let settlement = if result.is_ok() {
+            Settlement::Fulfilled(value)
+        } else {
+            Settlement::Rejected(value)
+        };
+        if !self.strings.finish_host_request(ticket, settlement)? {
+            return Ok(false);
+        }
+        self.waiting_host = false;
+        self.waiting_ms = None;
+        Ok(true)
+    }
+
     pub fn pending_waits(&self) -> usize {
         self.strings.pending_waits()
     }
@@ -472,6 +569,7 @@ impl<'p> Task<'p> {
         let cells = self.program.functions().first().map_or(0, |f| f.cells);
         self.calls.restart(cells, &mut self.strings)?;
         self.frame.slots().fill(Value::Undefined);
+        self.nested_skip = None;
         self.previous = None;
         self.pc = 0;
         self.script = 0;
@@ -500,7 +598,11 @@ impl<'p> Task<'p> {
         mut interrupt: impl FnMut() -> bool,
     ) -> core::ops::ControlFlow<(), Progress<'_>> {
         use core::ops::ControlFlow::{Break, Continue};
-        while *budget != 0 && self.result.is_none() && self.waiting_ms.is_none() {
+        while *budget != 0
+            && self.result.is_none()
+            && self.waiting_ms.is_none()
+            && !self.waiting_host
+        {
             if interrupt() {
                 return Break(());
             }
@@ -531,7 +633,7 @@ impl<'p> Task<'p> {
 
     #[inline]
     fn run_slice(&mut self, budget: &mut u64) -> bool {
-        if self.waiting_ms.is_some() {
+        if self.waiting_ms.is_some() || self.waiting_host {
             return false;
         }
         while self.result.is_none() {
@@ -555,10 +657,59 @@ impl<'p> Task<'p> {
                 Err(e) => Some(Err(e)),
             };
         }
+        self.strings.cancel_host_requests();
         if self.strings.pending_waits() != 0 {
             self.strings.cancel_waits();
         }
         true
+    }
+
+    /// Inspect the completed value through own data properties only.
+    /// Missing keys return None. Non-record traversal, accessors and unfinished
+    /// tasks return Kind. The callback cannot retain borrowed payloads.
+    pub fn inspect_result<R>(
+        &self,
+        path: &[&[u16]],
+        inspect: impl FnOnce(Progress<'_>) -> R,
+    ) -> Result<Option<R>, StorageError> {
+        let Some(Ok(slot)) = self.result else {
+            return Err(StorageError::Kind);
+        };
+        Ok(self
+            .result_path(slot, path)?
+            .map(|slot| inspect(self.slot_progress(&slot))))
+    }
+
+    fn result_path(&self, mut slot: Slot, path: &[&[u16]]) -> Result<Option<Slot>, StorageError> {
+        for key in path {
+            let Value::Object(object) = slot else {
+                return Err(StorageError::Kind);
+            };
+            let Some(value) = self.strings.own_record_data(object, key)? else {
+                return Ok(None);
+            };
+            slot = value;
+        }
+        Ok(Some(slot))
+    }
+
+    fn slot_progress<'a>(&'a self, slot: &'a Slot) -> Progress<'a> {
+        if matches!(slot, Value::Object(_)) {
+            Progress::Object
+        } else {
+            Progress::Done(view(slot, &self.program, &self.strings))
+        }
+    }
+
+    /// Consume a successful task and keep its heap immutable for result inspection.
+    pub fn into_snapshot(self) -> Result<ResultSnapshot<'p>, StorageError> {
+        let Some(Ok(slot)) = self.result else {
+            return Err(StorageError::Kind);
+        };
+        Ok(ResultSnapshot {
+            owner: alloc::rc::Rc::new(self),
+            slot,
+        })
     }
 
     #[inline]
@@ -772,6 +923,11 @@ impl<'p> Task<'p> {
                             self.pc -= 1;
                             return Ok(None);
                         }
+                        if self.strings.has_host_requests() {
+                            self.waiting_host = true;
+                            self.pc -= 1;
+                            return Ok(None);
+                        }
                         return Ok(Some(result));
                     }
                     if self.calls.running_generator().is_some() {
@@ -786,7 +942,20 @@ impl<'p> Task<'p> {
                         || (ins.op == IfTrue)
                             == truthy(self.frame.slots()[dst], &self.program, &self.strings)
                     {
-                        self.pc = (self.pc as i64 + i64::from(ins.displacement())) as usize;
+                        let end = self.pc;
+                        self.pc = (end as i64 + i64::from(ins.displacement())) as usize;
+                        // Top-tested loops use an unconditional back edge.
+                        // Try a bounded region once, retaining the exact
+                        // resume PC on a failed guard or an early return.
+                        if ins.op == Jump
+                            && self.pc < end
+                            && end != rejected
+                            && *budget >= 128
+                            && end - self.pc <= runs::REGION_LIMIT
+                            && !self.run_numeric_region(end, ins, budget)
+                        {
+                            rejected = end;
+                        }
                     }
                     continue;
                 }
@@ -815,6 +984,25 @@ impl<'p> Task<'p> {
                         break;
                     }
                     let next = self.program.at(self.pc).expect("verified instruction");
+                    // Retire an immediate and its numeric consumer together.
+                    // Both destination registers remain live across the pair.
+                    if next.op == Constant
+                        && *budget >= 2
+                        && let Some(op) = self.program.at(self.pc + 1)
+                        && op.c == next.a
+                        && op.b != next.a
+                        && matches!(op.op, Plus | Minus | Times | Quotient | Rem)
+                        && let Value::Number(lhs) = slots[usize::from(op.b)]
+                        && !matches!(slots[usize::from(next.a)], Value::String(Key::Dynamic(_)))
+                    {
+                        let rhs = self.program.constant(next.bc()).expect("verified constant");
+                        slots[usize::from(next.a)] = Value::Number(rhs);
+                        output = Value::Number(scalar::arithmetic(op.op, lhs, rhs));
+                        target = op.a;
+                        *budget -= 2;
+                        self.pc += 2;
+                        continue;
+                    }
                     let Some(value) = scalar::evaluate(next, slots, &self.program, &self.strings)
                     else {
                         break;
@@ -857,6 +1045,104 @@ impl<'p> Task<'p> {
             if self.calls.in_callback() {
                 self.control(ins)?;
                 continue;
+            }
+            // Borrow one ordinary receiver across data accesses and pure
+            // operations. A failed guard leaves its word unpaid, except for
+            // the initial read which already belongs to this dispatch.
+            if ins.op == GetLiteral
+                && !self.strings.collection_due()
+                && let Value::Object(h) = slots[x]
+                && Some(h) != self.calls.global
+                && let Some(mut fields) = self.strings.number_fields(h)
+            {
+                let mut op = ins;
+                let mut retired = false;
+                let mut written = None;
+                loop {
+                    let output = match op.op {
+                        GetLiteral if matches!(slots[usize::from(op.b)],Value::Object(v) if v==h) =>
+                        {
+                            let k = self
+                                .program
+                                .literal(if retired { self.pc } else { self.pc - 1 }, op.c);
+                            if let Some((id, n)) = written
+                                && id == k
+                            {
+                                Value::Number(n)
+                            } else if let Some(plan) = self.hints.plans.first()
+                                && let slot = usize::from(*self.hints.offset(k))
+                                && let Some(layout) = plan.guard(k, slot)
+                                && let Some(value) = fields.read_slot(layout, slot)
+                            {
+                                value
+                            } else {
+                                let Some(n) = fields.read(
+                                    self.program.text(k).expect("verified key"),
+                                    self.hints.at(k),
+                                ) else {
+                                    break;
+                                };
+                                Value::Number(n)
+                            }
+                        }
+                        Constant => Value::Number(
+                            self.program.constant(op.bc()).expect("verified constant"),
+                        ),
+                        Text => Value::String(Key::Literal(op.bc())),
+                        Copy => slots[usize::from(op.b)],
+                        Set | StrictSet if matches!(slots[usize::from(op.a)],Value::Object(v) if v==h) =>
+                        {
+                            let (Value::String(Key::Literal(k)), Value::Number(n)) =
+                                (slots[usize::from(op.b)], slots[usize::from(op.c)])
+                            else {
+                                break;
+                            };
+                            if !fields.replace_number(
+                                self.program.text(k).expect("verified key"),
+                                self.hints.at(k),
+                                n,
+                            ) {
+                                break;
+                            }
+                            // Keep only the last write: two pool entries may
+                            // have the same spelling. Set retains its receiver.
+                            written = Some((k, n));
+                            Value::Object(h)
+                        }
+                        Plus | Minus | Times | Quotient | Rem => {
+                            let (Value::Number(a), Value::Number(b)) =
+                                (slots[usize::from(op.b)], slots[usize::from(op.c)])
+                            else {
+                                break;
+                            };
+                            Value::Number(scalar::arithmetic(op.op, a, b))
+                        }
+                        _ => break,
+                    };
+                    let target = usize::from(op.a);
+                    if self.recycle
+                        && self.calls.depth() == 0
+                        && let Value::String(Key::Dynamic(old)) = slots[target]
+                    {
+                        self.previous = Some(old);
+                    }
+                    slots[target] = output;
+                    if retired {
+                        self.pc += 1;
+                        *budget -= 1;
+                    }
+                    retired = true;
+                    if *budget == 0 {
+                        break;
+                    }
+                    let Some(next) = self.program.at(self.pc) else {
+                        break;
+                    };
+                    op = next;
+                }
+                if retired {
+                    continue;
+                }
             }
             let direct = match ins.op {
                 ArrayPrefix => Some(Value::Boolean(Self::array_prefix(
@@ -931,7 +1217,20 @@ impl<'p> Task<'p> {
                     && self.program.at(self.pc).is_some_and(|d| d.op == Text)
                 {
                     self.literal_fields(ins, h, budget)?;
+                } else if ins.op == NewArray
+                    && *budget >= 4
+                    && let Value::Object(h) = output
+                {
+                    self.literal_elements(ins.a, h, budget);
                 }
+                continue;
+            }
+            if ins.op == GetLiteral
+                && *budget != 0
+                && !self.strings.collection_due()
+                && let Value::Object(receiver) = self.frame.slots()[x]
+                && self.direct_getter(ins, receiver, budget)?
+            {
                 continue;
             }
             self.operate(ins, budget)?;
@@ -1018,6 +1317,127 @@ mod tests {
     }
 
     #[test]
+    fn literal_plan_preserves_registers_fuel_and_heap_charges() {
+        for count in [4u8, 8, 12] {
+            let mut words = vec![Constant.indexed(3, 0), NewObject.abc(0, 0, 0)];
+            let mut names = vec![];
+            for i in 0..count {
+                names.push(vec![97 + u16::from(i)]);
+                words.extend([
+                    Text.indexed(1, u16::from(i)),
+                    Copy.abc(2, 3, 0),
+                    Define.abc(0, 1, 2),
+                ]);
+            }
+            words.extend([Get.abc(0, 0, 1), Plus.abc(0, 0, 2), Return.abc(0, 0, 0)]);
+            let n = words.len() as u64;
+            let p = Program::verify_literals(4, words, vec![21.], names).unwrap();
+            let mut fast = Task::start(&p, 65536).unwrap();
+            let mut budget = n;
+            assert_eq!(fast.resume(&mut budget), Progress::Done(Value::Number(42.)));
+            assert_eq!(fast.hints.plans.len(), 1);
+            let peak = fast.heap_stats().peak_bytes;
+            for split in 1..n {
+                let mut task = Task::start(&p, 65536).unwrap();
+                let mut fuel = split;
+                assert_eq!(task.resume(&mut fuel), Progress::Paused);
+                assert_eq!(task.position(), split as usize);
+                assert_eq!(fuel, 0);
+                assert_eq!(
+                    task.resume(&mut (n - split)),
+                    Progress::Done(Value::Number(42.))
+                );
+                assert_eq!(task.heap_stats().peak_bytes, peak);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_numeric_writes_preserve_aliases_and_every_fuel_cut() {
+        for store in [Set, StrictSet] {
+            let words = vec![
+                NewObject.abc(0, 0, 0),
+                Text.indexed(1, 0),
+                Constant.indexed(2, 0),
+                Define.abc(0, 1, 2),
+                GetLiteral.abc(2, 0, 0),
+                Constant.indexed(3, 1),
+                Times.abc(2, 2, 3),
+                store.abc(0, 1, 2),
+                Copy.abc(4, 0, 0),
+                Text.indexed(1, 1),
+                GetLiteral.abc(2, 4, 0),
+                Constant.indexed(3, 2),
+                Plus.abc(2, 2, 3),
+                store.abc(4, 1, 2),
+                GetLiteral.abc(0, 4, 0),
+                Return.abc(0, 0, 0),
+            ];
+            let n = words.len() as u64;
+            let p =
+                Program::verify_literals(5, words, vec![10., 4., 2.], vec![vec![120], vec![120]])
+                    .unwrap();
+            let mut slow = Task::start(&p, 65536).unwrap();
+            for cut in 1..n {
+                let mut fast = Task::start(&p, 65536).unwrap();
+                let mut fuel = cut;
+                assert_eq!(slow.resume(&mut 1), Progress::Paused);
+                assert_eq!(fast.resume(&mut fuel), Progress::Paused);
+                assert_eq!(fuel, 0);
+                assert_eq!(fast.position(), slow.position());
+                for (a, b) in fast.frame.slots().iter().zip(slow.frame.slots().iter()) {
+                    if !matches!((a, b), (Value::Object(_), Value::Object(_))) {
+                        assert_eq!(a, b);
+                    }
+                }
+                fast.collect().unwrap();
+                assert_eq!(
+                    fast.resume(&mut (n - cut)),
+                    Progress::Done(Value::Number(42.))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_reads_and_arithmetic_observe_every_fuel_cut() {
+        let mut words = vec![Constant.indexed(3, 0), NewObject.abc(0, 0, 0)];
+        let mut names = vec![];
+        for k in 0..4u8 {
+            names.push(vec![97 + u16::from(k)]);
+            words.extend([
+                Text.indexed(1, u16::from(k)),
+                Copy.abc(2, 3, 0),
+                Define.abc(0, 1, 2),
+            ]);
+        }
+        words.extend([
+            GetLiteral.abc(1, 0, 0),
+            GetLiteral.abc(2, 0, 1),
+            Plus.abc(1, 1, 2),
+            GetLiteral.abc(2, 0, 2),
+            Minus.abc(1, 1, 2),
+            GetLiteral.abc(0, 0, 3),
+            Plus.abc(0, 1, 0),
+            Return.abc(0, 0, 0),
+        ]);
+        let n = words.len() as u64;
+        let p = Program::verify_literals(4, words, vec![21.], names).unwrap();
+        for split in 14..n {
+            let mut task = Task::start(&p, 65536).unwrap();
+            let mut fuel = split;
+            assert_eq!(task.resume(&mut fuel), Progress::Paused);
+            assert_eq!(fuel, 0);
+            assert_eq!(task.position(), split as usize);
+            task.collect().unwrap();
+            assert_eq!(
+                task.resume(&mut (n - split)),
+                Progress::Done(Value::Number(42.))
+            );
+        }
+    }
+
+    #[test]
     fn literal_field_preflight_keeps_both_objects_and_retries_once() {
         for create in [NewObject, NewArray] {
             let p = Program::verify_literals(
@@ -1047,6 +1467,34 @@ mod tests {
             assert_eq!((stats.collections, stats.reclaimed), (1, 1));
             assert_eq!(t.resume(&mut 2), Progress::Object);
             assert_eq!(t.collect().unwrap().live_entries, 1);
+        }
+    }
+
+    #[test]
+    fn numeric_immediates_preserve_fuel_aliases_and_live_constants() {
+        for (dst, lhs, expected) in [(0, 0, 15.), (1, 0, 24.), (0, 1, 12.)] {
+            let p = Program::verify(
+                2,
+                vec![
+                    Constant.indexed(0, 0),
+                    Constant.indexed(1, 1),
+                    Times.abc(dst, lhs, 1),
+                    Plus.abc(0, dst, 1),
+                    Return.abc(0, 0, 0),
+                ],
+                vec![4., 3.],
+            )
+            .unwrap();
+            for split in 0..=4 {
+                let mut task = Task::start(&p, 4096).unwrap();
+                let mut fuel = split;
+                assert_eq!(task.resume(&mut fuel), Progress::Paused);
+                assert_eq!(task.position(), split as usize);
+                assert_eq!(
+                    task.resume(&mut (5 - split)),
+                    Progress::Done(Value::Number(expected))
+                );
+            }
         }
     }
 
@@ -1155,13 +1603,97 @@ mod tests {
     }
 }
 
-/// Primitive exports never contain guest handles or native addresses.
+pub use ruvex_heap::HostRequest;
+
+/// A scalar or UTF-16 slice borrowed only for the completion call.
+/// Invalid surrogate pairs are preserved as individual code units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HostValue<'a> {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(&'a [u16]),
+}
+
+/// Dispatch a request synchronously and settle it later on the task owner.
+pub type AsyncHostFunction<'a> =
+    dyn Fn(HostRequest, HostArguments<'_, '_>) -> Result<(), Exception> + Sync + 'a;
+
+/// A synchronous host function sees only borrowed primitive arguments.
+pub type HostFunction<'a> =
+    dyn Fn(HostArguments<'_, '_>) -> Result<HostReturn, Exception> + Sync + 'a;
+
+/// Read-only arguments valid for the duration of a host callback.
+pub struct HostArguments<'a, 'p>(&'a services::Invocation<'p>);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HostArgument<'a> {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(&'a [u16]),
+    Opaque,
+}
+
+/// Returning an argument preserves identity and never allocates guest storage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HostReturn {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Argument(u32),
+}
+
+impl<'a, 'p> HostArguments<'a, 'p> {
+    #[doc(hidden)]
+    pub fn from_invocation(call: &'a services::Invocation<'p>) -> Self {
+        Self(call)
+    }
+
+    pub fn len(&self) -> u32 {
+        self.0.count
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Missing arguments are undefined. No conversion or guest lookup runs.
+    pub fn get(&self, index: u32) -> Result<HostArgument<'_>, Exception> {
+        if index >= self.len() {
+            return Ok(HostArgument::Undefined);
+        }
+        let arg = self.0.argument(index).map_err(|_| Exception::TypeError)?;
+        Ok(match arg {
+            Value::Undefined => HostArgument::Undefined,
+            Value::Null => HostArgument::Null,
+            Value::Boolean(v) => HostArgument::Boolean(v),
+            Value::Number(v) => HostArgument::Number(v),
+            Value::String(_) => {
+                HostArgument::Text(self.0.string_units(arg).ok_or(Exception::TypeError)?)
+            }
+            _ => HostArgument::Opaque,
+        })
+    }
+}
+
+/// Task-local exports. Guest code never receives a native address.
 #[derive(Clone, Copy)]
 pub enum ExportValue<'a> {
     Null,
     Boolean(bool),
     Number(f64),
     Text(&'a str),
+    Function {
+        arity: u8,
+        call: &'a HostFunction<'a>,
+    },
+    AsyncFunction {
+        arity: u8,
+        call: &'a AsyncHostFunction<'a>,
+    },
 }
 /// A task-local payload available only through explicit text or bytes imports.
 pub struct ResourceModule<'a> {
@@ -1218,10 +1750,174 @@ pub struct DecimalFormat<'a> {
     pub strip: bool,
 }
 
+/// Calendar properties of a year-month, including boundary months where
+/// the reference day can lie beyond the range of a complete date.
+#[cfg(feature = "temporal-provider")]
+pub struct YearMonthFields {
+    pub year: i32,
+    pub month: u8,
+    pub month_code: [u8; 4],
+    pub era: Option<[u8; 16]>,
+    pub era_year: Option<i32>,
+    pub days_in_month: u16,
+    pub days_in_year: u16,
+    pub months_in_year: u16,
+    pub leap: bool,
+}
+
+/// Calendar projection of an ISO date. Text fields use zero-padded ASCII.
+#[cfg(feature = "temporal-provider")]
+pub struct CalendarFields {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub month_code: [u8; 4],
+    pub era: Option<[u8; 16]>,
+    pub era_year: Option<i32>,
+    pub ordinal: u16,
+    pub week: Option<u8>,
+    pub week_year: Option<i32>,
+    pub days_in_month: u16,
+    pub days_in_year: u16,
+    pub months_in_year: u16,
+    pub leap: bool,
+}
+
+/// Borrowed guest fields. Absent fields are merged only when a base date exists.
+#[cfg(feature = "temporal-provider")]
+pub struct DateFields<'a> {
+    pub base: Option<(i32, u8, u8)>,
+    pub year: Option<i32>,
+    pub month: Option<u8>,
+    pub code: Option<&'a str>,
+    pub era: Option<(&'a str, i32)>,
+    pub day: Option<u8>,
+    pub reject: bool,
+}
+
+/// ISO civil coordinates without a time zone or calendar-specific fields.
+#[cfg(feature = "temporal-provider")]
+pub type IsoDateTime = ((i32, u8, u8), [i64; 6]);
+
+/// Normalized calendar difference options. Units and modes use ECMAScript spellings.
+#[cfg(feature = "temporal-provider")]
+pub struct DateDifference {
+    pub largest: &'static str,
+    pub smallest: &'static str,
+    pub increment: u32,
+    pub rounding: &'static str,
+    pub since: bool,
+}
+
 /// Trusted parsers receive borrowed UTF-16 and return checked ISO components.
 /// Clock fields are hour, minute, second, millisecond, microsecond, nanosecond.
 #[cfg(feature = "temporal-provider")]
 pub trait TemporalProvider {
+    fn year_month_fields(&self, _date: (i32, u8, u8), _id: &str) -> Option<YearMonthFields> {
+        None
+    }
+    fn project_partial(
+        &self,
+        _date: (i32, u8, u8),
+        _id: &str,
+        _year_month: bool,
+    ) -> Option<(i32, u8, u8)> {
+        None
+    }
+    fn complete_partial(
+        &self,
+        _date: (i32, u8, u8),
+        _id: &str,
+        _year_month: bool,
+        _field: Option<i32>,
+        _era: Option<(&str, i32)>,
+    ) -> Option<(i32, u8, u8)> {
+        None
+    }
+    fn partial_reference(&self, _text: &[u16], _year_month: bool) -> Option<(i32, u8, u8)> {
+        None
+    }
+    fn shift_year_month(
+        &self,
+        _date: (i32, u8, u8),
+        _id: &str,
+        _fields: &[i128; 10],
+        _subtract: bool,
+        _reject: bool,
+    ) -> Option<(i32, u8, u8)> {
+        None
+    }
+    fn year_month_difference(
+        &self,
+        _start: (i32, u8, u8),
+        _end: (i32, u8, u8),
+        _id: &str,
+        _options: DateDifference,
+    ) -> Option<(i128, i128)> {
+        None
+    }
+    fn annotated_date_time(&self, _text: &[u16]) -> Option<(IsoDateTime, &'static str)> {
+        None
+    }
+    fn date_time_difference(
+        &self,
+        _start: IsoDateTime,
+        _end: IsoDateTime,
+        _id: &str,
+        _options: DateDifference,
+    ) -> Option<[i128; 10]> {
+        None
+    }
+    fn shift_date_time(
+        &self,
+        _start: IsoDateTime,
+        _id: &str,
+        _duration: &[i128; 10],
+        _subtract: bool,
+        _reject: bool,
+    ) -> Option<IsoDateTime> {
+        None
+    }
+    fn date_difference(
+        &self,
+        _start: (i32, u8, u8),
+        _end: (i32, u8, u8),
+        _id: &str,
+        _options: DateDifference,
+    ) -> Option<[i128; 4]> {
+        None
+    }
+    fn shift_date(
+        &self,
+        _iso: (i32, u8, u8),
+        _id: &str,
+        _duration: &[i128; 10],
+        _subtract: bool,
+        _reject: bool,
+    ) -> Option<(i32, u8, u8)> {
+        None
+    }
+    fn calendar_name(&self, _input: &[u16]) -> Option<&'static str> {
+        None
+    }
+    fn partial_from_fields(
+        &self,
+        _id: &str,
+        _input: DateFields<'_>,
+        _year_month: bool,
+    ) -> Option<(i32, u8, u8)> {
+        None
+    }
+    fn date_from_fields(&self, _id: &str, _fields: DateFields<'_>) -> Option<(i32, u8, u8)> {
+        None
+    }
+    fn annotated_date(&self, _input: &[u16]) -> Option<(i32, u8, u8, &'static str)> {
+        None
+    }
+    fn calendar_fields(&self, _iso: (i32, u8, u8), _id: &str) -> Option<CalendarFields> {
+        None
+    }
+
     fn instant_ns(&self, input: &[u16]) -> Option<i128>;
     fn date(&self, input: &[u16]) -> Option<(i32, u8, u8)>;
     fn time(&self, input: &[u16]) -> Option<[i64; 6]>;
@@ -1231,6 +1927,56 @@ pub trait TemporalProvider {
 /// Task-local language services. No guest handles cross the boundary.
 #[cfg(feature = "intl")]
 pub trait LocaleProvider: Sync {
+    /// Consume one UTF-16 segment from a known boundary, charging lookahead to work.
+    fn next_segment(
+        &self,
+        _locale: &str,
+        _granularity: &str,
+        _input: &[u16],
+        _work: &mut u64,
+    ) -> Option<(usize, bool)> {
+        None
+    }
+
+    /// Resolve a validated code. The caller applies the configured fallback.
+    fn display_name(
+        &self,
+        _locale: &str,
+        _kind: &str,
+        _code: &str,
+        _style: &str,
+        _dialect: bool,
+    ) -> Option<alloc::borrow::Cow<'static, str>> {
+        None
+    }
+
+    /// With no plural category, look up a literal for an exact offset.
+    /// Otherwise return the appropriate numeric pattern, optionally containing {0}.
+    fn relative_pattern(
+        &self,
+        _locale: &str,
+        _unit: &str,
+        _style: &str,
+        _value: f64,
+        _category: Option<&str>,
+    ) -> Option<&'static str> {
+        None
+    }
+
+    /// Pair, start, middle and end patterns, each as (separator, suffix).
+    fn list_patterns(
+        &self,
+        _locale: &str,
+        _kind: &str,
+        _style: &str,
+    ) -> Option<&'static [(&'static str, &'static str); 4]> {
+        None
+    }
+
+    /// Sorted, unique canonical identifiers for an ECMA-402 supportedValuesOf key.
+    fn supported_values(&self, _key: &str) -> &[&str] {
+        &[]
+    }
     /// Locale identifiers exclude extensions. Results are provider-owned.
     /// Match a canonical base name against the available locale data.
     fn lookup<'a>(&self, base: &'a str) -> Option<&'a str>;
@@ -1301,6 +2047,15 @@ pub trait LocaleProvider: Sync {
     /// Offset east of UTC at a Unix timestamp in seconds, including historical DST.
     fn time_zone_offset(&self, _name: &str, _unix_seconds: i64) -> Option<i32> {
         None
+    }
+    /// Closest offset change at or beyond the inclusive Unix second in the
+    /// requested direction. Abbreviation-only changes do not qualify.
+    fn time_zone_transition(&self, _name: &str, _second: i64, _forward: bool) -> Option<i64> {
+        None
+    }
+    /// Stable (identifier, primary identifier) pairs, sorted ignoring ASCII case.
+    fn zone_identifiers(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
     }
     fn time_zones(&self, region: &str) -> &[&str];
     fn preferences(&self, language: &str, region: &str) -> RegionPreferences<'_>;

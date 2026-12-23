@@ -9,6 +9,38 @@ mod locale;
 pub(super) mod services;
 pub(super) use locale::{construct, get};
 
+pub(super) fn supported_values(c: &mut Invocation<'_>, first: Slot) -> Step {
+    const KEYS: [&str; 6] = [
+        "calendar",
+        "collation",
+        "currency",
+        "numberingSystem",
+        "timeZone",
+        "unit",
+    ];
+    if c.output.is_none() {
+        let Some(value) = c.string_step(first)? else {
+            return Ok(None);
+        };
+        let units = c.string_units(value).ok_or(TYPE)?;
+        c.phase = KEYS
+            .iter()
+            .position(|key| units.iter().copied().eq(key.encode_utf16()))
+            .ok_or(RANGE)? as u8;
+        c.output = Some(c.heap.array()?);
+        c.cursor = 0;
+    }
+    let array = c.output.ok_or(UNKNOWN)?;
+    let provider = c.locale_provider.ok_or(UNKNOWN)?;
+    let items = provider.supported_values(KEYS[c.phase as usize]);
+    for item in items.iter().skip(c.cursor).take(8) {
+        let value = locale::text(c, item)?;
+        standard::append(c.heap, array, value)?;
+        c.cursor += 1;
+    }
+    Ok((c.cursor == items.len()).then_some(Value::Object(array)))
+}
+
 fn ascii(c: &Invocation<'_>, value: Slot) -> Result<alloc::string::String, Failure> {
     let units = c.string_units(value).ok_or(TYPE)?;
     if units.len() > 4096 {
@@ -63,7 +95,7 @@ fn append(c: &mut Invocation<'_>, value: Slot) -> Result<(), Failure> {
 pub(super) fn canonical(c: &mut Invocation<'_>, first: Slot) -> Step {
     canonical_into(c, first, 2)
 }
-fn canonical_into(c: &mut Invocation<'_>, first: Slot, count: u8) -> Step {
+pub(super) fn canonical_into(c: &mut Invocation<'_>, first: Slot, count: u8) -> Step {
     if c.output.is_none() {
         let source = match locale::unwrap_locale(c, first)? {
             Value::Null => return Err(TYPE),

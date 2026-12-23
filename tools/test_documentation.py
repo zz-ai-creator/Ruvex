@@ -16,8 +16,8 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(len(list(docs.issues(page, text, set()))), 3)
 
     def test_command_inputs_include_local_guides_and_manifests(self):
-        page = docs.ROOT / "research/README.md"
-        valid = "python -B run.py\ncargo build --manifest-path tools/dispatch/Cargo.toml"
+        page = docs.ROOT / "tools/README.md"
+        valid = "python -B workspace.py\ncargo build --manifest-path tools/dispatch/Cargo.toml"
         self.assertEqual(list(docs.issues(page, valid, set())), [])
         stale = "python -B tools/gone.py\ncargo test --manifest-path=missing/Cargo.toml"
         self.assertEqual(len(list(docs.issues(page, stale, set()))), 2)
@@ -29,6 +29,11 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(list(docs.package_issues(page, valid, packages)), [])
         stale = "use ruvex_missing::Task;\ncargo test -p ruvex-engine --test absent"
         self.assertEqual(len(list(docs.package_issues(page, stale, packages))), 2)
+
+    def test_only_declared_c_calls_are_accepted(self):
+        page = docs.ROOT / "extensions/c-api/README.md"
+        errors = list(docs.package_issues(page, "ruvex_task_create ruvex_task_typo", {}))
+        self.assertEqual(errors, ["README.md: unknown package ruvex_task_typo"])
 
     def test_headings_preserve_unicode_and_number_duplicates(self):
         self.assertEqual(docs.headings("# Example!\n## Example\n## A B\n## \u00e9"),

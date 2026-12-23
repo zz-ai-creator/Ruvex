@@ -19,6 +19,6 @@
 | Explore built-ins | [Intrinsics](intrinsics.md) · [Arrays and binary data](arrays.md) · [Iteration](iteration.md) |
 | Follow specific operations | [Proxy](proxy.md) · [JSON](json.md) · [Templates](templates.md) |
 | Build and evaluate | [Build scopes](build.md) · [Evaluation protocol](evaluation.md) · [Tools](../tools/README.md) |
-| Check scope and future work | [Implementation status](roadmap.md) · [Native tier proposal](native-tier.md) · [Experiments](../research/README.md) |
+| Check scope and future work | [Implementation status](roadmap.md) · [Native tier proposal](native-tier.md) |
 
 [Contributing](../CONTRIBUTING.md) · [License](../LICENSE)

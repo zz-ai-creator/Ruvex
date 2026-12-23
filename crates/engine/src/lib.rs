@@ -20,8 +20,7 @@ pub use library::Task;
     target_has_atomic = "ptr"
 ))]
 pub use ruvex_heap::SharedBlock;
-#[cfg(feature = "temporal-provider")]
-pub use ruvex_vm::TemporalProvider;
+pub use ruvex_vm::ResultSnapshot;
 #[cfg(all(
     feature = "host-memory",
     target_has_atomic = "64",
@@ -30,11 +29,16 @@ pub use ruvex_vm::TemporalProvider;
 pub use ruvex_vm::memory::AgentHost;
 #[cfg(feature = "host-memory")]
 pub use ruvex_vm::memory::{MemoryNamespace, MemoryOperation};
+pub use ruvex_vm::{
+    AsyncHostFunction, DataModule, Exception, ExportValue, Feature, HostArgument, HostArguments,
+    HostFunction, HostRequest, HostReturn, HostValue, Progress, ResourceModule, format_integer,
+};
+#[cfg(feature = "temporal-provider")]
+pub use ruvex_vm::{
+    CalendarFields, DateDifference, DateFields, IsoDateTime, TemporalProvider, YearMonthFields,
+};
 #[cfg(feature = "intl")]
 pub use ruvex_vm::{Collation, DecimalFormat, LocaleProvider, RegionPreferences};
-pub use ruvex_vm::{
-    DataModule, Exception, ExportValue, Feature, Progress, ResourceModule, format_integer,
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -95,18 +99,23 @@ pub fn execute_with_clock(
     if let Some(result) = ruvex_vm::try_execute_scalar(program, fuel, frame_bytes) {
         return owned(result);
     }
-    execute_task(program, fuel, frame_bytes, clock)
+    execute_configured(program, fuel, frame_bytes, |task| {
+        task.set_wall_clock(clock);
+        Ok(())
+    })
 }
 
+/// Execute once after installing host services on a fresh task.
+/// Configuration runs even for a scalar program. An error prevents execution.
 #[inline(never)]
-fn execute_task(
-    program: &ruvex_bytecode::Program,
+pub fn execute_configured<'p>(
+    program: &'p Program,
     mut fuel: u64,
     frame_bytes: usize,
-    clock: Option<fn() -> i64>,
+    configure: impl FnOnce(&mut Task<'p>) -> Result<(), Error>,
 ) -> Result<Value, Error> {
     let mut task = Task::start(program, frame_bytes).map_err(Error::Storage)?;
-    task.set_wall_clock(clock);
+    configure(&mut task)?;
     match task.resume(&mut fuel) {
         Progress::Done(v) => owned(v),
         Progress::Object => Err(Error::Unsupported(Feature::ObjectTransfer)),

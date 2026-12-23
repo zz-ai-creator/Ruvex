@@ -523,6 +523,9 @@ pub enum ExplicitOffset {
 pub struct ZonedInput<'a> {
     pub local: super::PlainDateTime,
     pub offset: ExplicitOffset,
+    /// Only string offsets that omit seconds permit rounded matching.
+    pub minute_precision: bool,
+    pub date_only: bool,
     pub identifier: &'a [u16],
 }
 impl<'a> ZonedInput<'a> {
@@ -530,6 +533,8 @@ impl<'a> ZonedInput<'a> {
         let (date, mut i) = iso_date(text)?;
         let mut clock = 0;
         let mut offset = ExplicitOffset::Wall;
+        let date_only = i.0.first() == Some(&91);
+        let mut minute_precision = false;
         if i.take(b'T') || i.take(b't') || i.take(b' ') {
             clock = i.clock_ns(true)?;
             if i.take(b'Z') || i.take(b'z') {
@@ -537,8 +542,10 @@ impl<'a> ZonedInput<'a> {
             } else {
                 let negative = i.take(b'-');
                 if negative || i.take(b'+') {
-                    offset =
-                        ExplicitOffset::Numeric(i.clock_ns(false)? * if negative { -1 } else { 1 })
+                    let start = i.0.len();
+                    let ns = i.clock_ns(false)?;
+                    minute_precision = start - i.0.len() <= 5;
+                    offset = ExplicitOffset::Numeric(ns * if negative { -1 } else { 1 })
                 }
             }
         }
@@ -556,6 +563,8 @@ impl<'a> ZonedInput<'a> {
         Some(Self {
             local,
             offset,
+            minute_precision,
+            date_only,
             identifier,
         })
     }

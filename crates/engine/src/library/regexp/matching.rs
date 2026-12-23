@@ -177,6 +177,7 @@ pub(in crate::library) fn symbol(c: &mut Invocation<'_>, first: Slot) -> Step {
                     c.call_one(f, c.receiver, input);
                     return Ok(None);
                 }
+                c.prototype = None;
                 c.phase = 7;
             }
             6 | 7 => {
@@ -334,6 +335,7 @@ pub(in crate::library) fn search(c: &mut Invocation<'_>, first: Slot) -> Step {
                     c.call_one(f, c.receiver, c.saved.ok_or(UNKNOWN)?);
                     return Ok(None);
                 }
+                c.prototype = None;
                 c.phase = 4;
             }
             3 | 4 => {

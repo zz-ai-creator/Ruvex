@@ -7,7 +7,9 @@ use standard::math::{self, Rounding};
 pub(super) fn call(c: &mut Invocation<'_>, first: Slot, op: Method) -> Step {
     use Method::*;
     match op {
-        Max | Min | Hypot => return reduce(c, op),
+        Max => return reduce::<true, false>(c),
+        Min => return reduce::<false, false>(c),
+        Hypot => return reduce::<false, true>(c),
         Pow | Atan2 => {
             let input = if c.cursor == 0 { first } else { c.argument(1)? };
             let Some(n) = c.number_step(input)? else {
@@ -97,12 +99,11 @@ pub(super) fn unary(op: Method, x: f64) -> Option<Slot> {
     Some(Value::Number(n))
 }
 
-fn reduce(c: &mut Invocation<'_>, op: Method) -> Step {
-    let maximum = op == Method::Max;
+fn reduce<const MAXIMUM: bool, const HYPOT: bool>(c: &mut Invocation<'_>) -> Step {
     let mut acc = match c.saved {
         Some(Value::Number(n)) => n,
-        None if op == Method::Hypot => 0.0,
-        None if maximum => f64::NEG_INFINITY,
+        None if HYPOT => 0.0,
+        None if MAXIMUM => f64::NEG_INFINITY,
         None => f64::INFINITY,
         _ => return Err(StorageError::Kind.into()),
     };
@@ -113,14 +114,14 @@ fn reduce(c: &mut Invocation<'_>, op: Method) -> Step {
         };
         let mut sum_bits = c.length;
         let mut add = |x: f64| {
-            if op == Method::Hypot {
+            if HYPOT {
                 let (scale, sum) = math::add_square(acc, f64::from_bits(sum_bits), x);
                 acc = scale;
                 sum_bits = sum.to_bits();
             } else if x.is_nan()
-                || (maximum && x > acc)
-                || (!maximum && x < acc)
-                || (x == 0.0 && acc == 0.0 && x.is_sign_positive() == maximum)
+                || (MAXIMUM && x > acc)
+                || (!MAXIMUM && x < acc)
+                || (x == 0.0 && acc == 0.0 && x.is_sign_positive() == MAXIMUM)
             {
                 acc = x;
             }
@@ -137,7 +138,7 @@ fn reduce(c: &mut Invocation<'_>, op: Method) -> Step {
             return Ok(None);
         }
     }
-    if op == Method::Hypot && acc.is_finite() && acc != 0.0 {
+    if HYPOT && acc.is_finite() && acc != 0.0 {
         acc *= math::sqrt(f64::from_bits(c.length));
     }
     Ok(Some(Value::Number(acc)))

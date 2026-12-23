@@ -121,6 +121,7 @@ pub(super) fn resolve(
     record: Handle,
     base: &str,
     tag: &str,
+    method: Method,
 ) -> Result<(), Failure> {
     let provider = c.locale_provider.ok_or(UNKNOWN)?;
     let likely = provider
@@ -242,13 +243,21 @@ pub(super) fn resolve(
             });
         }
     } else {
-        if [6, 8, 9, 10, 11, 12, 13, 14, 15]
-            .iter()
-            .all(|&i| fields[i] == Value::Undefined)
-        {
-            defaults = locale::text(c, &String::from(hour))?;
+        let want_date = method != Method::DateLocaleTime;
+        let want_time = method != Method::DateLocaleDate;
+        let missing_date = [6, 8, 9, 10].iter().all(|&i| fields[i] == Value::Undefined);
+        let missing_time = fields[11..=15].iter().all(|v| *v == Value::Undefined);
+        if (!want_date || missing_date) && (!want_time || missing_time) {
             let numeric = locale::text(c, "numeric")?;
-            fields[8..11].fill(numeric)
+            if want_date {
+                fields[8..11].fill(numeric);
+            }
+            if matches!(method, Method::DateLocale | Method::DateLocaleTime) {
+                fields[12..15].fill(numeric);
+                has_hour = true;
+            } else {
+                defaults = locale::text(c, &String::from(hour))?;
+            }
         }
         for (i, ch) in [
             (7, 'G'),
@@ -282,7 +291,12 @@ pub(super) fn resolve(
                     _ => "vvvv",
                 })
             } else {
-                skeleton.extend(core::iter::repeat_n(ch, width(&style)))
+                let width = if matches!(ch, 'E' | 'G') && style == "short" {
+                    1
+                } else {
+                    width(&style)
+                };
+                skeleton.extend(core::iter::repeat_n(ch, width))
             }
         }
     }
@@ -352,6 +366,22 @@ fn temporal(c: &Invocation<'_>, v: Slot) -> Result<Option<(Input, i64)>, Failure
     Ok(None)
 }
 
+pub(super) fn check_receiver(c: &Invocation<'_>, method: Method) -> Result<(), Failure> {
+    let Value::Object(h) = c.receiver else {
+        return Err(TYPE);
+    };
+    let valid = match method {
+        Method::YmToLocaleString => c.heap.year_month(h)?.is_some(),
+        Method::MdToLocaleString => c.heap.month_day(h)?.is_some(),
+        Method::ZoneToLocaleString => c.heap.zoned_date_time(h)?.is_some(),
+        Method::InstantLocale => c.heap.instant_value(h)?.is_some(),
+        Method::PlainToLocaleString => c.heap.plain_date(h)?.is_some(),
+        Method::CivilToLocaleString => c.heap.plain_date_time(h)?.is_some(),
+        Method::ClockToLocaleString => c.heap.plain_time(h)?.is_some(),
+        _ => false,
+    };
+    valid.then_some(()).ok_or(TYPE)
+}
 pub(super) fn format(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
     let split = matches!(method, Method::DateTimeParts | Method::DateTimeRangeParts);
     let range = matches!(method, Method::DateTimeRange | Method::DateTimeRangeParts);
@@ -368,6 +398,16 @@ pub(super) fn format(c: &mut Invocation<'_>, first: Slot, method: Method) -> Ste
     else {
         return Err(TYPE);
     };
+    render(c, record, first, range, split, false)
+}
+pub(super) fn render(
+    c: &mut Invocation<'_>,
+    record: ruvex_heap::Handle,
+    first: Slot,
+    range: bool,
+    split: bool,
+    direct_zoned: bool,
+) -> Step {
     let second = if range {
         c.argument(1)?
     } else {
@@ -376,7 +416,22 @@ pub(super) fn format(c: &mut Invocation<'_>, first: Slot, method: Method) -> Ste
     if range && (first == Value::Undefined || second == Value::Undefined) {
         return Err(TYPE);
     }
-    let a = temporal(c, first)?;
+    let a = if direct_zoned {
+        let Value::Object(h) = first else {
+            return Err(TYPE);
+        };
+        let z = c.heap.zoned_date_time(h)?.ok_or(TYPE)?;
+        #[cfg(feature = "temporal-provider")]
+        if z.local().date().calendar_key() != 0 {
+            let selected = ascii(c, c.heap.direct_index(record, 1)?.ok_or(UNKNOWN)?)?;
+            if instant::calendar_id(z.local().date()) != selected {
+                return Err(RANGE);
+            }
+        }
+        Some((Input::Instant, z.instant().milliseconds()))
+    } else {
+        temporal(c, first)?
+    };
     let kind = a.map_or(Input::Legacy, |x| x.0);
     let start = if let Some((_, ms)) = a {
         ms as f64
@@ -415,8 +470,37 @@ pub(super) fn format(c: &mut Invocation<'_>, first: Slot, method: Method) -> Ste
     if kind == Input::Zoned {
         return Err(TYPE);
     }
-    if matches!(kind, Input::MonthDay | Input::YearMonth) && field(1)? != "iso8601" {
-        return Err(RANGE);
+    #[cfg(feature = "temporal-provider")]
+    if matches!(kind, Input::Date | Input::Stamp) {
+        let calendar = field(1)?;
+        for value in [first, second] {
+            if let Value::Object(h) = value
+                && let Some(date) = c
+                    .heap
+                    .plain_date(h)?
+                    .or(c.heap.plain_date_time(h)?.map(|t| t.date()))
+                && date.calendar_key() != 0
+                && instant::calendar_id(date) != calendar
+            {
+                return Err(RANGE);
+            }
+        }
+    }
+    if matches!(kind, Input::MonthDay | Input::YearMonth) {
+        let calendar = field(1)?;
+        #[cfg(feature = "temporal-provider")]
+        for value in [first, second] {
+            if let Value::Object(h) = value
+                && let Some(k) = c.heap.partial_calendar(h)?
+                && instant::calendar_name(k) != calendar
+            {
+                return Err(RANGE);
+            }
+        }
+        #[cfg(not(feature = "temporal-provider"))]
+        if calendar != "iso8601" {
+            return Err(RANGE);
+        }
     }
     let plain = !matches!(kind, Input::Legacy | Input::Instant);
     let zone = if plain {
@@ -438,6 +522,9 @@ pub(super) fn format(c: &mut Invocation<'_>, first: Slot, method: Method) -> Ste
             }
             skeleton.push_str(&ascii(c, defaults)?);
             skeleton.push_str("ms");
+            if direct_zoned && !skeleton.contains(['z', 'v', 'O']) {
+                skeleton.push('z');
+            }
         }
         if plain {
             skeleton.retain(|ch| match ch {

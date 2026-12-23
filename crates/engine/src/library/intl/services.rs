@@ -5,7 +5,12 @@ use scratch::dense::{save, slot};
 
 mod dates;
 mod decimal;
+mod display;
+mod duration;
+mod list;
 mod plural;
+mod relative;
+mod segment;
 const COLLATOR_FIELDS: &[&str] = &[
     "locale",
     "usage",
@@ -29,6 +34,8 @@ const NUMERIC: u8 = 7;
 const CASE_FIRST: u8 = 8;
 const SENSITIVITY: u8 = 9;
 const IGNORE: u8 = 10;
+const LEFT: u8 = 11;
+const RIGHT: u8 = 12;
 
 fn brand(c: &Invocation<'_>, ctor: Method) -> Result<Symbol, Failure> {
     let registry = c.heap.realm().ok_or(UNKNOWN)?.registry;
@@ -81,11 +88,74 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
     if matches!(method, Method::NumberFormatValue | Method::NumberParts) {
         return decimal::format(c, first, method == Method::NumberParts);
     }
-    let collator = matches!(
+    let direct = method == Method::LocaleCompare;
+    let collator = direct
+        || matches!(
+            method,
+            Method::CollatorCtor | Method::CollatorSupported | Method::CollatorResolved
+        );
+    if matches!(method, Method::ListFormatValue | Method::ListParts) {
+        return list::format(c, first, method == Method::ListParts);
+    }
+    if matches!(method, Method::RelativeValue | Method::RelativeParts) {
+        return relative::format(c, first, method == Method::RelativeParts);
+    }
+    if method == Method::DisplayNamesOf {
+        return display::of(c, first);
+    }
+    if matches!(
         method,
-        Method::CollatorCtor | Method::CollatorSupported | Method::CollatorResolved
+        Method::SegmentText
+            | Method::SegmentContaining
+            | Method::SegmentIterate
+            | Method::SegmentNext
+    ) {
+        return segment::invoke(c, method, first);
+    }
+    let segmenter = matches!(
+        method,
+        Method::SegmenterCtor | Method::SegmenterSupported | Method::SegmenterResolved
     );
-    if method == Method::PluralCtor && !c.construct {
+    let display = matches!(
+        method,
+        Method::DisplayNamesCtor | Method::DisplayNamesSupported | Method::DisplayNamesResolved
+    );
+    let relative = matches!(
+        method,
+        Method::RelativeCtor | Method::RelativeSupported | Method::RelativeResolved
+    );
+    let list = matches!(
+        method,
+        Method::ListFormatCtor | Method::ListSupported | Method::ListResolved
+    );
+    let direct_duration = if method == Method::DurationLocale {
+        let Value::Object(h) = c.receiver else {
+            return Err(TYPE);
+        };
+        Some(instant::span::read(c, h)?.ok_or(TYPE)?)
+    } else {
+        None
+    };
+    let duration = matches!(
+        method,
+        Method::DurationLocale
+            | Method::DurationFormatCtor
+            | Method::DurationSupported
+            | Method::DurationResolved
+    );
+    if matches!(method, Method::DurationFormatValue | Method::DurationParts) {
+        return duration::format(c, first, method == Method::DurationParts);
+    }
+    if matches!(
+        method,
+        Method::SegmenterCtor
+            | Method::DisplayNamesCtor
+            | Method::RelativeCtor
+            | Method::ListFormatCtor
+            | Method::DurationFormatCtor
+            | Method::PluralCtor
+    ) && !c.construct
+    {
         return Err(TYPE);
     }
     if matches!(
@@ -95,15 +165,45 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
         return plural::invoke(c, method, first);
     }
     let plural = matches!(method, Method::PluralCtor | Method::PluralSupported);
-    let date = matches!(
+    let temporal_date = matches!(
         method,
-        Method::DateTimeCtor
-            | Method::DateTimeSupported
-            | Method::DateTimeResolved
-            | Method::DateTimeGetter
-            | Method::DateTimeParts
-            | Method::DateTimeValue
+        Method::InstantLocale
+            | Method::PlainToLocaleString
+            | Method::CivilToLocaleString
+            | Method::ClockToLocaleString
+            | Method::YmToLocaleString
+            | Method::MdToLocaleString
+            | Method::ZoneToLocaleString
     );
+    if temporal_date {
+        dates::check_receiver(c, method)?;
+    }
+    let legacy_date = if matches!(
+        method,
+        Method::DateLocale | Method::DateLocaleDate | Method::DateLocaleTime
+    ) {
+        let Value::Object(h) = c.receiver else {
+            return Err(TYPE);
+        };
+        let ms = c.heap.date_value(h)?.ok_or(TYPE)?;
+        if !ms.is_finite() {
+            return Ok(Some(locale::text(c, "Invalid Date")?));
+        }
+        Some(ms)
+    } else {
+        None
+    };
+    let date = legacy_date.is_some()
+        || temporal_date
+        || matches!(
+            method,
+            Method::DateTimeCtor
+                | Method::DateTimeSupported
+                | Method::DateTimeResolved
+                | Method::DateTimeGetter
+                | Method::DateTimeParts
+                | Method::DateTimeValue
+        );
     if matches!(method, Method::DateTimeGetter | Method::DateTimeResolved)
         && !unwrap_formatter(c, Method::DateTimeCtor)?
     {
@@ -127,7 +227,17 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
     ) {
         return dates::format(c, first, method);
     }
-    let ctor = if date {
+    let ctor = if segmenter {
+        Method::SegmenterCtor
+    } else if display {
+        Method::DisplayNamesCtor
+    } else if relative {
+        Method::RelativeCtor
+    } else if list {
+        Method::ListFormatCtor
+    } else if duration {
+        Method::DurationFormatCtor
+    } else if date {
         Method::DateTimeCtor
     } else if plural {
         Method::PluralCtor
@@ -138,7 +248,14 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
     };
     if matches!(
         method,
-        Method::NumberResolved | Method::CollatorResolved | Method::DateTimeResolved
+        Method::SegmenterResolved
+            | Method::DisplayNamesResolved
+            | Method::RelativeResolved
+            | Method::ListResolved
+            | Method::DurationResolved
+            | Method::NumberResolved
+            | Method::CollatorResolved
+            | Method::DateTimeResolved
     ) {
         let Value::Object(h) = c.receiver else {
             return Err(TYPE);
@@ -149,7 +266,17 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
             return Err(TYPE);
         };
         let result = c.heap.object()?;
-        let fields = if date {
+        let fields: &[&str] = if segmenter {
+            &["locale", "granularity"]
+        } else if display {
+            display::FIELDS
+        } else if relative {
+            &["locale", "style", "numeric", "numberingSystem"]
+        } else if list {
+            &["locale", "type", "style"]
+        } else if duration {
+            duration::FIELDS
+        } else if date {
             dates::FIELDS
         } else if collator {
             COLLATOR_FIELDS
@@ -179,33 +306,65 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
         method,
         Method::NumberSupported
             | Method::CollatorSupported
+            | Method::SegmenterSupported
+            | Method::DisplayNamesSupported
+            | Method::RelativeSupported
+            | Method::ListSupported
+            | Method::DurationSupported
             | Method::PluralSupported
             | Method::DateTimeSupported
     );
     // Root the canonical array and options through user callbacks.
     if c.output.is_none() || slot(c, 2)? == Value::Undefined {
-        if canonical_into(
+        // String.prototype.localeCompare coerces both operands before
+        // touching the locale list. Preserve them while getters suspend.
+        let inputs = if direct && c.output.is_none() {
+            let Some(values) = operands(c, c.receiver, 0)? else {
+                return Ok(None);
+            };
+            c.saved = None;
+            c.phase = 0;
+            Some(values)
+        } else {
+            None
+        };
+        let canonical = canonical_into(
             c,
             first,
             if supported {
                 6
             } else if date {
                 dates::SLOTS
+            } else if display {
+                10
+            } else if list || relative || segmenter {
+                8
+            } else if duration {
+                duration::SLOTS
+            } else if direct {
+                RIGHT + 1
             } else if collator {
-                11
+                IGNORE + 1
             } else {
                 decimal::SLOTS
             },
-        )?
-        .is_none()
-        {
+        )?;
+        if let Some((left, right)) = inputs {
+            save(c, LEFT, left)?;
+            save(c, RIGHT, right)?;
+        }
+        if canonical.is_none() {
             return Ok(None);
         }
-        let opts = match c.argument(1)? {
+        let opts = match c.argument(if direct { 2 } else { 1 })? {
             Value::Null => return Err(TYPE),
             Value::Undefined => Value::Null,
             v @ Value::Object(_) => v,
-            v if supported || (!collator && !plural) => wrappers::wrap(c, v)?.ok_or(TYPE)?,
+            v if supported
+                || (!collator && !plural && !duration && !list && !display && !segmenter) =>
+            {
+                wrappers::wrap(c, v)?.ok_or(TYPE)?
+            }
             _ => return Err(TYPE),
         };
         save(c, 2, opts)?;
@@ -217,6 +376,16 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
         &["localeMatcher"]
     } else if date {
         dates::OPTIONS
+    } else if segmenter {
+        &["localeMatcher", "granularity"]
+    } else if display {
+        display::OPTIONS
+    } else if relative {
+        &["localeMatcher", "numberingSystem", "style", "numeric"]
+    } else if list {
+        &["localeMatcher", "type", "style"]
+    } else if duration {
+        duration::OPTIONS
     } else if collator {
         COLLATOR_OPTIONS
     } else if plural {
@@ -240,10 +409,44 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
         }
         let v = c.saved.ok_or(UNKNOWN)?;
         if v != Value::Undefined {
+            if method == Method::ZoneToLocaleString && name == "timeZone" {
+                return Err(TYPE);
+            }
             if date && c.cursor > 0 {
                 if !dates::option(c, name, v)? {
                     return Ok(None);
                 }
+            } else if duration && c.cursor >= 2 {
+                if !duration::option(c, v)? {
+                    return Ok(None);
+                }
+            } else if display && c.cursor > 0 {
+                if !display::option(c, name, v)? {
+                    return Ok(None);
+                }
+            } else if relative && c.cursor >= 2 {
+                let Some(t) = c.string_step(v)? else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    (name, ascii(c, t)?.as_str()),
+                    ("numeric", "always" | "auto") | ("style", "long" | "short" | "narrow")
+                ) {
+                    return Err(RANGE);
+                }
+                save(c, 4 + c.cursor as u8, t)?;
+            } else if list && c.cursor > 0 {
+                let Some(t) = c.string_step(v)? else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    (name, ascii(c, t)?.as_str()),
+                    ("type", "conjunction" | "disjunction" | "unit")
+                        | ("style", "long" | "short" | "narrow")
+                ) {
+                    return Err(RANGE);
+                }
+                save(c, 5 + c.cursor as u8, t)?;
             } else if !collator && c.cursor >= 2 {
                 if !decimal::option(c, name, v, plural)? {
                     return Ok(None);
@@ -260,6 +463,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
                 };
                 let val = ascii(c, s)?;
                 match (name, val.as_str()) {
+                    ("granularity", "grapheme" | "word" | "sentence") => save(c, 6, s)?,
                     ("type", "cardinal" | "ordinal") => save(c, 3, s)?,
                     ("localeMatcher", "lookup" | "best fit") => {}
                     ("usage", "sort" | "search") => save(c, USAGE, s)?,
@@ -278,6 +482,12 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
                     _ => return Err(RANGE),
                 }
             }
+        }
+        if display && !supported && name == "type" && v == Value::Undefined {
+            return Err(TYPE);
+        }
+        if duration && !supported && (4..=22).contains(&c.cursor) && c.cursor.is_multiple_of(2) {
+            duration::unit(c, c.cursor as u8)?;
         }
         c.cursor += 1;
         c.phase = 0;
@@ -379,7 +589,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
             provider.supports_digits(v)
         }
     };
-    let ext = extension.filter(|v| !plural && accepts(v));
+    let ext = extension.filter(|v| !segmenter && !display && !list && !plural && accepts(v));
     let selected = explicit
         .as_deref()
         .filter(accepts)
@@ -396,9 +606,81 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
         name.push('-');
         name.push_str(selected)
     }
-    let record = c.heap.array()?;
-    if date {
-        dates::resolve(c, record, found, &tag)?;
+    let record;
+    if segmenter {
+        record = c.heap.array()?;
+        let loc = locale::text(c, found)?;
+        standard::append(c.heap, record, loc)?;
+        let granularity = match slot(c, 6)? {
+            Value::Undefined => locale::text(c, "grapheme")?,
+            v => v,
+        };
+        standard::append(c.heap, record, granularity)?;
+    } else if display {
+        record = c.heap.array()?;
+        display::resolve(c, record, found)?;
+    } else if relative {
+        record = c.heap.array()?;
+        let locale = locale::text(c, &name)?;
+        standard::append(c.heap, record, locale)?;
+        for (i, default) in [(6, "long"), (7, "always")] {
+            let value = match slot(c, i)? {
+                Value::Undefined => locale::text(c, default)?,
+                v => v,
+            };
+            standard::append(c.heap, record, value)?;
+        }
+        let system = locale::text(c, selected)?;
+        standard::append(c.heap, record, system)?;
+    } else if list {
+        record = c.heap.array()?;
+        let locale = locale::text(c, found)?;
+        standard::append(c.heap, record, locale)?;
+        for (i, default) in [(6, "conjunction"), (7, "long")] {
+            let value = match slot(c, i)? {
+                Value::Undefined => locale::text(c, default)?,
+                v => v,
+            };
+            standard::append(c.heap, record, value)?;
+        }
+    } else if duration {
+        record = c.heap.array()?;
+        duration::resolve(c, record, &name, selected)?;
+        if let Some(span) = direct_duration {
+            return duration::render(c, record, span.fields(), false);
+        }
+    } else if date {
+        record = c.heap.array()?;
+        let zoned = method == Method::ZoneToLocaleString;
+        if zoned {
+            let Value::Object(h) = c.receiver else {
+                return Err(TYPE);
+            };
+            let zone = instant::zoned::display_zone(c, c.heap.zoned_date_time(h)?.ok_or(TYPE)?)?;
+            let name = locale::text(c, &zone)?;
+            save(c, 11, name)?;
+        }
+        dates::resolve(c, record, found, &tag, method)?;
+        if let Some(ms) = legacy_date {
+            if (method == Method::DateLocaleDate && slot(c, 25)? != Value::Undefined)
+                || (method == Method::DateLocaleTime && slot(c, 24)? != Value::Undefined)
+            {
+                return Err(TYPE);
+            }
+            c.saved = None;
+            return dates::render(c, record, Value::Number(ms), false, false, false);
+        }
+        if temporal_date {
+            if (matches!(
+                method,
+                Method::PlainToLocaleString | Method::YmToLocaleString | Method::MdToLocaleString
+            ) && slot(c, 25)? != Value::Undefined)
+                || (method == Method::ClockToLocaleString && slot(c, 24)? != Value::Undefined)
+            {
+                return Err(TYPE);
+            }
+            return dates::render(c, record, c.receiver, false, false, zoned);
+        }
     } else if collator {
         let kf = locale::preference(&tag, "kf")
             .1
@@ -432,17 +714,35 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
                 }
             }
         }
-        let sensitivity = match slot(c, SENSITIVITY)? {
-            Value::Undefined => locale::text(c, "variant")?,
-            v => v,
-        };
+        let usage = if search { "search" } else { "sort" };
         let ignore = match slot(c, IGNORE)? {
             Value::Undefined => Value::Boolean(ignore_default),
             v => v,
         };
+        if direct {
+            let sensitivity = match slot(c, SENSITIVITY)? {
+                Value::Undefined => None,
+                v => Some(ascii(c, v)?),
+            };
+            let options = crate::Collation {
+                locale: &name,
+                usage,
+                sensitivity: sensitivity.as_deref().unwrap_or("variant"),
+                ignore_punctuation: ignore == Value::Boolean(true),
+                collation: selected,
+                numeric,
+                case_first: case,
+            };
+            return compare_strings(c, slot(c, LEFT)?, slot(c, RIGHT)?, options);
+        }
+        let sensitivity = match slot(c, SENSITIVITY)? {
+            Value::Undefined => locale::text(c, "variant")?,
+            v => v,
+        };
+        record = c.heap.array()?;
         let fields = [
             locale::text(c, &name)?,
-            locale::text(c, if search { "search" } else { "sort" })?,
+            locale::text(c, usage)?,
             sensitivity,
             ignore,
             locale::text(c, selected)?,
@@ -453,6 +753,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
             standard::append(c.heap, record, v)?;
         }
     } else {
+        record = c.heap.array()?;
         let loc = locale::text(c, &name)?;
         let value = if plural {
             match slot(c, 3)? {
@@ -619,17 +920,9 @@ fn compare(c: &mut Invocation<'_>, first: Slot) -> Step {
     else {
         return Err(TYPE);
     };
-    if c.saved.is_none() {
-        let Some(left) = c.string_step(first)? else {
-            return Ok(None);
-        };
-        c.saved = Some(left);
-        c.phase = 0;
-    }
-    let Some(right) = c.string_step(c.argument(1)?)? else {
+    let Some((left, right)) = operands(c, first, 1)? else {
         return Ok(None);
     };
-    let left = c.saved.ok_or(UNKNOWN)?;
     let field = |i| c.heap.direct_index(record, i)?.ok_or(UNKNOWN);
     let language = ascii(c, field(0)?)?;
     let usage = ascii(c, field(1)?)?;
@@ -645,6 +938,34 @@ fn compare(c: &mut Invocation<'_>, first: Slot) -> Step {
         numeric: field(5)? == Value::Boolean(true),
         case_first: &case_first,
     };
+    compare_strings(c, left, right, options)
+}
+
+fn operands(
+    c: &mut Invocation<'_>,
+    first: Slot,
+    index: u32,
+) -> Result<Option<(Slot, Slot)>, Failure> {
+    if c.saved.is_none() {
+        let Some(left) = c.string_step(first)? else {
+            return Ok(None);
+        };
+        c.saved = Some(left);
+        c.phase = 0;
+    }
+    let Some(right) = c.string_step(c.argument(index)?)? else {
+        return Ok(None);
+    };
+    let left = c.saved.ok_or(UNKNOWN)?;
+    Ok(Some((left, right)))
+}
+
+fn compare_strings(
+    c: &mut Invocation<'_>,
+    left: Slot,
+    right: Slot,
+    options: crate::Collation<'_>,
+) -> Step {
     let provider = c.locale_provider.ok_or(UNKNOWN)?;
     let order = c.with_string_work(left, right, |a, b, work| {
         *work = work

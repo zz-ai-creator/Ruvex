@@ -11,7 +11,7 @@ const VOWELS: u32 = 21;
 const BLOCK: u32 = VOWELS * TRAILS;
 const SYLLABLES: u32 = 19 * BLOCK;
 
-fn class(cp: u32) -> u8 {
+pub(super) fn class(cp: u32) -> u8 {
     if cp < 0x300 {
         return 0;
     }

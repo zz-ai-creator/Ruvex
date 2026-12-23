@@ -5,17 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import portable
-import validation
 import validate
 
 
 class Validation(unittest.TestCase):
-    def test_scope(self):
-        for paths in ([], ["Cargo.lock"], ["research/a", "apps/a.rs"], ["tools/foo.py"]):
-            self.assertEqual(validation.scope(paths), (True, True))
-        self.assertEqual(validation.scope(["research/a.rs"]), (False, True))
-        self.assertEqual(validation.scope(["crates/calendar/src/lib.rs"]), (True, False))
-
     def test_assignment_target_dependencies(self):
         for path in ("crates/syntax/src/script.rs", "crates/compiler/src/functions/enumeration.rs"):
             selected = validate.groups([path])

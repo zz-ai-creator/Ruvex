@@ -4,7 +4,9 @@ use core::fmt;
 use fixed_decimal::Sign;
 
 fn exact(tag: &str, key: &str) -> Option<&'static str> {
-    let mut rows = include_str!("affixes.tsv");
+    find(include_str!("affixes.tsv"), tag, key)
+}
+pub(super) fn find(mut rows: &'static str, tag: &str, key: &str) -> Option<&'static str> {
     while !rows.is_empty() {
         let middle = rows.len() >> 1;
         let start = rows.as_bytes()[..middle]
@@ -29,10 +31,13 @@ pub(super) fn lookup(mut tag: &str, key: &str) -> Option<&'static str> {
         if tag == "root" {
             return None;
         }
-        tag = exact(tag, "parent")
-            .or_else(|| tag.rsplit_once('-').map(|p| p.0))
-            .unwrap_or("root");
+        tag = parent(tag);
     }
+}
+pub(super) fn parent(tag: &str) -> &str {
+    exact(tag, "parent")
+        .or_else(|| tag.rsplit_once('-').map(|p| p.0))
+        .unwrap_or("root")
 }
 pub(super) struct Currency<'a> {
     unit: &'a str,

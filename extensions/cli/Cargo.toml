@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ruvex-provider-cli"
+license-file = "../../LICENSE"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[[bin]]
+name = "ruvex"
+path = "main.rs"
+
+[features]
+default = []
+intl = ["dep:ruvex-icu4x"]
+temporal = ["dep:ruvex-temporal"]
+full = ["intl", "temporal"]
+
+[dependencies]
+ruvex-engine = { path = "../../crates/engine" }
+ruvex-image = { path = "../../crates/image" }
+ruvex-icu4x = { path = "../icu4x", optional = true, features = ["intl-bundled"] }
+ruvex-temporal = { path = "../temporal", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"

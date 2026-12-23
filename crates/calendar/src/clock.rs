@@ -46,7 +46,7 @@ impl fmt::Display for PlainTime {
 /// Biased epoch day followed by six bytes of nanoseconds within the day.
 /// Byte order preserves comparison without widening every heap object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct PlainDateTime([u8; 10]);
+pub struct PlainDateTime([u8; 10], #[cfg(feature = "calendars")] u8);
 impl PlainDateTime {
     pub fn new(date: super::PlainDate, time: PlainTime) -> Option<Self> {
         let day = date.epoch_day() + 100_000_001;
@@ -56,13 +56,20 @@ impl PlainDateTime {
         let mut bytes = [0; 10];
         bytes[..4].copy_from_slice(&day.to_be_bytes());
         bytes[4..].copy_from_slice(&time.0.to_be_bytes()[2..]);
-        Some(Self(bytes))
+        Some(Self(
+            bytes,
+            #[cfg(feature = "calendars")]
+            date.calendar_key(),
+        ))
     }
     pub fn date(self) -> super::PlainDate {
         let mut b = [0; 4];
         b.copy_from_slice(&self.0[..4]);
-        super::PlainDate::from_day(i64::from(i32::from_be_bytes(b)) - 100_000_001)
-            .expect("validated day")
+        let date = super::PlainDate::from_day(i64::from(i32::from_be_bytes(b)) - 100_000_001)
+            .expect("validated day");
+        #[cfg(feature = "calendars")]
+        let date = date.with_calendar_key(self.1);
+        date
     }
     pub fn time(self) -> PlainTime {
         let mut b = [0; 8];

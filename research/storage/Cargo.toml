@@ -1,8 +1,0 @@
-[package]
-license-file.workspace = true
-name = "study-storage"
-edition.workspace = true
-version.workspace = true
-publish.workspace = true
-
-[dependencies]

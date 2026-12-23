@@ -3,6 +3,139 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn snapshot_and_publication_stop_at_observable_elements() {
+    for src in [
+        "let a=[7,6,5,4,3,2,1];let n=0;Object.defineProperty(a,3,{get(){n++;a[6]=0;return 4},set(x){n+=x}});a.sort((x,y)=>x-y);a[0]===0&&n===5&&42",
+        "let a=[7,6,5,4,3,2,1];Object.defineProperty(a,3,{writable:false});try{a.sort((x,y)=>x-y)}catch(e){e instanceof TypeError&&a.join()==='1,2,3,4,3,2,1'&&42}",
+        "let a=[7,6,5,4,3,2,1];let n=0;try{a.sort((x,y)=>{if(!n++)Object.freeze(a);return x-y})}catch(e){e instanceof TypeError&&a.join()==='7,6,5,4,3,2,1'&&42}",
+        "let a=[9,8,7,6,5,4,3,2,1];let n=0;Object.defineProperty(a,2,{get(){return 7},set(x){n=x;Object.defineProperty(a,5,{writable:false})}});try{a.sort((x,y)=>x-y)}catch(e){e instanceof TypeError&&n===3&&a.join()==='1,2,7,4,5,4,3,2,1'&&42}",
+        "let a=[5,4,3,2,1];let n=0;a.sort((x,y)=>{if(!n++)Object.defineProperty(a,2,{set(v){n=40+v}});return x-y});a[0]===1&&a[2]===undefined&&n===43&&42",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn tagged_merge_observes_the_same_conversion_log_as_an_opaque_comparator() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    let program = compile_script(
+        r#"
+        function run(opaque) {
+            let log = '', calls = 0;
+            function box(n) {
+                return { valueOf() { log += n + ','; return n; } };
+            }
+            let a = [];
+            for (let i=0; i<71; i++) {
+                let n=(i*31)%71;
+                a[i] = i%9===0 ? box(n) : n;
+            }
+            a.sort(opaque ? (x,y)=>{ calls++; return x-y } : (x,y)=>x-y);
+            if (opaque && !calls) throw 0;
+            for (let i=0; i<71; i++) if (+a[i] !== i) throw 1;
+            return log;
+        }
+        run(true) === run(false) && 42
+    "#,
+    )
+    .unwrap();
+    let mut task = Task::start(&program, 1 << 18).unwrap();
+    assert_eq!(
+        task.resume(&mut 1_000_000),
+        Progress::Done(Value::Number(42.))
+    );
+}
+
+#[test]
+fn merge_boundaries_preserve_stable_buckets_and_holes() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    for n in [31, 32, 63, 65, 127, 255, 4095, 4096, 4097] {
+        let source = format!(
+            r#"
+            let a = new Array({n}), count = 0;
+            for (let i = 0; i < a.length; i++) {{
+                if (i % 11 !== 0) {{ a[i] = i; count++; }}
+            }}
+            a.sort((x, y) => x % 7 - y % 7);
+            let at = 0;
+            for (let k = 0; k < 7; k++) {{
+                for (let i = k; i < a.length; i += 7) {{
+                    if (i % 11 !== 0 && a[at++] !== i) throw 1;
+                }}
+            }}
+            for (let i = count; i < a.length; i++) if (i in a) throw 2;
+            at === count && 42
+        "#
+        );
+        let program = compile_script(&source).unwrap();
+        let mut task = Task::start(&program, 1 << 18).unwrap();
+        let mut fuel = 4_000_000;
+        assert_eq!(
+            task.resume(&mut fuel),
+            Progress::Done(Value::Number(42.)),
+            "length {n}"
+        );
+    }
+}
+
+#[test]
+fn numeric_merges_match_single_step_fuel_across_runs() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    for src in [
+        "let a=[];for(let i=36;i>=0;i--)a.push(i===13?'13':i);a.sort((x,y)=>x-y);for(let i=0;i<37;i++)if(+a[i]!==i)throw 0;typeof a[13]==='string'&&42",
+        "let a=new Array(36).fill(1);let v={valueOf(){return 2}};a[15]=v;a[31]=undefined;a.sort((x,y)=>x-y);a[34]===v&&a[35]===undefined&&42",
+        "let a=new Array(35).fill(2);a[10]='2';a[19]=-0;a[20]=0;a.sort((x,y)=>x-y);Object.is(a[0],-0)&&Object.is(a[1],0)&&a[12]==='2'&&42",
+        "let a=new Array(32).fill(1);a[17]={valueOf(){throw 42}};try{a.sort((x,y)=>x-y)}catch(e){e}",
+        "let a=[];for(let i=0;i<37;i++)a.push((i*17)%37);a.sort((x,y)=>x-y);for(let i=0;i<37;i++)if(a[i]!==i)throw 0;42",
+        "let a=[];for(let i=0;i<64;i++)a.push(i);a.sort((x,y)=>y-x);for(let i=0;i<64;i++)if(a[i]!==63-i)throw 0;42",
+        "let a=new Array(35).fill(0);a[18]=-0;a.sort((x,y)=>x/y);Object.is(a[18],-0)&&42",
+        "let a=new Array(39).fill(42);let k=2;a[4]=1;a.sort((x,y)=>(x-y)*k);a[0]===1&&a[1]",
+    ] {
+        let program = compile_script(src).unwrap();
+        let mut expected = None;
+        for slice in [1, 2, 3, 4, 5, 7, 11, 16, 23, 64, 255, 100_000] {
+            let mut task = Task::start(&program, 1 << 18).unwrap();
+            let mut spent = 0;
+            loop {
+                let mut fuel = slice;
+                let result = task.resume(&mut fuel);
+                spent += slice - fuel;
+                assert!(spent <= 100_000);
+                if result != Progress::Paused {
+                    assert_eq!(
+                        result,
+                        Progress::Done(Value::Number(42.)),
+                        "{src} at {slice}"
+                    );
+                    break;
+                }
+                assert_eq!(fuel, 0);
+                if slice == 11 {
+                    task.collect().unwrap();
+                }
+            }
+            assert_eq!(spent, *expected.get_or_insert(spent), "{src} at {slice}");
+        }
+    }
+}
+
+#[test]
+fn sort_snapshot_preserves_numbers_and_observable_sparse_reads() {
+    for src in [
+        "let a=new Array(33).fill(2);a[32]=42;a.sort((x,y)=>{a.length=0;return x-y});a.length===33&&a[32]",
+        "let a=new Array(33).fill(2);a[0]=42;try{a.sort(()=>{throw 1})}catch(e){a[0]}",
+        "let a=new Array(33).fill(2);a[32]=42;a.sort();a[32]",
+        "let a=new Array(32).fill(2);a[31]=42;a[30]=undefined;delete a[29];a.sort((x,y)=>x-y);a[29]===42&&a[30]===undefined&&!Object.hasOwn(a,31)&&42",
+        "let a=new Array(32).fill(3);a[0]=-0;a[1]=0;a[31]=42;a.sort((x,y)=>x-y);Object.is(a[0],-0)&&Object.is(a[1],0)&&a[31]",
+        "let a=new Array(32);a[8]=42;a[3]=2;let proto=Object.create(Array.prototype);proto[5]=1;Object.setPrototypeOf(a,proto);a.sort((x,y)=>x-y);a[0]===1&&a[1]===2&&!Object.hasOwn(a,8)&&a[2]",
+        "let a=new Array(32).fill(2);let o={valueOf(){return 42}};a[31]=o;a.sort((x,y)=>x-y);a[31]===o&&42",
+        "let a=new Array(32).fill(1);let n=0;Object.defineProperty(a,31,{get(){n++;return '42'},set(v){n+=+v},configurable:true});a.sort((x,y)=>x-y);n-1",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
 fn slice_preserves_sparse_lookup_and_species() {
     for src in [
         "let a=[,42,1].slice(0,-1);a.length===2&&!(0 in a)?a[1]:0",

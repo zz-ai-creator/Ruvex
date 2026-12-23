@@ -103,6 +103,64 @@ impl<V> Properties<V> {
         done
     }
 
+    fn range_cost(start: u32, end: u32) -> Option<(usize, usize)> {
+        let count = (end - start) as usize;
+        // Each decimal boundary adds one UTF-16 unit to the remaining keys.
+        let mut units = count;
+        let mut boundary = 10u32;
+        while boundary < end {
+            units = units.checked_add((end - start.max(boundary)) as usize)?;
+            boundary = boundary.saturating_mul(10);
+        }
+        let bytes = units.checked_mul(size_of::<u16>())?;
+        let cost = count
+            .checked_mul(size_of::<super::Field<V>>())?
+            .checked_add(bytes)?;
+        Some((bytes, cost))
+    }
+
+    /// Append own data properties to a dense array without inherited
+    /// assignment semantics. Reserve the entire run before mutation.
+    pub fn append_dense(
+        &mut self,
+        start: u32,
+        values: &[V],
+        admit: impl FnOnce(usize) -> bool,
+    ) -> Option<usize>
+    where
+        V: Copy,
+    {
+        let super::Entries::Numeric(v, length, flags) = &mut self.entries else {
+            return None;
+        };
+        let end = start.checked_add(u32::try_from(values.len()).ok()?)?;
+        if values.is_empty()
+            || *length != start
+            || v.len() != start as usize
+            || !flags.extensible
+            || flags.length_writable != Some(true)
+            || index_bytes(end - 1) > super::INDEX_UNITS * size_of::<u16>()
+        {
+            return None;
+        }
+        let (bytes, cost) = Self::range_cost(start, end)?;
+        if !admit(cost) {
+            return None;
+        }
+        super::entries::Numeric::reserve(v, values.len()).ok()?;
+        v.extend(
+            (start..end)
+                .zip(values)
+                .map(|(index, &value)| super::entries::Numeric {
+                    index,
+                    data: Data::ordinary(value),
+                }),
+        );
+        self.key_bytes += bytes;
+        *length = end;
+        Some(cost)
+    }
+
     /// Fill an absent numeric suffix below the existing length. The caller
     /// must check inherited descriptors before admitting this entire range.
     #[inline]
@@ -128,21 +186,18 @@ impl<V> Properties<V> {
             return None;
         }
         let count = (end - start) as usize;
-        // Each decimal boundary adds one UTF-16 unit to the remaining keys.
-        let mut units = count;
-        let mut boundary = 10u32;
-        while boundary < end {
-            units = units.checked_add((end - start.max(boundary)) as usize)?;
-            boundary = boundary.saturating_mul(10);
-        }
-        let bytes = units.checked_mul(size_of::<u16>())?;
-        let cost = count
-            .checked_mul(size_of::<super::Field<V>>())?
-            .checked_add(bytes)?;
+        let (bytes, cost) = Self::range_cost(start, end)?;
         if !admit(cost) {
             return None;
         }
-        super::entries::Numeric::reserve(v, count).ok()?;
+        // A substantial final batch already grows storage geometrically.
+        // Keep spare capacity for small writes, even when the caller keeps
+        // extending the logical length before each fill.
+        if end == *length && count >= (v.len() >> 3).max(4) {
+            v.try_reserve_exact(count).ok()?;
+        } else {
+            super::entries::Numeric::reserve(v, count).ok()?;
+        }
         v.extend((start..end).map(|index| super::entries::Numeric {
             index,
             data: Data::ordinary(value),
@@ -329,6 +384,78 @@ mod tests {
         p.define(name.encode_utf16().collect(), item, |a, b| a == b)
             .unwrap()
     }
+    #[test]
+    fn dense_runs_match_individual_charges_and_fail_atomically() {
+        let mut bulk = Properties::array();
+        let mut single = Properties::array();
+        for start in (0..1024u32).step_by(16) {
+            let values = core::array::from_fn::<_, 16, _>(|i| start + i as u32);
+            let before = (bulk.bytes(), bulk.field_capacity_bytes(), bulk.length());
+            assert_eq!(bulk.append_dense(start, &values, |_| false), None);
+            assert_eq!(bulk.append_dense(start + 1, &values, |_| panic!()), None);
+            assert_eq!(
+                (bulk.bytes(), bulk.field_capacity_bytes(), bulk.length()),
+                before
+            );
+            for value in values {
+                assert!(
+                    single
+                        .insert_index_charged(value, value, |_| Ok::<
+                            _,
+                            alloc::collections::TryReserveError,
+                        >(()))
+                        .unwrap()
+                );
+            }
+            let expected = single.bytes() - before.0;
+            assert_eq!(
+                bulk.append_dense(start, &values, |cost| cost == expected),
+                Some(expected)
+            );
+            assert_eq!(bulk.bytes(), single.bytes());
+            assert_eq!(bulk.length(), single.length());
+            assert!(
+                bulk.dense_values(start as usize..start as usize + 16)
+                    .unwrap()
+                    .copied()
+                    .eq(values)
+            );
+        }
+    }
+
+    #[test]
+    fn final_bulk_fill_limits_slack_without_changing_admission() {
+        let mut a = Properties::array();
+        assert_eq!(a.resize_step(640, false), Resize::Complete(true));
+        let value = [42u64; 3];
+        a.fill_absent_tail(0, 512, value, |_| true).unwrap();
+        let before = (a.bytes(), a.field_capacity_bytes());
+        assert_eq!(a.fill_absent_tail(512, 640, value, |_| false), None);
+        assert_eq!((a.bytes(), a.field_capacity_bytes()), before);
+        let cost = a.fill_absent_tail(512, 640, value, |_| true).unwrap();
+        assert_eq!(a.bytes(), before.0 + cost);
+        assert_eq!(
+            a.field_capacity_bytes(),
+            640 * size_of::<crate::entries::Numeric<[u64; 3]>>()
+        );
+        assert_eq!(a.indexed(639).unwrap().value, value);
+        assert!(!a.length().unwrap().attributes.writable);
+    }
+
+    #[test]
+    fn small_tail_fills_still_grow_geometrically() {
+        let mut a = Properties::array();
+        let mut changes = 0;
+        for i in (0..4096).step_by(4) {
+            let old = a.field_capacity_bytes();
+            assert_eq!(a.resize_step(i + 4, true), Resize::Complete(true));
+            a.fill_absent_tail(i, i + 4, 42, |_| true).unwrap();
+            changes += usize::from(a.field_capacity_bytes() != old);
+        }
+        assert!(changes < 32);
+        assert_eq!(a.indexed(4095).unwrap().value, 42);
+    }
+
     #[test]
     fn tail_cost_matches_individual_insertions_across_decimal_boundaries() {
         let mut bulk = Properties::array();

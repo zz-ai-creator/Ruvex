@@ -83,6 +83,7 @@ pub(super) enum Payload {
     Atom(Vec<u16>),
     Symbol(Option<Handle>),
     Dense(Vec<super::PropertyValue>),
+    NumericTail(alloc::boxed::Box<[super::PropertyValue; 8]>, Vec<f64>),
     Record(Vec<Handle>),
     // The variable table is a strong edge. The weak child hint lives
     // in the parent slot of the binding vector.
@@ -121,6 +122,10 @@ impl Payload {
             Self::Private(v) => size_of_val(v.as_slice()),
             Self::Environment(values, ..) => size_of_val(values.as_slice()),
             Self::Dense(values) => size_of_val(values.as_slice()),
+            // Retain the full slot charge so promotion never needs more quota.
+            Self::NumericTail(prefix, numbers) => (prefix.len() + numbers.len())
+                .checked_mul(size_of::<super::PropertyValue>())
+                .ok_or(StorageError::Limit)?,
             Self::Record(fields) => size_of_val(fields.as_slice()),
             Self::Ephemerons(pairs) => size_of_val(pairs.as_slice()),
         };
@@ -167,6 +172,9 @@ impl HeapStats {
 
 pub struct Heap {
     pub(super) waiters: Vec<crate::waiters::Waiter>,
+    pub(super) requests: Vec<crate::requests::Entry>,
+    pub(super) free_request: Option<u8>,
+    pub(super) active_requests: u16,
     pub(super) jobs: super::object::Queue,
     pub(super) regexp_statics: crate::RegExpStatics,
     pub(super) realm: Option<super::Realm>,
@@ -199,6 +207,9 @@ impl Heap {
     pub fn new(limit: usize) -> Self {
         Self {
             waiters: Vec::new(),
+            requests: Vec::new(),
+            free_request: None,
+            active_requests: 0,
             jobs: Default::default(),
             entries: Vec::new(),
             realm: None,
@@ -317,6 +328,7 @@ impl Heap {
     }
     /// Split the allocation check from a mutable payload borrow. The
     /// callback cannot access entries or trigger a collection.
+    #[inline]
     pub(super) fn entry_with_budget(
         &mut self,
         index: usize,
@@ -324,11 +336,21 @@ impl Heap {
         &mut Entry,
         impl FnOnce(usize) -> Result<(), StorageError> + '_,
     ) {
+        let (entries, reserve) = self.entries_with_budget();
+        (&mut entries[index], reserve)
+    }
+    #[inline]
+    pub(super) fn entries_with_budget(
+        &mut self,
+    ) -> (
+        &mut [Entry],
+        impl FnOnce(usize) -> Result<(), StorageError> + '_,
+    ) {
         let stats = &mut self.stats;
         let limit = self.limit;
         #[cfg(test)]
         let fail_at = &mut self.fail_at;
-        (&mut self.entries[index], move |bytes| {
+        (&mut self.entries[..], move |bytes| {
             stats.preflight(limit, bytes)?;
             #[cfg(test)]
             Self::check_reservation(fail_at)?;

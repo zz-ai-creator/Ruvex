@@ -3,5 +3,9 @@
 pub mod driver;
 
 fn main() -> std::io::Result<()> {
-    driver::run_with(|task| task.enable_intl(&ruvex_icu4x::Icu4x))
+    driver::run_with(|task| {
+        #[cfg(feature = "temporal-provider")]
+        task.enable_temporal(&ruvex_temporal::Temporal)?;
+        task.enable_intl(&ruvex_icu4x::Icu4x)
+    })
 }

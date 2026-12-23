@@ -92,9 +92,15 @@ struct Sink<'a> {
     parts: Option<&'a mut Vec<(&'static str, usize, &'static str)>>,
     kind: &'static str,
     source: &'static str,
+    fixed_zero: bool,
+    arabic_decimal: bool,
+    english_period: bool,
+    german_short_weekday: bool,
     minute_second: bool,
     visible: bool,
     years: [Option<String>; 2],
+    midnight: [bool; 2],
+    midnight_digits: Option<&'static [char; 10]>,
 }
 impl Write for Sink<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
@@ -161,16 +167,70 @@ impl PartsWrite for Sink<'_> {
         if self.minute_second && matches!(part, parts::RANGE_START | parts::RANGE_END) {
             self.visible = false;
         }
+        // Keep the English day-period separator consistent across digit sets.
+        if self.english_period && part == parts::DAY_PERIOD && self.output.ends_with('\u{202f}') {
+            self.output.pop();
+            self.output.push(' ');
+            if let Some((_, end, _)) = self.parts.as_mut().and_then(|p| p.last_mut()) {
+                *end = self.output.len();
+            }
+        }
         let index = usize::from(self.source == "endRange");
-        let result = if part == parts::YEAR
-            && let Some(year) = self.years[index].take()
+        let start = self.output.len();
+        let result =
+            if self.arabic_decimal && part == icu_decimal::parts::DECIMAL && old == "second" {
+                self.write_char('\u{66b}')
+            } else if part == parts::HOUR
+                && self.midnight[index]
+                && let Some(digits) = self.midnight_digits
+            {
+                self.write_char(digits[2])?;
+                self.write_char(digits[4])
+            } else if part == parts::YEAR
+                && let Some(year) = self.years[index].take()
+            {
+                let result = self.write_str(&year);
+                self.years[index] = Some(year);
+                result
+            } else {
+                f(self)
+            };
+        // A combined wide-month pattern can widen an abbreviated weekday.
+        // German in-date abbreviations have a period, unlike standalone labels.
+        if self.german_short_weekday
+            && part == parts::WEEKDAY
+            && result.is_ok()
+            && matches!(
+                &self.output[start..],
+                "Montag"
+                    | "Dienstag"
+                    | "Mittwoch"
+                    | "Donnerstag"
+                    | "Freitag"
+                    | "Samstag"
+                    | "Sonntag"
+            )
         {
-            let result = self.write_str(&year);
-            self.years[index] = Some(year);
-            result
-        } else {
-            f(self)
-        };
+            self.output.truncate(start + 2);
+            self.output.push('.');
+            if let Some((_, end, _)) = self.parts.as_mut().and_then(|p| p.last_mut()) {
+                *end = self.output.len();
+            }
+        }
+        // ICU emits a signed zero for a fixed offset. Preserve the
+        // localized zone prefix and keep the part boundary in sync.
+        if self.fixed_zero
+            && part == parts::TIME_ZONE_NAME
+            && result.is_ok()
+            && let Some((prefix, digits)) = self.output[start..].split_once('+')
+            && !prefix.trim().is_empty()
+            && matches!(digits, "0" | "00" | "00:00" | "0:00")
+        {
+            self.output.truncate(start + prefix.trim_end().len());
+            if let Some((_, end, _)) = self.parts.as_mut().and_then(|p| p.last_mut()) {
+                *end = self.output.len();
+            }
+        }
         if self.minute_second {
             if part == parts::SECOND || part == parts::RANGE_END {
                 self.visible = false;
@@ -184,6 +244,67 @@ impl PartsWrite for Sink<'_> {
         result
     }
 }
+// ICU may fall back to two complete endpoints. Compact only recognized
+// patterns, keeping its separator, localized digits and byte boundaries.
+fn compact_range(sink: &mut Sink<'_>, same_month: bool, same_date: bool, named: bool) {
+    let Some(parts) = sink.parts.as_deref_mut() else {
+        return;
+    };
+    let n = parts.len() / 2;
+    if n == 0
+        || parts.len() != 2 * n + 1
+        || parts[n].2 != "shared"
+        || parts[n].0 != "literal"
+        || !parts[..n]
+            .iter()
+            .zip(&parts[n + 1..])
+            .all(|(a, b)| a.2 == "startRange" && b.2 == "endRange" && a.0 == b.0)
+    {
+        return;
+    }
+    let (prefix, suffix) = if same_date
+        && parts[0].0 == "month"
+        && let Some(hour) = parts[..n].iter().position(|p| p.0 == "hour")
+        && hour > 0
+        && parts[..hour].iter().any(|p| p.0 == "day")
+    {
+        (hour, 0)
+    } else if named
+        && parts[..n]
+            .iter()
+            .map(|p| p.0)
+            .eq(["month", "literal", "day", "literal", "year"])
+    {
+        (if same_month { 2 } else { 0 }, 2)
+    } else {
+        return;
+    };
+    let left = parts[n - suffix - 1].1;
+    let right = parts[n + prefix].1;
+    if sink.output[left..parts[n - 1].1] != sink.output[parts[2 * n - suffix].1..]
+        || (prefix != 0 && sink.output[..parts[prefix - 1].1] != sink.output[parts[n].1..right])
+    {
+        return;
+    }
+    for p in &mut parts[..prefix] {
+        p.2 = "shared";
+    }
+    for p in &mut parts[2 * n + 1 - suffix..] {
+        p.2 = "shared";
+    }
+    // Remove the repeated prefix on the right before shifting the separator.
+    sink.output.replace_range(parts[n].1..right, "");
+    sink.output.replace_range(left..parts[n - 1].1, "");
+    let removed = parts[n - 1].1 - left;
+    parts[n].1 -= removed;
+    let removed = right - parts[n].1;
+    for p in &mut parts[n + 1 + prefix..] {
+        p.1 -= removed;
+    }
+    parts.drain(n + 1..n + 1 + prefix);
+    parts.drain(n - suffix..n);
+}
+
 pub(super) fn format(
     locale: &str,
     zone: &str,
@@ -199,7 +320,16 @@ pub(super) fn format(
     let mut years = [None, None];
     let first = start.1[0];
     let last = end.map_or(first, |e| e.1[0]);
-    if first.unsigned_abs() > 9999 || last.unsigned_abs() > 9999 {
+    // ICU can expand a two-digit year outside its default century window.
+    // Only derive the displayed year directly for ISO and Gregorian calendars.
+    let short_year = skeleton.contains("yy")
+        && matches!(
+            locale
+                .split_once("-u-ca-")
+                .and_then(|(_, p)| p.split('-').next()),
+            Some("gregory" | "iso8601")
+        );
+    if short_year || first.unsigned_abs() > 9999 || last.unsigned_abs() > 9999 {
         let (_, prefs) = locale.split_once("-u-ca-")?;
         if !matches!(prefs.split('-').next()?, "gregory" | "iso8601") {
             return None;
@@ -207,16 +337,20 @@ pub(super) fn format(
         let digits = super::lists::digits(prefs.split_once("-nu-")?.1)?;
         let mut mapped = [first, last];
         for (i, y) in [first, last].into_iter().enumerate() {
-            if y.unsigned_abs() <= 9999 {
+            if i == 1 && end.is_none() {
+                break;
+            }
+            if y.unsigned_abs() > 9999 {
+                let mut proxy = y % 400 + 8000 * y.signum();
+                if i == 1 && first == last {
+                    proxy = mapped[0]
+                } else if proxy == mapped[1 - i] {
+                    proxy += 400 * y.signum()
+                }
+                mapped[i] = proxy;
+            } else if !short_year {
                 continue;
             }
-            let mut proxy = y % 400 + 8000 * y.signum();
-            if i == 1 && first == last {
-                proxy = mapped[0]
-            } else if proxy == mapped[1 - i] {
-                proxy += 400 * y.signum()
-            }
-            mapped[i] = proxy;
             let year = y.unsigned_abs() + u32::from(y < 0);
             let number = if skeleton.contains("yy") {
                 alloc::format!("{:02}", year % 100)
@@ -241,14 +375,40 @@ pub(super) fn format(
     if let Some(p) = parts.as_mut() {
         p.clear()
     }
+    let named = skeleton.contains("MMM") && !skeleton.contains("MMMMM");
+    let compact = end
+        .filter(|_| {
+            first == last
+                && matches!(locale.split("-u-").next(), Some("en" | "en-US"))
+                && (named || skeleton.contains(['k', 'K', 'h', 'H']))
+        })
+        .map(|e| (start.1[1] == e.1[1], start.1[..3] == e.1[..3]));
+    let mut scratch = Vec::new();
+    let parts = if compact.is_some() {
+        Some(parts.unwrap_or(&mut scratch))
+    } else {
+        parts
+    };
     let mut sink = Sink {
         output: String::new(),
         parts,
         kind: "literal",
         source: "shared",
+        arabic_decimal: locale.ends_with("-nu-arab") || locale.ends_with("-nu-arabext"),
+        english_period: locale.starts_with("en-"),
+        german_short_weekday: locale.starts_with("de-")
+            && skeleton.contains('d')
+            && skeleton.matches('E').count() == 1,
+        fixed_zero: zone == "+00:00" || zone == "-00:00",
         minute_second,
         visible: !minute_second,
         years,
+        midnight: [start.1[3] == 0, end.is_some_and(|e| e.1[3] == 0)],
+        midnight_digits: if skeleton.contains('k') {
+            Some(super::lists::digits(locale.split_once("-nu-")?.1)?)
+        } else {
+            None
+        },
     };
     if skeleton.contains('B')
         && skeleton.bytes().all(|x| matches!(x, b'B' | b'h' | b'K'))
@@ -256,8 +416,30 @@ pub(super) fn format(
     {
         return Some(sink.output);
     }
+    // ICU supports h23 patterns. Render hour 24 at midnight in the part sink.
+    let adjusted;
+    let locale = if skeleton.contains('k') {
+        adjusted = locale.replace("-hc-h24-", "-hc-h23-");
+        adjusted.as_str()
+    } else {
+        locale
+    };
     let locale = locale.parse::<super::Locale>().ok()?;
-    let set = DateTimeFieldBag::try_from_skeleton(skeleton)
+    let normalized;
+    let pattern = if skeleton.contains(['K', 'k']) {
+        normalized = skeleton
+            .chars()
+            .map(|ch| match ch {
+                'K' => 'h',
+                'k' => 'H',
+                _ => ch,
+            })
+            .collect::<String>();
+        normalized.as_str()
+    } else {
+        skeleton
+    };
+    let set = DateTimeFieldBag::try_from_skeleton(pattern)
         .ok()?
         .to_composite_field_set();
     let input = |(seconds, fields): (i64, [i32; 7])| {
@@ -306,6 +488,9 @@ pub(super) fn format(
     } else {
         let formatter = DateTimeFormatter::try_new(locale.into(), set).ok()?;
         formatter.format(&start).write_to_parts(&mut sink).ok()?;
+    }
+    if let Some((same_month, same_date)) = compact {
+        compact_range(&mut sink, same_month, same_date, named);
     }
     Some(sink.output)
 }

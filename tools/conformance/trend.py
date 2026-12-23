@@ -48,14 +48,32 @@ def sample(cli):
     return round(median(times[1:]),3)
 
 
+def regression_groups(rows, scopes, details):
+    """Count every failing mode separately, including both strictness variants."""
+    counts = Counter()
+    files = {}
+    for row in rows:
+        key = row["path"], row["mode"]
+        group = scopes[key], row["before"], row["after"], details[key]
+        counts[group] += 1
+        files.setdefault(group, set()).add(row["path"])
+    return [dict(scope=scope, before=before, after=after, status=status, modes=count,
+                 files=len(files[scope, before, after, status]))
+            for (scope, before, after, status), count in sorted(counts.items())]
+
+
 def regression_preview(rows):
     """Show lost matches first without changing the complete comparison."""
     return sorted(rows, key=lambda row: row["before"] not in compare.MATCHES)[:20]
 
 
 def report(previous, current, jobs, baseline, cli):
-    old, new = (compare.load(folder)[0] for folder in (previous,current))
+    old, _ = compare.load(previous)
+    scopes = {}
+    new, details = compare.load(current, scopes=scopes)
     delta = compare.diff(old,new)
+    groups = regression_groups(delta["regressions"], scopes, details)
+    delta["regression_groups"] = groups
     stats = metrics(json.loads(jobs.read_bytes())["jobs"])
     stats["cli_ms"] = sample(cli)
     a, b = coverage(previous), coverage(current)
@@ -69,6 +87,11 @@ def report(previous, current, jobs, baseline, cli):
     print(f"Baseline run {baseline}. Compared {len(new)} test modes.")
     print(f"\nEdition matches {a[0]} → {b[0]} of {b[1]} ({b[0]/b[1]:.2%}).")
     print(f"\nGains {len(delta['gains'])}, lost matches {delta['lost_matches']}, new faults {sum(delta['new_faults'].values())}.")
+    if groups:
+        print("\n| Scope | Before | After | Host status | Files | Modes |")
+        print("|---|---|---|---|---:|---:|")
+        for group in groups:
+            print("| {scope} | {before} | {after} | {status} | {files} | {modes} |".format(**group))
     print("\n| Revision | Matches | Eight-job wall seconds | Worker seconds | CLI + loop median ms |")
     print("|---|---:|---:|---:|---:|")
     for item in history[-10:]:

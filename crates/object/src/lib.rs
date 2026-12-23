@@ -11,7 +11,7 @@ pub use field_name::FieldName;
 mod layout;
 pub use array::{LENGTH, Resize};
 use entries::{Entries, Flags};
-pub use layout::StaticLayout;
+pub use layout::{LiteralLayout, SharedLayout, StaticLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attributes {
@@ -212,6 +212,8 @@ impl<V> Properties<V> {
         if self.entries.len() == 0 && self.entries.capacity_bytes() > retain_bytes {
             match &mut self.entries {
                 Entries::Numeric(v, ..) => *v = Vec::new(),
+                Entries::Shared(_, _, _, f) => self.entries = Entries::Full(Vec::new(), 0, *f),
+                Entries::Indexed(..) => unreachable!("nonempty directory"),
                 Entries::Full(v, ..) => *v = Vec::new(),
                 Entries::Short(v, ..) => *v = Vec::new(),
             }
@@ -331,8 +333,10 @@ impl<V> Properties<V> {
     /// Verify the current key before borrowing the current descriptor.
     #[inline]
     pub fn indexed_cursor(&self, n: u32, cursor: &mut u32) -> Option<&Data<V>> {
-        if self.dense_length().is_some() {
-            return self.entries.data(n as usize);
+        if let Entries::Numeric(values, length, _) = &self.entries
+            && values.len() == *length as usize
+        {
+            return Some(&values.get(n as usize)?.data);
         }
         if self.entries.index(n as usize) == Some(n) {
             return self.entries.data(n as usize);
@@ -367,6 +371,32 @@ impl<V> Properties<V> {
         let data = self.entries.data_mut(i)?;
         data.attributes.writable.then_some(&mut data.value)
     }
+    /// Update a writable slot or admit a new ordinary property after one probe.
+    /// The caller checks inherited descriptors and quota only on a miss.
+    pub fn assign_checked<E: From<alloc::collections::TryReserveError>>(
+        &mut self,
+        key: &[u16],
+        hint: &mut u16,
+        value: V,
+        update: impl FnOnce(&mut V, V) -> bool,
+        admit: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        if let Some(i) = self.hinted_position(key, hint) {
+            return Ok(self.writable_at(i).is_some_and(|slot| update(slot, value)));
+        }
+        let flags = self.entries.flags();
+        if !flags.extensible || flags.lexical() || flags.length_writable.is_some() || !admit()? {
+            return Ok(false);
+        }
+        self.insert_missing(Cow::Borrowed(key), Data::ordinary(value))
+            .map_err(E::from)
+    }
+
+    #[inline]
+    pub fn matches_hint(&self, key: &[u16], hint: u16) -> bool {
+        self.entries.matches(usize::from(hint), key)
+    }
+
     /// Positions can change after an insertion, deletion or descriptor
     /// replacement. A hint never proves key identity, presence or access rights.
     #[inline]
@@ -414,6 +444,18 @@ impl<V> Properties<V> {
     /// Read only the current descriptor, even when the hint matches.
     #[inline]
     pub fn hinted(&self, key: &[u16], hint: &mut u16) -> Option<&Data<V>> {
+        if let Entries::Shared(data, layout, removed, _) = &self.entries {
+            // Resolve the logical offset once. No instance mutation can
+            // invalidate the immutable spelling during this borrow.
+            if let Some(slot) = layout.slot(*removed, usize::from(*hint))
+                && layout.key(slot) == Some(key)
+            {
+                return data[slot].as_ref();
+            }
+            let i = layout.position(*removed, key)?;
+            *hint = i as u16;
+            return data[layout.slot(*removed, i)?].as_ref();
+        }
         self.entries.data(self.hinted_position(key, hint)?)
     }
 
@@ -440,6 +482,15 @@ impl<V> Properties<V> {
         {
             return self.numeric_position(n);
         }
+        if let Entries::Shared(_, layout, removed, _) = &self.entries {
+            return layout.position(*removed, key);
+        }
+        if let Entries::Indexed(v, ..) = &self.entries {
+            return v[0].position(key);
+        }
+        if let Entries::Short(fields, ..) = &self.entries {
+            return fields.iter().position(|field| field.matches(key));
+        }
         let Entries::Full(v, ..) = &self.entries else {
             return None;
         };
@@ -447,6 +498,13 @@ impl<V> Properties<V> {
             return v[..self.string_count()]
                 .binary_search_by(|f| f.key.text().expect("text prefix").cmp(key))
                 .ok();
+        }
+        if let Entries::Full(_, bits, flags) = &self.entries
+            && flags.length_writable.is_none()
+            && *bits != 0
+            && *bits & entries::name_bit(key) == 0
+        {
+            return None;
         }
         let offset = v.partition_point(|e| e.key.index().is_some());
         v[offset..]
@@ -459,6 +517,9 @@ impl<V> Properties<V> {
         self.entries.index(i)
     }
     pub fn lexical_key(&self, i: usize) -> Option<&[u16]> {
+        if let Entries::Shared(_, layout, removed, _) = &self.entries {
+            return layout.key(layout.slot(*removed, i)?);
+        }
         if let Entries::Short(v, ..) = &self.entries {
             return Some(v.get(i)?.name());
         }
@@ -505,6 +566,37 @@ impl<V> Properties<V> {
         self.define_literal_with_growth(key, value, 0, admit)
     }
 
+    /// Replace a scratch property store with a fresh iterator result.
+    /// The two names are distinct non-index keys with ordinary attributes.
+    pub fn into_iterator_result(
+        self,
+        value: V,
+        done: V,
+    ) -> Result<Self, alloc::collections::TryReserveError> {
+        let mut fields = match self.entries {
+            Entries::Short(mut fields, ..) => {
+                fields.clear();
+                fields
+            }
+            _ => Vec::new(),
+        };
+        fields.try_reserve_exact(2)?;
+        fields.push(entries::Short {
+            units: b"value\0\0".map(u16::from),
+            len: 5,
+            data: Data::ordinary(value),
+        });
+        fields.push(entries::Short {
+            units: b"done\0\0\0".map(u16::from),
+            len: 4,
+            data: Data::ordinary(done),
+        });
+        Ok(Self {
+            entries: Entries::Short(fields, 0, Flags::ORDINARY),
+            key_bytes: 9 * size_of::<u16>(),
+        })
+    }
+
     /// Hints of one to three fields reduce unused capacity in small records.
     /// Later additions use the same geometric growth as ordinary fields.
     pub fn define_literal_with_growth<E: From<alloc::collections::TryReserveError>>(
@@ -520,7 +612,9 @@ impl<V> Properties<V> {
             && self.entries.flags().extensible
             && !self.entries.flags().lexical()
             && self.entries.flags().length_writable.is_none()
-            && self.entries.len() < 4
+            // Keep the second geometric allocation compact. Large records
+            // still promote to Full and retain the named lookup directory.
+            && self.entries.len() < 8
         {
             if let Entries::Full(v, ..) = &self.entries
                 && v.capacity() == 0
@@ -772,6 +866,9 @@ impl<V> Properties<V> {
     }
     fn remove(&mut self, i: usize) {
         self.key_bytes -= self.entries.remove(i);
+        if self.entries.len() <= 4 && self.entries.flags().length_writable.is_none() {
+            self.entries.set_length(0);
+        }
     }
 }
 
@@ -781,6 +878,24 @@ mod tests {
     fn key(k: &str) -> Vec<u16> {
         k.encode_utf16().collect()
     }
+    #[test]
+    fn recycled_iterator_result_has_fresh_ordered_fields() {
+        let mut table = Properties::default().into_iterator_result(7, 0).unwrap();
+        let capacity = table.field_capacity_bytes();
+        let bytes = table.bytes();
+        table.reset_small();
+        assert_eq!(table.field_capacity_bytes(), capacity);
+        let table = table.into_iterator_result(42, 1).unwrap();
+        assert_eq!(table.field_capacity_bytes(), capacity);
+        assert_eq!(table.bytes(), bytes);
+        assert_eq!(table.keys().count(), 2);
+        for (i, (name, value)) in [("value", 42), ("done", 1)].into_iter().enumerate() {
+            let data = table.get(&key(name)).unwrap();
+            assert_eq!(data, &Data::ordinary(value));
+            assert_eq!(table.data_at(i), Some(data));
+        }
+    }
+
     #[test]
     fn transfer_exact_long_key_without_reallocation() {
         let mut units = Vec::new();
@@ -932,6 +1047,35 @@ mod tests {
     }
 
     #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn compact_records_keep_late_slots_until_promotion() {
+        use alloc::collections::TryReserveError;
+        let mut p = Properties::default();
+        let define = |p: &mut Properties<u32>, unit: u16, value: u32| {
+            p.define_literal_checked(&[unit], value, |_| Ok::<_, TryReserveError>(()))
+                .unwrap()
+        };
+        for i in 0..8u16 {
+            assert!(define(&mut p, 97 + i, u32::from(i)));
+        }
+        assert!(matches!(p.entries, Entries::Short(..)));
+        let before = p.bytes();
+        let mut hint = 0;
+        assert_eq!(p.hinted_position(&[104], &mut hint), Some(7));
+        assert_eq!(p.position(&[104]), Some(7));
+        assert!(define(&mut p, 104, 42));
+        assert_eq!(p.bytes(), before);
+        assert_eq!(p.get(&[104]).unwrap().value, 42);
+        assert!(define(&mut p, 105, 8));
+        assert!(matches!(p.entries, Entries::Full(..)));
+        assert_eq!(p.hinted_position(&[104], &mut hint), Some(7));
+        assert_eq!(p.get(&[104]).unwrap().value, 42);
+        assert_eq!(p.position(&[105]), Some(8));
+        assert!(p.delete(&[97]));
+        assert_eq!(p.hinted_position(&[104], &mut hint), Some(6));
+    }
+
     #[test]
     fn short_names_promote_atomically_with_live_descriptors() {
         use alloc::collections::TryReserveError;
@@ -1223,6 +1367,56 @@ mod tests {
         assert_eq!(fields.position(&key("03")), Some(1));
         assert_eq!(fields.position(&key("last")), Some(2));
     }
+    #[test]
+    fn indexed_records_preserve_order_and_descriptors_across_layout_changes() {
+        for change in 0..3 {
+            let mut p = Properties::default();
+            let name = |i: u16| alloc::vec![0xd800, i, 97, 98];
+            for i in 0..512u16 {
+                assert!(p.define(name(i), Data::ordinary(i), |_, _| false).unwrap());
+            }
+            assert!(matches!(p.entries, Entries::Indexed(..)));
+            let before = p.bytes();
+            for i in (0..512u16).rev() {
+                assert_eq!(p.position(&name(i)), Some(usize::from(i)));
+                assert_eq!(p.field(usize::from(i)).unwrap().0, name(i).as_slice());
+                assert_eq!(p.get(&name(i)).unwrap().value, i);
+            }
+            assert_eq!(p.get(&name(512)), None);
+            assert!(
+                p.define(
+                    name(7),
+                    Data {
+                        value: 42,
+                        attributes: Attributes::FROZEN
+                    },
+                    |_, _| false
+                )
+                .unwrap()
+            );
+            assert!(!p.delete(&name(7)));
+            assert_eq!(p.bytes(), before);
+            match change {
+                0 => assert!(p.delete(&name(8))),
+                1 => assert!(p.define(key("2"), Data::ordinary(2), |_, _| false).unwrap()),
+                _ => assert!(
+                    p.define_symbol(
+                        [1, 2, 3],
+                        Data::ordinary(5),
+                        |_, _| false,
+                        |_| Ok::<_, alloc::collections::TryReserveError>(())
+                    )
+                    .unwrap()
+                ),
+            }
+            assert_eq!(p.get(&name(7)).unwrap().value, 42);
+            assert_eq!(p.position(&name(511)), Some([510, 512, 511][change]));
+            assert_eq!(p.get(&name(8)).is_some(), change != 0);
+            assert_eq!(p.indexed(2).is_some(), change == 1);
+            assert_eq!(p.symbol([1, 2, 3]).is_some(), change == 2);
+        }
+    }
+
     #[test]
     fn symbol_suffix_survives_insertions_length_changes_and_redefinition() {
         let mut p = Properties::array();

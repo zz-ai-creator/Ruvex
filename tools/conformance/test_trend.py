@@ -1,8 +1,24 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 import trend
 
 
 class Trends(unittest.TestCase):
+    def test_inconsistent_scope_counts_fail_before_reporting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ledger = root / "ledger.jsonl"
+            ledger.write_text(json.dumps(dict(path="a", mode="strict", scope="intl",
+                                              outcome="limit", status="limit-work")) + "\n")
+            summary = dict(index=trend.compare.INDEX_DIGEST, pin=trend.compare.PIN,
+                           ledger=trend.compare.digest(ledger), total=1, results={"limit": 1},
+                           details={"limit-work": 1}, scopes={"edition-review": {"limit": 1}})
+            (root / "summary.json").write_text(json.dumps(summary))
+            with self.assertRaisesRegex(ValueError, "invalid scope counts"):
+                trend.compare.load(root, scopes={})
+
     def test_parallel_window(self):
         jobs = [dict(name=f"conformance ({n})", labels=["ubuntu-latest"],
                      started_at=f"2026-01-01T00:00:0{n}Z",
@@ -28,3 +44,20 @@ class Trends(unittest.TestCase):
         rows = faults + lost
         self.assertEqual(trend.regression_preview(rows), lost + faults[:20 - len(lost)])
         self.assertEqual(rows, faults + lost)
+
+    def test_regression_groups_preserve_modes_and_host_status(self):
+        keys = [("a", "strict"), ("a", "sloppy"), ("b", "strict"), ("c", "strict")]
+        old = dict.fromkeys(keys, "unsupported")
+        old[keys[-1]] = "execution-match"
+        delta = trend.compare.diff(old, dict.fromkeys(keys, "limit"))
+        scopes = dict.fromkeys(keys, "edition-review")
+        scopes[keys[-1]] = "intl"
+        details = dict.fromkeys(keys, "limit-fuel")
+        details[keys[2]] = "limit-work"
+        groups = trend.regression_groups(delta["regressions"], scopes, details)
+        self.assertEqual([(g["scope"], g["status"], g["modes"]) for g in groups],
+                         [("edition-review", "limit-fuel", 2),
+                          ("edition-review", "limit-work", 1), ("intl", "limit-fuel", 1)])
+        self.assertEqual([g["files"] for g in groups], [1, 1, 1])
+        self.assertEqual(groups[-1]["before"], "execution-match")
+        self.assertEqual(delta["lost_matches"], 1)

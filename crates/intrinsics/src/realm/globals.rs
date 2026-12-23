@@ -342,6 +342,8 @@ pub fn install_global(heap: &mut Heap, key: &[u16]) -> Result<(), StorageError> 
         )?;
     } else if key == b"Map".map(u16::from) || key == b"Set".map(u16::from) {
         let map = key == b"Map".map(u16::from);
+        // Spread may consume these iterables without a prior global Symbol read.
+        symbols::install_family(heap)?;
         let (ctor, _) = collection_family(heap, map)?;
         put(
             heap,

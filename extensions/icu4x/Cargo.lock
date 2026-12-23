@@ -444,7 +444,9 @@ dependencies = [
  "icu_plurals",
  "icu_provider",
  "icu_time",
+ "ruvex-calendar",
  "ruvex-engine",
+ "tz-rs",
  "tzdb_data",
  "writeable",
 ]

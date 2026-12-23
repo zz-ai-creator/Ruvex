@@ -1,9 +1,0 @@
-[package]
-license-file.workspace = true
-name = "study-planning"
-edition.workspace = true
-version.workspace = true
-publish.workspace = true
-
-[dependencies]
-study-layout = { path = "../layout" }

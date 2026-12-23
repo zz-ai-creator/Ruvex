@@ -32,6 +32,7 @@ fn start_exec(c: &mut Invocation<'_>, callback: u8) -> Result<bool, Failure> {
         c.call_one(f, Value::Object(matcher), s);
         return Ok(false);
     }
+    c.prototype = None;
     c.phase = callback + 1;
     c.saved = Some(s);
     Ok(true)

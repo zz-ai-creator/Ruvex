@@ -232,7 +232,13 @@ fn own(
     if c.heap.is_proxy(target)? {
         return Err(UNKNOWN);
     }
-    let name = key(c, c.saved.ok_or(StorageError::Kind)?)?;
+    let input = c.saved.ok_or(StorageError::Kind)?;
+    if let Value::String(PayloadKey::Literal(id)) = input
+        && !c.protected_global(target)
+    {
+        return c.observed_literal(target, id);
+    }
+    let name = key(c, input)?;
     super::reflect::observed(c, target, &name)
 }
 
@@ -270,10 +276,18 @@ pub(super) fn intercept(
             | ReflectGetOwnPropertyDescriptor
             | ReflectDefineProperty => {
                 if c.saved.is_none() {
-                    let Some(k) = c.name_step(c.argument(1)?)? else {
-                        return Ok(None);
-                    };
-                    c.saved = Some(key_value(c, k)?);
+                    // A property key already in the argument window can stay
+                    // rooted in the continuation without another heap string.
+                    let input = c.argument(1)?;
+                    c.saved = Some(match input {
+                        Value::String(_) | Value::Symbol(_) => input,
+                        _ => {
+                            let Some(k) = c.name_step(input)? else {
+                                return Ok(None);
+                            };
+                            key_value(c, k)?
+                        }
+                    });
                 }
                 if op == ReflectDefineProperty {
                     let desc = object(c.argument(2)?)?;

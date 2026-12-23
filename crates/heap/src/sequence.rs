@@ -25,7 +25,10 @@ impl Heap {
         owner: Handle,
         separator: Vec<u16>,
     ) -> Result<Handle, StorageError> {
-        if !matches!(self.lookup(owner), Some(Payload::Object(_))) {
+        if !matches!(
+            self.lookup(owner),
+            Some(Payload::Object(_) | Payload::Dense(_))
+        ) {
             return Err(StorageError::Kind);
         }
         let mut state = Vec::new();
@@ -48,6 +51,20 @@ impl Heap {
 
     /// A failed reservation changes neither the prefix nor the cursor.
     pub fn push_segment(&mut self, key: Handle, units: Vec<u16>) -> Result<(), StorageError> {
+        self.append_parts(key, &[], Some(units))
+    }
+
+    /// Append borrowed fragments as one logical segment, charging one separator.
+    pub fn push_fragments(&mut self, key: Handle, parts: &[&[u16]]) -> Result<(), StorageError> {
+        self.append_parts(key, parts, None)
+    }
+
+    fn append_parts(
+        &mut self,
+        key: Handle,
+        parts: &[&[u16]],
+        owned: Option<Vec<u16>>,
+    ) -> Result<(), StorageError> {
         let i = self.check(key)?;
         let (entry, admit) = self.entry_with_budget(i);
         let Some(Payload::Sequence(state)) = &mut entry.payload else {
@@ -60,9 +77,10 @@ impl Heap {
         } else {
             s.separator.as_slice()
         };
-        let extra = units
-            .len()
-            .checked_add(sep.len())
+        let extra = parts
+            .iter()
+            .try_fold(sep.len(), |len, part| len.checked_add(part.len()))
+            .and_then(|len| len.checked_add(owned.as_ref().map_or(0, Vec::len)))
             .ok_or(StorageError::Limit)?;
         let bytes = extra
             .checked_mul(size_of::<u16>())
@@ -72,12 +90,21 @@ impl Heap {
             return Ok(());
         }
         admit(bytes)?;
-        if s.text.is_empty() && sep.is_empty() {
+        if s.text.is_empty()
+            && sep.is_empty()
+            && parts.is_empty()
+            && let Some(units) = owned
+        {
             s.text = units;
         } else {
             s.text.try_reserve(extra)?;
             s.text.extend_from_slice(sep);
-            s.text.extend_from_slice(&units);
+            for part in parts {
+                s.text.extend_from_slice(part);
+            }
+            if let Some(units) = owned {
+                s.text.extend_from_slice(&units);
+            }
         }
         s.index = next;
         self.charge(bytes);
@@ -124,6 +151,32 @@ impl Heap {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn fragments_commit_once_even_after_failed_admission() {
+        let mut heap = Heap::new(4096);
+        let obj = heap.object().unwrap();
+        let key = heap.start_sequence(obj, vec![44]).unwrap();
+        heap.push_fragments(key, &[&[97], &[98]]).unwrap();
+        let used = heap.used();
+        let parts: &[&[u16]] = &[&[99], &[], &[100, 101]];
+        heap.limit = used + 7;
+        assert_eq!(heap.push_fragments(key, parts), Err(StorageError::Limit));
+        heap.limit += 1;
+        heap.fail_at = Some(0);
+        assert_eq!(
+            heap.push_fragments(key, parts),
+            Err(StorageError::Allocation)
+        );
+        assert_eq!(heap.used(), used);
+        assert_eq!(heap.sequence_position(key), Some((obj, 1)));
+        heap.fail_at = None;
+        heap.push_fragments(key, parts).unwrap();
+        assert_eq!(heap.used(), used + 8);
+        assert_eq!(heap.sequence_position(key), Some((obj, 2)));
+        heap.finish_sequence(key).unwrap();
+        assert_eq!(heap.get(key), Some(&[97, 98, 44, 99, 100, 101][..]));
+    }
 
     #[test]
     fn private_segments_are_atomic_traced_and_consumed() {

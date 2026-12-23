@@ -22,7 +22,6 @@ members = [
     "apps/cli",
 ]
 default-members = ["crates/bytecode", "crates/vm"]
-exclude = ["research"]
 
 [workspace.package]
 license-file = "LICENSE"

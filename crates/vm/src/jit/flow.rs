@@ -49,9 +49,21 @@ impl Region {
                 let reads = match d.op {
                     Jump | IfTrue | IfFalse => {
                         if d.op != Jump && state[d.a as usize] != BOOL {
-                            return None;
+                            let kind = state[d.a as usize];
+                            if !self.disabled.enabled(27) || d.a == 255 || kind & BOOL != 0 {
+                                return None;
+                            }
+                            if kind & INPUT != 0 && !self.inputs.contains(&d.a) {
+                                self.inputs.push(d.a);
+                            }
                         }
                         let next = (i + 1).checked_add_signed(d.displacement() as isize)?;
+                        if !leaf && next >= count && d.op == Jump && self.disabled.enabled(28) {
+                            self.side_exit = true;
+                            self.ops.push(d);
+                            self.constants.push(0.);
+                            continue;
+                        }
                         if next > count - 2 + usize::from(leaf) {
                             return None;
                         }

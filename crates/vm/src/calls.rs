@@ -64,6 +64,15 @@ impl Calls {
         (self.active.effects.converting_key, self.active.environment)
     }
     #[cfg(feature = "jit")]
+    pub(super) fn jit_frame_ok(&self, slots: u16, frame: usize) -> bool {
+        self.depth() < MAX_CALLERS
+            && self
+                .bytes()
+                .checked_add(frame)
+                .and_then(|v| v.checked_add(usize::from(slots) * size_of::<Slot>()))
+                .is_some_and(|n| n <= self.limit)
+    }
+    #[cfg(feature = "jit")]
     pub(super) fn virtual_leaf(&self, program: &crate::Code<'_>, index: u16, frame: usize) -> bool {
         let body = &program.functions()[usize::from(index)];
         let width = usize::from(body.slots);

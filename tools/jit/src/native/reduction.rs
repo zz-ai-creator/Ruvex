@@ -148,3 +148,93 @@ pub(super) fn emit(
     b.switch_to_block(slow);
     b.seal_block(slow);
 }
+
+// A guarded induction variable and accumulator stay in integer registers
+// until the poll or comparison exit. Reject i32::MAX as a starting point
+// because even a false initial condition executes one increment here.
+pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: Value) {
+    let [op, inc, bound, cmp, jump] = r.instructions() else {
+        return;
+    };
+    if !r.disabled().enabled(30)
+        || r.disabled().integer
+        || r.control_flow()
+        || !matches!(op.op, BitAnd | BitOr | BitXor)
+        || op.a != op.b
+        || op.c != inc.a
+        || inc.op != Increment
+        || inc.a != inc.b
+        || inc.a == op.a
+        || bound.op != Constant
+        || [inc.a, op.a].contains(&bound.a)
+        || cmp.op != Less
+        || cmp.b != inc.a
+        || cmp.c != bound.a
+        || cmp.a != bound.a
+        || jump.op != IfTrue
+        || jump.a != cmp.a
+    {
+        return;
+    }
+    let bound = r.constants()[2];
+    if f64::from(bound as i32) != bound {
+        return;
+    }
+    let a = b
+        .ins()
+        .load(F64, MemFlags::trusted(), regs, 8 * i32::from(op.a));
+    let i = b
+        .ins()
+        .load(F64, MemFlags::trusted(), regs, 8 * i32::from(inc.a));
+    let (a, ok) = exact(b, a);
+    let (i, z) = exact(b, i);
+    let ok = b.ins().band(ok, z);
+    let safe = b
+        .ins()
+        .icmp_imm(IntCC::SignedLessThan, i, i64::from(i32::MAX));
+    let ok = b.ins().band(ok, safe);
+    let hot = b.create_block();
+    let slow = b.create_block();
+    let exit = b.create_block();
+    for _ in 0..3 {
+        b.append_block_param(hot, I64);
+    }
+    b.ins()
+        .brif(ok, hot, &[i.into(), a.into(), limit.into()], slow, &[]);
+    b.switch_to_block(hot);
+    let i = b.block_params(hot)[0];
+    let a = b.block_params(hot)[1];
+    let left = b.block_params(hot)[2];
+    let value = match op.op {
+        BitAnd => b.ins().band(a, i),
+        BitOr => b.ins().bor(a, i),
+        _ => b.ins().bxor(a, i),
+    };
+    let next = b.ins().iadd_imm(i, 1);
+    let left = b.ins().iadd_imm(left, -1);
+    let more = b.ins().icmp_imm(IntCC::SignedLessThan, next, bound as i64);
+    let room = b.ins().icmp_imm(IntCC::NotEqual, left, 0);
+    let again = b.ins().band(more, room);
+    b.ins().brif(
+        again,
+        hot,
+        &[next.into(), value.into(), left.into()],
+        exit,
+        &[],
+    );
+    b.seal_block(hot);
+    b.switch_to_block(exit);
+    b.seal_block(exit);
+    for (slot, v) in [(op.a, value), (inc.a, next)] {
+        let f = b.ins().fcvt_from_sint(F64, v);
+        b.ins()
+            .store(MemFlags::trusted(), f, regs, 8 * i32::from(slot));
+    }
+    let n = b.ins().isub(limit, left);
+    let n = b.ins().ishl_imm(n, 1);
+    let bit = b.ins().uextend(I64, more);
+    let result = b.ins().bor(n, bit);
+    b.ins().return_(&[result]);
+    b.switch_to_block(slow);
+    b.seal_block(slow);
+}

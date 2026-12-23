@@ -767,3 +767,101 @@ fn low_mask_preserves_to_int32() {
         assert!(b.jit_stats().iterations > 0);
     }
 }
+
+// Compare the observable state on both sides of every sampled cut, including
+// stops between a captured write and a read, and a collection before resume.
+fn compare_cuts(source: &str, policy: &str, step: u64) -> ruvex_jit::Stats {
+    let p = compile_script(source).unwrap();
+    let mut a = Task::start(&p, 1 << 20).unwrap();
+    let mut b = Task::start(&p, 1 << 20).unwrap();
+    enable(&mut b);
+    assert!(b.set_jit_disabled(policy.parse().unwrap()));
+    b.set_jit_poll_iterations(17.try_into().unwrap());
+    for cut in (0..1300).step_by(step as usize) {
+        let (mut x, mut y) = (cut, cut);
+        let expected = a.resume(&mut x);
+        let paused = matches!(expected, Progress::Paused);
+        assert_eq!(expected, b.resume(&mut y), "{source} cut {cut}");
+        assert_eq!((x, a.position()), (y, b.position()), "{source} cut {cut}");
+        if paused {
+            a.collect().unwrap();
+            b.collect().unwrap();
+            let (mut x, mut y) = (100000, 100000);
+            assert_eq!(a.resume(&mut x), b.resume(&mut y), "{source} cut {cut}");
+            assert_eq!(x, y, "{source} cut {cut}");
+        }
+        a.restart().unwrap();
+        b.restart().unwrap();
+    }
+    b.jit_stats()
+}
+
+#[test]
+fn closure_chains_guard_aliases_and_fuel() {
+    let make =
+        "function make(x){return {add:(n)=>{x+=n;return x},sub:(n)=>{x-=n;return x},get:()=>x}}";
+    for init in ["make(400)", "a", "make(3)"] {
+        let src = format!(
+            "{make} const a=make(3),b={init},c=make(-5),n=30; function main(){{let s=0;for(let i=0;i<n;i++){{s+=a.add(1);s+=b.sub(2);s+=c.get()}}return s}}main()+a.get()+b.get()"
+        );
+        let stats = compare_cuts(&src, "", 11);
+        if init == "make(400)" {
+            assert!(stats.method_calls > 0);
+        }
+        if init == "a" {
+            assert_eq!(stats.method_calls, 0);
+        }
+    }
+    let src = "const n=50;function f(){let s=0;for(let i=0;i<n;i++){const x=i;const y=i*3;const g=z=>x+y+z;s+=g(i-1)}return s}f()";
+    assert!(compare_cuts(src, "", 13).virtual_calls > 0);
+    assert_eq!(compare_cuts(src, "p22", 23).virtual_calls, 0);
+    let src = "function make(x){return function(y){x+=y;return x}}let f=make(1);function main(){let s=0;for(let i=0;i<35;i++)s+=f(i);return s}main()+f(0)";
+    assert!(compare_cuts(src, "", 7).iterations > 0);
+}
+
+#[test]
+fn side_exits_numeric_branches_and_versions() {
+    let src = "function f(n){let s=0;for(let i=0;i<n;i++){if(i>24)break;s+=i}return s}f(60)";
+    assert!(compare_cuts(src, "", 3).deopts > 0);
+    for source in [
+        "function f(n){let s=0;for(let i=0;i<n;i++){if(i&1)s+=i;else s-=i}return s}f(45)",
+        "function f(n){let s=0;for(let i=0;i<n;i++){if(i&1)s+=i;else s-=i;if(i>3)s+=1}return s}f(45)",
+        "function f(n){let s=0;for(let i=0;i<n;i++){if(i/0)s+=i;else s-=i}return s}f(45)",
+        "function f(){let x=-19;for(let i=-30;i<61;i++)x^=i;return x}f()",
+        "let f=function(x){return (x+1)*3};f(1)+f(0.5)+f(0.25)+f(0.1)+f(0.2)+f(5)+f(2147483647)",
+        "let f=function(x,y){return x+y};function main(){let s=0;for(let i=0;i<40;i++)s+=f(i-1,i*3);return s}main()",
+        "let f=function(o){return o.a+o.b};let o={a:1,b:2};function sum(){let s=0;for(let i=0;i<40;i++)s+=f(o);return s}let x=sum();o={a:3,b:7};x+sum()",
+        "let f=Math.sign;function sum(){let s=0;for(let i=-10;i<10;i++)s+=f(i);return s}let x=sum();f=Math.trunc;x+sum()",
+    ] {
+        compare_cuts(source, "+p31,+p32", 13);
+    }
+}
+
+#[test]
+fn wide_views_and_multiple_vector_pairs() {
+    for kind in ["Float64", "Float32", "Int32", "Uint32"] {
+        let source = format!(
+            "function f(a,n){{let s=0;for(let i=0;i<n;i++)s+=a[i];return s}}let a=new {kind}Array(2200).subarray(7);for(let i=0;i<a.length;i++)a[i]=i%3===0?1e20:i%3===1?1:-1e20;f(a,2157)"
+        );
+        let p = compile_script(&source).unwrap();
+        let mut a = Task::start(&p, 1 << 20).unwrap();
+        let mut b = Task::start(&p, 1 << 20).unwrap();
+        enable(&mut b);
+        let (mut x, mut y) = (500000, 500000);
+        assert_eq!(a.resume(&mut x), b.resume(&mut y));
+        assert_eq!(x, y);
+        let s = b.jit_stats();
+        assert!(s.direct_windows + s.converted_windows > 0);
+    }
+    for src in [
+        include_str!("../bench/probes/groups.js"),
+        include_str!("../bench/probes/linked.js"),
+        include_str!("../bench/probes/cse.js"),
+    ] {
+        let short = src
+            .replace("150000", "50")
+            .replace("100000", "50")
+            .replace("20000", "50");
+        compare_cuts(&format!("{short};main()"), "", 23);
+    }
+}

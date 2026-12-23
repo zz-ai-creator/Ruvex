@@ -7,6 +7,7 @@ import re
 import subprocess
 from contextlib import ExitStack
 from statistics import median
+from phases import ROUND_CASES
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('driver',type=Path)
@@ -16,6 +17,8 @@ parser.add_argument('--before',type=Path)
 parser.add_argument('--only',nargs='+',help='case names to repeat')
 parser.add_argument('--scripts', type=Path,default=Path('target/boa/benches/scripts'))
 parser.add_argument('--cpu',type=int,default=2)
+order_phases = [phase for group in ROUND_CASES for phase in group]
+parser.add_argument('--phase', type=int,choices=order_phases)
 args=parser.parse_args()
 args.output.mkdir(exist_ok=False)
 os.sched_setaffinity(0,{args.cpu})
@@ -47,6 +50,15 @@ if args.regressions:
         'probes/constants': ['constants','fold_loop'],
     }
 
+if args.phase:
+    if not args.only:
+        parser.error('--phase requires --only')
+    cases={case:[f'p{args.phase}'] for case in args.only}
+    later = [f'p{i}' for i in order_phases[order_phases.index(args.phase)+1:]]
+    if args.phase == 32:
+        # Keep the short methods visible to both policies.
+        later.append('p23')
+
 def stats(line):
     return {name:int(x) for name,x in re.findall(r'(\w+): (\d+)',line)}
 
@@ -60,9 +72,16 @@ def batch(case,flags):
         results={}
         for key,path in configs.items():
             env=dict(os.environ,BENCH_STEP='1',BENCH_JIT='1')
+            env.pop('BENCH_PROFILE',None)
             env.pop('BENCH_DISABLE',None)
             if key in flags:
                 env['BENCH_DISABLE']=key
+            if args.phase and key!='before':
+                enabled = [f'+p{args.phase}'] if args.phase in (31, 32) else []
+                excluded = [key] if key in flags else []
+                env['BENCH_DISABLE'] = ','.join(later + excluded + enabled)
+                if args.phase==20:
+                    env['BENCH_PROFILE']='1'
             p=subprocess.Popen([str(path.resolve()),str(script)],env=env,stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
             stack.callback(p.kill)
@@ -92,6 +111,7 @@ def batch(case,flags):
             paid=int(re.search(r'paid=(\d+)',log)[1])
             native=end['native_fuel']-start['native_fuel']
             assert 0<=native<=paid
+            assert start['promotions'] == end['promotions']
             results[key].update(start=start,end=end,paid=paid,hit=100*native/paid)
         assert len({v['paid'] for v in results.values()})==1,case
         assert len({tuple(v[-1] for v in a['samples']) for a in results.values()})==1,case

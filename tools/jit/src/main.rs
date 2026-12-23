@@ -5,10 +5,17 @@ fn main() -> Result<(), String> {
     #[cfg(feature = "jit")]
     let mut disabled = Default::default();
     let mut stats = false;
+    #[cfg(feature = "jit")]
+    let mut profile = None;
     let mut file = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            #[cfg(feature = "jit")]
+            "--jit-profile" | "--jit-profile-json" | "--jit-dump-regions" | "--jit-exit-stats" => {
+                enabled = true;
+                profile = Some(a);
+            }
             "--jit" => enabled = true,
             #[cfg(feature = "jit")]
             "--jit-disable" => {
@@ -53,6 +60,10 @@ fn main() -> Result<(), String> {
     } else if enabled {
         #[cfg(feature = "jit")]
         assert!(task.set_jit_disabled(disabled));
+        #[cfg(feature = "jit")]
+        if profile.is_some() {
+            task.profile_jit(profile_clock);
+        }
     }
     let result = task.resume(&mut 10_000_000_000);
     println!("{result:?}");
@@ -61,10 +72,52 @@ fn main() -> Result<(), String> {
     if stats {
         eprintln!("{:?}", task.jit_stats());
     }
+    #[cfg(feature = "jit")]
+    if let Some(mode) = profile {
+        task.visit_jit_profile(|leaf, pc, h, bytes, reason| {
+            if mode == "--jit-profile-json" {
+                eprintln!(
+                    r#"{{"leaf":{leaf},"pc":{pc},"status":"{reason}","code_bytes":{bytes},"attempts":{},"hits":{},"guards":{},"deopts":{},"fuel":{},"compile_ns":{},"total_ns":{}}}"#,
+                    h.attempts, h.hits, h.guards, h.deopts, h.native_fuel, h.compile_ns, h.total_ns
+                );
+                return;
+            }
+            if mode == "--jit-exit-stats" && h.hits == h.attempts && h.deopts == 0 {
+                return;
+            }
+            eprintln!("leaf={leaf} pc={pc} {reason} bytes={bytes} {h:?}");
+            if mode == "--jit-dump-regions" {
+                let (start,end) = if leaf {
+                    (pc,pc.saturating_add(64).min(p.words().len()))
+                } else if let Some(branch)=pc.checked_sub(1).and_then(|at|p.at(at)) {
+                    (pc.saturating_add_signed(branch.displacement() as isize),pc)
+                } else {return;};
+                let mut frontier=start;
+                for at in start..end {
+                    let Some(d)=p.at(at) else{break;};
+                    eprintln!("  {at} {:?} {} {} {}",d.op,d.a,d.b,d.c);
+                    use ruvex_bytecode::Op::*;
+                    if matches!(d.op,IfTrue|IfFalse|Jump) {
+                        frontier=frontier.max((at+1).saturating_add_signed(d.displacement() as isize));
+                    }
+                    if leaf && d.op==Return && at>=frontier{break;}
+                }
+            }
+        });
+    }
     let _ = stats;
     if ok {
         Ok(())
     } else {
         Err("script failed or exhausted fuel".into())
     }
+}
+
+#[cfg(feature = "jit")]
+fn profile_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
 }

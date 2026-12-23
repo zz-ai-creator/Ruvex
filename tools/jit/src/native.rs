@@ -37,10 +37,27 @@ fn compare(op: ruvex_bytecode::Op) -> Option<FloatCC> {
         _ => return None,
     })
 }
+mod abi;
 mod platform;
 mod reduction;
 mod tier;
+// Only immutable, relocation-free baseline pages can be shared.
+// Weak entries never pin a mapping or outlive their task. Keep charging
+// each site in full to avoid undercounting the cache after eviction.
+struct Shared(std::rc::Rc<Mapping>, u64);
+impl Kernel for Shared {
+    fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+    fn compile_ns(&self) -> u64 {
+        self.1
+    }
+    fn run(&self, regs: &mut [f64; 256], cells: &[f64; 96], limit: u64) -> (u64, bool) {
+        self.0.run(regs, cells, limit)
+    }
+}
 pub struct Backend {
+    pages: std::collections::BTreeMap<Vec<u8>, std::rc::Weak<Mapping>>,
     worker: std::sync::Arc<std::sync::atomic::AtomicBool>,
     isa: OwnedTargetIsa,
     dump: bool,
@@ -61,6 +78,7 @@ impl Backend {
             isa,
             dump,
             worker: Default::default(),
+            pages: Default::default(),
         })
     }
     fn lower(&self, r: &Region) -> Option<Vec<u8>> {
@@ -87,6 +105,7 @@ impl Backend {
         b.switch_to_block(entry);
         b.seal_block(entry);
         let [regs, cells, limit] = *b.block_params(entry).first_chunk::<3>()?;
+        reduction::bits(&mut b, r, regs, limit);
         // A full validated 64-element window fits in either view. Pack
         // adjacent loads but keep addition order, including -0 and NaNs.
         if let [get, add, inc, cmp, jump] = r.instructions()
@@ -107,39 +126,66 @@ impl Backend {
         {
             let full = b.create_block();
             let tail = b.create_block();
-            let exact = b.ins().icmp_imm(IntCC::Equal, limit, 64);
+            let exact = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, limit, 64);
             b.ins().brif(exact, full, &[], tail, &[]);
             b.switch_to_block(full);
             b.seal_block(full);
             let mem = MemFlags::trusted();
             let flags = MemFlags::new().with_notrap();
             let addr = |a: u8| i32::from(a) * 8;
-            let mut sum = b.ins().load(F64, mem, regs, addr(add.b));
+            let init = b.ins().load(F64, mem, regs, addr(add.b));
+            let group = b.create_block();
+            let done = b.create_block();
+            for ty in [F64, I64, I64] {
+                b.append_block_param(group, ty);
+            }
+            b.ins()
+                .jump(group, &[init.into(), cells.into(), limit.into()]);
+            b.switch_to_block(group);
+            let mut sum = b.block_params(group)[0];
+            let ptr = b.block_params(group)[1];
+            let left = b.block_params(group)[2];
             let mut last = None;
             for i in 0..32 {
                 let (lo, hi) = if r.disabled().simd {
                     (
-                        b.ins().load(F64, flags, cells, 16 * i),
-                        b.ins().load(F64, flags, cells, 16 * i + 8),
+                        b.ins().load(F64, flags, ptr, 16 * i),
+                        b.ins().load(F64, flags, ptr, 16 * i + 8),
                     )
                 } else {
-                    let pair = b.ins().load(F64X2, flags, cells, 16 * i);
+                    let pair = b.ins().load(F64X2, flags, ptr, 16 * i);
                     (b.ins().extractlane(pair, 0), b.ins().extractlane(pair, 1))
                 };
                 sum = b.ins().fadd(sum, lo);
                 sum = b.ins().fadd(sum, hi);
                 last = Some(hi);
             }
+            let remaining = b.ins().iadd_imm(left, -64);
+            let again = b.ins().icmp_imm(IntCC::SignedGreaterThan, remaining, 0);
+            let next_ptr = b.ins().iadd_imm(ptr, 512);
+            b.ins().brif(
+                again,
+                group,
+                &[sum.into(), next_ptr.into(), remaining.into()],
+                done,
+                &[],
+            );
+            b.seal_block(group);
+            b.switch_to_block(done);
+            b.seal_block(done);
             let index = b.ins().load(F64, mem, regs, addr(inc.a));
             let bound = b.ins().load(F64, mem, regs, addr(cmp.c));
-            let step = b.ins().f64const(64.);
+            let step = b.ins().fcvt_from_sint(F64, limit);
             let next = b.ins().fadd(index, step);
             b.ins().store(mem, last?, regs, addr(get.a));
             b.ins().store(mem, sum, regs, addr(add.a));
             b.ins().store(mem, next, regs, addr(inc.a));
             let flag = b.ins().fcmp(FloatCC::LessThan, next, bound);
             let bit = b.ins().uextend(I64, flag);
-            let result = b.ins().iadd_imm(bit, 128);
+            let steps = b.ins().ishl_imm(limit, 1);
+            let result = b.ins().bor(bit, steps);
             b.ins().return_(&[result]);
             b.switch_to_block(tail);
             b.seal_block(tail);
@@ -368,32 +414,35 @@ impl Backend {
             // Carry a pair of independent accumulators across backedges.
             // The induction variable is the only RHS, and neither lane can
             // be read by the comparison or changed by the increment.
-            let lanes = if !r.disabled().simd
-                && let [a, d, inc, cmp, jump] = r.instructions()
-                && matches!(a.op, Plus | Minus | Times | Quotient)
-                && a.op == d.op
-                && a.a == a.b
-                && d.a == d.b
-                && a.a != d.a
+            let mut lanes = Vec::new();
+            if !r.disabled().simd
+                && !r.control_flow()
+                && let [acc @ .., inc, cmp, jump] = r.instructions()
+                && (acc.len() == 2 || (r.disabled().enabled(33) && acc.len() <= 16))
+                && acc.len().is_multiple_of(2)
+                && matches!(jump.op, IfTrue | IfFalse)
                 && inc.op == Increment
                 && inc.a == inc.b
-                && a.c == inc.a
-                && d.c == inc.a
-                && matches!(jump.op, IfTrue | IfFalse)
-                && ![inc.a, cmp.a, cmp.b, cmp.c]
-                    .iter()
-                    .any(|x| *x == a.a || *x == d.a)
+                && acc.iter().enumerate().all(|(j, d)| {
+                    matches!(d.op, Plus | Minus | Times | Quotient)
+                        && d.op == acc[j ^ 1].op
+                        && d.a == d.b
+                        && d.c == inc.a
+                        && ![inc.a, cmp.a, cmp.b, cmp.c].contains(&d.a)
+                        && !acc[..j].iter().any(|x| x.a == d.a)
+                })
             {
-                let v = b.declare_var(F64X2);
-                let x = b.use_var(vars[a.a as usize]);
-                let y = b.use_var(vars[d.a as usize]);
-                let pair = b.ins().splat(F64X2, x);
-                let pair = b.ins().insertlane(pair, y, 1);
-                b.def_var(v, pair);
-                Some((v, a.a, d.a))
-            } else {
-                None
-            };
+                for pair in acc.chunks_exact(2) {
+                    let (a, d) = (pair[0].a, pair[1].a);
+                    let v = b.declare_var(F64X2);
+                    let x = b.use_var(vars[a as usize]);
+                    let y = b.use_var(vars[d as usize]);
+                    let packed = b.ins().splat(F64X2, x);
+                    let packed = b.ins().insertlane(packed, y, 1);
+                    b.def_var(v, packed);
+                    lanes.push((v, a, d));
+                }
+            }
             let skipped = b.declare_var(I64);
             let zero = b.ins().iconst(I64, 0);
             b.def_var(skipped, zero);
@@ -407,6 +456,16 @@ impl Backend {
             } else {
                 words.split_last()?
             };
+            // An external branch resumes at the last completed header.
+            // Capture SSA values, not addresses into the guest frame.
+            let snapshot = r.side_exit().then(|| {
+                let words: Vec<_> = r
+                    .outputs()
+                    .iter()
+                    .map(|&slot| (slot, b.use_var(vars[slot as usize])))
+                    .collect();
+                (words, b.use_var(skipped))
+            });
             // Give each forward target a block. Cranelift's sealed SSA
             // construction resolves live-in variables at joins and the loop header.
             let blocks: Vec<_> = if r.control_flow() {
@@ -420,6 +479,9 @@ impl Backend {
                 }
                 b.ins().jump(blocks[0], &[]);
             }
+            // Expression keys use current SSA definitions. They are local
+            // to one straight-line body and never include memory or calls.
+            let mut expressions = std::collections::HashMap::new();
             let mut paired = false;
             for (i, d) in ops.iter().enumerate() {
                 if paired {
@@ -442,7 +504,7 @@ impl Backend {
                         let v = b.ins().splat(F64X2, l);
                         b.ins().insertlane(v, h, 1)
                     };
-                    let (x, y) = if let Some((v, _, _)) = lanes {
+                    let (x, y) = if let Some(&(v, _, _)) = lanes.get(i / 2) {
                         let x = b.use_var(v);
                         let y = b.use_var(vars[d.c as usize]);
                         (x, b.ins().splat(F64X2, y))
@@ -455,7 +517,7 @@ impl Backend {
                         Times => b.ins().fmul(x, y),
                         _ => b.ins().fdiv(x, y),
                     };
-                    if let Some((v, _, _)) = lanes {
+                    if let Some(&(v, _, _)) = lanes.get(i / 2) {
                         b.def_var(v, z);
                         paired = true;
                         continue;
@@ -473,6 +535,24 @@ impl Backend {
                         b.seal_block(blocks[i]);
                     }
                 }
+                let key = if r.disabled().enabled(36)
+                    && !r.control_flow()
+                    && invariant[i].is_none()
+                    && matches!(d.op, Plus | Minus | Times | Quotient)
+                {
+                    let k = (
+                        d.op as u8,
+                        b.use_var(vars[d.b as usize]),
+                        b.use_var(vars[d.c as usize]),
+                    );
+                    if let Some(&value) = expressions.get(&k) {
+                        b.def_var(vars[d.a as usize], value);
+                        continue;
+                    }
+                    Some(k)
+                } else {
+                    None
+                };
                 let value = match d.op {
                     _ if invariant[i].is_some() => invariant[i]?,
                     Less | AtMost | Greater | AtLeast | Equal | StrictEq | NotEqual | StrictNe => {
@@ -489,6 +569,18 @@ impl Backend {
                             1 => b.ins().sqrt(x),
                             2 => b.ins().floor(x),
                             3 => b.ins().ceil(x),
+                            4 => b.ins().trunc(x),
+                            5 => {
+                                let y = b.ins().fdemote(cranelift_codegen::ir::types::F32, x);
+                                b.ins().fpromote(F64, y)
+                            }
+                            6 => {
+                                let zero = b.ins().f64const(0.);
+                                let keep = b.ins().fcmp(FloatCC::UnorderedOrEqual, x, zero);
+                                let one = b.ins().f64const(1.);
+                                let sign = b.ins().fcopysign(one, x);
+                                b.ins().select(keep, x, sign)
+                            }
                             _ => return None,
                         }
                     }
@@ -510,19 +602,35 @@ impl Backend {
                         {
                             return None;
                         }
-                        let window = b.ins().iadd_imm(regs, 240 * 8);
-                        for &slot in region.inputs() {
-                            let arg = b.use_var(vars[240 + usize::from(slot)]);
+                        if abi::eligible(region) {
+                            let signature = b.import_signature(abi::signature(self, region));
+                            let args: Vec<_> = region
+                                .inputs()
+                                .iter()
+                                .map(|&i| b.use_var(vars[240 + usize::from(i)]))
+                                .collect();
+                            let addr = b.ins().iconst(I64, child?.ptr as i64);
+                            let call = b.ins().call_indirect(signature, addr, &args);
+                            b.inst_results(call)[0]
+                        } else {
+                            let window = b.ins().iadd_imm(regs, 240 * 8);
+                            for &slot in region.inputs() {
+                                let arg = b.use_var(vars[240 + usize::from(slot)]);
+                                b.ins().store(
+                                    MemFlags::trusted(),
+                                    arg,
+                                    window,
+                                    8 * i32::from(slot),
+                                );
+                            }
+                            let signature = b.import_signature(b.func.signature.clone());
+                            let addr = b.ins().iconst(I64, child?.ptr as i64);
+                            let one = b.ins().iconst(I64, 1);
                             b.ins()
-                                .store(MemFlags::trusted(), arg, window, 8 * i32::from(slot));
+                                .call_indirect(signature, addr, &[window, cells, one]);
+                            b.ins()
+                                .load(F64, MemFlags::trusted(), window, 8 * i32::from(d.c))
                         }
-                        let signature = b.import_signature(b.func.signature.clone());
-                        let addr = b.ins().iconst(I64, child?.ptr as i64);
-                        let one = b.ins().iconst(I64, 1);
-                        b.ins()
-                            .call_indirect(signature, addr, &[window, cells, one]);
-                        b.ins()
-                            .load(F64, MemFlags::trusted(), window, 8 * i32::from(d.c))
                     }
                     Return if branch.op == Return => {
                         // Every exit writes the same ABI result slot and
@@ -540,7 +648,22 @@ impl Backend {
                     }
                     IfTrue | IfFalse | Jump => {
                         let distance = d.displacement();
-                        let target = *blocks.get((i + 1).checked_add_signed(distance as isize)?)?;
+                        let at = (i + 1).checked_add_signed(distance as isize)?;
+                        if at >= r.instructions().len() && d.op == Jump {
+                            let (words, refund) = snapshot.as_ref()?;
+                            for &(slot, v) in words {
+                                b.ins()
+                                    .store(MemFlags::trusted(), v, regs, 8 * i32::from(slot));
+                            }
+                            let refund = b.ins().fcvt_from_sint(F64, *refund);
+                            b.ins().store(MemFlags::trusted(), refund, regs, 255 * 8);
+                            let n = b.ins().isub(limit, left);
+                            let bits = b.ins().ishl_imm(n, 1);
+                            let result = b.ins().bor_imm(bits, 1);
+                            b.ins().return_(&[result]);
+                            continue;
+                        }
+                        let target = *blocks.get(at)?;
                         let prior = b.use_var(skipped);
                         let new = b.ins().iadd_imm(prior, i64::from(distance));
                         // The scratch window is private until return. Bound speculative
@@ -564,9 +687,9 @@ impl Backend {
                             let x = b.use_var(vars[d.a as usize]);
                             let z = b.ins().f64const(0.);
                             let cc = if d.op == IfTrue {
-                                FloatCC::NotEqual
+                                FloatCC::OrderedNotEqual
                             } else {
-                                FloatCC::Equal
+                                FloatCC::UnorderedOrEqual
                             };
                             let flag = b.ins().fcmp(cc, x, z);
                             let next = b.ins().select(flag, new, prior);
@@ -577,7 +700,7 @@ impl Backend {
                     }
                     Get => {
                         let offset = b.ins().isub(limit, left);
-                        let offset = b.ins().band_imm(offset, 63);
+                        let offset = b.ins().band_imm(offset, 1023);
                         let offset = b.ins().ishl_imm(offset, 3);
                         let address = b.ins().iadd(cells, offset);
                         b.ins().load(F64, MemFlags::new().with_notrap(), address, 0)
@@ -633,6 +756,9 @@ impl Backend {
                         }
                     }
                 };
+                if let Some(k) = key {
+                    expressions.insert(k, value);
+                }
                 b.def_var(vars[d.a as usize], value);
                 if r.control_flow() {
                     b.ins().jump(blocks[i + 1], &[]);
@@ -677,7 +803,7 @@ impl Backend {
                 b.seal_block(body);
                 b.switch_to_block(exit);
                 b.seal_block(exit);
-                if let Some((v, a, d)) = lanes {
+                for (v, a, d) in lanes {
                     let pair = b.use_var(v);
                     let lo = b.ins().extractlane(pair, 0);
                     let hi = b.ins().extractlane(pair, 1);
@@ -734,6 +860,9 @@ impl Compiler for Backend {
             Method::Sqrt => 1,
             Method::Floor => 2,
             Method::Ceil => 3,
+            Method::Trunc => 4,
+            Method::Fround => 5,
+            Method::Sign => 6,
             _ => return None,
         })
     }
@@ -744,23 +873,41 @@ impl Compiler for Backend {
         if !self.dump
             && !r.disabled().hybrid
             && let Some(bytes) = crate::baseline::emit(r)
-            && let Some(mut page) = Mapping::new(&bytes)
         {
-            page.ns = start.elapsed().as_nanos() as u64;
-            // Tiny captured leaves already fit the baseline emitter. Avoid
-            // retaining an optimizer worker and its allocator pages for them.
-            if r.disabled().promotion
+            let compact = r.disabled().promotion
                 || (!r.disabled().compact
+                    && (!r.disabled().enabled(32) || !r.writes_capture())
                     && r.instructions().len() <= 6
-                    && r.instructions().iter().any(|d| d.op == LoadCell))
-            {
-                return Some(Box::new(page));
+                    && r.instructions().iter().any(|d| d.op == LoadCell));
+            if compact && r.disabled().enabled(35) {
+                if let Some(page) = self.pages.get(&bytes).and_then(|p| p.upgrade()) {
+                    return Some(Box::new(Shared(page, start.elapsed().as_nanos() as u64)));
+                }
+                if self.pages.len() >= 64 {
+                    self.pages.retain(|_, v| v.strong_count() != 0);
+                }
+                if self.pages.len() < 64 {
+                    let page = std::rc::Rc::new(Mapping::new(&bytes)?);
+                    self.pages.insert(bytes, std::rc::Rc::downgrade(&page));
+                    return Some(Box::new(Shared(page, start.elapsed().as_nanos() as u64)));
+                }
             }
-            return Some(Box::new(tier::Tier::new(page, r, self.worker.clone())));
+            if let Some(mut page) = Mapping::new(&bytes) {
+                page.ns = start.elapsed().as_nanos() as u64;
+                if compact {
+                    return Some(Box::new(page));
+                }
+                return Some(Box::new(tier::Tier::new(page, r, self.worker.clone())));
+            }
         }
         let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let child = if let Some(leaf) = r.linked() {
-                Some(Box::new(Mapping::new(&self.lower(leaf)?)?))
+                let code = if abi::eligible(leaf) {
+                    abi::lower(self, leaf)?
+                } else {
+                    self.lower(leaf)?
+                };
+                Some(Box::new(Mapping::new(&code)?))
             } else {
                 None
             };
@@ -818,16 +965,26 @@ impl Kernel for Mapping {
         self.len + self.child.as_ref().map_or(0, |m| m.len)
     }
     fn run_window(&self, regs: &mut [f64; 256], bytes: &[u8; 512]) -> Option<(u64, bool)> {
-        if !self.window {
+        self.run_span(regs, bytes)
+    }
+    fn wide_windows(&self) -> bool {
+        self.window
+    }
+    fn run_span(&self, regs: &mut [f64; 256], bytes: &[u8]) -> Option<(u64, bool)> {
+        if !self.window
+            || bytes.is_empty()
+            || bytes.len() > 8192
+            || !bytes.len().is_multiple_of(512)
+        {
             return None;
         }
         type Entry = unsafe extern "C" fn(*mut f64, *const u8, u64) -> u64;
         // SAFETY: only validated Get mappings have window set. The emitted
-        // loads are unaligned and bounded to 512 bytes. The kernel never
+        // loads are unaligned and consume checked groups of 512 bytes. The kernel never
         // writes through the second pointer. Both borrows outlive the call.
         let v = unsafe {
             let f: Entry = std::mem::transmute(self.ptr);
-            f(regs.as_mut_ptr(), bytes.as_ptr(), 64)
+            f(regs.as_mut_ptr(), bytes.as_ptr(), (bytes.len() / 8) as u64)
         };
         Some((v >> 1, v & 1 != 0))
     }
@@ -838,7 +995,8 @@ impl Kernel for Mapping {
         // u8 slots or region indices <96. The borrow pins both arrays and
         // keeps the RX allocation alive for the entire synchronous call.
         let f: Entry = unsafe { std::mem::transmute(self.ptr) };
-        let v = unsafe { f(regs.as_mut_ptr(), cells.as_ptr(), limit.clamp(1, 1 << 24)) };
+        let cap = if self.window { 64 } else { 1 << 24 };
+        let v = unsafe { f(regs.as_mut_ptr(), cells.as_ptr(), limit.clamp(1, cap)) };
         (v >> 1, v & 1 != 0)
     }
 }

@@ -59,7 +59,7 @@ Use a single task per execution thread.
   position hints per site. Each entry checks the descriptor and any
   intervening prototype links. Shape transitions describe up to eight
   ordinary data fields with names up to sixteen UTF-16 code units long.
-  A consecutive numeric reduction reads up to 64 elements at a time.
+  Eligible indexed sums consume up to 1,024 elements per entry in groups of 64.
   Full Float64 windows use a synchronous read-only byte borrow. Other
   numeric formats and dense arrays copy into a private buffer.
   Dynamic input types and captured cells are checked again on each entry.
@@ -100,28 +100,28 @@ The multi-backedge function path verifies slot kinds to a fixed point,
 rejecting unresolved types after eight passes. Slot 255 carries the signed
 difference between static and executed words. Excessive work or insufficient
 budget discards the private result and replays at the call boundary.
-Single-loop functions retain loop OSR. Repeated integer exits can request
+Simple single-loop functions retain loop OSR. Repeated integer exits can request
 an F64 replacement before freezing. There is no general mid-frame deopt.
 
 A closure can be elided at a loop header when its only use is the immediate
 call and the verified body reads no environment or identity. Data and method
 lookups retain polymorphic positions. The VM validates descriptors and copies
 numbers before entry. String length uses UTF-16 units. Direct, guarded unary
-calls can lower abs, sqrt, floor and ceil. No guest prototype is assumed stable.
+calls can lower abs, sqrt, floor, ceil, trunc, fround and sign. No guest prototype is assumed stable.
 The optimizing tier can mark an infrequent fallthrough cold for a single
 biased forward branch and promotes cyclic functions at a lower threshold.
 
 ## Native boundary
 
-Generated functions use the host C ABI with two nonaliasing pointers.
+Entry kernels use the host C ABI with two nonaliasing pointers. Eligible linked children use the same host calling convention with scalar F64 parameters and result.
 Cranelift and mixed kernels also take a positive bounded u64 iteration limit. Only the dedicated indexed-load
-kernel accepts a borrowed, possibly unaligned 512-byte Float64 window.
+kernel accepts a borrowed, possibly unaligned Float64 window of 512 to 8,192 bytes in whole 512-byte groups.
 All register offsets derive from u8 indices, and cell offsets from a bounded
-region or a masked index in the first 64 cells. Calls can only target a fixed RX child owned by the parent mapping. No guest-selected targets, unbounded addressing, external relocations
+region or a masked index within the validated numerical window. Calls can only target a fixed RX child owned by the parent mapping. No guest-selected targets, unbounded addressing, external relocations
 or traps are admitted. The CLIF verifier is enabled. Cranelift generates a
 self-contained leaf, so the host uses codegen and frontend directly, without
 a symbol resolver. The private mapping is written RW, sealed RX, borrowed
-synchronously and unmapped by its sole owner. Native compilation rejection
+synchronously and unmapped when its last local owner drops it. Native compilation rejection
 falls back to the interpreter. This experiment requires independent security
 review before running untrusted programs. Fuel cannot constrain compiler
 RSS, operating-system failures or native faults.
@@ -237,3 +237,58 @@ Only full inner counts with a positive integral bound can fold. Poll and
 fuel limits cap the number of complete rows. The reduction paths require
 exact numeric inputs and a bound on every intermediate sum. The generic
 loop still handles large or fractional accumulators.
+
+### Phase 20–36 matrix
+
+The CLI accepts `--jit-profile`, `--jit-profile-json` (JSON Lines on
+stderr), `--jit-dump-regions` (source bytecode) and `--jit-exit-stats`.
+The profile records up to 2,048 keys by leaf start or loop end PC.
+Attempts include warmup. A handled loop entry can include warming a site,
+so use native fuel to measure coverage. Total time includes guards and
+dispatch. Compilation time includes worker time and can overlap execution.
+Unsupported bytecode and failed compilation can share a rejection category.
+Use profiles separately from execution timing.
+
+Each phase can be excluded with `--jit-disable p21,p24`, for example.
+Phases 31 and 32 are experimental and default off. Request them with
+`--jit-disable +p31,+p32`. An explicit exclusion takes precedence.
+The task freezes its policy before decoding the first site.
+
+| Phase | Scope and fallback |
+|---|---|
+| 20 | Optional site profile and exit counters. |
+| 21 | Up to four arguments built from copies and register/constant binary operations. The original JS operand order is preserved. |
+| 22 | Elide a single-use captured closure with two fresh cells and a verified numeric exit. No escaping reference or identity read is permitted. |
+| 23 | Carry a guarded writable numeric capture across iterations. A separate path supports two disjoint update methods plus a read. Targets and bindings are rechecked every entry. Equal initial bit patterns conservatively reject the chain. |
+| 24 | Inline numeric property leaves for a stable cell-loaded receiver. Revalidate data descriptors at every entry. |
+| 25 | Direct host-register calls for closed, pure floating-point children. Other supported children use the memory ABI. |
+| 26 | Reuse repeated identical data or capture reads within a pure leaf. No object survives between invocations. |
+| 32 | Experiment with promotion of write-heavy captured leaves after sustained activity. |
+| 28 | An unconditional jump leaving a compiled loop can restore the last complete header, refund skipped fuel and replay the exiting iteration. |
+| 27 | Numeric conditions include NaN and signed zero semantics. Eligible bounded functions with several branches can run through a whole-function CFG. |
+| 30 | Carry signed bitwise accumulators and unit induction values in integer registers with checked entry and an ordinary loop fallback. |
+| 31 | Retain an integer kernel after widening when both fit. Retry an overflowing narrow operation on the wide version. |
+| 29 | Float64 borrows, checked conversion scratch for Float32, Int32 and Uint32. The conversion buffer is allocated lazily. |
+| 33 | Carry up to eight independent F64x2 pairs across backedges. No reassociation within a lane. |
+| 34 | Guard the identity of unary numeric builtins before using trunc, fround and sign instructions. |
+| 35 | A task may reuse identical relocation-free compact pages. A bounded weak map never pins code. Admission still charges a full mapping per site. |
+| 36 | Straight-line arithmetic CSE keyed by opcode and ordered SSA operands. No motion across calls or CFG joins. |
+
+Build the old driver at revision `0dc3c53` and the current driver using
+the release command above. From the repository root, run
+
+```sh
+python3 -B tools/jit/bench/phases.py NEW_DRIVER target/jit-phases --before OLD_DRIVER
+```
+
+Use `--round 1` through `--round 4` to restrict the run. A single phase is
+available through `ablate.py NEW_DRIVER OUT --before OLD_DRIVER --phase 28 --only basic/nested-loop probes/exit`.
+The matrix uses one old process and two processes from the same new
+binary. Later phases are excluded in both new arms. The arm named pN
+also excludes phase N. Phase 32 keeps p23 off so call fusion cannot hide
+the tiering decision. Phase 20 measures profiling overhead separately.
+The runner verifies identical output markers and total fuel, and checks
+that compile counts, compile time and promotion counts are unchanged
+during timing. Use the old process for the cumulative comparison and
+the pN process to isolate each change. A Boa control with no eligible
+site does not establish a speedup. Synthetic probes are separate files.

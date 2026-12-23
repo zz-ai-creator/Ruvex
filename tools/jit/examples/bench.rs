@@ -40,6 +40,10 @@ fn main() {
             assert!(t.set_jit_disabled(flags.parse().expect("BENCH_DISABLE")));
         }
     }
+    #[cfg(feature = "jit")]
+    if std::env::var_os("BENCH_PROFILE").is_some() {
+        t.profile_jit(profile_clock);
+    }
     // Optional line protocol lets a parent alternate already warm
     // processes. Synchronization and output are outside both clocks.
     let gated = std::env::var_os("BENCH_STEP").is_some();
@@ -85,4 +89,13 @@ fn main() {
             eprintln!("end {:?} paid={paid}", t.jit_stats());
         }
     }
+}
+
+#[cfg(feature = "jit")]
+fn profile_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
 }

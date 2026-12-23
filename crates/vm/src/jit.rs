@@ -2,6 +2,7 @@
 //! Kernels receive numeric copies or a bounded immutable Float64 window.
 use super::*;
 mod flow;
+mod fusion;
 mod shape;
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use ruvex_bytecode::Decoded;
@@ -22,6 +23,13 @@ pub trait Kernel {
     fn run_window(&self, _values: &mut [f64; 256], _bytes: &[u8; 512]) -> Option<(u64, bool)> {
         None
     }
+    /// Optional validated whole groups of 64 unaligned Float64 values.
+    fn run_span(&self, values: &mut [f64; 256], bytes: &[u8]) -> Option<(u64, bool)> {
+        self.run_window(values, bytes.try_into().ok()?)
+    }
+    fn wide_windows(&self) -> bool {
+        false
+    }
     /// Report completed iterations, or drain all pending compilation
     /// when the host freezes this task. Returns successful promotion time.
     fn observe(&mut self, _n: u64, _freeze: bool) -> Option<u64> {
@@ -37,6 +45,8 @@ pub trait Kernel {
 /// Per-task ablation controls. Cloned with the region for background tiers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Disabled {
+    pub phases: u32,
+    pub experimental: u32,
     pub reload: bool,
     pub compact: bool,
     pub pair_loop: bool,
@@ -59,6 +69,13 @@ pub struct Disabled {
     pub property: bool,
     pub pic: bool,
 }
+impl Disabled {
+    pub fn enabled(self, phase: u32) -> bool {
+        (20..=36).contains(&phase)
+            && (!matches!(phase, 31 | 32) || self.experimental & (1 << (phase - 20)) != 0)
+            && (self.phases & (1 << (phase - 20))) == 0
+    }
+}
 impl core::str::FromStr for Disabled {
     type Err = &'static str;
     fn from_str(list: &str) -> Result<Self, Self::Err> {
@@ -66,6 +83,8 @@ impl core::str::FromStr for Disabled {
         if !list.is_empty() {
             for name in list.split(',') {
                 match name {
+                    "+p31" => flags.experimental |= 1 << 11,
+                    "+p32" => flags.experimental |= 1 << 12,
                     "reload" => flags.reload = true,
                     "compact" => flags.compact = true,
                     "pair_loop" => flags.pair_loop = true,
@@ -87,7 +106,14 @@ impl core::str::FromStr for Disabled {
                     "ranges" => flags.ranges = true,
                     "property" => flags.property = true,
                     "pic" => flags.pic = true,
-                    _ => return Err("unknown JIT optimization"),
+                    name => {
+                        let phase = name
+                            .strip_prefix('p')
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .filter(|p| (20..=36).contains(p))
+                            .ok_or("unknown JIT optimization")?;
+                        flags.phases |= 1 << (phase - 20);
+                    }
                 }
             }
         }
@@ -107,6 +133,11 @@ pub struct Region {
     undefined: Option<u8>,
     store: Option<Decoded>,
     inner_counter: Option<u8>,
+    chain: bool,
+    side_exit: bool,
+    virtual_body: Option<u16>,
+    update: Option<Decoded>,
+    receiver: Option<Decoded>,
     integer: bool,
     control_flow: bool,
     cyclic: bool,
@@ -121,8 +152,14 @@ impl Region {
     pub fn linked(&self) -> Option<&Region> {
         self.linked.as_deref()
     }
+    pub fn writes_capture(&self) -> bool {
+        self.store.is_some()
+    }
     pub fn integer(&self) -> bool {
         self.integer
+    }
+    pub fn side_exit(&self) -> bool {
+        self.side_exit
     }
     pub fn cyclic(&self) -> bool {
         self.cyclic
@@ -221,6 +258,11 @@ impl Region {
             undefined: None,
             store: None,
             inner_counter: None,
+            chain: false,
+            side_exit: false,
+            virtual_body: None,
+            update: None,
+            receiver: None,
             booleans: Vec::new(),
             inline: None,
             linked: None,
@@ -236,6 +278,25 @@ impl Region {
                 ))
         {
             return None;
+        }
+        if !leaf
+            && disabled.enabled(22)
+            && !disabled.closure
+            && !disabled.inline
+            && program.at(start)?.op == FreshCells
+        {
+            return region.virtual_capture(program, start, end);
+        }
+        if !leaf
+            && end - start == 21
+            && disabled.enabled(23)
+            && !disabled.closure
+            && !disabled.property
+            && !disabled.inline
+            && program.at(start)?.op == LoadCell
+            && program.at(start + 2)?.op == Get
+        {
+            return region.chain(program, start);
         }
         // Fold a side-effect-free inner count into the outer stride.
         // Both loops must use the same immutable-for-this-entry bound.
@@ -286,24 +347,7 @@ impl Region {
             };
             // Up to four register arguments share the private ABI window.
             // Reject reads from any temporary overwritten during setup.
-            let mut pc = base + 2;
-            while pc < base + 6 && program.at(pc)?.op == Copy {
-                pc += 1;
-            }
-            // A single offset argument is safe to inline when the constant
-            // and the sum share the argument slot. Preserve the JS addition
-            // before any ToInt32 conversion in the callee.
-            let offset = !method
-                && !disabled.offset
-                && pc == base + 2
-                && program.at(pc)?.op == Constant
-                && program.at(pc + 1)?.op == Plus;
-            let argc = if offset {
-                pc += 2;
-                1
-            } else {
-                (pc - base - 2) as u8
-            };
+            let (pc, argc) = Self::arguments(program, base + 2, end, method, disabled)?;
             let call = program.at(pc)?;
             first = pc + 1;
             if (disabled.abi && argc > 1)
@@ -319,11 +363,37 @@ impl Region {
             {
                 return None;
             }
+            let mut pos = base + 2;
             for i in 0..argc {
-                let mut arg = program.at(base + 2 + usize::from(i))?;
-                if offset {
-                    let add = program.at(base + 3)?;
-                    if arg.a != a + 2 || add.a != arg.a || add.c != arg.a {
+                let mut arg = program.at(pos)?;
+                pos += 1;
+                if arg.op == LoadCell {
+                    // A cell-loaded receiver is invariant for this pure call.
+                    // Keep the object out of the numeric ABI.
+                    if argc != 1
+                        || arg.a != a + 2
+                        || load.op != LoadCell
+                        || target >= usize::MAX - 8
+                        || first + 5 != end
+                        || program.at(first)?.op != Plus
+                        || program.at(first)?.c != a
+                        || program.at(first)?.b != program.at(first)?.a
+                        || program.at(first + 1)?.op != Increment
+                        || (first..end).any(|pc| {
+                            program.at(pc).is_none_or(|d| {
+                                [d.a, d.b, d.c].contains(&arg.a) && d.op != LoadCell || d.a == arg.a
+                            })
+                        })
+                    {
+                        return None;
+                    }
+                    region.receiver = Some(arg);
+                    continue;
+                }
+                if arg.op == Constant {
+                    let add = program.at(pos)?;
+                    pos += 1;
+                    if arg.a != a + 2 + i || add.a != arg.a || add.c != arg.a {
                         return None;
                     }
                     region.ops.push(arg);
@@ -351,7 +421,7 @@ impl Region {
             region.outputs.push(a);
             // High sentinels are outside the u32 bytecode address space
             // on a 64-bit host. No guest value is used as a code address.
-            if target >= usize::MAX - 3 {
+            if target >= usize::MAX - 6 {
                 if argc != 1 {
                     return None;
                 }
@@ -371,11 +441,28 @@ impl Region {
                     && program.at(target)?.op == Empty
                     && program.at(target)?.a == program.at(ret)?.a
                 {
+                    if region.receiver.is_some() {
+                        return None;
+                    }
                     region.undefined = Some(a);
                 } else {
                     let inner = Self::decode(program, target, ret + 1, true, None, disabled)?;
+                    if inner.store.is_some()
+                        && disabled.enabled(23)
+                        && !disabled.closure
+                        && load.op == LoadCell
+                    {
+                        return region.mutable_capture(program, first, end, &inner);
+                    }
                     if ((load.op == Closure || disabled.closure) && !inner.cells.is_empty())
-                        || inner.ops.iter().any(|d| d.op == GetLiteral)
+                        || (region.receiver.is_none()
+                            && inner.ops.iter().any(|d| d.op == GetLiteral))
+                        || (region.receiver.is_some()
+                            && (!inner.inputs.is_empty()
+                                || inner.cells.is_empty()
+                                || inner.cells.iter().any(|&i| {
+                                    inner.ops[i].op != GetLiteral || inner.ops[i].b != 2
+                                })))
                         || inner.control_flow
                         || inner.store.is_some()
                         || inner.inputs.iter().any(|x| !(2..2 + argc).contains(x))
@@ -412,6 +499,10 @@ impl Region {
                             d.a = d.a.checked_add(240)?;
                             match d.op {
                                 Constant => (),
+                                GetLiteral if region.receiver.is_some() => {
+                                    d.op = LoadCell;
+                                    region.captured.push(region.ops.len());
+                                }
                                 LoadCell => region.captured.push(region.ops.len()),
                                 _ => {
                                     d.b = d.b.checked_add(240)?;
@@ -569,6 +660,7 @@ pub struct Stats {
     pub safepoints: u64,
     pub integer_calls: u64,
     pub direct_windows: u64,
+    pub converted_windows: u64,
     pub dense_windows: u64,
     pub promotions: u64,
     pub linked_calls: u64,
@@ -599,14 +691,28 @@ struct Site {
     hints: [u16; 4],
     heat: u32,
     kernel: Option<Box<dyn Kernel>>,
+    int_version: Option<Box<dyn Kernel>>,
 }
+#[derive(Debug, Default)]
+pub struct Hotspot {
+    pub attempts: u64,
+    pub hits: u64,
+    pub guards: u64,
+    pub deopts: u64,
+    pub native_fuel: u64,
+    pub compile_ns: u64,
+    pub total_ns: u64,
+}
+type Profile = (fn() -> u64, BTreeMap<(bool, usize), Hotspot>);
 pub(super) struct State {
+    profile: Option<Box<Profile>>,
     disabled: Disabled,
     compiler: Box<dyn Compiler>,
     shapes: shape::Shapes,
     sites: BTreeMap<usize, Option<Site>>,
     leaves: BTreeMap<usize, Option<Site>>,
     scratch: [f64; 256],
+    converted: Option<Box<[u8; 8192]>>,
     // Numeric copies only. Every referenced cell is refreshed on entry;
     // no handle, borrowed reference or live guest value is retained.
     inputs: [f64; 96],
@@ -621,12 +727,14 @@ impl Task<'_> {
     /// Install a fresh compiler/cache. Dropping the task releases the cache.
     pub fn install_jit(&mut self, compiler: Box<dyn Compiler>, threshold: u32, cap: usize) {
         self.jit = Some(Box::new(State {
+            profile: None,
             disabled: Disabled::default(),
             compiler,
             sites: BTreeMap::new(),
             shapes: shape::Shapes::default(),
             leaves: BTreeMap::new(),
             scratch: [0.; 256],
+            converted: None,
             inputs: [0.; 96],
             stats: Stats::default(),
             poll_iterations: 65536,
@@ -648,6 +756,32 @@ impl Task<'_> {
         s.disabled = flags;
         true
     }
+    /// Enable separate diagnostic runs. No timer or map is used normally.
+    pub fn profile_jit(&mut self, clock: fn() -> u64) {
+        if let Some(s) = self.jit.as_mut()
+            && s.disabled.enabled(20)
+        {
+            s.profile = Some(Box::new((clock, BTreeMap::new())));
+        }
+    }
+    pub fn visit_jit_profile(&self, mut f: impl FnMut(bool, usize, &Hotspot, usize, &str)) {
+        if let Some(s) = &self.jit
+            && let Some(p) = &s.profile
+        {
+            for (&(leaf, pc), h) in &p.1 {
+                let site = if leaf { &s.leaves } else { &s.sites }.get(&pc);
+                let (bytes, reason) = match site {
+                    None => (0, "unavailable"),
+                    Some(None) => (0, "unsupported_or_rejected"),
+                    Some(Some(site)) => site
+                        .kernel
+                        .as_ref()
+                        .map_or((0, "cold_or_evicted"), |k| (k.bytes(), "compiled")),
+                };
+                f(leaf, pc, h, bytes, reason)
+            }
+        }
+    }
     pub fn jit_stats(&self) -> Stats {
         self.jit.as_ref().map_or_else(Stats::default, |s| s.stats)
     }
@@ -657,6 +791,9 @@ impl Task<'_> {
             for site in s.sites.values_mut().chain(s.leaves.values_mut()).flatten() {
                 if let Some(kernel) = &mut site.kernel {
                     s.stats.observe(kernel.as_mut(), 0, true)
+                }
+                if let Some(kernel) = &mut site.int_version {
+                    s.stats.observe(kernel.as_mut(), 0, true);
                 }
             }
             s.frozen = true
@@ -682,6 +819,18 @@ impl Task<'_> {
     // loop header. Partial iterations always stay in ordinary dispatch.
     #[inline(never)]
     pub(super) fn native_loop(&mut self, end: usize, budget: &mut u64) -> bool {
+        if let Some(s) = self.jit.as_ref()
+            && s.profile.is_some()
+        {
+            let prev = s.stats;
+            let t = s.tick();
+            let ok = self.native_loop_inner(end, budget);
+            self.jit.as_mut().unwrap().record(false, end, prev, t, ok);
+            return ok;
+        }
+        self.native_loop_inner(end, budget)
+    }
+    fn native_loop_inner(&mut self, end: usize, budget: &mut u64) -> bool {
         let start = self.pc;
         let width = end - start;
         if !(2..=runs::REGION_LIMIT).contains(&width)
@@ -692,11 +841,31 @@ impl Task<'_> {
         {
             return false;
         }
+        let frame_size = core::mem::size_of_val(self.frame.slots());
+        let chain = if width == 21
+            && self
+                .jit
+                .as_ref()
+                .unwrap()
+                .sites
+                .get(&end)
+                .and_then(Option::as_ref)
+                .is_some_and(|site| site.region.chain && site.kernel.is_some())
+        {
+            let Some((pair, values)) = self.guard_chain(start, frame_size) else {
+                return false;
+            };
+            self.jit.as_mut().unwrap().scratch[232..237].copy_from_slice(&values);
+            Some(pair)
+        } else {
+            None
+        };
         let s = self.jit.as_mut().unwrap();
         if (s.frozen || s.sites.len() >= 1024) && !s.sites.contains_key(&end) {
             return false;
         }
         s.admit(false, end);
+
         let resolve = |hint: &mut [u16; 4]| {
             if s.disabled.inline {
                 return None;
@@ -712,18 +881,7 @@ impl Task<'_> {
                 return None;
             }
             let arg = start + 2 + usize::from(method);
-            let mut at = arg;
-            while at < arg + 4 && self.program.at(at)?.op == Op::Copy {
-                at += 1;
-            }
-            if !method
-                && !s.disabled.offset
-                && at == arg
-                && self.program.at(at)?.op == Op::Constant
-                && self.program.at(at + 1)?.op == Op::Plus
-            {
-                at += 2;
-            }
+            let (at, _) = Region::arguments(&self.program, arg, end, method, s.disabled)?;
             let call = self.program.at(at)?;
             if at >= end - 2 || call.op != Op::Call || self.program.tail_call(at) {
                 return None;
@@ -734,11 +892,9 @@ impl Task<'_> {
                 let body = self.program.functions().get(usize::from(load.bc()))?;
                 if usize::from(body.parameters) != usize::from(call.c)
                     || self.strings.has_realms()
-                    || !self.calls.virtual_leaf(
-                        &self.program,
-                        load.bc(),
-                        core::mem::size_of_val(self.frame.slots()),
-                    )
+                    || !self
+                        .calls
+                        .virtual_leaf(&self.program, load.bc(), frame_size)
                 {
                     return None;
                 }
@@ -778,17 +934,40 @@ impl Task<'_> {
                 && let ruvex_heap::CallTarget::Native(code) = self.strings.call_target(h).ok()?
             {
                 let id = s.compiler.unary_builtin(code)?;
-                if id > 3 || (self.library?.unary_number)(code, 1.).is_none() {
+                if id > 6
+                    || (id > 3 && !s.disabled.enabled(34))
+                    || (self.library?.unary_number)(code, 1.).is_none()
+                {
                     return None;
                 }
                 return Some((usize::MAX - usize::from(id), None));
             }
-            let (pc, count, env) = self.calls.scalar_callback_body(
-                &self.strings,
-                &self.program,
-                h,
-                core::mem::size_of_val(self.frame.slots()),
-            )?;
+            if s.disabled.enabled(23)
+                && !method
+                && !s.disabled.closure
+                && let ruvex_heap::CallTarget::Guest(f) = self.strings.call_target(h).ok()?
+                && self.program.writes_cell(f.index)
+            {
+                let body = &self.program.functions()[usize::from(f.index)];
+                if body.parameters != call.c
+                    || body.cells != 0
+                    || body.generator
+                    || body.asynchronous
+                    || body.derived
+                    || body.class_constructor
+                    || body.slots > 16
+                    || self.program.observes_arguments(f.index)
+                    || self.strings.has_realms()
+                    || self.calls.forwarded().is_some()
+                    || !self.calls.jit_frame_ok(body.slots, frame_size)
+                {
+                    return None;
+                }
+                return Some((body.start as usize, Some(f.environment?)));
+            }
+            let (pc, count, env) =
+                self.calls
+                    .scalar_callback_body(&self.strings, &self.program, h, frame_size)?;
             (count == usize::from(call.c)).then_some((pc, env))
         };
         let mut resolve = resolve;
@@ -813,12 +992,24 @@ impl Task<'_> {
                 heat: 0,
                 hints: [0; 4],
                 kernel: None,
+                int_version: None,
             })
         });
         let Some(site) = entry else { return false };
         let r = &site.region;
         let mut width = width;
         let mut closure = None;
+        if let Some(index) = r.virtual_body {
+            if self.strings.has_realms()
+                || !self.calls.virtual_leaf(&self.program, index, frame_size)
+            {
+                return false;
+            }
+            width += 5;
+            if *budget < width as u64 {
+                return false;
+            }
+        }
         if let Some((target, extra)) = r.inline {
             let actual = resolve(&mut site.fields[0]);
             closure = actual.and_then(|x| x.1);
@@ -871,21 +1062,74 @@ impl Task<'_> {
             s.stats.compile_ns = s.stats.compile_ns.saturating_add(k.compile_ns());
             s.stats.code_bytes += k.bytes();
         }
+        if r.chain {
+            width += 14;
+            if *budget < width as u64 {
+                return false;
+            }
+        }
+        if r.chain && chain.is_none() {
+            return false;
+        }
         let slots = self.frame.slots();
         let branch = r.ops.last().unwrap();
         // All live-ins are checked below. Each remaining slot is defined by
         // the kernel before use. Reuse the per-task private numeric window.
         let values = &mut s.scratch;
         let cells = &mut s.inputs;
+        if let Some(d) = r.update {
+            let Some(env) = closure else {
+                return false;
+            };
+            let Ok(Some(Value::Number(v))) = self.strings.cell(env, d.b - 1, d.c) else {
+                return false;
+            };
+            values[239] = v;
+        }
         for &i in &r.inputs {
+            if (i == 239 && r.update.is_some()) || (r.chain && i >= 232) {
+                continue;
+            }
             let Value::Number(v) = slots[i as usize] else {
                 s.stats.guard_misses += 1;
                 return false;
             };
             values[i as usize] = v;
         }
+        let mut receiver = None;
+        if let Some(arg) = r.receiver {
+            let Some(env) = self.calls.jit_env().1 else {
+                return false;
+            };
+            let Ok(Some(Value::Object(h))) = self.strings.cell(env, arg.b, arg.c) else {
+                return false;
+            };
+            if Some(h) == self.calls.global || self.calls.depth() == 0 {
+                return false;
+            }
+            receiver = Some((arg.a, h));
+        }
         for &i in &r.captured {
             let d = r.ops[i];
+            if let Some((_, h)) = receiver {
+                let Some((target, _)) = r.inline else {
+                    return false;
+                };
+                let Some(key) = self.program.text(self.program.literal(target + i, d.c)) else {
+                    return false;
+                };
+                let Ok(Some(Value::Number(v))) = self.strings.load_cached_literal(
+                    h,
+                    key,
+                    &mut site.fields[i % 4],
+                    self.calls.global,
+                ) else {
+                    s.stats.guard_misses += 1;
+                    return false;
+                };
+                cells[i] = v;
+                continue;
+            }
             let Some(env) = closure else { return false };
             let Ok(Some(Value::Number(v))) = self.strings.cell(env, d.b, d.c) else {
                 s.stats.guard_misses += 1;
@@ -903,6 +1147,9 @@ impl Task<'_> {
                 return false;
             };
             cells[i] = v;
+        }
+        if self.recycle && r.update.is_some() && self.calls.depth() == 0 {
+            return false;
         }
         if self.recycle
             && self.calls.depth() == 0
@@ -959,7 +1206,9 @@ impl Task<'_> {
             };
             cells[0] = x;
         }
-        let mut direct = None;
+        let kernel = site.kernel.as_ref().unwrap();
+        let mut direct: Option<&[u8]> = None;
+        let mut converted = 0;
         if first.op == Op::Get {
             // Only a full Float64 window may bypass the numeric scratch copy.
             let fill = || {
@@ -997,8 +1246,64 @@ impl Task<'_> {
                 if count == 64
                     && let Some(bytes) = self.strings.float_window(h, i as usize)
                 {
+                    if r.disabled.enabled(29) && kernel.wide_windows() && !r.disabled.unroll {
+                        let n = limit
+                            .min(1024)
+                            .min((bound - index) as u64)
+                            .min(u64::from(remaining)) as usize
+                            / 64
+                            * 64;
+                        if n > 64 {
+                            // The first validated window proves Float64 kind. Reborrow
+                            // only the checked extent of the view, never its entire owner.
+                            let buffer = self.strings.view_buffer(h).ok()??;
+                            let range = self.strings.view_range(h).ok()??;
+                            let view =
+                                self.strings.block(buffer).ok()??.bytes().ok()?.get(range)?;
+                            let begin = (i as usize).checked_mul(8)?;
+                            direct = Some(view.get(begin..begin.checked_add(n * 8)?)?);
+                            return Some(n as u64);
+                        }
+                    }
                     direct = Some(bytes);
                     return Some(64);
+                }
+                // A private conversion window amortizes dispatch for
+                // 32-bit views. Never borrow a detached/shared backing store.
+                if count == 64
+                    && r.disabled.enabled(29)
+                    && kernel.wide_windows()
+                    && !r.disabled.unroll
+                {
+                    use ruvex_heap::Element;
+                    let n = limit
+                        .min(1024)
+                        .min((bound - index) as u64)
+                        .min(u64::from(remaining)) as usize
+                        / 64
+                        * 64;
+                    if n > 64
+                        && let Some(kind @ (Element::Int32 | Element::Uint32 | Element::Float32)) =
+                            self.strings.element(h).ok()?
+                    {
+                        let buffer = self.strings.view_buffer(h).ok()??;
+                        let range = self.strings.view_range(h).ok()??;
+                        let view = self.strings.block(buffer).ok()??.bytes().ok()?.get(range)?;
+                        let begin = (i as usize).checked_mul(4)?;
+                        let bytes = view.get(begin..begin.checked_add(n * 4)?)?;
+                        let out = s.converted.get_or_insert_with(|| Box::new([0; 8192]));
+                        for (src, dst) in bytes.chunks_exact(4).zip(out.chunks_exact_mut(8)) {
+                            let raw = src.try_into().ok()?;
+                            let v = match kind {
+                                Element::Int32 => f64::from(i32::from_le_bytes(raw)),
+                                Element::Uint32 => f64::from(u32::from_le_bytes(raw)),
+                                _ => f64::from(f32::from_le_bytes(raw)),
+                            };
+                            dst.copy_from_slice(&v.to_le_bytes());
+                        }
+                        converted = n * 8;
+                        return Some(n as u64);
+                    }
                 }
                 let read = self
                     .strings
@@ -1015,9 +1320,15 @@ impl Task<'_> {
             };
             limit = n;
         }
-        let kernel = site.kernel.as_ref().unwrap();
-        let (n, taken) = if let Some(bytes) = direct {
-            let Some(result) = kernel.run_window(values, bytes) else {
+        let (n, taken) = if converted > 0 {
+            let Some(result) = kernel.run_span(values, &s.converted.as_ref().unwrap()[..converted])
+            else {
+                return false;
+            };
+            s.stats.converted_windows += 1;
+            result
+        } else if let Some(bytes) = direct {
+            let Some(result) = kernel.run_span(values, bytes) else {
                 return false;
             };
             s.stats.direct_windows += 1;
@@ -1025,11 +1336,38 @@ impl Task<'_> {
         } else {
             kernel.run(values, cells, limit)
         };
-        if n == 0 || n > limit || (taken && n != limit) {
+        if r.side_exit && taken && n < limit {
+            side_exit = true;
+        }
+        if n == 0 || n > limit || (taken && n != limit && !r.side_exit) {
             return false;
         }
+        if let Some(d) = r.update {
+            let Some(env) = closure else {
+                return false;
+            };
+            if !matches!(
+                self.strings
+                    .set_cell(env, d.b - 1, d.c, Value::Number(values[239]), false),
+                Ok(true)
+            ) {
+                return false;
+            }
+        }
+        if let Some(pair) = chain {
+            if !fusion::Capture::commit(pair, &mut self.strings, values) {
+                return false;
+            }
+            s.stats.method_calls += 3 * n;
+        }
         for &a in &r.outputs {
+            if (a == 239 && r.update.is_some()) || (r.chain && a >= 232) {
+                continue;
+            }
             slots[a as usize] = Value::Number(values[a as usize]);
+        }
+        if let Some((a, h)) = receiver {
+            slots[a as usize] = Value::Object(h);
         }
         if let Some(a) = r.inner_counter {
             slots[a as usize] = Value::Number(cells[1]);
@@ -1055,7 +1393,9 @@ impl Task<'_> {
             s.stats
                 .observe(site.kernel.as_deref_mut().unwrap(), n, false);
         }
-        if r.inline.is_some() && self.program.at(start).unwrap().op == Op::Closure {
+        if r.virtual_body.is_some()
+            || (r.inline.is_some() && self.program.at(start).unwrap().op == Op::Closure)
+        {
             s.stats.virtual_calls = s.stats.virtual_calls.saturating_add(n)
         }
         if r.inline.is_some() && self.program.at(start).unwrap().op == Op::Copy {
@@ -1122,12 +1462,51 @@ impl State {
             && let Some(k) = s.kernel.take()
         {
             self.stats.code_bytes -= k.bytes();
+            if let Some(v) = s.int_version.take() {
+                self.stats.code_bytes -= v.bytes();
+            }
             self.stats.evictions += 1;
             s.heat = 0;
             s.exits = 0;
         }
     }
+    fn tick(&self) -> u64 {
+        (self.profile.as_ref().unwrap().0)()
+    }
+    fn record(&mut self, leaf: bool, pc: usize, before: Stats, t: u64, hit: bool) {
+        let elapsed = self.tick().saturating_sub(t);
+        let map = &mut self.profile.as_mut().unwrap().1;
+        if map.len() >= 2048 && !map.contains_key(&(leaf, pc)) {
+            return;
+        }
+        let h = map.entry((leaf, pc)).or_default();
+        h.attempts += 1;
+        h.hits += u64::from(hit);
+        h.total_ns += elapsed;
+        h.guards += self.stats.guard_misses - before.guard_misses;
+        h.deopts += self.stats.deopts - before.deopts;
+        h.native_fuel += self.stats.native_fuel - before.native_fuel;
+        h.compile_ns += self.stats.compile_ns - before.compile_ns;
+    }
     pub(super) fn leaf(
+        &mut self,
+        program: &Code<'_>,
+        start: usize,
+        args: &[Slot],
+        closure: (&mut Heap, Option<Handle>, Option<Handle>),
+        from_parent: bool,
+        budget: u64,
+    ) -> Option<(f64, u64)> {
+        if self.profile.is_some() {
+            let prev = self.stats;
+            let t = self.tick();
+            let v = self.leaf_inner(program, start, args, closure, from_parent, budget);
+            self.record(true, start, prev, t, v.is_some());
+            return v;
+        }
+        self.leaf_inner(program, start, args, closure, from_parent, budget)
+    }
+    fn leaf_inner(
         &mut self,
         program: &Code<'_>,
         start: usize,
@@ -1171,6 +1550,13 @@ impl State {
                 }
                 // Prefer the existing OSR kernel for a single loop and exit.
                 if region.cyclic
+                    && !(self.disabled.enabled(27)
+                        && region
+                            .ops
+                            .iter()
+                            .filter(|d| matches!(d.op, Op::IfTrue | Op::IfFalse))
+                            .count()
+                            >= 4)
                     && region
                         .ops
                         .iter()
@@ -1202,6 +1588,7 @@ impl State {
                     heat: 0,
                     hints: [0; 4],
                     kernel: None,
+                    int_version: None,
                 })
             })
         };
@@ -1221,6 +1608,10 @@ impl State {
                 self.stats.compiled += 1;
                 self.stats.widenings += 1;
                 self.stats.compile_ns = self.stats.compile_ns.saturating_add(k.compile_ns());
+                if self.disabled.enabled(31) && self.stats.code_bytes + old <= self.cap {
+                    site.int_version = site.kernel.take();
+                    self.stats.code_bytes += old;
+                }
                 site.kernel = Some(k);
                 site.region = wide;
             }
@@ -1297,8 +1688,21 @@ impl State {
         }
         let (heap, env, global) = closure;
         let cells = &mut self.inputs;
-        for &i in &r.cells {
+        for (pos, &i) in r.cells.iter().enumerate() {
             let d = r.ops[i];
+            if r.disabled.enabled(26) && pos > 0 {
+                let prev = r.cells[pos - 1];
+                let other = r.ops[prev];
+                if d.op == other.op
+                    && d.bc() == other.bc()
+                    && (d.op == Op::LoadCell
+                        || program.literal(start + i, d.c)
+                            == program.literal(start + prev, other.c))
+                {
+                    cells[i] = cells[prev];
+                    continue;
+                }
+            }
             let value = if d.op == Op::GetLiteral {
                 let receiver = *args.get(d.b as usize)?;
                 if let Value::String(key) = receiver
@@ -1332,7 +1736,15 @@ impl State {
             };
             cells[i] = x;
         }
-        if site.kernel.as_ref()?.run(&mut self.scratch, cells, 1) != (1, false) {
+        let narrow = site.int_version.as_ref().filter(|_| {
+            r.inputs
+                .iter()
+                .all(|&a| exact_int(self.scratch[a as usize]))
+        });
+        let int_hit = narrow.is_some_and(|k| k.run(&mut self.scratch, cells, 1) == (1, false));
+        // The integer backend stores only on success. Overflow can retry
+        // the wide mapping without re-entering guest dispatch.
+        if !int_hit && site.kernel.as_ref()?.run(&mut self.scratch, cells, 1) != (1, false) {
             site.exits = site.exits.saturating_add(1);
             self.stats.deopts += 1;
             return None;
@@ -1361,9 +1773,14 @@ impl State {
             spent
         };
         self.stats.native_fuel = self.stats.native_fuel.saturating_add(spent);
-        self.stats.integer_calls += u64::from(r.integer);
+        self.stats.integer_calls += u64::from(r.integer || int_hit);
         if !self.frozen {
-            self.stats.observe(site.kernel.as_deref_mut()?, 1, false);
+            if int_hit {
+                self.stats
+                    .observe(site.int_version.as_deref_mut()?, 1, false);
+            } else {
+                self.stats.observe(site.kernel.as_deref_mut()?, 1, false);
+            }
         }
         site.last_used = self.stats.entries.saturating_add(self.stats.leaf_calls);
         self.stats.parent_calls += u64::from(from_parent);

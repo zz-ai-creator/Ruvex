@@ -89,6 +89,12 @@ impl Kernel for Tier {
     fn run_window(&self, regs: &mut [f64; 256], bytes: &[u8; 512]) -> Option<(u64, bool)> {
         self.current.run_window(regs, bytes)
     }
+    fn wide_windows(&self) -> bool {
+        self.current.wide_windows()
+    }
+    fn run_span(&self, regs: &mut [f64; 256], bytes: &[u8]) -> Option<(u64, bool)> {
+        self.current.run_span(regs, bytes)
+    }
     fn observe(&mut self, n: u64, freeze: bool) -> Option<u64> {
         if freeze {
             self.source = None;
@@ -105,7 +111,11 @@ impl Kernel for Tier {
             .edge
             .filter(|_| n >= 128 && skips.saturating_mul(10) >= n.saturating_mul(9))
             .map(|pc| pc + 1);
-        let threshold = if cold.is_some() {
+        let threshold = if source.disabled().enabled(32) && source.writes_capture() {
+            // A very short accumulator only amortizes optimizing its
+            // register traffic if it recurs thousands of times.
+            8192
+        } else if cold.is_some() {
             1000
         } else if source.cyclic() {
             1500

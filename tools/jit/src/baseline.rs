@@ -83,17 +83,26 @@ pub(super) fn emit(r: &Region) -> Option<Vec<u8>> {
         return None;
     }
     let mut v = Vec::new();
+    // The accumulator survives a store on both targets. Reuse it
+    // when the very next instruction reads that exact slot.
+    let mut last = None;
     for (i, d) in ops.iter().enumerate() {
         match d.op {
             GetLiteral | LoadCell => isa::load(&mut v, true, i as u8),
+            Copy | Positive | ToNumeric if last == Some(d.b) => (),
             Copy | Positive | ToNumeric => isa::load(&mut v, false, d.b),
             Plus | Minus | Times | Quotient => {
-                isa::load(&mut v, false, d.b);
+                if last != Some(d.b) {
+                    isa::load(&mut v, false, d.b);
+                }
                 isa::binary(&mut v, d.op, d.c);
             }
             _ => return None,
         }
-        isa::store(&mut v, d.a);
+        if !(last == Some(d.a) && d.a == d.b && matches!(d.op, Copy | Positive | ToNumeric)) {
+            isa::store(&mut v, d.a);
+        }
+        last = Some(d.a);
     }
     isa::finish(&mut v);
     Some(v)

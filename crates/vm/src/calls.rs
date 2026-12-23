@@ -476,10 +476,34 @@ impl Task<'_> {
             || body.class_constructor
             || width > WIDTH
             || width * size_of::<Slot>() > self.calls.limit.checked_sub(self.frame_bytes())?
-            || (function.environment.is_some()
-                && self.program.has_nonterminal_write(function.index))
             || self.program.tail_call(self.pc - 1)
         {
+            return None;
+        }
+        if function.environment.is_some() && self.program.has_nonterminal_write(function.index) {
+            // Only the JIT can prove a store/reload pair safe. Never let a
+            // failed guard fall through to speculative scalar execution.
+            #[cfg(feature = "jit")]
+            if let Some(state) = self.jit.as_mut()
+                && !self.program.observes_arguments(function.index)
+            {
+                let env = self
+                    .calls
+                    .scalar_environment(&self.strings, function.environment)?;
+                let count = usize::from(ins.c.min(body.parameters)) + 2;
+                let (v, cost) = state.leaf(
+                    &self.program,
+                    body.start as usize,
+                    &self.frame.slots()[at..at + count],
+                    (&mut self.strings, env, self.calls.global),
+                    false,
+                    *budget,
+                )?;
+                self.frame.slots()[usize::from(ins.a)] = Value::Number(v);
+                self.previous = None;
+                *budget -= cost;
+                return Some(());
+            }
             return None;
         }
         let count = usize::from(ins.c.min(body.parameters)) + 2;

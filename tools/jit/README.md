@@ -188,6 +188,12 @@ The switches are per task and cannot be changed after site creation or freeze.
 
 | Disabled name | Effect |
 |---|---|
+| reload | Reject terminal store, same-cell reload and return fusion |
+| compact | Restore normal promotion of tiny captured baseline leaves |
+| pair_loop | Disable exact series reduction of paired SIMD sums |
+| fold_loop | Disable exact reduction of a positive integral constant sum |
+| offset | Disable single register-plus-constant argument inlining |
+| stride | Disable folding a nested empty count with a shared bound |
 | hybrid | Skip baseline emission and start with Cranelift |
 | promotion | Keep the first tier, useful with and without hybrid |
 | unroll | Skip the full 64-value Float64 reduction kernel |
@@ -222,3 +228,12 @@ post-run RSS and private dirty KiB, and a result marker (strings use length).
 Hit percentage measures native fuel divided by total charged fuel.
 Probes are separate synthetic cases. Disabling a prerequisite can remove
 dependent paths. Identical hit rates do not establish that a path ran.
+
+For a focused regression run use `--regressions` with the old driver
+built from 294bb76. The nested count is also a negative control for
+the paired, constant and offset paths. Use the synthetic probes for
+those paths. The runner requires identical charged fuel and result markers.
+Only full inner counts with a positive integral bound can fold. Poll and
+fuel limits cap the number of complete rows. The reduction paths require
+exact numeric inputs and a bound on every intermediate sum. The generic
+loop still handles large or fractional accumulators.

@@ -38,6 +38,7 @@ fn compare(op: ruvex_bytecode::Op) -> Option<FloatCC> {
     })
 }
 mod platform;
+mod reduction;
 mod tier;
 pub struct Backend {
     worker: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -201,7 +202,7 @@ impl Backend {
                     .load(F64, MemFlags::trusted(), regs, 8 * i32::from(a));
                 slots[a as usize] = Some(b.ins().fcvt_to_sint_sat(I32, v));
             }
-            let mut invalid = b.ins().iconst(cranelift_codegen::ir::types::I8, 0);
+            let mut invalid = None;
             let mut bounds = [None::<(i64, i64)>; 256];
             for &a in r.inputs() {
                 bounds[a as usize] = Some((i32::MIN.into(), i32::MAX.into()));
@@ -218,9 +219,13 @@ impl Backend {
                         Some((k, k))
                     }
                     Copy => bounds[d.b as usize],
-                    BitAnd => bounds[d.c as usize]
+                    // A nonnegative operand bounds the result on either side.
+                    BitAnd => [bounds[d.b as usize], bounds[d.c as usize]]
+                        .into_iter()
+                        .flatten()
                         .filter(|(lo, _)| *lo >= 0)
-                        .map(|(_, hi)| (0, hi)),
+                        .map(|(_, hi)| (0, hi))
+                        .min(),
                     Plus | Minus | Times => bounds[d.b as usize]
                         .zip(bounds[d.c as usize])
                         .and_then(|((a, b), (x, y))| {
@@ -282,13 +287,14 @@ impl Backend {
                             Minus => b.ins().ssub_overflow(x, y),
                             _ => b.ins().smul_overflow(x, y),
                         };
-                        invalid = b.ins().bor(invalid, overflow);
+                        invalid =
+                            Some(invalid.map_or(overflow, |prev| b.ins().bor(prev, overflow)));
                         if d.op == Times {
                             let zero = b.ins().icmp_imm(IntCC::Equal, v, 0);
                             let sign = b.ins().bxor(x, y);
                             let negative = b.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
                             let negzero = b.ins().band(zero, negative);
-                            invalid = b.ins().bor(invalid, negzero);
+                            invalid = Some(b.ins().bor(invalid?, negzero));
                         }
                         v
                     }
@@ -296,15 +302,18 @@ impl Backend {
                 };
                 slots[d.a as usize] = Some(v);
             }
-            let ok = b.create_block();
-            let fail = b.create_block();
-            b.ins().brif(invalid, fail, &[], ok, &[]);
-            b.switch_to_block(fail);
-            b.seal_block(fail);
-            let no = b.ins().iconst(I64, 0);
-            b.ins().return_(&[no]);
-            b.switch_to_block(ok);
-            b.seal_block(ok);
+            // Fully proven integer leaves need no overflow exit.
+            if let Some(invalid) = invalid {
+                let ok = b.create_block();
+                let fail = b.create_block();
+                b.ins().brif(invalid, fail, &[], ok, &[]);
+                b.switch_to_block(fail);
+                b.seal_block(fail);
+                let no = b.ins().iconst(I64, 0);
+                b.ins().return_(&[no]);
+                b.switch_to_block(ok);
+                b.seal_block(ok);
+            }
             let value = b.ins().fcvt_from_sint(F64, slots[ret.a as usize]?);
             b.ins()
                 .store(MemFlags::trusted(), value, regs, 8 * i32::from(ret.a));
@@ -355,6 +364,7 @@ impl Backend {
                     _ => known.map(|v| b.ins().f64const(v)),
                 });
             }
+            reduction::emit(&mut b, r, regs, limit, &vars, &invariant, &facts);
             // Carry a pair of independent accumulators across backedges.
             // The induction variable is the only RHS, and neither lane can
             // be read by the comparison or changed by the increment.
@@ -737,7 +747,13 @@ impl Compiler for Backend {
             && let Some(mut page) = Mapping::new(&bytes)
         {
             page.ns = start.elapsed().as_nanos() as u64;
-            if r.disabled().promotion {
+            // Tiny captured leaves already fit the baseline emitter. Avoid
+            // retaining an optimizer worker and its allocator pages for them.
+            if r.disabled().promotion
+                || (!r.disabled().compact
+                    && r.instructions().len() <= 6
+                    && r.instructions().iter().any(|d| d.op == LoadCell))
+            {
                 return Some(Box::new(page));
             }
             return Some(Box::new(tier::Tier::new(page, r, self.worker.clone())));

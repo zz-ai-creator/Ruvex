@@ -37,6 +37,12 @@ pub trait Kernel {
 /// Per-task ablation controls. Cloned with the region for background tiers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Disabled {
+    pub reload: bool,
+    pub compact: bool,
+    pub pair_loop: bool,
+    pub fold_loop: bool,
+    pub offset: bool,
+    pub stride: bool,
     pub hybrid: bool,
     pub promotion: bool,
     pub small_inline: bool,
@@ -60,6 +66,12 @@ impl core::str::FromStr for Disabled {
         if !list.is_empty() {
             for name in list.split(',') {
                 match name {
+                    "reload" => flags.reload = true,
+                    "compact" => flags.compact = true,
+                    "pair_loop" => flags.pair_loop = true,
+                    "fold_loop" => flags.fold_loop = true,
+                    "offset" => flags.offset = true,
+                    "stride" => flags.stride = true,
                     "hybrid" => flags.hybrid = true,
                     "promotion" => flags.promotion = true,
                     "small_inline" => flags.small_inline = true,
@@ -94,6 +106,7 @@ pub struct Region {
     captured: Vec<usize>,
     undefined: Option<u8>,
     store: Option<Decoded>,
+    inner_counter: Option<u8>,
     integer: bool,
     control_flow: bool,
     cyclic: bool,
@@ -130,6 +143,61 @@ impl Region {
         &self.outputs
     }
 
+    fn nested_counters(program: &Code<'_>, start: usize) -> Option<(u8, u8)> {
+        use Op::*;
+        let at = |i| program.at(start + i);
+        let zero = at(0)?;
+        let copy = at(1)?;
+        let clear = at(2)?;
+        let bound = at(3)?;
+        let inner = copy.a;
+        let outer = at(10)?.a;
+        let slots = [inner, outer, zero.a, bound.a];
+        if slots
+            .iter()
+            .enumerate()
+            .any(|(i, x)| slots[..i].contains(x))
+            || zero.op != Constant
+            || program.constant(zero.bc())? != 0.
+            || copy.op != Copy
+            || copy.b != zero.a
+            || clear.op != Empty
+            || clear.a != zero.a
+            || bound.op != LoadCell
+        {
+            return None;
+        }
+        for (pc, index, op, delta) in [
+            (3, inner, IfFalse, 4),
+            (7, inner, IfTrue, -4),
+            (11, outer, IfTrue, -14),
+        ] {
+            let load = at(pc)?;
+            let cmp = at(pc + 1)?;
+            let jump = at(pc + 2)?;
+            if load.op != LoadCell
+                || load.bc() != bound.bc()
+                || load.a != bound.a
+                || cmp.op != Less
+                || cmp.a != bound.a
+                || cmp.b != index
+                || cmp.c != bound.a
+                || jump.op != op
+                || jump.a != bound.a
+                || jump.displacement() != delta
+            {
+                return None;
+            }
+            if pc != 3 {
+                let inc = at(pc - 1)?;
+                if inc.op != Increment || inc.a != index || inc.b != index {
+                    return None;
+                }
+            }
+        }
+        Some((inner, zero.a))
+    }
+
     fn decode(
         program: &Code<'_>,
         start: usize,
@@ -152,6 +220,7 @@ impl Region {
             captured: Vec::new(),
             undefined: None,
             store: None,
+            inner_counter: None,
             booleans: Vec::new(),
             inline: None,
             linked: None,
@@ -167,6 +236,19 @@ impl Region {
                 ))
         {
             return None;
+        }
+        // Fold a side-effect-free inner count into the outer stride.
+        // Both loops must use the same immutable-for-this-entry bound.
+        if !leaf
+            && !disabled.stride
+            && end - start == 14
+            && callee.is_none()
+            && let Some((counter, temp)) = Self::nested_counters(program, start)
+        {
+            let mut outer = Self::decode(program, end - 4, end, false, None, disabled)?;
+            outer.inner_counter = Some(counter);
+            outer.undefined = Some(temp);
+            return Some(outer);
         }
         if (start..end - 2).any(|pc| {
             program
@@ -208,7 +290,20 @@ impl Region {
             while pc < base + 6 && program.at(pc)?.op == Copy {
                 pc += 1;
             }
-            let argc = (pc - base - 2) as u8;
+            // A single offset argument is safe to inline when the constant
+            // and the sum share the argument slot. Preserve the JS addition
+            // before any ToInt32 conversion in the callee.
+            let offset = !method
+                && !disabled.offset
+                && pc == base + 2
+                && program.at(pc)?.op == Constant
+                && program.at(pc + 1)?.op == Plus;
+            let argc = if offset {
+                pc += 2;
+                1
+            } else {
+                (pc - base - 2) as u8
+            };
             let call = program.at(pc)?;
             first = pc + 1;
             if (disabled.abi && argc > 1)
@@ -225,7 +320,16 @@ impl Region {
                 return None;
             }
             for i in 0..argc {
-                let arg = program.at(base + 2 + usize::from(i))?;
+                let mut arg = program.at(base + 2 + usize::from(i))?;
+                if offset {
+                    let add = program.at(base + 3)?;
+                    if arg.a != a + 2 || add.a != arg.a || add.c != arg.a {
+                        return None;
+                    }
+                    region.ops.push(arg);
+                    region.constants.push(program.constant(arg.bc())?);
+                    arg = add;
+                }
                 if arg.a != a + 2 + i || arg.b >= 240 || (a..a + 2 + argc).contains(&arg.b) {
                     return None;
                 }
@@ -329,7 +433,19 @@ impl Region {
             }
         }
         for pc in first..end - 1 {
-            let d = program.at(pc)?;
+            let mut d = program.at(pc)?;
+            // A successful store followed by an immediate read of the same
+            // cell yields the stored number. Keep a copy for exact fuel.
+            if leaf
+                && pc == end - 2
+                && let Some(store) = region.store
+            {
+                if d.op != LoadCell || d.bc() != store.bc() || d.a != store.a {
+                    return None;
+                }
+                d.op = Copy;
+                d.b = store.a;
+            }
             if callee.is_some() && d.a.max(d.b).max(d.c) >= 240 {
                 return None;
             }
@@ -373,7 +489,16 @@ impl Region {
                     0
                 }
                 // Only a terminal store of the result can be committed atomically.
-                StoreCell if leaf && pc == end - 2 && d.a == branch.a => {
+                StoreCell
+                    if leaf
+                        && region.store.is_none()
+                        && d.a == branch.a
+                        && (pc == end - 2
+                            || (!disabled.reload
+                                && pc == end - 3
+                                && cmp.op == LoadCell
+                                && cmp.bc() == d.bc())) =>
+                {
                     region.store = Some(d);
                     continue;
                 }
@@ -591,6 +716,14 @@ impl Task<'_> {
             while at < arg + 4 && self.program.at(at)?.op == Op::Copy {
                 at += 1;
             }
+            if !method
+                && !s.disabled.offset
+                && at == arg
+                && self.program.at(at)?.op == Op::Constant
+                && self.program.at(at + 1)?.op == Op::Plus
+            {
+                at += 2;
+            }
             let call = self.program.at(at)?;
             if at >= end - 2 || call.op != Op::Call || self.program.tail_call(at) {
                 return None;
@@ -780,7 +913,22 @@ impl Task<'_> {
         {
             return false;
         }
-        let mut limit = (*budget / width as u64).min(u64::from(s.poll_iterations));
+        let mut poll = u64::from(s.poll_iterations);
+        if r.inner_counter.is_some() {
+            let bound = cells[1];
+            // Six setup words, four words per inner iteration, four
+            // outer words. Only enter for whole rows within both limits.
+            if !exact_int(bound) || bound < 1. || (self.recycle && self.calls.depth() == 0) {
+                return false;
+            }
+            let trips = bound as u64;
+            poll /= trips + 1;
+            if poll == 0 || *budget < 10 + 4 * trips {
+                return false;
+            }
+            width = (10 + 4 * trips) as usize;
+        }
+        let mut limit = (*budget / width as u64).min(poll);
         let mut side_exit = false;
         let first = r.ops[0];
         if first.op == Op::GetLiteral {
@@ -882,6 +1030,9 @@ impl Task<'_> {
         }
         for &a in &r.outputs {
             slots[a as usize] = Value::Number(values[a as usize]);
+        }
+        if let Some(a) = r.inner_counter {
+            slots[a as usize] = Value::Number(cells[1]);
         }
         if let Some(a) = r.undefined {
             slots[a as usize] = Value::Undefined;

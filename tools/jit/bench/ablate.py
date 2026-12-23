@@ -11,6 +11,7 @@ from statistics import median
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('driver',type=Path)
 parser.add_argument('output',type=Path)
+parser.add_argument('--regressions',action='store_true',help='run the focused JIT regression matrix')
 parser.add_argument('--before',type=Path)
 parser.add_argument('--only',nargs='+',help='case names to repeat')
 parser.add_argument('--scripts', type=Path,default=Path('target/boa/benches/scripts'))
@@ -34,6 +35,18 @@ cases={
     'probes/ranges':['ranges','integer'],
     'probes/constants':['constants'],
 }
+if args.regressions:
+    cases = {
+        'basic/nested-loop': ['stride','pair_loop','fold_loop','offset'],
+        'closures/create': ['compact','parent'],
+        'closures/invoke': ['reload','compact'],
+        'probes/array': ['unroll','simd'],
+        'probes/lanes': ['simd','pair_loop'],
+        'probes/ranges': ['ranges','offset','offset,ranges'],
+        'probes/left-mask': ['ranges','integer'],
+        'probes/constants': ['constants','fold_loop'],
+    }
+
 def stats(line):
     return {name:int(x) for name,x in re.findall(r'(\w+): (\d+)',line)}
 
@@ -80,6 +93,7 @@ def batch(case,flags):
             native=end['native_fuel']-start['native_fuel']
             assert 0<=native<=paid
             results[key].update(start=start,end=end,paid=paid,hit=100*native/paid)
+        assert len({v['paid'] for v in results.values()})==1,case
         assert len({tuple(v[-1] for v in a['samples']) for a in results.values()})==1,case
         return results
 

@@ -260,6 +260,7 @@ fn forward_joins_keep_numeric_values_and_exact_fuel() {
 #[test]
 fn compiled_closures_recheck_the_owner_and_commit_once() {
     for source in [
+        "function make(x){return function(y){x+=y;return x}}let a=make(3),b=make(21),s=0;for(let i=0;i<50;i++)s+=a(2)+b(3);s",
         "function make(x){return function(y){return x+=y}}let a=make(3),b=make(21),s=0;for(let i=0;i<50;i++)s+=a(2)+b(3);s",
         "function make(x){return function(y){return function(){return x+y}}}let a=make(2)(3),b=make(10)(8),s=0;for(let i=0;i<50;i++)s+=a()+b();s",
     ] {
@@ -702,5 +703,67 @@ fn fresh_capture_projection_preserves_cuts() {
         }
         assert_eq!(b.jit_stats().parent_calls > 0, flags.is_empty());
         assert!(!b.set_jit_disabled(Default::default()));
+    }
+}
+
+#[test]
+fn exact_reductions_and_nested_counters_preserve_fuel() {
+    for source in [
+        "const n=11;function main(){for(let i=0;i<n;i++){for(let j=0;j<n;j++){}}}main()",
+        "let n=6.25;function main(){for(let i=0;i<n;i++){for(let j=0;j<n;j++){}}}main()",
+        "function f(n){let a=0,b=1;for(let i=0;i<n;i++){a+=i;b+=i}return a*3-b}f(83)",
+        "function f(n){let a=0.5,b=1;for(let i=0;i<n;i++){a+=i;b+=i}return a*3-b}f(83)",
+        "function f(n){let a=9007199254740992,b=1;for(let i=0;i<n;i++){a+=i;b+=i}return a*3-b}f(83)",
+        "function f(n){let a=0;for(let i=0;i<n;i++){let x=3,y=4;a+=x*y}return a}f(77)",
+        "let mix=function(x){return ((x&255)+100)*2};function f(){let a=0;for(let i=0;i<40;i++)a+=mix(i+1);return a}f()",
+        "let mix=function(x){return ((255&x)+100)*2};function f(){let a=0;for(let i=0;i<40;i++)a+=mix(i-1);return a}f()",
+        "function make(x,y){return function(z){x+=z;return y}}let f=make(2,5),s=0;for(let i=0;i<20;i++)s+=f(i);s",
+    ] {
+        let p = compile_script(source).unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        b.set_jit_poll_iterations(core::num::NonZeroU32::new(37).unwrap());
+        for cut in (0..850).step_by(7) {
+            let (mut x, mut y) = (cut, cut);
+            let result = a.resume(&mut x);
+            let paused = matches!(result, Progress::Paused);
+            assert_eq!(result, b.resume(&mut y), "{source} {cut}");
+            assert_eq!((x, a.position()), (y, b.position()), "{source} {cut}");
+            if paused {
+                let (mut x, mut y) = (10000, 10000);
+                assert_eq!(a.resume(&mut x), b.resume(&mut y), "{source} {cut}");
+                assert_eq!(x, y, "{source} {cut}");
+            }
+            a.restart().unwrap();
+            b.restart().unwrap();
+        }
+    }
+}
+
+#[test]
+fn low_mask_preserves_to_int32() {
+    for x in [
+        "-123.75",
+        "-4294967297",
+        "4294967299.5",
+        "4611686018427387904",
+        "1e100",
+        "-1e100",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+    ] {
+        let p = compile_script(&format!(
+            "function f(x,n){{let s=0;for(let i=0;i<n;i++)s+=x&1023;return s}}f({x},80)"
+        ))
+        .unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        let (mut left, mut right) = (10000, 10000);
+        assert_eq!(a.resume(&mut left), b.resume(&mut right), "{x}");
+        assert_eq!(left, right);
+        assert!(b.jit_stats().iterations > 0);
     }
 }

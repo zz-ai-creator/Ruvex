@@ -77,8 +77,8 @@ fn main() -> Result<(), String> {
         task.visit_jit_profile(|leaf, pc, h, bytes, reason| {
             if mode == "--jit-profile-json" {
                 eprintln!(
-                    r#"{{"leaf":{leaf},"pc":{pc},"status":"{reason}","code_bytes":{bytes},"attempts":{},"hits":{},"guards":{},"deopts":{},"fuel":{},"compile_ns":{},"total_ns":{}}}"#,
-                    h.attempts, h.hits, h.guards, h.deopts, h.native_fuel, h.compile_ns, h.total_ns
+                    r#"{{"leaf":{leaf},"pc":{pc},"status":"{reason}","code_bytes":{bytes},"period":{},"field_write":{},"folded_rows":{},"linked":{},"instructions":{},"calls":{},"jumps":{},"side_exit":{},"integer":{},"misses":{},"attempts":{},"hits":{},"guards":{},"deopts":{},"fuel":{},"compile_ns":{},"total_ns":{}}}"#,
+                    h.periodic,h.field_write,h.folded_rows,h.linked,h.instructions,h.calls,h.jumps,h.side_exit,h.integer,h.misses,h.attempts, h.hits, h.guards, h.deopts, h.native_fuel, h.compile_ns, h.total_ns
                 );
                 return;
             }

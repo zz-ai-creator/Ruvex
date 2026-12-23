@@ -5,12 +5,40 @@ use core::ffi::c_void;
 
 #[cfg(unix)]
 pub(super) fn map(code: &[u8]) -> Option<(*mut c_void, usize)> {
+    publish(code.len(), |_| Some(std::borrow::Cow::Borrowed(code)))
+}
+
+// Assemble both halves before RX publication. The caller only receives
+// the fixed child address for code generation, never for execution here.
+#[cfg(all(unix, feature = "jit"))]
+pub(super) fn pair(
+    child: &[u8],
+    lower: impl FnOnce(*mut c_void) -> Option<Vec<u8>>,
+) -> Option<(*mut c_void, usize)> {
+    if child.is_empty() || child.len() > 2048 {
+        return None;
+    }
+    publish(4096, |base| {
+        let mut parent = lower(base.wrapping_add(2048))?;
+        if parent.is_empty() || parent.len() > 2048 {
+            return None;
+        }
+        parent.resize(2048, 0);
+        parent.extend_from_slice(child);
+        Some(std::borrow::Cow::Owned(parent))
+    })
+}
+#[cfg(unix)]
+fn publish<'a>(
+    size: usize,
+    build: impl FnOnce(*mut c_void) -> Option<std::borrow::Cow<'a, [u8]>>,
+) -> Option<(*mut c_void, usize)> {
     // SAFETY: sysconf reads a constant platform property.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     if !page.is_power_of_two() {
         return None;
     }
-    let len = code.len().checked_next_multiple_of(page)?;
+    let len = size.checked_next_multiple_of(page)?;
     // SAFETY: Fresh private mapping of at least code.len() bytes. The
     // source is a distinct allocation. On any failure release exactly once.
     unsafe {
@@ -29,6 +57,13 @@ pub(super) fn map(code: &[u8]) -> Option<(*mut c_void, usize)> {
             libc::munmap(ptr, len);
             return None;
         }
+        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(ptr)))
+            .ok()
+            .flatten();
+        let Some(code) = code.filter(|v| !v.is_empty() && v.len() <= len) else {
+            libc::munmap(ptr, len);
+            return None;
+        };
         core::ptr::copy_nonoverlapping(code.as_ptr(), ptr.cast(), code.len());
         if libc::mprotect(ptr, len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
             libc::munmap(ptr, len);

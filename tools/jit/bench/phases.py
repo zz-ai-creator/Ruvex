@@ -31,6 +31,34 @@ ROUND_CASES = [
         35: 'basic/call-loop probes/shared',
         36: 'basic/call-loop probes/cse',
     },
+    {
+        37: 'basic/call-loop',
+        38: 'basic/call-loop probes/trunc',
+        39: 'basic/nested-loop probes/exit',
+        40: 'basic/nested-loop probes/xor',
+        41: 'basic/call-loop probes/shared',
+        42: 'basic/call-loop probes/cse closures/create closures/invoke properties/access',
+    },
+    {
+        43: 'basic/call-loop closures/invoke',
+        44: 'basic/nested-loop probes/licm',
+        45: 'basic/nested-loop probes/nested',
+        46: 'basic/call-loop probes/linked',
+        47: 'basic/nested-loop probes/array',
+    },
+    {
+        48: 'properties/access',
+        49: 'properties/access probes/write',
+        50: 'closures/create closures/invoke probes/capture probes/captures',
+        51: 'basic/call-loop probes/views probes/narrow',
+        52: 'strings/concat strings/replace json/stringify_deep probes/length',
+    },
+    {
+        53: 'basic/nested-loop probes/versions',
+        54: 'closures/invoke probes/shared',
+        55: 'closures/invoke probes/shared probes/packed',
+        56: 'basic/call-loop basic/nested-loop properties/access',
+    },
 ]
 
 
@@ -39,7 +67,7 @@ def main():
     parser.add_argument('driver')
     parser.add_argument('output', type=Path)
     parser.add_argument('--before', required=True)
-    parser.add_argument('--round', type=int, choices=range(1, 5))
+    parser.add_argument('--round', type=int, choices=range(1, len(ROUND_CASES) + 1))
     parser.add_argument('--cpu', default='2')
     parser.add_argument('--scripts', default='target/boa/benches/scripts')
     args = parser.parse_args()

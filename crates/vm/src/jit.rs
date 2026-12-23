@@ -45,8 +45,8 @@ pub trait Kernel {
 /// Per-task ablation controls. Cloned with the region for background tiers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Disabled {
-    pub phases: u32,
-    pub experimental: u32,
+    pub phases: u64,
+    pub experimental: u64,
     pub reload: bool,
     pub compact: bool,
     pub pair_loop: bool,
@@ -69,10 +69,25 @@ pub struct Disabled {
     pub property: bool,
     pub pic: bool,
 }
+#[inline(never)]
+fn math_target(
+    compiler: &dyn Compiler,
+    code: core::num::NonZeroU16,
+    disabled: Disabled,
+    check: fn(core::num::NonZeroU16, f64) -> Option<Slot>,
+) -> Option<usize> {
+    let id = compiler.unary_builtin(code)?;
+    if id > 6 || (id > 3 && !disabled.enabled(34)) {
+        return None;
+    }
+    check(code, 1.)?;
+    Some(usize::MAX - usize::from(id))
+}
 impl Disabled {
     pub fn enabled(self, phase: u32) -> bool {
-        (20..=36).contains(&phase)
-            && (!matches!(phase, 31 | 32) || self.experimental & (1 << (phase - 20)) != 0)
+        (20..=56).contains(&phase)
+            && (!matches!(phase, 31 | 32 | 36 | 38 | 39 | 42 | 44 | 47 | 53 | 54 | 56)
+                || self.experimental & (1 << (phase - 20)) != 0)
             && (self.phases & (1 << (phase - 20))) == 0
     }
 }
@@ -83,8 +98,14 @@ impl core::str::FromStr for Disabled {
         if !list.is_empty() {
             for name in list.split(',') {
                 match name {
-                    "+p31" => flags.experimental |= 1 << 11,
-                    "+p32" => flags.experimental |= 1 << 12,
+                    name if name.starts_with("+p") => {
+                        let p = name[2..]
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|p| (20..=56).contains(p))
+                            .ok_or("unknown experimental phase")?;
+                        flags.experimental |= 1 << (p - 20);
+                    }
                     "reload" => flags.reload = true,
                     "compact" => flags.compact = true,
                     "pair_loop" => flags.pair_loop = true,
@@ -110,7 +131,7 @@ impl core::str::FromStr for Disabled {
                         let phase = name
                             .strip_prefix('p')
                             .and_then(|s| s.parse::<u32>().ok())
-                            .filter(|p| (20..=36).contains(p))
+                            .filter(|p| (20..=56).contains(p))
                             .ok_or("unknown JIT optimization")?;
                         flags.phases |= 1 << (phase - 20);
                     }
@@ -133,6 +154,8 @@ pub struct Region {
     undefined: Option<u8>,
     store: Option<Decoded>,
     inner_counter: Option<u8>,
+    period: u8,
+    field_update: bool,
     chain: bool,
     side_exit: bool,
     virtual_body: Option<u16>,
@@ -154,6 +177,9 @@ impl Region {
     }
     pub fn writes_capture(&self) -> bool {
         self.store.is_some()
+    }
+    pub fn period(&self) -> u8 {
+        self.period
     }
     pub fn integer(&self) -> bool {
         self.integer
@@ -180,7 +206,7 @@ impl Region {
         &self.outputs
     }
 
-    fn nested_counters(program: &Code<'_>, start: usize) -> Option<(u8, u8)> {
+    fn nested_counters(program: &Code<'_>, start: usize, rectangular: bool) -> Option<(u8, u8)> {
         use Op::*;
         let at = |i| program.at(start + i);
         let zero = at(0)?;
@@ -213,7 +239,7 @@ impl Region {
             let cmp = at(pc + 1)?;
             let jump = at(pc + 2)?;
             if load.op != LoadCell
-                || load.bc() != bound.bc()
+                || ((pc != 11 || !rectangular) && load.bc() != bound.bc())
                 || load.a != bound.a
                 || cmp.op != Less
                 || cmp.a != bound.a
@@ -258,6 +284,8 @@ impl Region {
             undefined: None,
             store: None,
             inner_counter: None,
+            period: 0,
+            field_update: false,
             chain: false,
             side_exit: false,
             virtual_body: None,
@@ -298,13 +326,33 @@ impl Region {
         {
             return region.chain(program, start);
         }
+        if !leaf
+            && !disabled.property
+            && callee.is_none()
+            && disabled.enabled(49)
+            && end - start == 8
+            && program.at(start)?.op == Text
+        {
+            return region.field_write(program, start);
+        }
+        if !leaf
+            && !disabled.property
+            && !disabled.pic
+            && disabled.enabled(48)
+            && matches!(end - start, 11 | 12)
+            && program.at(end - 7)?.op == Get
+            && let Some(target) = callee
+        {
+            return region.periodic(program, start, end, target);
+        }
         // Fold a side-effect-free inner count into the outer stride.
-        // Both loops must use the same immutable-for-this-entry bound.
+        // Both loads must stay invariant for the entire entry.
         if !leaf
             && !disabled.stride
             && end - start == 14
             && callee.is_none()
-            && let Some((counter, temp)) = Self::nested_counters(program, start)
+            && let Some((counter, temp)) =
+                Self::nested_counters(program, start, disabled.enabled(45))
         {
             let mut outer = Self::decode(program, end - 4, end, false, None, disabled)?;
             outer.inner_counter = Some(counter);
@@ -345,13 +393,14 @@ impl Region {
             } else {
                 load.a
             };
-            // Up to four register arguments share the private ABI window.
+            // Up to six register arguments share the private ABI window.
             // Reject reads from any temporary overwritten during setup.
             let (pc, argc) = Self::arguments(program, base + 2, end, method, disabled)?;
             let call = program.at(pc)?;
             first = pc + 1;
             if (disabled.abi && argc > 1)
                 || a >= 234
+                || (argc > 4 && a > 232)
                 || (!method && (empty.op != Empty || empty.a != a + 1))
                 || (method && argc == 0)
                 || branch.a != a + 1
@@ -472,7 +521,16 @@ impl Region {
                     }
                     // Keep larger closed numeric functions out of line. The
                     // last 16 numeric slots form the private child ABI window.
-                    let inline_limit = if argc > 1 && !disabled.small_inline {
+                    let inline_limit = if disabled.enabled(46)
+                        && (2..=3).contains(&argc)
+                        && !disabled.small_inline
+                        && !inner.control_flow
+                        && inner.cells.is_empty()
+                        && inner.ops.iter().all(|d| {
+                            matches!(d.op, Plus | Minus | Times | Copy | Constant | Return)
+                        }) {
+                        32
+                    } else if argc > 1 && !disabled.small_inline {
                         16
                     } else {
                         8
@@ -687,6 +745,8 @@ struct Site {
     // Four independent polymorphic probes. Only positions survive calls.
     fields: [[u16; 4]; 4],
     exits: u8,
+    integer_hits: u8,
+    version_cooldown: u8,
     region: Region,
     hints: [u16; 4],
     heat: u32,
@@ -695,6 +755,16 @@ struct Site {
 }
 #[derive(Debug, Default)]
 pub struct Hotspot {
+    pub periodic: u8,
+    pub field_write: bool,
+    pub folded_rows: bool,
+    pub linked: bool,
+    pub instructions: usize,
+    pub calls: usize,
+    pub jumps: usize,
+    pub side_exit: bool,
+    pub integer: bool,
+    pub misses: u64,
     pub attempts: u64,
     pub hits: u64,
     pub guards: u64,
@@ -861,7 +931,8 @@ impl Task<'_> {
             None
         };
         let s = self.jit.as_mut().unwrap();
-        if (s.frozen || s.sites.len() >= 1024) && !s.sites.contains_key(&end) {
+        let fast = s.frozen && s.disabled.enabled(43);
+        if !fast && (s.frozen || s.sites.len() >= 1024) && !s.sites.contains_key(&end) {
             return false;
         }
         s.admit(false, end);
@@ -933,6 +1004,12 @@ impl Task<'_> {
                 && self.calls.current_effects().saved.is_none()
                 && let ruvex_heap::CallTarget::Native(code) = self.strings.call_target(h).ok()?
             {
+                if s.disabled.enabled(38) {
+                    return Some((
+                        math_target(&*s.compiler, code, s.disabled, self.library?.unary_number)?,
+                        None,
+                    ));
+                }
                 let id = s.compiler.unary_builtin(code)?;
                 if id > 6
                     || (id > 3 && !s.disabled.enabled(34))
@@ -968,33 +1045,50 @@ impl Task<'_> {
             let (pc, count, env) =
                 self.calls
                     .scalar_callback_body(&self.strings, &self.program, h, frame_size)?;
+            let count = if call.c > 4 && s.disabled.enabled(46) {
+                let ruvex_heap::CallTarget::Guest(f) = self.strings.call_target(h).ok()? else {
+                    return None;
+                };
+                usize::from(self.program.functions()[usize::from(f.index)].parameters)
+            } else {
+                count
+            };
             (count == usize::from(call.c)).then_some((pc, env))
         };
         let mut resolve = resolve;
-        let entry = s.sites.entry(end).or_insert_with(|| {
-            let Some(region) = Region::decode(
-                &self.program,
-                start,
-                end,
-                false,
-                resolve(&mut [0; 4]).map(|x| x.0),
-                s.disabled,
-            ) else {
-                s.stats.rejected += 1;
-                return None;
+        let entry = if fast {
+            let Some(site) = s.sites.get_mut(&end) else {
+                return false;
             };
-            Some(Site {
-                parent_safe: false,
-                last_used: 0,
-                fields: [[0; 4]; 4],
-                exits: 0,
-                region,
-                heat: 0,
-                hints: [0; 4],
-                kernel: None,
-                int_version: None,
+            site
+        } else {
+            s.sites.entry(end).or_insert_with(|| {
+                let Some(region) = Region::decode(
+                    &self.program,
+                    start,
+                    end,
+                    false,
+                    resolve(&mut [0; 4]).map(|x| x.0),
+                    s.disabled,
+                ) else {
+                    s.stats.rejected += 1;
+                    return None;
+                };
+                Some(Site {
+                    parent_safe: false,
+                    last_used: 0,
+                    fields: [[0; 4]; 4],
+                    exits: 0,
+                    integer_hits: 0,
+                    version_cooldown: 0,
+                    region,
+                    heat: 0,
+                    hints: [0; 4],
+                    kernel: None,
+                    int_version: None,
+                })
             })
-        });
+        };
         let Some(site) = entry else { return false };
         let r = &site.region;
         let mut width = width;
@@ -1086,7 +1180,32 @@ impl Task<'_> {
             };
             values[239] = v;
         }
+        let mut field = None;
+        if r.field_update {
+            let get = self.program.at(start + 1).unwrap();
+            let Value::Object(h) = slots[get.b as usize] else {
+                return false;
+            };
+            if Some(h) == self.calls.global || self.strings.has_realms() || self.calls.depth() == 0
+            {
+                return false;
+            }
+            let Some(key) = self.program.text(self.program.at(start).unwrap().bc()) else {
+                return false;
+            };
+            let Ok(Some(data)) = self.strings.own_hint(h, key, &mut site.hints[0]) else {
+                return false;
+            };
+            let Value::Number(x) = data.value else {
+                return false;
+            };
+            values[get.a as usize] = x;
+            field = Some((h, key, get.a));
+        }
         for &i in &r.inputs {
+            if r.field_update && i == r.ops[0].a {
+                continue;
+            }
             if (i == 239 && r.update.is_some()) || (r.chain && i >= 232) {
                 continue;
             }
@@ -1161,8 +1280,23 @@ impl Task<'_> {
             return false;
         }
         let mut poll = u64::from(s.poll_iterations);
+        let mut row_bound = cells[1];
         if r.inner_counter.is_some() {
-            let bound = cells[1];
+            if r.disabled.enabled(45) {
+                let Some(d) = self.program.at(start + 3) else {
+                    return false;
+                };
+                if d.bc() != r.ops[1].bc() {
+                    let Some(env) = self.calls.jit_env().1 else {
+                        return false;
+                    };
+                    let Ok(Some(Value::Number(v))) = self.strings.cell(env, d.b, d.c) else {
+                        return false;
+                    };
+                    row_bound = v;
+                }
+            }
+            let bound = row_bound;
             // Six setup words, four words per inner iteration, four
             // outer words. Only enter for whole rows within both limits.
             if !exact_int(bound) || bound < 1. || (self.recycle && self.calls.depth() == 0) {
@@ -1176,9 +1310,80 @@ impl Task<'_> {
             width = (10 + 4 * trips) as usize;
         }
         let mut limit = (*budget / width as u64).min(poll);
+        let mut periodic = None;
+        if r.period != 0 {
+            let Some((target, _)) = r.inline else {
+                return false;
+            };
+            let index = values[r.inputs[0] as usize];
+            let period = usize::from(r.period);
+            if !exact_int(index) || index < 0. || self.calls.depth() == 0 {
+                return false;
+            }
+            let k = self.program.at(end - 9).unwrap();
+            let get = self.program.at(end - 7).unwrap();
+            let array = if k.a == get.a {
+                slots[get.b as usize]
+            } else {
+                let load = self.program.at(start + 2).unwrap();
+                let Some(env) = self.calls.jit_env().1 else {
+                    return false;
+                };
+                let Ok(Some(v)) = self.strings.cell(env, load.b, load.c) else {
+                    return false;
+                };
+                v
+            };
+            let Value::Object(array) = array else {
+                return false;
+            };
+            let Some(items) = self.strings.dense_elements(array, 0..period) else {
+                return false;
+            };
+            let mut handles = [None; 32];
+            let initial = index as usize % period;
+            for (i, item) in items.enumerate() {
+                let Some(Value::Object(h)) = item else {
+                    return false;
+                };
+                if self.calls.global == Some(h) {
+                    return false;
+                }
+                let offset = (i + period - initial) % period;
+                handles[offset] = Some(h);
+                for col in 0..2 {
+                    let pc = target + col;
+                    let op = self.program.at(pc).unwrap();
+                    let Some(name) = self.program.text(self.program.literal(pc, op.c)) else {
+                        return false;
+                    };
+                    let Ok(Some(Value::Number(v))) = self.strings.load_cached_literal(
+                        h,
+                        name,
+                        &mut site.fields[col],
+                        self.calls.global,
+                    ) else {
+                        return false;
+                    };
+                    cells[16 + col * 32 + offset] = v;
+                }
+            }
+            if handles[..period].contains(&None) {
+                return false;
+            }
+            periodic = Some((handles, get.a, k.a, initial, period));
+        }
         let mut side_exit = false;
         let first = r.ops[0];
-        if first.op == Op::GetLiteral {
+        if first.op == Op::GetLiteral
+            && r.disabled.enabled(52)
+            && let Value::String(key) = slots[first.b as usize]
+            && self.program.text(self.program.literal(start, first.c))
+                == Some(&b"length".map(u16::from)[..])
+        {
+            cells[0] = text::string(key, &self.program, &self.strings).len() as f64;
+            s.stats.string_lengths += 1;
+        } else if first.op == Op::GetLiteral {
             let Value::Object(h) = slots[first.b as usize] else {
                 s.stats.guard_misses += 1;
                 return false;
@@ -1269,7 +1474,7 @@ impl Task<'_> {
                     return Some(64);
                 }
                 // A private conversion window amortizes dispatch for
-                // 32-bit views. Never borrow a detached/shared backing store.
+                // 8-, 16- and 32-bit views. Never borrow a detached/shared backing store.
                 if count == 64
                     && r.disabled.enabled(29)
                     && kernel.wide_windows()
@@ -1283,16 +1488,41 @@ impl Task<'_> {
                         / 64
                         * 64;
                     if n > 64
-                        && let Some(kind @ (Element::Int32 | Element::Uint32 | Element::Float32)) =
-                            self.strings.element(h).ok()?
+                        && let Some(kind) = self.strings.element(h).ok()?
+                        && (matches!(kind, Element::Int32 | Element::Uint32 | Element::Float32)
+                            || r.disabled.enabled(51)
+                                && matches!(
+                                    kind,
+                                    Element::Uint8
+                                        | Element::Int8
+                                        | Element::Uint8Clamped
+                                        | Element::Int16
+                                        | Element::Uint16
+                                ))
                     {
                         let buffer = self.strings.view_buffer(h).ok()??;
                         let range = self.strings.view_range(h).ok()??;
                         let view = self.strings.block(buffer).ok()??.bytes().ok()?.get(range)?;
-                        let begin = (i as usize).checked_mul(4)?;
-                        let bytes = view.get(begin..begin.checked_add(n * 4)?)?;
+                        let size = kind.size();
+                        let begin = (i as usize).checked_mul(size)?;
+                        let bytes = view.get(begin..begin.checked_add(n * size)?)?;
                         let out = s.converted.get_or_insert_with(|| Box::new([0; 8192]));
-                        for (src, dst) in bytes.chunks_exact(4).zip(out.chunks_exact_mut(8)) {
+                        for (src, dst) in bytes.chunks_exact(size).zip(out.chunks_exact_mut(8)) {
+                            if size < 4 {
+                                let v = match kind {
+                                    Element::Int8 => f64::from(src[0] as i8),
+                                    Element::Uint8 | Element::Uint8Clamped => f64::from(src[0]),
+                                    Element::Int16 => {
+                                        f64::from(i16::from_le_bytes(src.try_into().ok()?))
+                                    }
+                                    Element::Uint16 => {
+                                        f64::from(u16::from_le_bytes(src.try_into().ok()?))
+                                    }
+                                    _ => return None,
+                                };
+                                dst.copy_from_slice(&v.to_le_bytes());
+                                continue;
+                            }
                             let raw = src.try_into().ok()?;
                             let v = match kind {
                                 Element::Int32 => f64::from(i32::from_le_bytes(raw)),
@@ -1342,6 +1572,26 @@ impl Task<'_> {
         if n == 0 || n > limit || (taken && n != limit && !r.side_exit) {
             return false;
         }
+        if let Some((h, key, a)) = field
+            && !matches!(
+                self.strings.replace_cached_literal(
+                    h,
+                    key,
+                    Value::Number(values[a as usize]),
+                    &mut site.fields[0]
+                ),
+                Ok(true)
+            )
+        {
+            return false;
+        }
+        if let Some((handles, obj, tmp, initial, period)) = periodic {
+            let offset = (n as usize - 1) % period;
+            slots[obj as usize] = Value::Object(handles[offset].unwrap());
+            if tmp != obj {
+                slots[tmp as usize] = Value::Number(((initial + offset) % period) as f64);
+            }
+        }
         if let Some(d) = r.update {
             let Some(env) = closure else {
                 return false;
@@ -1370,7 +1620,7 @@ impl Task<'_> {
             slots[a as usize] = Value::Object(h);
         }
         if let Some(a) = r.inner_counter {
-            slots[a as usize] = Value::Number(cells[1]);
+            slots[a as usize] = Value::Number(row_bound);
         }
         if let Some(a) = r.undefined {
             slots[a as usize] = Value::Undefined;
@@ -1468,6 +1718,8 @@ impl State {
             self.stats.evictions += 1;
             s.heat = 0;
             s.exits = 0;
+            s.integer_hits = 0;
+            s.version_cooldown = 0;
         }
     }
     fn tick(&self) -> u64 {
@@ -1480,6 +1732,25 @@ impl State {
             return;
         }
         let h = map.entry((leaf, pc)).or_default();
+        if self.disabled.enabled(37) {
+            h.misses += u64::from(!hit);
+            if let Some(Some(site)) = (if leaf { &self.leaves } else { &self.sites }).get(&pc) {
+                let r = &site.region;
+                h.periodic = r.period;
+                h.field_write = r.field_update;
+                h.folded_rows = r.inner_counter.is_some();
+                h.linked = r.linked.is_some();
+                h.instructions = r.instructions().len();
+                h.calls = r.instructions().iter().filter(|d| d.op == Op::Call).count();
+                h.jumps = r
+                    .instructions()
+                    .iter()
+                    .filter(|d| matches!(d.op, Op::Jump | Op::IfTrue | Op::IfFalse))
+                    .count();
+                h.side_exit = r.side_exit();
+                h.integer = r.integer();
+            }
+        }
         h.attempts += 1;
         h.hits += u64::from(hit);
         h.total_ns += elapsed;
@@ -1584,6 +1855,8 @@ impl State {
                     last_used: 0,
                     fields: [[0; 4]; 4],
                     exits: 0,
+                    integer_hits: 0,
+                    version_cooldown: 0,
                     region,
                     heat: 0,
                     hints: [0; 4],
@@ -1608,7 +1881,11 @@ impl State {
                 self.stats.compiled += 1;
                 self.stats.widenings += 1;
                 self.stats.compile_ns = self.stats.compile_ns.saturating_add(k.compile_ns());
-                if self.disabled.enabled(31) && self.stats.code_bytes + old <= self.cap {
+                if self.disabled.enabled(31)
+                    && (!self.disabled.enabled(53)
+                        || site.integer_hits >= 16 && old <= self.cap / 8)
+                    && self.stats.code_bytes + old <= self.cap
+                {
                     site.int_version = site.kernel.take();
                     self.stats.code_bytes += old;
                 }
@@ -1736,12 +2013,29 @@ impl State {
             };
             cells[i] = x;
         }
+        // Specialized dispatch is bounded even for long runs of fractions.
+        let adaptive = self.disabled.enabled(53) && site.int_version.is_some();
+        let probe = !adaptive || site.version_cooldown == 0;
         let narrow = site.int_version.as_ref().filter(|_| {
-            r.inputs
-                .iter()
-                .all(|&a| exact_int(self.scratch[a as usize]))
+            probe && {
+                r.inputs
+                    .iter()
+                    .all(|&a| exact_int(self.scratch[a as usize]))
+            }
         });
         let int_hit = narrow.is_some_and(|k| k.run(&mut self.scratch, cells, 1) == (1, false));
+        if adaptive {
+            site.version_cooldown = if int_hit {
+                0
+            } else if probe {
+                15
+            } else {
+                site.version_cooldown - 1
+            };
+        }
+        if r.integer && self.disabled.enabled(53) {
+            site.integer_hits = site.integer_hits.saturating_add(1);
+        }
         // The integer backend stores only on success. Overflow can retry
         // the wide mapping without re-entering guest dispatch.
         if !int_hit && site.kernel.as_ref()?.run(&mut self.scratch, cells, 1) != (1, false) {

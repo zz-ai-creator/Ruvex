@@ -111,7 +111,21 @@ impl Kernel for Tier {
             .edge
             .filter(|_| n >= 128 && skips.saturating_mul(10) >= n.saturating_mul(9))
             .map(|pc| pc + 1);
-        let threshold = if source.disabled().enabled(32) && source.writes_capture() {
+        let adaptive = source.disabled().enabled(54);
+        let threshold = if adaptive && source.writes_capture() {
+            32768
+        } else if adaptive
+            && source.instructions().len() <= 6
+            && !source.control_flow()
+            && source
+                .instructions()
+                .last()
+                .is_some_and(|op| op.op == Return)
+        {
+            20000
+        } else if adaptive && source.cyclic() {
+            750
+        } else if source.disabled().enabled(32) && source.writes_capture() {
             // A very short accumulator only amortizes optimizing its
             // register traffic if it recurs thousands of times.
             8192
@@ -123,7 +137,8 @@ impl Kernel for Tier {
             5000
         };
         if self.heat < threshold
-            && self.heat.saturating_mul(source.instructions().len() as u64) < 50000
+            && self.heat.saturating_mul(source.instructions().len() as u64)
+                < if adaptive { 120000 } else { 50000 }
         {
             return None;
         }

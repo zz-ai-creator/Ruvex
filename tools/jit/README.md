@@ -292,3 +292,60 @@ that compile counts, compile time and promotion counts are unchanged
 during timing. Use the old process for the cumulative comparison and
 the pN process to isolate each change. A Boa control with no eligible
 site does not establish a speedup. Synthetic probes are separate files.
+
+### Phases 37–56
+
+Run rounds 5 through 8 with the same drivers as above. For example,
+
+```sh
+python3 -B tools/jit/bench/phases.py NEW_DRIVER OUT --before OLD_DRIVER --round 7
+python3 -B tools/jit/bench/ablate.py NEW_DRIVER FINAL --before OLD_DRIVER --production --only basic/call-loop properties/access
+python3 -B tools/jit/bench/inspect_regions.py CLI tools/jit/bench/probes/nested.js DUMP
+```
+
+Use fresh output directories. The first four round numbers retain the
+20–36 experiments. In per-phase mode the arm called default explicitly
+opts into the measured phase. Both arms disable later phases. For 42
+both enable 36, for 53 both enable 31, and for 54 both enable 32 and
+exclude 23 to expose short methods. For 37 both profile. In production
+mode default uses unmodified policy, prior excludes 37–56 and restores
+36, before runs the old binary, and interpreter omits JIT installation.
+Use --no-interpreter to repeat without the slow control. A policy switch
+cannot reverse changes in host layout or in the size of Rust structures.
+Use the old binary to measure the net effect.
+
+The experimental set is 31, 32, 36, 38, 39, 42, 44, 47, 53, 54 and 56.
+Use +pN to opt in and pN to exclude. Phase 36 now requires opt-in.
+The phase mask uses 64 bits. CLI diagnostics require the jit feature.
+inspect_regions.py uses GNU objdump on Linux x86-64 and expects a script
+defining main. It collects normal counters separately because IR dump
+mode bypasses compact emission. Hashes describe initial Cranelift code,
+not background promotions. Absolute child addresses can vary.
+
+| Round | Phase | Implementation and boundary |
+|---|---|---|
+| 5 | 37 | Add instruction, branch, call, missed-entry and region metadata to the opt-in profiler. Dump machine bytes with IR. A miss can include cold dispatch. |
+| 5 | 38 | Isolate the unary native target check from guest resolution. Revalidate on every entry. |
+| 5 | 39 | Merge outgoing jumps into a cold header reconstruction block. Retain every output required for replay. |
+| 5 | 40 | Bound signed bitwise induction once per slice. Keep the checked scalar fallback. |
+| 5 | 41 | Prefer direct compact mappings over sharing. Exclude 41 to test the weak page cache from 35. |
+| 5 | 42 | Limit local expression reuse to nearby multiplies and divisions under 36. |
+| 6 | 43 | Frozen loop sites use one lookup and skip admission. A missing site stays interpreted. |
+| 6 | 44 | Hoist pure arithmetic over stable numeric live-ins and entry snapshots in straight loops. |
+| 6 | 45 | Fold rectangular empty counter loops with distinct immutable cell bounds. Charge whole rows and restore both counters. |
+| 6 | 46 | Support up to six checked arguments and increase the inlining budget for simple two- or three-argument leaves. |
+| 6 | 47 | Choose two scalar pairs or four vector pairs per group in 64-element windows. Preserve addition order. |
+| 7 | 48 | For dense arrays indexed by a nonnegative unit counter modulo 1–32, validate every element and two numeric field reads at entry. Only a pure leaf returning their sum qualifies. Use bounded private tables and restore the last receiver and remainder. |
+| 7 | 49 | Fuse a writable numeric field update with a counted loop and commit once per successful slice. Failed writes resume at the original header. |
+| 7 | 50 | Expand arithmetic for single-use closures over two fresh captures. No escaping reference is allowed. |
+| 7 | 51 | Add private conversion windows for signed and unsigned 8- and 16-bit views including clamped bytes. No raw write access. |
+| 7 | 52 | Guard string length at loop entry. General string operations and JSON stay in the runtime. |
+| 8 | 53 | Require prior integer successes and space for a second version. Back off after misses. |
+| 8 | 54 | Distinguish tiny leaves, captured writes and cyclic functions in the promotion policy. |
+| 8 | 55 | On Unix pack a linked parent and child of at most 2 KiB each into one RX allocation. Fall back to separate mappings. Never republish a linked parent independently. |
+| 8 | 56 | Try the native ISA speed pipeline at initial compilation for control flow and periodic gathers. |
+
+Timing and diagnostic runs are independent. Profile fields describe the
+decoded plan, not a count of retired hardware instructions. Native fuel
+includes charges for fused operations, including guarded data prepared
+by the host. Check results, fuel, guards and actual elapsed time together.

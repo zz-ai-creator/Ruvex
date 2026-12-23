@@ -87,7 +87,7 @@ impl Backend {
     fn lower_linked(
         &self,
         r: &Region,
-        child: Option<&Mapping>,
+        child: Option<*mut libc::c_void>,
         cold: Option<usize>,
     ) -> Option<Vec<u8>> {
         let mut ctx = Context::new();
@@ -148,7 +148,14 @@ impl Backend {
             let ptr = b.block_params(group)[1];
             let left = b.block_params(group)[2];
             let mut last = None;
-            for i in 0..32 {
+            // Each host window contains a multiple of 64 elements. Smaller
+            // groups reduce code size without reordering floating-point additions.
+            let pairs = if r.disabled().enabled(47) {
+                if r.disabled().simd { 2 } else { 4 }
+            } else {
+                32
+            };
+            for i in 0..pairs {
                 let (lo, hi) = if r.disabled().simd {
                     (
                         b.ins().load(F64, flags, ptr, 16 * i),
@@ -162,9 +169,9 @@ impl Backend {
                 sum = b.ins().fadd(sum, hi);
                 last = Some(hi);
             }
-            let remaining = b.ins().iadd_imm(left, -64);
+            let remaining = b.ins().iadd_imm(left, -2 * i64::from(pairs));
             let again = b.ins().icmp_imm(IntCC::SignedGreaterThan, remaining, 0);
-            let next_ptr = b.ins().iadd_imm(ptr, 512);
+            let next_ptr = b.ins().iadd_imm(ptr, 16 * i64::from(pairs));
             b.ins().brif(
                 again,
                 group,
@@ -378,6 +385,19 @@ impl Backend {
             // unknown writes and at joins. Keep the original instruction
             // stream for precise fuel and for reconstructing every output.
             let mut facts = [None::<f64>; 256];
+            // Only definitions local to this iteration and immutable live-ins
+            // qualify. A backedge register is never an invariant input.
+            let mut stable = [None; 256];
+            let hoist = r.disabled().enabled(44)
+                && !r.control_flow()
+                && r.instructions().last()?.op != Return;
+            if hoist {
+                for &slot in r.inputs() {
+                    if !r.instructions().iter().any(|op| op.a == slot) {
+                        stable[slot as usize] = Some(b.use_var(vars[slot as usize]));
+                    }
+                }
+            }
             let mut invariant = Vec::with_capacity(r.instructions().len());
             for (i, d) in r.instructions().iter().enumerate() {
                 let x = facts[d.b as usize];
@@ -399,7 +419,7 @@ impl Backend {
                 }
                 .filter(|v| v.is_finite());
                 facts[d.a as usize] = known;
-                invariant.push(match d.op {
+                let mut fixed = match d.op {
                     Constant => Some(b.ins().f64const(r.constants()[i])),
                     GetLiteral | LoadCell => {
                         Some(
@@ -408,7 +428,23 @@ impl Backend {
                         )
                     }
                     _ => known.map(|v| b.ins().f64const(v)),
-                });
+                };
+                if hoist {
+                    let x = stable[d.b as usize];
+                    let y = stable[d.c as usize];
+                    if fixed.is_none() {
+                        fixed = match (d.op, x, y) {
+                            (Copy | Positive | ToNumeric, x, _) => x,
+                            (Plus, Some(x), Some(y)) => Some(b.ins().fadd(x, y)),
+                            (Minus, Some(x), Some(y)) => Some(b.ins().fsub(x, y)),
+                            (Times, Some(x), Some(y)) => Some(b.ins().fmul(x, y)),
+                            (Quotient, Some(x), Some(y)) => Some(b.ins().fdiv(x, y)),
+                            _ => None,
+                        };
+                    }
+                    stable[d.a as usize] = fixed;
+                }
+                invariant.push(fixed);
             }
             reduction::emit(&mut b, r, regs, limit, &vars, &invariant, &facts);
             // Carry a pair of independent accumulators across backedges.
@@ -458,6 +494,7 @@ impl Backend {
             };
             // An external branch resumes at the last completed header.
             // Capture SSA values, not addresses into the guest frame.
+            let restore = (r.side_exit() && r.disabled().enabled(39)).then(|| b.create_block());
             let snapshot = r.side_exit().then(|| {
                 let words: Vec<_> = r
                     .outputs()
@@ -545,7 +582,10 @@ impl Backend {
                         b.use_var(vars[d.b as usize]),
                         b.use_var(vars[d.c as usize]),
                     );
-                    if let Some(&value) = expressions.get(&k) {
+                    if let Some(&(value, at)) = expressions.get(&k)
+                        && (!r.disabled().enabled(42)
+                            || (i - at <= 6 && matches!(d.op, Times | Quotient)))
+                    {
                         b.def_var(vars[d.a as usize], value);
                         continue;
                     }
@@ -591,7 +631,9 @@ impl Backend {
                         let region = r.linked()?;
                         if region.control_flow()
                             || region.integer()
-                            || region.inputs().iter().any(|x| !(2..6).contains(x))
+                            || region.inputs().iter().any(|x| {
+                                !(2..if r.disabled().enabled(46) { 8 } else { 6 }).contains(x)
+                            })
                             || region.outputs() != [d.c]
                             || d.c >= 16
                             || region.instructions().last()?.op != Return
@@ -609,7 +651,7 @@ impl Backend {
                                 .iter()
                                 .map(|&i| b.use_var(vars[240 + usize::from(i)]))
                                 .collect();
-                            let addr = b.ins().iconst(I64, child?.ptr as i64);
+                            let addr = b.ins().iconst(I64, child? as i64);
                             let call = b.ins().call_indirect(signature, addr, &args);
                             b.inst_results(call)[0]
                         } else {
@@ -624,7 +666,7 @@ impl Backend {
                                 );
                             }
                             let signature = b.import_signature(b.func.signature.clone());
-                            let addr = b.ins().iconst(I64, child?.ptr as i64);
+                            let addr = b.ins().iconst(I64, child? as i64);
                             let one = b.ins().iconst(I64, 1);
                             b.ins()
                                 .call_indirect(signature, addr, &[window, cells, one]);
@@ -650,17 +692,25 @@ impl Backend {
                         let distance = d.displacement();
                         let at = (i + 1).checked_add_signed(distance as isize)?;
                         if at >= r.instructions().len() && d.op == Jump {
-                            let (words, refund) = snapshot.as_ref()?;
-                            for &(slot, v) in words {
-                                b.ins()
-                                    .store(MemFlags::trusted(), v, regs, 8 * i32::from(slot));
+                            if let Some(block) = restore {
+                                b.ins().jump(block, &[]);
+                            } else {
+                                let (words, refund) = snapshot.as_ref()?;
+                                for &(slot, v) in words {
+                                    b.ins().store(
+                                        MemFlags::trusted(),
+                                        v,
+                                        regs,
+                                        8 * i32::from(slot),
+                                    );
+                                }
+                                let refund = b.ins().fcvt_from_sint(F64, *refund);
+                                b.ins().store(MemFlags::trusted(), refund, regs, 255 * 8);
+                                let n = b.ins().isub(limit, left);
+                                let bits = b.ins().ishl_imm(n, 1);
+                                let result = b.ins().bor_imm(bits, 1);
+                                b.ins().return_(&[result]);
                             }
-                            let refund = b.ins().fcvt_from_sint(F64, *refund);
-                            b.ins().store(MemFlags::trusted(), refund, regs, 255 * 8);
-                            let n = b.ins().isub(limit, left);
-                            let bits = b.ins().ishl_imm(n, 1);
-                            let result = b.ins().bor_imm(bits, 1);
-                            b.ins().return_(&[result]);
                             continue;
                         }
                         let target = *blocks.get(at)?;
@@ -697,6 +747,31 @@ impl Backend {
                             b.ins().brif(flag, target, &[], blocks[i + 1], &[]);
                         }
                         continue;
+                    }
+                    Rem if r.period() != 0 && d.c < 2 => {
+                        let offset = b.ins().isub(limit, left);
+                        let p = i64::from(r.period());
+                        let offset = if p > 0 && p <= 32 {
+                            // 0 <= offset < 2^24. Rounding 2^32/p up adds
+                            // less than 1/256 to the quotient, below 1/p.
+                            // Avoid a trapping hardware divide in the native region.
+                            if (p as u64).is_power_of_two() {
+                                b.ins().band_imm(offset, p - 1)
+                            } else {
+                                let magic = (1u64 << 32).div_ceil(p as u64);
+                                let wide = b.ins().imul_imm(offset, magic as i64);
+                                let q = b.ins().ushr_imm(wide, 32);
+                                let used = b.ins().imul_imm(q, p);
+                                b.ins().isub(offset, used)
+                            }
+                        } else {
+                            return None;
+                        };
+                        let offset = b.ins().band_imm(offset, 31);
+                        let offset = b.ins().ishl_imm(offset, 3);
+                        let ptr = b.ins().iadd(cells, offset);
+                        b.ins()
+                            .load(F64, MemFlags::trusted(), ptr, 128 + 256 * i32::from(d.c))
                     }
                     Get => {
                         let offset = b.ins().isub(limit, left);
@@ -757,7 +832,7 @@ impl Backend {
                     }
                 };
                 if let Some(k) = key {
-                    expressions.insert(k, value);
+                    expressions.insert(k, (value, i));
                 }
                 b.def_var(vars[d.a as usize], value);
                 if r.control_flow() {
@@ -765,6 +840,22 @@ impl Backend {
                 }
             }
             if r.control_flow() {
+                if let Some(block) = restore {
+                    b.switch_to_block(block);
+                    b.set_cold_block(block);
+                    b.seal_block(block);
+                    let (words, refund) = snapshot.as_ref()?;
+                    for &(slot, v) in words {
+                        b.ins()
+                            .store(MemFlags::trusted(), v, regs, 8 * i32::from(slot));
+                    }
+                    let refund = b.ins().fcvt_from_sint(F64, *refund);
+                    b.ins().store(MemFlags::trusted(), refund, regs, 255 * 8);
+                    let n = b.ins().isub(limit, left);
+                    let bits = b.ins().ishl_imm(n, 1);
+                    let result = b.ins().bor_imm(bits, 1);
+                    b.ins().return_(&[result]);
+                }
                 let last = *blocks.last()?;
                 b.switch_to_block(last);
                 if r.cyclic() {
@@ -831,8 +922,15 @@ impl Backend {
         if self.dump {
             eprintln!("{}", ctx.func.display())
         }
+        // Use the host ISA speed pipeline only for branch-heavy regions.
+        let speed = if r.disabled().enabled(56) && (r.control_flow() || r.period() > 0) {
+            Self::with_level(false, "speed")
+        } else {
+            None
+        };
+        let isa = speed.as_ref().map_or(&self.isa, |host| &host.isa);
         let code = ctx
-            .compile(&*self.isa, &mut Default::default())
+            .compile(&**isa, &mut Default::default())
             .map_err(|e| {
                 if self.dump {
                     eprintln!("{e:?}")
@@ -845,6 +943,13 @@ impl Backend {
                 code.buffer.relocs(),
                 code.buffer.traps()
             )
+        }
+        if self.dump && r.disabled().enabled(37) {
+            eprint!("machine=");
+            for byte in code.code_buffer() {
+                eprint!("{byte:02x}");
+            }
+            eprintln!();
         }
         if !code.buffer.relocs().is_empty() || !code.buffer.traps().is_empty() {
             return None;
@@ -879,7 +984,9 @@ impl Compiler for Backend {
                     && (!r.disabled().enabled(32) || !r.writes_capture())
                     && r.instructions().len() <= 6
                     && r.instructions().iter().any(|d| d.op == LoadCell));
-            if compact && r.disabled().enabled(35) {
+            // Sharing is opt-in on the new policy: keep the direct Mapping
+            // entry for compact hot leaves unless sharing has been requested.
+            if compact && r.disabled().enabled(35) && !r.disabled().enabled(41) {
                 if let Some(page) = self.pages.get(&bytes).and_then(|p| p.upgrade()) {
                     return Some(Box::new(Shared(page, start.elapsed().as_nanos() as u64)));
                 }
@@ -907,11 +1014,29 @@ impl Compiler for Backend {
                 } else {
                     self.lower(leaf)?
                 };
+                // Reserve the child at the end of one unpublished page.
+                // Fall back to independent mappings when either body does not fit.
+                #[cfg(unix)]
+                if r.disabled().enabled(55)
+                    && code.len() <= 2048
+                    && !code.is_empty()
+                    && let Some((ptr, len)) =
+                        platform::pair(&code, |entry| self.lower_linked(r, Some(entry), None))
+                {
+                    return Some(Mapping {
+                        ptr,
+                        len,
+                        child: None,
+                        ns: 0,
+                        window: false,
+                    });
+                }
                 Some(Box::new(Mapping::new(&code)?))
             } else {
                 None
             };
-            let mut parent = Mapping::new(&self.lower_linked(r, child.as_deref(), None)?)?;
+            let mut parent =
+                Mapping::new(&self.lower_linked(r, child.as_ref().map(|m| m.ptr), None)?)?;
             parent.child = child;
             Some(parent)
         }))
@@ -928,7 +1053,7 @@ impl Compiler for Backend {
         }
         // Absolute child addresses are private to this mapping and must
         // never enter the asynchronous byte-code publication path.
-        if result.child.is_some() || r.disabled().promotion {
+        if r.linked().is_some() || r.disabled().promotion {
             return Some(Box::new(result));
         }
         Some(Box::new(tier::Tier::new(result, r, self.worker.clone())))

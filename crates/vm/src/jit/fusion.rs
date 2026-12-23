@@ -10,9 +10,17 @@ impl Region {
         method: bool,
         flags: Disabled,
     ) -> Option<(usize, u8)> {
+        if flags.enabled(48)
+            && !method
+            && matches!(end - start, 9 | 10)
+            && p.at(end - 7)?.op == Get
+            && p.at(end - 6)?.op == Call
+        {
+            return Some((end - 6, 1));
+        }
         let mut pc = start;
         let mut n = 0;
-        while n < 4 && pc < end {
+        while n < (if flags.enabled(46) { 6 } else { 4 }) && pc < end {
             match p.at(pc)?.op {
                 LoadCell
                     if flags.enabled(24)
@@ -44,7 +52,183 @@ impl Region {
         Some((pc, n))
     }
 
-    // The child reads exactly two fresh captures and its sole argument.
+    // The numeric child and its caller have no stores or observable
+    // operations between reads. Snapshot at most 32 dense own receivers.
+    // Rem here is a private periodic gather, never a guest remainder.
+    pub(super) fn periodic(
+        mut self,
+        p: &Code<'_>,
+        start: usize,
+        end: usize,
+        target: usize,
+    ) -> Option<Self> {
+        let load = p.at(start)?;
+        let empty = p.at(start + 1)?;
+        let k = p.at(end - 9)?;
+        let rem = p.at(end - 8)?;
+        let get = p.at(end - 7)?;
+        let call = p.at(end - 6)?;
+        let add = p.at(end - 5)?;
+        let inc = p.at(end - 4)?;
+        let bound = p.at(end - 3)?;
+        let cmp = p.at(end - 2)?;
+        let jump = p.at(end - 1)?;
+        let x = p.at(target)?;
+        let y = p.at(target.checked_add(1)?)?;
+        let op = p.at(target + 2)?;
+        let ret = p.at(target + 3)?;
+        let from_cell = end - start == 12;
+        let a = load.a;
+        let index = inc.a;
+        let sum = add.a;
+        let obj = get.a;
+        if a > 230
+            || load.op != LoadCell
+            || empty.op != Empty
+            || empty.a != a + 1
+            || k.op != Constant
+            || rem.op != Rem
+            || rem.c != k.a
+            || rem.a != k.a
+            || rem.b != index
+            || get.op != Get
+            || get.c != k.a
+            || obj != a + 2
+            || call.op != Call
+            || call.a != a
+            || call.b != a
+            || call.c != 1
+            || add.op != Plus
+            || add.b != sum
+            || add.c != a
+            || inc.op != Increment
+            || inc.b != index
+            || bound.op != LoadCell
+            || bound.a != empty.a
+            || cmp.op != Less
+            || cmp.c != bound.a
+            || cmp.b != index
+            || jump.op != IfTrue
+            || jump.a != empty.a
+            || x.op != GetLiteral
+            || y.op != GetLiteral
+            || x.b != 2
+            || y.b != 2
+            || x.a < 3
+            || y.a < 3
+            || x.a == y.a
+            || op.op != Plus
+            || op.b != x.a
+            || op.c != y.a
+            || ret.op != Return
+            || ret.a != op.a
+        {
+            return None;
+        }
+        let mut slots = [
+            a,
+            empty.a,
+            obj,
+            index,
+            sum,
+            if from_cell { k.a } else { get.b },
+        ];
+        if slots.iter().any(|&v| v >= 239) {
+            return None;
+        }
+        slots.sort_unstable();
+        if slots.windows(2).any(|v| v[0] == v[1]) {
+            return None;
+        }
+        if from_cell {
+            let array = p.at(start + 2)?;
+            if array.op != LoadCell || array.a != obj || get.b != obj {
+                return None;
+            }
+        } else if k.a != obj {
+            return None;
+        }
+        let period = p.constant(k.bc())?;
+        if !(1.0..=32.0).contains(&period) || period != f64::from(period as u8) {
+            return None;
+        }
+        self.period = period as u8;
+        self.inline = Some((target, 4));
+        self.inputs.extend([index, sum]);
+        self.outputs.extend([a, index, sum]);
+        self.ops.extend([
+            Decoded {
+                op: Rem,
+                a,
+                b: 0,
+                c: 0,
+            },
+            Decoded {
+                op: Rem,
+                a: 239,
+                b: 0,
+                c: 1,
+            },
+            Decoded {
+                op: Plus,
+                a,
+                b: a,
+                c: 239,
+            },
+            add,
+            inc,
+            bound,
+            cmp,
+            jump,
+        ]);
+        self.cells.push(5);
+        self.constants.resize(8, 0.);
+        Some(self)
+    }
+    pub(super) fn field_write(mut self, p: &Code<'_>, s: usize) -> Option<Self> {
+        let key = p.at(s)?;
+        let get = p.at(s + 1)?;
+        let op = p.at(s + 2)?;
+        let set = p.at(s + 3)?;
+        let inc = p.at(s + 4)?;
+        let bound = p.at(s + 5)?;
+        let cmp = p.at(s + 6)?;
+        let jump = p.at(s + 7)?;
+        let mut slots = [get.a, get.b, key.a, inc.a];
+        slots.sort_unstable();
+        if slots.windows(2).any(|v| v[0] == v[1])
+            || get.op != Get
+            || get.c != key.a
+            || !matches!(op.op, Plus | Minus | Times)
+            || op.a != get.a
+            || op.b != get.a
+            || op.c != inc.a
+            || !matches!(set.op, Set | StrictSet)
+            || set.a != get.b
+            || set.b != key.a
+            || set.c != op.a
+            || inc.op != Increment
+            || inc.b != inc.a
+            || bound.op != Constant
+            || bound.a != key.a
+            || cmp.op != Less
+            || cmp.b != inc.a
+            || cmp.c != bound.a
+            || jump.op != IfTrue
+            || jump.a != key.a
+        {
+            return None;
+        }
+        self.field_update = true;
+        self.inputs.push(inc.a);
+        self.inputs.push(op.a);
+        self.outputs.extend([inc.a, op.a]);
+        self.ops.extend([op, inc, bound, cmp, jump]);
+        self.constants
+            .extend([0., 0., p.constant(bound.bc())?, 0., 0.]);
+        Some(self)
+    }
+    // The child reads exactly two fresh numeric captures and its sole argument.
     // The only successor outside the loop returns the numeric sum. No
     // reference survives to observe an elided activation, even on a cut:
     // the next header starts by replacing both cells.
@@ -84,7 +268,8 @@ impl Region {
             || at(2)?.c != init.b
             || at(3)?.op != Constant
             || at(3)?.a != t
-            || at(4)?.op != Times
+            || !(at(4)?.op == Times
+                || self.disabled.enabled(50) && matches!(at(4)?.op, Plus | Minus | Quotient))
             || at(4)?.a != t
             || at(4)?.b != i
             || at(4)?.c != t
@@ -141,11 +326,13 @@ impl Region {
             || a.a == b.a
             || a.a <= 2
             || b.a <= 2
-            || child(2)?.op != Plus
+            || !(child(2)?.op == Plus
+                || self.disabled.enabled(50) && matches!(child(2)?.op, Minus | Times | Quotient))
             || child(2)?.a != a.a
             || child(2)?.b != a.a
             || child(2)?.c != b.a
-            || child(3)?.op != Plus
+            || !(child(3)?.op == Plus
+                || self.disabled.enabled(50) && matches!(child(3)?.op, Minus | Times | Quotient))
             || child(3)?.a != a.a
             || child(3)?.b != a.a
             || child(3)?.c != 2
@@ -160,13 +347,13 @@ impl Region {
         for j in [3, 4, 11, 12, 7, 13, 14, 15, 16, 17, 18] {
             let d = match j {
                 7 => Decoded {
-                    op: Plus,
+                    op: child(2)?.op,
                     a: t,
                     b: i,
                     c: t,
                 },
                 13 => Decoded {
-                    op: Plus,
+                    op: child(3)?.op,
                     a: t,
                     b: t,
                     c: z,

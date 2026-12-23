@@ -839,7 +839,17 @@ fn side_exits_numeric_branches_and_versions() {
 
 #[test]
 fn wide_views_and_multiple_vector_pairs() {
-    for kind in ["Float64", "Float32", "Int32", "Uint32"] {
+    for kind in [
+        "Float64",
+        "Float32",
+        "Int32",
+        "Uint32",
+        "Uint8",
+        "Uint8Clamped",
+        "Int8",
+        "Uint16",
+        "Int16",
+    ] {
         let source = format!(
             "function f(a,n){{let s=0;for(let i=0;i<n;i++)s+=a[i];return s}}let a=new {kind}Array(2200).subarray(7);for(let i=0;i<a.length;i++)a[i]=i%3===0?1e20:i%3===1?1:-1e20;f(a,2157)"
         );
@@ -863,5 +873,82 @@ fn wide_views_and_multiple_vector_pairs() {
             .replace("100000", "50")
             .replace("20000", "50");
         compare_cuts(&format!("{short};main()"), "", 23);
+    }
+}
+
+#[test]
+fn periodic_fields_revalidate_and_resume() {
+    for period in [1, 3, 4, 7, 20, 31, 32] {
+        let source = format!(
+            "(function(){{let n=78;function get(o){{return o.x+o.y}} let arr=[];for(let i=0;i<{period};i++)arr.push({{x:i,y:2*i}});function f(){{let s=0;for(let i=0;i<n;i++)s+=get(arr[i%{period}]);return s}}let a=f();arr[0].x=0.25;return a+f()}})()"
+        );
+        let s = compare_cuts(&source, "+p48,+p56", 43);
+        assert!(s.iterations > 0);
+    }
+    let src = "(function(){let n=64;function read(o){return o.x+o.y}function f(){let s=0;let a=[{x:1,y:2},{y:5,x:2},{x:3,y:2}];for(let i=0;i<n;i++)s+=read(a[i%3]);return s}return f()})()";
+    assert!(compare_cuts(src, "+p48", 17).iterations > 0);
+    let getter = "(function(){let n=40,c=0;function read(o){return o.x+o.y}let arr=[{get x(){return ++c},y:1},{x:2,y:1}];function f(){let s=0;for(let i=0;i<n;i++)s+=read(arr[i%2]);return s}return f()+c})()";
+    compare_cuts(getter, "+p48", 37);
+}
+
+#[test]
+fn numeric_specializations_preserve_pauses_and_fuel() {
+    for source in [
+        "function f(){let o={x:1};for(let i=0;i<73;i++)o.x+=i;return o.x}f()",
+        "function f(){let o=Object.freeze({x:1});for(let i=0;i<73;i++)o.x+=i;return o.x}f()",
+        "function f(){let x=0;for(let i=0;i<70;i++){if(i>53)break;if(i===30)break;x+=i}return x}f()",
+        "function f(){let s='a😀',n=0;for(let i=0;i<80;i++)n+=s.length;return n}f()",
+        "(function(){const m=12,n=7; function f(){for(let i=0;i<m;i++){for(let j=0;j<n;j++){}}}return f()})()",
+        "(function(){const n=71; function f(){let s=0;for(let i=0;i<n;i++){const x=i;const y=i-2;const c=z=>x*y-z;s+=c(i+1)}return s}return f()})()",
+        "let foo=function(a,b,c,d,e,f){return a+b+c+d+e+f};function g(n){let s=0;for(let i=0;i<n;i++)s+=foo(i,n,i,n,i,n);return s}g(60)",
+        "function f(n,a,b){let s=0;for(let i=0;i<n;i++)s+=a*b+i;return s}f(40,1.25,0.5)",
+        "function f(){let x=0;for(let i=-9;i<78;i++)x^=i;return x}f()",
+    ] {
+        compare_cuts(source, "+p39,+p40,+p44,+p45,+p46,+p49,+p50,+p52,+p56", 19);
+    }
+}
+
+#[test]
+fn phase_switches_do_not_alias_high_bits() {
+    let flags: ruvex_vm::jit::Disabled = "p20,p52,p56,+p31,+p53".parse().unwrap();
+    assert!(!flags.enabled(20) && !flags.enabled(52) && !flags.enabled(56));
+    assert!(flags.enabled(31) && flags.enabled(53) && flags.enabled(24));
+    assert!("p57".parse::<ruvex_vm::jit::Disabled>().is_err());
+}
+
+#[test]
+fn experimental_tiers_preserve_warm_results() {
+    for (program, flags) in [
+        (
+            "function main(){let s=0;for(let i=0;i<12000;i++)s+=i;return s}",
+            "+p54",
+        ),
+        (include_str!("../bench/probes/versions.js"), "+p31,+p53"),
+        (include_str!("../bench/probes/cse.js"), "+p36,+p42"),
+        (include_str!("../bench/probes/trunc.js"), "+p38"),
+        (include_str!("../bench/probes/array.js"), "+p47"),
+    ] {
+        let p = compile_script(&format!("(function(){{{program}\nreturn main()}})()")).unwrap();
+        let mut a = Task::start(&p, 1 << 20).unwrap();
+        let mut b = Task::start(&p, 1 << 20).unwrap();
+        enable(&mut b);
+        assert!(b.set_jit_disabled(flags.parse().unwrap()));
+        for pass in 0..2 {
+            if pass > 0 {
+                a.restart().unwrap();
+                b.restart().unwrap();
+            }
+            let (mut x, mut y) = (10_000_000, 10_000_000);
+            let expected = a.resume(&mut x);
+            assert!(matches!(expected, Progress::Done(_)));
+            assert_eq!(expected, b.resume(&mut y), "{flags}");
+            assert_eq!(x, y);
+            b.freeze_jit();
+            let s = b.jit_stats();
+            assert!(s.native_fuel > 0, "{flags}");
+            if flags == "+p54" {
+                assert_eq!(s.promotions, 1);
+            }
+        }
     }
 }

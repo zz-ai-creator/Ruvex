@@ -14,6 +14,8 @@ parser.add_argument('driver',type=Path)
 parser.add_argument('output',type=Path)
 parser.add_argument('--regressions',action='store_true',help='run the focused JIT regression matrix')
 parser.add_argument('--before',type=Path)
+parser.add_argument('--no-interpreter',action='store_true',help='repeat production comparison without the slower control')
+parser.add_argument('--production',action='store_true',help='compare default settings with the base and all new phases disabled')
 parser.add_argument('--only',nargs='+',help='case names to repeat')
 parser.add_argument('--scripts', type=Path,default=Path('target/boa/benches/scripts'))
 parser.add_argument('--cpu',type=int,default=2)
@@ -50,6 +52,10 @@ if args.regressions:
         'probes/constants': ['constants','fold_loop'],
     }
 
+if args.production:
+    if args.phase or not args.only or not args.before:
+        parser.error('--production needs --before and --only, without --phase')
+    cases={case:['prior'] for case in args.only}
 if args.phase:
     if not args.only:
         parser.error('--phase requires --only')
@@ -65,6 +71,8 @@ def stats(line):
 def batch(case,flags):
     script=(Path(__file__).parent if case.startswith('probes/') else args.scripts)/(case+'.js')
     configs={'default':args.driver, **{flag:args.driver for flag in flags}}
+    if args.production and not args.no_interpreter:
+        configs["interpreter"]=args.driver
     if args.before:
         configs['before']=args.before
     with ExitStack() as stack:
@@ -72,15 +80,24 @@ def batch(case,flags):
         results={}
         for key,path in configs.items():
             env=dict(os.environ,BENCH_STEP='1',BENCH_JIT='1')
+            if key=='interpreter':
+                env.pop('BENCH_JIT',None)
             env.pop('BENCH_PROFILE',None)
             env.pop('BENCH_DISABLE',None)
             if key in flags:
-                env['BENCH_DISABLE']=key
+                excluded = [f'p{i}' for i in range(37, 57)] + ['+p36']
+                env['BENCH_DISABLE'] = ','.join(excluded) if key == 'prior' else key
             if args.phase and key!='before':
-                enabled = [f'+p{args.phase}'] if args.phase in (31, 32) else []
+                enabled = [f'+p{args.phase}'] if args.phase >= 36 or args.phase in (31, 32) else []
+                if args.phase == 42:
+                    enabled.append('+p36')
+                if args.phase == 53:
+                    enabled.append('+p31')
+                if args.phase == 54:
+                    enabled.extend(['+p32','p23'])
                 excluded = [key] if key in flags else []
                 env['BENCH_DISABLE'] = ','.join(later + excluded + enabled)
-                if args.phase==20:
+                if args.phase in (20, 37):
                     env['BENCH_PROFILE']='1'
             p=subprocess.Popen([str(path.resolve()),str(script)],env=env,stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)

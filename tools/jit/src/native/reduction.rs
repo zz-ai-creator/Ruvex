@@ -199,8 +199,20 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
     for _ in 0..3 {
         b.append_block_param(hot, I64);
     }
+    // Units are exact signed words. Compute the trip count once, including
+    // the mandatory first iteration, instead of testing two limits per step.
+    let counted = r.disabled().enabled(40);
+    let count = if counted {
+        let end = b.ins().iconst(I64, bound as i64);
+        let diff = b.ins().isub(end, i);
+        let one = b.ins().iconst(I64, 1);
+        let trips = b.ins().smax(diff, one);
+        b.ins().umin(trips, limit)
+    } else {
+        limit
+    };
     b.ins()
-        .brif(ok, hot, &[i.into(), a.into(), limit.into()], slow, &[]);
+        .brif(ok, hot, &[i.into(), a.into(), count.into()], slow, &[]);
     b.switch_to_block(hot);
     let i = b.block_params(hot)[0];
     let a = b.block_params(hot)[1];
@@ -212,9 +224,13 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
     };
     let next = b.ins().iadd_imm(i, 1);
     let left = b.ins().iadd_imm(left, -1);
-    let more = b.ins().icmp_imm(IntCC::SignedLessThan, next, bound as i64);
     let room = b.ins().icmp_imm(IntCC::NotEqual, left, 0);
-    let again = b.ins().band(more, room);
+    let again = if counted {
+        room
+    } else {
+        let more = b.ins().icmp_imm(IntCC::SignedLessThan, next, bound as i64);
+        b.ins().band(more, room)
+    };
     b.ins().brif(
         again,
         hot,
@@ -230,7 +246,8 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
         b.ins()
             .store(MemFlags::trusted(), f, regs, 8 * i32::from(slot));
     }
-    let n = b.ins().isub(limit, left);
+    let more = b.ins().icmp_imm(IntCC::SignedLessThan, next, bound as i64);
+    let n = b.ins().isub(count, left);
     let n = b.ins().ishl_imm(n, 1);
     let bit = b.ins().uextend(I64, more);
     let result = b.ins().bor(n, bit);

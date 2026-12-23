@@ -543,7 +543,11 @@ fn function_backedges_refund_dynamic_fuel() {
 
 #[test]
 fn four_argument_inline_and_linked_calls() {
-    for expr in ["x*y+z-w", "((x+y)*z-w+x)*2+y+z+w"] {
+    for expr in [
+        "x*y+z-w",
+        "((x+y)*z-w+x)*2+y+z+w",
+        "((x+y)*z-w+x)*2+y+z+w+x+y+z+w+x+y+z+w+x+y+z+w",
+    ] {
         let p=compile_script(&format!("let f=function(x,y,z,w){{return {expr}}};function g(n){{let s=0;for(let i=0;i<n;i++)s+=f(i,n,i,n);return s}}g(60)")).unwrap();
         let mut a = Task::start(&p, 65536).unwrap();
         let mut b = Task::start(&p, 65536).unwrap();
@@ -552,9 +556,7 @@ fn four_argument_inline_and_linked_calls() {
         assert_eq!(a.resume(&mut x), b.resume(&mut y));
         assert_eq!(x, y);
         assert!(b.jit_stats().iterations > 0);
-        if expr.len() > 12 {
-            assert!(b.jit_stats().linked_calls > 0)
-        }
+        assert_eq!(b.jit_stats().linked_calls > 0, expr.len() > 30);
     }
 }
 
@@ -678,4 +680,27 @@ fn bounded_cache_reuses_an_inactive_page() {
     assert_eq!(t.resume(&mut 10000), Progress::Done(Value::Number(7.)));
     assert!(t.jit_stats().code_bytes <= 8192);
     assert!(t.jit_stats().evictions > 0, "{:?}", t.jit_stats());
+}
+
+#[test]
+fn fresh_capture_projection_preserves_cuts() {
+    let p = compile_script("function main(){let s=0;for(let i=0;i<30;i++){const x=i;const y=i*2;const f=(z)=>x+y+z;s+=f(i+1)}return s}main()").unwrap();
+    for flags in ["", "parent", "closure"] {
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        assert!(b.set_jit_disabled(flags.parse().unwrap()));
+        for cut in 0..150 {
+            let (mut x, mut y) = (cut, cut);
+            assert_eq!(a.resume(&mut x), b.resume(&mut y));
+            assert_eq!((x, a.position()), (y, b.position()));
+            let (mut x, mut y) = (10000, 10000);
+            assert_eq!(a.resume(&mut x), b.resume(&mut y));
+            assert_eq!(x, y);
+            a.restart().unwrap();
+            b.restart().unwrap();
+        }
+        assert_eq!(b.jit_stats().parent_calls > 0, flags.is_empty());
+        assert!(!b.set_jit_disabled(Default::default()));
+    }
 }

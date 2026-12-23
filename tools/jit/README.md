@@ -178,3 +178,47 @@ native entries, leaf calls, and the fraction of charged VM fuel executed
 by native kernels. This fraction measures guest work, not CPU time.
 Old drivers without fuel counters leave those columns empty. Guard misses
 precede native entry. Deoptimizations require an exit from generated code.
+
+### JIT ablation on Linux
+
+With the `jit` feature, pass `--jit-disable hybrid,simd` to enable JIT
+without those paths. Embedders can call `task.set_jit_disabled("hybrid,simd".parse().unwrap())`
+after installation and before execution. Unknown names fail parsing.
+The switches are per task and cannot be changed after site creation or freeze.
+
+| Disabled name | Effect |
+|---|---|
+| hybrid | Skip baseline emission and start with Cranelift |
+| promotion | Keep the first tier, useful with and without hybrid |
+| unroll | Skip the full 64-value Float64 reduction kernel |
+| simd | Use scalar loads and disable paired arithmetic |
+| abi | Reject multi-argument loop call specialization |
+| inline | Disable loop call resolution, including linked calls |
+| linked | Inline eligible numeric children instead of linking |
+| small_inline | Restore the eight-word threshold for multi-argument children |
+| closure | Disable captured leaves, captured child inlining and virtual closures |
+| parent | Require a cached activation for captured leaves |
+| integer | Skip integer leaf specialization |
+| constants | Skip local numeric constant propagation |
+| ranges | Keep overflow and sign checks for integer arithmetic |
+| property | Skip literal property kernels and method resolution |
+| pic | Use ordinary lookup hints instead of polymorphic caches |
+
+To reproduce from the repository root, use Boa checkout
+`ddee16f3b89804868534d71e4fe734c065d2456f` under `target/boa` or pass
+`--scripts PATH/benches/scripts`. Choose an allowed CPU with `--cpu`.
+
+```sh
+cargo build --release --locked --offline --manifest-path tools/jit/Cargo.toml --example bench --features jit
+python3 -B tools/jit/bench/ablate.py "$CARGO_TARGET_DIR/release/examples/bench" target/comparison --before target/ab/base
+```
+
+The optional old driver must support the same BENCH_STEP line protocol.
+Build it with only that protocol added to the old bench example. Omit
+`--before` for same-binary ablation only. The runner starts each arm once,
+warms five times, freezes JIT and rotates/reverses order for 15 rounds.
+Only resume is timed. Samples hold elapsed and process CPU nanoseconds,
+post-run RSS and private dirty KiB, and a result marker (strings use length).
+Hit percentage measures native fuel divided by total charged fuel.
+Probes are separate synthetic cases. Disabling a prerequisite can remove
+dependent paths. Identical hit rates do not establish that a path ran.

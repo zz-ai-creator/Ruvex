@@ -34,8 +34,58 @@ pub trait Kernel {
     }
 }
 
+/// Per-task ablation controls. Cloned with the region for background tiers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Disabled {
+    pub hybrid: bool,
+    pub promotion: bool,
+    pub small_inline: bool,
+    pub parent: bool,
+    pub unroll: bool,
+    pub simd: bool,
+    pub abi: bool,
+    pub linked: bool,
+    pub inline: bool,
+    pub closure: bool,
+    pub integer: bool,
+    pub constants: bool,
+    pub ranges: bool,
+    pub property: bool,
+    pub pic: bool,
+}
+impl core::str::FromStr for Disabled {
+    type Err = &'static str;
+    fn from_str(list: &str) -> Result<Self, Self::Err> {
+        let mut flags = Self::default();
+        if !list.is_empty() {
+            for name in list.split(',') {
+                match name {
+                    "hybrid" => flags.hybrid = true,
+                    "promotion" => flags.promotion = true,
+                    "small_inline" => flags.small_inline = true,
+                    "parent" => flags.parent = true,
+                    "unroll" => flags.unroll = true,
+                    "simd" => flags.simd = true,
+                    "abi" => flags.abi = true,
+                    "linked" => flags.linked = true,
+                    "inline" => flags.inline = true,
+                    "closure" => flags.closure = true,
+                    "integer" => flags.integer = true,
+                    "constants" => flags.constants = true,
+                    "ranges" => flags.ranges = true,
+                    "property" => flags.property = true,
+                    "pic" => flags.pic = true,
+                    _ => return Err("unknown JIT optimization"),
+                }
+            }
+        }
+        Ok(flags)
+    }
+}
+
 #[derive(Clone)]
 pub struct Region {
+    disabled: Disabled,
     ops: Vec<Decoded>,
     constants: Vec<f64>,
     inputs: Vec<u8>,
@@ -52,6 +102,9 @@ pub struct Region {
     inline: Option<(usize, usize)>,
 }
 impl Region {
+    pub fn disabled(&self) -> Disabled {
+        self.disabled
+    }
     pub fn linked(&self) -> Option<&Region> {
         self.linked.as_deref()
     }
@@ -83,9 +136,11 @@ impl Region {
         end: usize,
         leaf: bool,
         callee: Option<usize>,
+        disabled: Disabled,
     ) -> Option<Self> {
         use Op::*;
         let mut region = Self {
+            disabled,
             ops: Vec::new(),
             constants: Vec::new(),
             inputs: Vec::new(),
@@ -156,7 +211,8 @@ impl Region {
             let argc = (pc - base - 2) as u8;
             let call = program.at(pc)?;
             first = pc + 1;
-            if a >= 234
+            if (disabled.abi && argc > 1)
+                || a >= 234
                 || (!method && (empty.op != Empty || empty.a != a + 1))
                 || (method && argc == 0)
                 || branch.a != a + 1
@@ -213,8 +269,8 @@ impl Region {
                 {
                     region.undefined = Some(a);
                 } else {
-                    let inner = Self::decode(program, target, ret + 1, true, None)?;
-                    if (load.op == Closure && !inner.cells.is_empty())
+                    let inner = Self::decode(program, target, ret + 1, true, None, disabled)?;
+                    if ((load.op == Closure || disabled.closure) && !inner.cells.is_empty())
                         || inner.ops.iter().any(|d| d.op == GetLiteral)
                         || inner.control_flow
                         || inner.store.is_some()
@@ -225,8 +281,15 @@ impl Region {
                     }
                     // Keep larger closed numeric functions out of line. The
                     // last 16 numeric slots form the private child ABI window.
-                    if argc > 0
-                        && inner.ops.len() > 8
+                    let inline_limit = if argc > 1 && !disabled.small_inline {
+                        16
+                    } else {
+                        8
+                    };
+                    if !disabled.linked
+                        && argc > 0
+                        // Avoid marshalling a multi-argument call for a small body.
+                        && inner.ops.len() > inline_limit
                         && inner.cells.is_empty()
                         && !inner.inputs.is_empty()
                         && inner.outputs[0] < 16
@@ -272,13 +335,15 @@ impl Region {
             }
             let mut constant = 0.;
             let reads = match d.op {
-                GetLiteral if leaf && d.b >= 2 && !region.outputs.contains(&d.b) => {
+                GetLiteral
+                    if !disabled.property && leaf && d.b >= 2 && !region.outputs.contains(&d.b) =>
+                {
                     // A property may only read an unmodified argument. It is
                     // checked afresh before the side-effect-free kernel runs.
                     region.cells.push(region.ops.len());
                     0
                 }
-                GetLiteral if !leaf && pc == start && callee.is_none() => {
+                GetLiteral if !disabled.property && !leaf && pc == start && callee.is_none() => {
                     // The region is effect-free and must not reassign the receiver.
                     if (start..end - 1).any(|i| program.at(i).is_none_or(|op| op.a == d.b)) {
                         return None;
@@ -385,6 +450,7 @@ pub struct Stats {
     pub method_calls: u64,
     pub cfg_calls: u64,
     pub virtual_calls: u64,
+    pub parent_calls: u64,
     pub builtin_calls: u64,
     pub string_lengths: u64,
     pub widenings: u64,
@@ -399,6 +465,7 @@ impl Stats {
     }
 }
 struct Site {
+    parent_safe: bool,
     last_used: u64,
     // Four independent polymorphic probes. Only positions survive calls.
     fields: [[u16; 4]; 4],
@@ -409,11 +476,15 @@ struct Site {
     kernel: Option<Box<dyn Kernel>>,
 }
 pub(super) struct State {
+    disabled: Disabled,
     compiler: Box<dyn Compiler>,
     shapes: shape::Shapes,
     sites: BTreeMap<usize, Option<Site>>,
     leaves: BTreeMap<usize, Option<Site>>,
     scratch: [f64; 256],
+    // Numeric copies only. Every referenced cell is refreshed on entry;
+    // no handle, borrowed reference or live guest value is retained.
+    inputs: [f64; 96],
     stats: Stats,
     poll_iterations: u32,
     threshold: u32,
@@ -425,11 +496,13 @@ impl Task<'_> {
     /// Install a fresh compiler/cache. Dropping the task releases the cache.
     pub fn install_jit(&mut self, compiler: Box<dyn Compiler>, threshold: u32, cap: usize) {
         self.jit = Some(Box::new(State {
+            disabled: Disabled::default(),
             compiler,
             sites: BTreeMap::new(),
             shapes: shape::Shapes::default(),
             leaves: BTreeMap::new(),
             scratch: [0.; 256],
+            inputs: [0.; 96],
             stats: Stats::default(),
             poll_iterations: 65536,
             threshold,
@@ -437,6 +510,18 @@ impl Task<'_> {
             frozen: false,
             report: None,
         }));
+    }
+    /// Configure before the first site is decoded. Cached code and profile
+    /// data must never outlive the policy under which they were created.
+    pub fn set_jit_disabled(&mut self, flags: Disabled) -> bool {
+        let Some(s) = self.jit.as_mut() else {
+            return false;
+        };
+        if s.frozen || !s.sites.is_empty() || !s.leaves.is_empty() {
+            return false;
+        }
+        s.disabled = flags;
+        true
     }
     pub fn jit_stats(&self) -> Stats {
         self.jit.as_ref().map_or_else(Stats::default, |s| s.stats)
@@ -488,7 +573,15 @@ impl Task<'_> {
         }
         s.admit(false, end);
         let resolve = |hint: &mut [u16; 4]| {
+            if s.disabled.inline {
+                return None;
+            }
             let load = self.program.at(start)?;
+            if (s.disabled.closure && load.op == Op::Closure)
+                || (s.disabled.property && load.op == Op::Copy)
+            {
+                return None;
+            }
             let method = load.op == Op::Copy;
             if !method && !matches!(load.op, Op::LoadCell | Op::Closure) {
                 return None;
@@ -529,14 +622,15 @@ impl Task<'_> {
                 if self.calls.global == Some(receiver) {
                     return None;
                 }
-                self.strings
-                    .load_cached_literal(
-                        receiver,
-                        self.program.text(key.bc())?,
-                        hint,
-                        self.calls.global,
-                    )
-                    .ok()??
+                let key = self.program.text(key.bc())?;
+                if s.disabled.pic {
+                    self.strings
+                        .load_literal(receiver, key, &mut hint[0], self.calls.global)
+                } else {
+                    self.strings
+                        .load_cached_literal(receiver, key, hint, self.calls.global)
+                }
+                .ok()??
             } else {
                 self.strings
                     .cell(self.calls.jit_env().1?, load.b, load.c)
@@ -572,11 +666,13 @@ impl Task<'_> {
                 end,
                 false,
                 resolve(&mut [0; 4]).map(|x| x.0),
+                s.disabled,
             ) else {
                 s.stats.rejected += 1;
                 return None;
             };
             Some(Site {
+                parent_safe: false,
                 last_used: 0,
                 fields: [[0; 4]; 4],
                 exits: 0,
@@ -647,7 +743,7 @@ impl Task<'_> {
         // All live-ins are checked below. Each remaining slot is defined by
         // the kernel before use. Reuse the per-task private numeric window.
         let values = &mut s.scratch;
-        let mut cells = [0.; 96];
+        let cells = &mut s.inputs;
         for &i in &r.inputs {
             let Value::Number(v) = slots[i as usize] else {
                 s.stats.guard_misses += 1;
@@ -701,7 +797,11 @@ impl Task<'_> {
                 .expect("verified literal");
             // Four position hints per site. Never retain a guest handle or
             // value. Recheck descriptor, name and type before each native entry.
-            let shape = s.shapes.identify(&self.strings, h, s.frozen);
+            let shape = if s.disabled.pic {
+                Some(0)
+            } else {
+                s.shapes.identify(&self.strings, h, s.frozen)
+            };
             let hint = &mut site.hints[shape.unwrap_or_else(|| h.cache_hint()) as usize % 4];
             let Ok(Some(Value::Number(x))) =
                 self.strings.load_literal(h, key, hint, self.calls.global)
@@ -734,7 +834,7 @@ impl Task<'_> {
                         return None;
                     }
                     let dense = self.strings.dense_numbers(h, start..end)?;
-                    for (v, out) in dense.zip(&mut cells) {
+                    for (v, out) in dense.zip(cells.iter_mut()) {
                         *out = v?
                     }
                     s.stats.dense_windows += 1;
@@ -775,7 +875,7 @@ impl Task<'_> {
             s.stats.direct_windows += 1;
             result
         } else {
-            kernel.run(values, &cells, limit)
+            kernel.run(values, cells, limit)
         };
         if n == 0 || n > limit || (taken && n != limit) {
             return false;
@@ -882,58 +982,78 @@ impl State {
         start: usize,
         args: &[Slot],
         closure: (&mut Heap, Option<Handle>, Option<Handle>),
+        from_parent: bool,
         budget: u64,
     ) -> Option<(f64, u64)> {
-        if (self.frozen || self.leaves.len() >= 512) && !self.leaves.contains_key(&start) {
-            return None;
-        }
-        self.admit(true, start);
-        let entry = self.leaves.entry(start).or_insert_with(|| {
-            // Stop at the first return beyond all outstanding forward
-            // edges. Function CFGs account for repeated words on each backedge.
-            let mut frontier = start;
-            let mut ret = None;
-            for pc in start..start + 64 {
-                let d = program.at(pc)?;
-                match d.op {
-                    Op::IfTrue | Op::IfFalse | Op::Jump => {
-                        frontier =
-                            frontier.max((pc + 1).checked_add_signed(d.displacement() as isize)?)
-                    }
-                    Op::Return if pc >= frontier => {
-                        ret = Some(pc);
-                        break;
-                    }
-                    _ => (),
-                }
-            }
-            let ret = ret?;
-            let region = Region::decode(program, start, ret + 1, true, None)?;
-            // Prefer the existing OSR kernel for a single loop and exit.
-            if region.cyclic
-                && region
-                    .ops
-                    .iter()
-                    .filter(|d| {
-                        d.op == Op::Return
-                            || (matches!(d.op, Op::IfTrue | Op::IfFalse | Op::Jump)
-                                && d.displacement() < 0)
-                    })
-                    .count()
-                    <= 2
-            {
+        let entry = if self.frozen {
+            self.leaves.get_mut(&start)?
+        } else {
+            if self.leaves.len() >= 512 && !self.leaves.contains_key(&start) {
                 return None;
             }
-            Some(Site {
-                last_used: 0,
-                fields: [[0; 4]; 4],
-                exits: 0,
-                region,
-                heat: 0,
-                hints: [0; 4],
-                kernel: None,
+            self.admit(true, start);
+            self.leaves.entry(start).or_insert_with(|| {
+                // Stop at the first return beyond all outstanding forward
+                // edges. Function CFGs account for repeated words on each backedge.
+                let mut frontier = start;
+                let mut ret = None;
+                for pc in start..start + 64 {
+                    let d = program.at(pc)?;
+                    match d.op {
+                        Op::IfTrue | Op::IfFalse | Op::Jump => {
+                            frontier = frontier
+                                .max((pc + 1).checked_add_signed(d.displacement() as isize)?)
+                        }
+                        Op::Return if pc >= frontier => {
+                            ret = Some(pc);
+                            break;
+                        }
+                        _ => (),
+                    }
+                }
+                let ret = ret?;
+                let region = Region::decode(program, start, ret + 1, true, None, self.disabled)?;
+                if self.disabled.closure
+                    && (region.store.is_some() || region.ops.iter().any(|d| d.op == Op::LoadCell))
+                {
+                    return None;
+                }
+                // Prefer the existing OSR kernel for a single loop and exit.
+                if region.cyclic
+                    && region
+                        .ops
+                        .iter()
+                        .filter(|d| {
+                            d.op == Op::Return
+                                || (matches!(d.op, Op::IfTrue | Op::IfFalse | Op::Jump)
+                                    && d.displacement() < 0)
+                        })
+                        .count()
+                        <= 2
+                {
+                    return None;
+                }
+                // Check once per immutable leaf. A missing empty activation
+                // can only be skipped for reads from outer environments.
+                let parent_safe = !self.disabled.parent
+                    && region.store.is_none()
+                    && !region.cells.is_empty()
+                    && region
+                        .cells
+                        .iter()
+                        .all(|&i| region.ops[i].op == Op::LoadCell && region.ops[i].b != 0);
+                Some(Site {
+                    parent_safe,
+                    last_used: 0,
+                    fields: [[0; 4]; 4],
+                    exits: 0,
+                    region,
+                    heat: 0,
+                    hints: [0; 4],
+                    kernel: None,
+                })
             })
-        });
+        };
         let site = entry.as_mut()?;
         // Failed integer kernels never commit stores. The caller's argument
         // window and PC form the deopt snapshot. Recompile at the next safe
@@ -955,6 +1075,9 @@ impl State {
             }
         }
         let r = &mut site.region;
+        if from_parent && !site.parent_safe {
+            return None;
+        }
         let spent = r.ops.len() as u64 + u64::from(r.store.is_some());
         if spent > budget {
             return None;
@@ -965,7 +1088,8 @@ impl State {
             }
             use Op::*;
             if site.heat == 0 {
-                r.integer = r.cells.is_empty()
+                r.integer = !r.disabled.integer
+                    && r.cells.is_empty()
                     && r.store.is_none()
                     && r.ops.iter().all(|d| {
                         matches!(
@@ -1021,7 +1145,7 @@ impl State {
             self.scratch[a as usize] = *x;
         }
         let (heap, env, global) = closure;
-        let mut cells = [0.; 96];
+        let cells = &mut self.inputs;
         for &i in &r.cells {
             let d = r.ops[i];
             let value = if d.op == Op::GetLiteral {
@@ -1041,10 +1165,15 @@ impl State {
                     return None;
                 }
                 let key = program.text(program.literal(start + i, d.c))?;
-                heap.load_cached_literal(h, key, &mut site.fields[i % 4], global)
-                    .ok()?
+                if r.disabled.pic {
+                    heap.load_literal(h, key, &mut site.hints[i % 4], global)
+                } else {
+                    heap.load_cached_literal(h, key, &mut site.fields[i % 4], global)
+                }
+                .ok()?
             } else {
-                heap.cell(env?, d.b, d.c).ok()?
+                heap.cell(env?, d.b.checked_sub(u8::from(from_parent))?, d.c)
+                    .ok()?
             };
             let Some(Value::Number(x)) = value else {
                 self.stats.guard_misses += 1;
@@ -1052,7 +1181,7 @@ impl State {
             };
             cells[i] = x;
         }
-        if site.kernel.as_ref()?.run(&mut self.scratch, &cells, 1) != (1, false) {
+        if site.kernel.as_ref()?.run(&mut self.scratch, cells, 1) != (1, false) {
             site.exits = site.exits.saturating_add(1);
             self.stats.deopts += 1;
             return None;
@@ -1086,6 +1215,7 @@ impl State {
             self.stats.observe(site.kernel.as_deref_mut()?, 1, false);
         }
         site.last_used = self.stats.entries.saturating_add(self.stats.leaf_calls);
+        self.stats.parent_calls += u64::from(from_parent);
         self.stats.leaf_calls += 1;
         Some((self.scratch[r.outputs[0] as usize], spent))
     }

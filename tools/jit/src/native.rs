@@ -89,6 +89,7 @@ impl Backend {
         // A full validated 64-element window fits in either view. Pack
         // adjacent loads but keep addition order, including -0 and NaNs.
         if let [get, add, inc, cmp, jump] = r.instructions()
+            && !r.disabled().unroll
             && get.op == Get
             && add.op == Plus
             && add.a == add.b
@@ -115,9 +116,15 @@ impl Backend {
             let mut sum = b.ins().load(F64, mem, regs, addr(add.b));
             let mut last = None;
             for i in 0..32 {
-                let pair = b.ins().load(F64X2, flags, cells, 16 * i);
-                let lo = b.ins().extractlane(pair, 0);
-                let hi = b.ins().extractlane(pair, 1);
+                let (lo, hi) = if r.disabled().simd {
+                    (
+                        b.ins().load(F64, flags, cells, 16 * i),
+                        b.ins().load(F64, flags, cells, 16 * i + 8),
+                    )
+                } else {
+                    let pair = b.ins().load(F64X2, flags, cells, 16 * i);
+                    (b.ins().extractlane(pair, 0), b.ins().extractlane(pair, 1))
+                };
                 sum = b.ins().fadd(sum, lo);
                 sum = b.ins().fadd(sum, hi);
                 last = Some(hi);
@@ -205,6 +212,7 @@ impl Backend {
             }
             for (i, d) in ops.iter().enumerate() {
                 let range = match d.op {
+                    _ if r.disabled().ranges => None,
                     Constant => {
                         let k = r.constants()[i] as i64;
                         Some((k, k))
@@ -228,6 +236,14 @@ impl Backend {
                         }),
                     _ => None,
                 };
+                // Preserve the source bounds until both operands are read:
+                // the destination may alias an input. Nonnegative operands
+                // cannot produce a negative zero.
+                let unsigned_product = d.op == Times
+                    && range.is_some()
+                    && [d.b, d.c]
+                        .iter()
+                        .all(|&a| bounds[a as usize].is_some_and(|(lo, _)| lo >= 0));
                 bounds[d.a as usize] = range;
                 let v = match d.op {
                     Constant => b.ins().iconst(I32, i64::from(r.constants()[i] as i32)),
@@ -245,6 +261,9 @@ impl Backend {
                             ShiftLeft => b.ins().ishl(x, y),
                             _ => b.ins().sshr(x, y),
                         }
+                    }
+                    Times if unsigned_product => {
+                        b.ins().imul(slots[d.b as usize]?, slots[d.c as usize]?)
                     }
                     Plus | Minus if range.is_some() => {
                         let x = slots[d.b as usize]?;
@@ -310,7 +329,7 @@ impl Backend {
                 let y = facts[d.c as usize];
                 let known = match d.op {
                     Constant => Some(r.constants()[i]),
-                    _ if r.control_flow() => None,
+                    _ if r.control_flow() || r.disabled().constants => None,
                     Copy | Positive | ToNumeric => x,
                     Increment => x.map(|v| v + 1.),
                     Decrement => x.map(|v| v - 1.),
@@ -339,7 +358,8 @@ impl Backend {
             // Carry a pair of independent accumulators across backedges.
             // The induction variable is the only RHS, and neither lane can
             // be read by the comparison or changed by the increment.
-            let lanes = if let [a, d, inc, cmp, jump] = r.instructions()
+            let lanes = if !r.disabled().simd
+                && let [a, d, inc, cmp, jump] = r.instructions()
                 && matches!(a.op, Plus | Minus | Times | Quotient)
                 && a.op == d.op
                 && a.a == a.b
@@ -398,7 +418,8 @@ impl Backend {
                 }
                 // Independent same-op lanes only. No reassociation of a sum,
                 // no speculative branch execution, and no FMA contraction.
-                if !r.control_flow()
+                if !r.disabled().simd
+                    && !r.control_flow()
                     && branch.op != Return
                     && matches!(d.op, Plus | Minus | Times | Quotient)
                     && let Some(e) = ops.get(i + 1)
@@ -711,10 +732,14 @@ impl Compiler for Backend {
         // Cheap leaves start with the compact emitter. Hot sites can
         // still be promoted by the same Cranelift worker and cache budget.
         if !self.dump
+            && !r.disabled().hybrid
             && let Some(bytes) = crate::baseline::emit(r)
             && let Some(mut page) = Mapping::new(&bytes)
         {
             page.ns = start.elapsed().as_nanos() as u64;
+            if r.disabled().promotion {
+                return Some(Box::new(page));
+            }
             return Some(Box::new(tier::Tier::new(page, r, self.worker.clone())));
         }
         let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -740,7 +765,7 @@ impl Compiler for Backend {
         }
         // Absolute child addresses are private to this mapping and must
         // never enter the asynchronous byte-code publication path.
-        if result.child.is_some() {
+        if result.child.is_some() || r.disabled().promotion {
             return Some(Box::new(result));
         }
         Some(Box::new(tier::Tier::new(result, r, self.worker.clone())))

@@ -35,7 +35,14 @@ fn main() {
     }));
     if std::env::var_os("BENCH_JIT").is_some() {
         assert!(ruvex_jit::install(&mut t, Default::default()));
+        #[cfg(any(feature = "jit", feature = "baseline"))]
+        if let Ok(flags) = std::env::var("BENCH_DISABLE") {
+            assert!(t.set_jit_disabled(flags.parse().expect("BENCH_DISABLE")));
+        }
     }
+    // Optional line protocol lets a parent alternate already warm
+    // processes. Synchronization and output are outside both clocks.
+    let gated = std::env::var_os("BENCH_STEP").is_some();
     let mut paid = 0u64;
     for i in 0..20 + usize::from(file.contains("kernels")) {
         if i > 0 {
@@ -48,6 +55,10 @@ fn main() {
                 eprintln!("warm {:?}", t.jit_stats());
             }
             println!("base {} {}", mem("Rss:"), mem("Private_Dirty:"));
+        }
+        if gated && (5..20).contains(&i) {
+            let mut token = String::new();
+            assert_ne!(std::io::stdin().read_line(&mut token).unwrap(), 0);
         }
         let mut fuel = 10_000_000_000;
         let c = cpu();

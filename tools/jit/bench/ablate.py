@@ -1,0 +1,93 @@
+"""Linux short tests. Run from repository root with two release drivers."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from contextlib import ExitStack
+from statistics import median
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('driver',type=Path)
+parser.add_argument('output',type=Path)
+parser.add_argument('--before',type=Path)
+parser.add_argument('--only',nargs='+',help='case names to repeat')
+parser.add_argument('--scripts', type=Path,default=Path('target/boa/benches/scripts'))
+parser.add_argument('--cpu',type=int,default=2)
+args=parser.parse_args()
+args.output.mkdir(exist_ok=False)
+os.sched_setaffinity(0,{args.cpu})
+cases={
+    'basic/call-loop':['inline','abi'],
+    'basic/nested-loop':['unroll','simd','abi','constants'],
+    'properties/access':['hybrid','property','pic','promotion','promotion,hybrid'],
+    'closures/create':['closure','parent'],
+    'closures/invoke':['closure','hybrid'],
+    'json/stringify_deep':[],
+    'strings/concat':[],
+    'strings/replace':[],
+    'probes/array':['unroll','simd'],
+    'probes/lanes':['simd'],
+    'probes/abi':['abi','linked','small_inline'],
+    'probes/bitwise':['integer'],
+    'probes/ranges':['ranges','integer'],
+    'probes/constants':['constants'],
+}
+def stats(line):
+    return {name:int(x) for name,x in re.findall(r'(\w+): (\d+)',line)}
+
+def batch(case,flags):
+    script=(Path(__file__).parent if case.startswith('probes/') else args.scripts)/(case+'.js')
+    configs={'default':args.driver, **{flag:args.driver for flag in flags}}
+    if args.before:
+        configs['before']=args.before
+    with ExitStack() as stack:
+        hosts={}
+        results={}
+        for key,path in configs.items():
+            env=dict(os.environ,BENCH_STEP='1',BENCH_JIT='1')
+            env.pop('BENCH_DISABLE',None)
+            if key in flags:
+                env['BENCH_DISABLE']=key
+            p=subprocess.Popen([str(path.resolve()),str(script)],env=env,stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            stack.callback(p.kill)
+            hosts[key]=p
+            header=p.stdout.readline().split()
+            if not header or header[0]!='base':
+                raise RuntimeError((case,key,p.stderr.read()))
+            results[key]=dict(warm_rss=int(header[1]),samples=[])
+        order=list(hosts)
+        for i in range(15):
+            # Rotate the leading arm, reversing each consecutive pair.
+            pos=(i//2)%len(order)
+            run=order[pos:]+order[:pos]
+            for key in (run if i%2==0 else reversed(run)):
+                p=hosts[key]
+                p.stdin.write('next\n')
+                p.stdin.flush()
+                row=p.stdout.readline().split()
+                if len(row)!=5:
+                    raise RuntimeError((case,key,p.stderr.read()))
+                results[key]['samples'].append([*map(int,row[:4]),row[-1]])
+        for key,p in hosts.items():
+            assert p.wait(timeout=10)==0
+            log=p.stderr.read()
+            start,end=[stats(x) for x in log.splitlines() if 'Stats {' in x]
+            assert (start['compiled'],start['compile_ns'])==(end['compiled'],end['compile_ns'])
+            paid=int(re.search(r'paid=(\d+)',log)[1])
+            native=end['native_fuel']-start['native_fuel']
+            assert 0<=native<=paid
+            results[key].update(start=start,end=end,paid=paid,hit=100*native/paid)
+        assert len({tuple(v[-1] for v in a['samples']) for a in results.values()})==1,case
+        return results
+
+for case,flags in cases.items():
+    if args.only and case not in args.only:
+        continue
+    if not (flags or args.before):
+        continue
+    data=batch(case,flags)
+    (args.output/(case.replace('/','_')+'.json')).write_text(json.dumps(data))
+    print(case,[(k,round(median(x[0] for x in v['samples'])/1e6,4),round(v['hit'],2)) for k,v in data.items()],flush=True)

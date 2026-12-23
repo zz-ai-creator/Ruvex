@@ -2,12 +2,23 @@ use ruvex_engine::{Task, compile_script};
 fn main() -> Result<(), String> {
     let mut config = ruvex_jit::Config::default();
     let mut enabled = false;
+    #[cfg(feature = "jit")]
+    let mut disabled = Default::default();
     let mut stats = false;
     let mut file = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--jit" => enabled = true,
+            #[cfg(feature = "jit")]
+            "--jit-disable" => {
+                disabled = args
+                    .next()
+                    .ok_or("missing switches")?
+                    .parse()
+                    .map_err(str::to_string)?;
+                enabled = true;
+            }
             "--no-jit" => enabled = false,
             "--jit-force" => {
                 enabled = true;
@@ -39,6 +50,9 @@ fn main() -> Result<(), String> {
     let mut task = Task::start(&p, 1 << 20).map_err(|e| format!("{e:?}"))?;
     if enabled && !ruvex_jit::install(&mut task, config) {
         eprintln!("JIT unavailable; using interpreter")
+    } else if enabled {
+        #[cfg(feature = "jit")]
+        assert!(task.set_jit_disabled(disabled));
     }
     let result = task.resume(&mut 10_000_000_000);
     println!("{result:?}");

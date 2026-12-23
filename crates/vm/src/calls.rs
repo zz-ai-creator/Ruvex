@@ -482,12 +482,35 @@ impl Task<'_> {
         {
             return None;
         }
-        let environment = self
-            .calls
-            .scalar_environment(&self.strings, function.environment)?;
         let count = usize::from(ins.c.min(body.parameters)) + 2;
         let start = body.start as usize;
         let inputs = &self.frame.slots()[at..at + count];
+        let cached = self
+            .calls
+            .scalar_environment(&self.strings, function.environment);
+        // If a fresh closure has no cached activation, its JIT leaf can
+        // still read captured cells via its parent. No speculative writes.
+        #[cfg(feature = "jit")]
+        if cached.is_none()
+            && let Some(state) = self.jit.as_mut()
+            && ins.c > 0
+            && self.program.at(start)?.op == Op::LoadCell
+            && !self.program.observes_arguments(function.index)
+            && let Some((v, cost)) = state.leaf(
+                &self.program,
+                start,
+                inputs,
+                (&mut self.strings, function.environment, self.calls.global),
+                true,
+                *budget,
+            )
+        {
+            self.frame.slots()[usize::from(ins.a)] = Value::Number(v);
+            self.previous = None;
+            *budget -= cost;
+            return Some(());
+        }
+        let environment = cached?;
         // A direct return or a single pure operation can read the caller's
         // argument window in place. Exclude extra arguments and never read
         // a missing parameter from a neighboring live register.
@@ -520,6 +543,7 @@ impl Task<'_> {
                 start,
                 inputs,
                 (&mut self.strings, environment, self.calls.global),
+                false,
                 *budget,
             )
         {

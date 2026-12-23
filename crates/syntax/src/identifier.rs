@@ -178,6 +178,22 @@ mod tests {
     }
 
     #[test]
+    fn shorthand_reserved_words_are_definite_syntax_errors() {
+        for source in [
+            "({this})",
+            "'use strict'; ({this})",
+            "({return})",
+            "({class})",
+        ] {
+            assert_eq!(
+                parse_script(source).unwrap_err().kind,
+                ErrorKind::InvalidBinding
+            );
+        }
+        parse_script("({this: this, return() {}, class: 1})").unwrap();
+    }
+
+    #[test]
     fn invalid_continuations_and_reserved_bindings_have_definite_errors() {
         for s in [
             "var a\u{2e2f};",

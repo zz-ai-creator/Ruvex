@@ -21,3 +21,10 @@ class Trends(unittest.TestCase):
                                    {a:"mismatch", b:"execution-match"})
         self.assertEqual(delta["lost_matches"], 1)
         self.assertEqual(len(delta["gains"]), 1)
+
+    def test_lost_matches_precede_new_faults_in_preview(self):
+        faults = [dict(before="unsupported", after="limit", path=str(i)) for i in range(25)]
+        lost = [dict(before=kind, after="unsupported") for kind in sorted(trend.compare.MATCHES)]
+        rows = faults + lost
+        self.assertEqual(trend.regression_preview(rows), lost + faults[:20 - len(lost)])
+        self.assertEqual(rows, faults + lost)

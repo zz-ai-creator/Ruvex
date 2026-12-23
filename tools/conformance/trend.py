@@ -48,6 +48,11 @@ def sample(cli):
     return round(median(times[1:]),3)
 
 
+def regression_preview(rows):
+    """Show lost matches first without changing the complete comparison."""
+    return sorted(rows, key=lambda row: row["before"] not in compare.MATCHES)[:20]
+
+
 def report(previous, current, jobs, baseline, cli):
     old, new = (compare.load(folder)[0] for folder in (previous,current))
     delta = compare.diff(old,new)
@@ -69,7 +74,7 @@ def report(previous, current, jobs, baseline, cli):
     for item in history[-10:]:
         print(f"| {item['revision'][:10]} | {item['passed']} | {item['wall_seconds']} | {item['worker_seconds']} | {item['cli_ms']} |")
     print("\nRounded runner minutes for completed jobs only (not billing):",stats["observed_runner_minutes"])
-    for r in delta["regressions"][:20]:
+    for r in regression_preview(delta["regressions"]):
         print(f"\n- `{r['path']}` {r['mode']} {r['before']} → {r['after']}")
     return int(bool(delta["regressions"]))
 

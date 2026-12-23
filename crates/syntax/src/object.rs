@@ -198,7 +198,16 @@ impl Parser<'_> {
                 let saved = self.pos;
                 self.pos = at as usize;
                 // Shorthand reads an IdentifierReference, not a binding.
-                if !matches!(self.identifier(true)?, Form::Name) {
+                // In this position a reserved word cannot start a different
+                // expression. Report a definite syntax error for the key.
+                let reference = self.identifier(true).map_err(|error| {
+                    if error.kind == ErrorKind::Expected {
+                        self.error(ErrorKind::InvalidBinding)
+                    } else {
+                        error
+                    }
+                })?;
+                if !matches!(reference, Form::Name) {
                     return Err(self.error(ErrorKind::InvalidBinding));
                 }
                 let id = self.push(at, Form::Name)?;

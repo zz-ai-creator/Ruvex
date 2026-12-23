@@ -154,8 +154,9 @@ impl Disabled {
                     | 53
                     | 54
                     | 56
-                    | 58..=68
-                    | 75..=80
+                    | 58..=64
+                    | 66..=68
+                    | 75..=79
             ) || self.experimental & (1 << (phase - 20)) != 0)
             && (self.phases & (1 << (phase - 20))) == 0
     }

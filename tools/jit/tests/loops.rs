@@ -1033,3 +1033,26 @@ fn frozen_pages_and_typed_reads_are_independent() {
         }
     }
 }
+
+#[test]
+fn new_phase_defaults_match_selected_policy() {
+    let flags = ruvex_vm::jit::Disabled::default();
+    for phase in 57..=80 {
+        assert_eq!(
+            flags.enabled(phase),
+            matches!(phase, 57 | 65 | 69..=74 | 80)
+        );
+        assert!(
+            format!("+p{phase}")
+                .parse::<ruvex_vm::jit::Disabled>()
+                .unwrap()
+                .enabled(phase)
+        );
+        assert!(
+            !format!("p{phase}")
+                .parse::<ruvex_vm::jit::Disabled>()
+                .unwrap()
+                .enabled(phase)
+        );
+    }
+}

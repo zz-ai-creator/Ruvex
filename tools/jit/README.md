@@ -308,19 +308,20 @@ Use fresh output directories. The first four round numbers retain the
 opts into the measured phase. Both arms disable later phases. For 42
 both enable 36, for 53 both enable 31, and for 54 both enable 32 and
 exclude 23 to expose short methods. For 37 both profile. In production
-mode default uses unmodified policy, prior excludes 37–56 and restores
-36, before runs the old binary, and interpreter omits JIT installation.
+mode default uses unmodified policy, prior excludes 57–80,
+before runs the old binary, and interpreter omits JIT installation.
 Use --no-interpreter to repeat without the slow control. A policy switch
 cannot reverse changes in host layout or in the size of Rust structures.
 Use the old binary to measure the net effect.
 
-The experimental set is 31, 32, 36, 38, 39, 42, 44, 47, 53, 54 and 56.
+The experimental set is 31, 32, 36, 38, 39, 42, 44, 47, 53, 54, 56,
+58–64, 66–68 and 75–79.
 Use +pN to opt in and pN to exclude. Phase 36 now requires opt-in.
 The phase mask uses 64 bits. CLI diagnostics require the jit feature.
 inspect_regions.py uses GNU objdump on Linux x86-64 and expects a script
 defining main. It collects normal counters separately because IR dump
-mode bypasses compact emission. Hashes describe initial Cranelift code,
-not background promotions. Absolute child addresses can vary.
+mode bypasses compact emission. The region prefix denotes IR dump mode. Installed and frozen
+prefixes identify actual executable images at those stages. Absolute child addresses can vary.
 
 | Round | Phase | Implementation and boundary |
 |---|---|---|
@@ -349,3 +350,85 @@ Timing and diagnostic runs are independent. Profile fields describe the
 decoded plan, not a count of retired hardware instructions. Native fuel
 includes charges for fused operations, including guarded data prepared
 by the host. Check results, fuel, guards and actual elapsed time together.
+
+### Phases 57–80
+
+Run phases.py with --round 9, 10, 11 or 12 using the same driver and
+--before from 10df924. Pass a fresh output root shared by the four rounds.
+Compare default to pN in each phase directory. Both arms profile for 57,
+enable 31 and 53 for 75, and enable 32 while excluding 23 for 76. These
+settings do not apply to the historical executable. A Boa control may
+have zero eligible sites. Keep probe results separate.
+
+| Round | Phase | Scope |
+|---|---|---|
+| 9 | 57 | Profile preparation, kernel and return times on successful entries. Preparation can include compilation. Use --jit-dump-regions separately for installed and frozen bytes. |
+| 9 | 58 | Cache closure chain descriptors. Revalidate live targets and captures. |
+| 9 | 59 | Reuse the guarded bound in chain SSA. |
+| 9 | 60 | Try local quotient reuse with phase 36 disabled. |
+| 9 | 61 | Narrow the register window for chain inputs and results. |
+| 9 | 62 | Cache target ISA settings and choose Cranelift pipelines by region shape. |
+| 10 | 63 | Avoid poll division for a fully funded slice. |
+| 10 | 64 | Share periodic gather address calculations. |
+| 10 | 65 | Guard a dynamic captured bound in integer bit loops. |
+| 10 | 66 | Hoist invariant negation and combine repeated captured reads. |
+| 10 | 67 | Try wider groups of paired floating point loads. |
+| 10 | 68 | Mark outgoing jump blocks cold. |
+| 11 | 69 | Snapshot a checked numeric property of a captured receiver, including prototype lookups. |
+| 11 | 70 | Coalesce two distinct writable own numeric fields and commit after a slice. |
+| 11 | 71 | Inline eligible calls with literal arguments. |
+| 11 | 72 | Eliminate a single-use closure with one fresh capture and one parameter. |
+| 11 | 73 | Read seven typed view kinds directly in checked multiples of 64 through 1024 elements. Writes retain runtime checks. |
+| 11 | 74 | Specialize length of a captured string. Concat, replace and JSON remain runtime calls. |
+| 12 | 75 | Back off repeated integer version attempts exponentially. |
+| 12 | 76 | Weight promotion thresholds for small leaves. |
+| 12 | 77 | Repack small independent kernels into shared RX pages at freeze. Keep conservative code budget accounting. |
+| 12 | 78 | Link a single successor through host dispatch, optionally crossing an empty instruction. Preserve VM slot state. |
+| 12 | 79 | Resume at the exact exit of a recognized four-instruction break guard. |
+| 12 | 80 | Specialize a highly biased forward branch in a short acyclic region. Retain the cold path. |
+
+Phase 77 requires a freeze call. Mapped bytes saved and total process RSS
+measure different things. Phase 80 uses at least 128 samples and a 90%
+bias threshold. It does not generate arbitrary multi-region traces.
+
+### Default selection for 57–80
+
+Use the release bench driver from 10df924 as OLD_DRIVER. Build NEW_DRIVER
+with the jit feature. Repeat with three fresh output directories.
+
+```sh
+python3 -B tools/jit/bench/ablate.py NEW_DRIVER OUT --before OLD_DRIVER --policies --only basic/call-loop basic/nested-loop closures/create closures/invoke properties/access prototypes/chain strings/concat strings/replace json/stringify_deep probes/dynamic-bits probes/rare probes/views probes/adjacent
+```
+
+A runs the old binary. B reproduces the initial candidate with 57–59,
+61–64, 66, 69–74 and 77. C adds only 69–74 to the earlier phases.
+D adds 65 and 80 to C. The selected default is D. Phase 57 diagnostics
+remain available when explicitly profiling. All four timing arms run
+without profiling.
+
+Linux x86-64, CPU 2, five warmups, frozen compilation, 15 interleaved
+executions per process. Each number below is the median of three
+within-run percent changes relative to A. Negative means faster.
+RSS reflects samples after execution. Native coverage uses fuel.
+
+| Case | B wall % | C wall % | D wall % | D CPU % |
+|---|---:|---:|---:|---:|
+| basic/call-loop | -3.5 | -2.9 | -2.6 | -2.4 |
+| basic/nested-loop | -5.2 | -4.9 | -11.0 | -10.3 |
+| closures/create | -1.4 | +1.5 | +6.2 | +6.2 |
+| closures/invoke | +13.4 | +0.2 | -2.1 | -2.1 |
+| properties/access | -18.9 | -20.4 | -20.2 | -20.2 |
+| prototypes/chain | -99.6 | -99.7 | -99.6 | -99.6 |
+| strings/concat | -3.5 | -2.9 | -1.1 | -0.7 |
+| strings/replace | +10.9 | +13.2 | +6.2 | +4.5 |
+| json/stringify_deep | -12.6 | -9.3 | -8.6 | -0.6 |
+| probes/dynamic-bits | -10.5 | -8.7 | -93.1 | -93.0 |
+| probes/rare | +18.4 | -8.3 | -41.8 | -41.8 |
+| probes/views | -36.1 | -36.9 | -36.2 | -36.2 |
+| probes/adjacent | -4.9 | -4.8 | -7.3 | -7.9 |
+
+D preserves prototype coverage (0 to 99.996% native fuel, sampled RSS
+4.68 to 6.18 MiB) and accelerates the two targeted probes. Closure
+creation and replacement regressed in this sample. String and JSON cases
+had zero native fuel. Short runs on a shared host cannot establish small
+differences or attribute those changes to generated code.

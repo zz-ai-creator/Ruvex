@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+
+[package]
+license-file = "../../../LICENSE"
+name = "ruvex-jit-conformance"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+ruvex-jit = { path = "..", features=["jit"] }
+ruvex-heap = { path = "../../../crates/heap", default-features = false }
+ruvex-engine = { path = "../../../crates/engine", default-features = false, features = ["host-memory"] }
+ruvex-compiler = { path = "../../../crates/compiler", default-features = false }
+ruvex-syntax = { path = "../../../crates/syntax", default-features = false }
+
+[dev-dependencies]
+ruvex-image = { path = "../../../crates/image", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"

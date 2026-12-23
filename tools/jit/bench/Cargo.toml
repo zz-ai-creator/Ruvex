@@ -1,0 +1,11 @@
+[workspace]
+[package]
+name="boa22"
+version="0.1.0"
+edition="2024"
+[dependencies]
+boa_engine="=0.22.0"
+
+[[bin]]
+name="boa22"
+path="boa.rs"

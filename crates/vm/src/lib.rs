@@ -7,6 +7,8 @@ use code::Code;
 mod enumeration;
 mod initialization;
 mod integer;
+#[cfg(feature = "jit")]
+pub mod jit;
 #[cfg(feature = "host-memory")]
 pub mod memory;
 mod names;
@@ -98,6 +100,8 @@ pub struct Task<'p> {
     calls: calls::Calls,
     library: Option<&'static services::Library>,
     strings: Heap,
+    #[cfg(feature = "jit")]
+    jit: Option<alloc::boxed::Box<jit::State>>,
     // Only offsets, never guest objects. Entries survive GC and suspension
     // because every hit checks the spelling and current descriptor.
     hints: objects::FieldHints,
@@ -185,6 +189,8 @@ impl<'p> Task<'p> {
             program: Code::new(program),
             frame,
             strings,
+            #[cfg(feature = "jit")]
+            jit: None,
             hints: objects::FieldHints::EMPTY,
             calls,
             library,
@@ -838,6 +844,10 @@ impl<'p> Task<'p> {
                         let end = self.pc;
                         self.pc = (self.pc as i64 + i64::from(branch.displacement())) as usize;
                         let start = self.pc;
+                        #[cfg(feature = "jit")]
+                        if start < end && self.jit.is_some() && self.native_loop(end, budget) {
+                            continue;
+                        }
                         if end != rejected
                             && self.pc < end
                             && *budget >= 128

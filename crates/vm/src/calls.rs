@@ -59,6 +59,10 @@ pub(super) struct Calls {
     generators: Vec<generator::Running>,
 }
 impl Calls {
+    #[cfg(feature = "jit")]
+    pub(super) fn jit_env(&self) -> (bool, Option<Handle>) {
+        (self.active.effects.converting_key, self.active.environment)
+    }
     /// Find an effect-free callback candidate. Every executed word is
     /// checked again by scalar_body before its result can be committed.
     pub(super) fn scalar_callback_body(

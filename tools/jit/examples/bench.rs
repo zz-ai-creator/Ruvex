@@ -1,0 +1,74 @@
+//! Linux execution-only driver. See ../bench for the other engines.
+use ruvex_engine::{Progress, Task, Value, compile_script_with_large_functions};
+use std::{fs, time::Instant};
+fn cpu() -> i64 {
+    let mut t = [0i64; 2];
+    unsafe extern "C" {
+        fn clock_gettime(id: i32, t: *mut [i64; 2]) -> i32;
+    }
+    // SAFETY: Linux x86-64 timespec contains two 64-bit signed fields.
+    assert_eq!(unsafe { clock_gettime(2, &mut t) }, 0);
+    t[0] * 1000000000 + t[1]
+}
+fn mem(key: &str) -> u64 {
+    fs::read_to_string("/proc/self/smaps_rollup")
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with(key))
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+fn main() {
+    let file = std::env::args().nth(1).unwrap();
+    let src = fs::read_to_string(&file).unwrap();
+    let p=compile_script_with_large_functions(&format!("if(!globalThis.__bench)globalThis.__bench=(function(console){{\n{src}\nreturn main;}})({{log:function(){{}}}});globalThis.__bench();"),262144).unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    t.set_wall_clock(Some(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }));
+    if std::env::var_os("BENCH_JIT").is_some() {
+        assert!(ruvex_jit::install(&mut t, Default::default()));
+    }
+    for i in 0..9 + usize::from(file.contains("kernels")) {
+        if i > 0 {
+            t.restart().unwrap();
+        }
+        if i == 2 {
+            #[cfg(feature = "jit")]
+            {
+                t.freeze_jit();
+                eprintln!("warm {:?}", t.jit_stats());
+            }
+            println!("base {} {}", mem("Rss:"), mem("Private_Dirty:"));
+        }
+        let c = cpu();
+        let start = Instant::now();
+        let res = std::hint::black_box(t.resume(&mut 10_000_000_000));
+        let ns = start.elapsed().as_nanos();
+        let used = cpu() - c;
+        let out = match res {
+            Progress::Done(Value::Number(n)) => n.to_string(),
+            Progress::Done(Value::String(s)) => format!("s{}", s.len()),
+            Progress::Done(Value::Undefined) => "u".into(),
+            other => panic!("{other:?}"),
+        };
+        if (2..9).contains(&i) {
+            println!(
+                "{ns} {used} {} {} {out}",
+                mem("Rss:"),
+                mem("Private_Dirty:")
+            );
+        }
+        #[cfg(feature = "jit")]
+        if i == 8 {
+            eprintln!("end {:?}", t.jit_stats());
+        }
+    }
+}

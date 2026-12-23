@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ruvex-jit"
+edition = "2024"
+version = "0.1.0"
+publish = false
+license-file = "../../LICENSE"
+
+[features]
+default = []
+jit = ["ruvex-vm/jit","dep:cranelift-codegen","dep:cranelift-frontend","dep:cranelift-native","dep:libc"]
+
+[dependencies]
+ruvex-engine = { path="../../crates/engine" }
+ruvex-vm = { path="../../crates/vm" }
+ruvex-bytecode = { path="../../crates/bytecode" }
+
+[target.'cfg(all(target_os="linux",target_arch="x86_64"))'.dependencies]
+cranelift-codegen = {version="0.130",default-features=false, features=["std","unwind","x86"],optional=true}
+cranelift-frontend = {version="0.130", optional=true}
+cranelift-native = {version="0.130", optional=true}
+libc = {version="0.2",optional=true}
+
+[profile.tuned]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

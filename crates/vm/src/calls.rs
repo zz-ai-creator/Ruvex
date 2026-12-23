@@ -63,6 +63,26 @@ impl Calls {
     pub(super) fn jit_env(&self) -> (bool, Option<Handle>) {
         (self.active.effects.converting_key, self.active.environment)
     }
+    #[cfg(feature = "jit")]
+    pub(super) fn virtual_leaf(&self, program: &crate::Code<'_>, index: u16, frame: usize) -> bool {
+        let body = &program.functions()[usize::from(index)];
+        let width = usize::from(body.slots);
+        body.cells == 0
+            && !body.asynchronous
+            && !body.generator
+            && !body.derived
+            && !body.class_constructor
+            && width <= 16
+            && !program.observes_arguments(index)
+            && !program.writes_cell(index)
+            && self.depth() < MAX_CALLERS
+            && self.forwarded().is_none()
+            && self
+                .bytes()
+                .checked_add(frame)
+                .and_then(|v| v.checked_add(width * size_of::<Slot>()))
+                .is_some_and(|n| n <= self.limit)
+    }
     /// Find an effect-free callback candidate. Every executed word is
     /// checked again by scalar_body before its result can be committed.
     pub(super) fn scalar_callback_body(

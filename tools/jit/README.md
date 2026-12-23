@@ -38,12 +38,12 @@ Use a single task per execution thread.
   Forward branches are split into SSA blocks. A join with an ambiguous
   output type rejects the region. The kernel counts skipped instructions
   in reserved slot 255 to refund the exact unused fuel.
-* Numeric leaf functions up to 32 words use the scalar call guards. One
-  lexical call at the loop header can inline a zero- or one-argument leaf after
+* Numeric leaf functions up to 64 words use the scalar call guards. One
+  lexical call at the loop header can inline a leaf with up to four register arguments after
   rechecking its target and stack budget. Inlined locals use slots 240–255.
-  A unary method on an invariant object can use the same path when a
+  A method with register arguments on an invariant object can use the same path when a
   fresh descriptor lookup confirms a data property and the body ignores
-  this. Larger pure unary bodies can run as separately mapped callees
+  this. Larger pure numeric bodies can run as separately mapped callees
   with a private register window. Forward branches may return early.
   The VM checks captured numbers on every entry. A leaf can commit a
   terminal store of its result after all guards pass. Integer feedback can
@@ -82,17 +82,39 @@ Use a single task per execution thread.
   Mapping size is page-rounded and checked on admission. Temporary compiler
   allocations, candidate mappings and metadata are outside this bound.
   Dropping or replacing the task's JIT releases all mappings. No persistent
-  executable cache or eviction of active code.
-* The baseline uses Cranelift without the speed optimization pass. After
+  executable cache or eviction of active code. With a full byte budget,
+  an eligible new site can reclaim the oldest idle kernel after 16 entries.
+  The lifetime compilation cap still applies.
+* A compact baseline emitter handles straight-line unboxed double leaves
+  with copies, arithmetic and validated cell loads. The `baseline` feature
+  alone builds this backend without Cranelift. The `jit` feature also
+  supports promotion and uses Cranelift for other regions. Normally after
   5,000 iterations or 50,000 estimated bytecode words, one worker per task
   can compile a speed-optimized copy. Only code bytes cross the boundary.
   The owner accepts replacements of the same mapped size. Freezing drains
   pending work before measurement and prevents further promotions.
 
+## Specialization limits
+
+The multi-backedge function path verifies slot kinds to a fixed point,
+rejecting unresolved types after eight passes. Slot 255 carries the signed
+difference between static and executed words. Excessive work or insufficient
+budget discards the private result and replays at the call boundary.
+Single-loop functions retain loop OSR. Repeated integer exits can request
+an F64 replacement before freezing. There is no general mid-frame deopt.
+
+A closure can be elided at a loop header when its only use is the immediate
+call and the verified body reads no environment or identity. Data and method
+lookups retain polymorphic positions. The VM validates descriptors and copies
+numbers before entry. String length uses UTF-16 units. Direct, guarded unary
+calls can lower abs, sqrt, floor and ceil. No guest prototype is assumed stable.
+The optimizing tier can mark an infrequent fallthrough cold for a single
+biased forward branch and promotes cyclic functions at a lower threshold.
+
 ## Native boundary
 
-Generated functions use the host C ABI with two nonaliasing pointers and
-a positive bounded u64 iteration limit. Only the dedicated indexed-load
+Generated functions use the host C ABI with two nonaliasing pointers.
+Cranelift and mixed kernels also take a positive bounded u64 iteration limit. Only the dedicated indexed-load
 kernel accepts a borrowed, possibly unaligned 512-byte Float64 window.
 All register offsets derive from u8 indices, and cell offsets from a bounded
 region or a masked index in the first 64 cells. Calls can only target a fixed RX child owned by the parent mapping. No guest-selected targets, unbounded addressing, external relocations

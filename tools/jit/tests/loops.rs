@@ -525,3 +525,157 @@ fn signed_bitwise_leaf_preserves_js_shift_counts() {
     assert_eq!(x, y);
     assert_eq!(b.jit_stats().integer_calls, 2);
 }
+
+#[test]
+fn function_backedges_refund_dynamic_fuel() {
+    let p = compile_script(
+        "function f(n){let s=0;for(let i=0;i<n;i++){if(i<3)s+=i;else s-=i}for(let j=0;j<n;j++)s+=j;return s}f(100)",
+    )
+    .unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (10000, 10000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().cfg_calls > 0);
+}
+
+#[test]
+fn four_argument_inline_and_linked_calls() {
+    for expr in ["x*y+z-w", "((x+y)*z-w+x)*2+y+z+w"] {
+        let p=compile_script(&format!("let f=function(x,y,z,w){{return {expr}}};function g(n){{let s=0;for(let i=0;i<n;i++)s+=f(i,n,i,n);return s}}g(60)")).unwrap();
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        let (mut x, mut y) = (10000, 10000);
+        assert_eq!(a.resume(&mut x), b.resume(&mut y));
+        assert_eq!(x, y);
+        assert!(b.jit_stats().iterations > 0);
+        if expr.len() > 12 {
+            assert!(b.jit_stats().linked_calls > 0)
+        }
+    }
+}
+
+#[test]
+fn repeated_exits_widen_before_freeze() {
+    let p = compile_script("let f=function(x){return (x+1)*3};f(1)+f(0.5)+f(0.25)+f(0.1)+f(0.2)")
+        .unwrap();
+    for frozen in [false, true] {
+        let mut a = Task::start(&p, 65536).unwrap();
+        let mut b = Task::start(&p, 65536).unwrap();
+        enable(&mut b);
+        if frozen {
+            b.freeze_jit()
+        }
+        let (mut x, mut y) = (10000, 10000);
+        assert_eq!(a.resume(&mut x), b.resume(&mut y));
+        assert_eq!(x, y);
+        assert_eq!(b.jit_stats().widenings, u64::from(!frozen));
+    }
+}
+
+#[test]
+fn polymorphic_leaf_rechecks_offsets_and_shadowing() {
+    let p=compile_script("let f=function(o){return o.x+o.y};let a={x:1,y:2},b={y:4,z:5,x:3},c=Object.create(a);let n=f(a)+f(b)+f(c)+f(a)+f(b)+f(c);c.x=7;let k=0;Object.defineProperty(b,'x',{get(){k++;return 10}});n+f(c)+f(b)+k").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (10000, 10000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().leaf_calls >= 4, "{:?}", b.jit_stats());
+}
+
+#[test]
+fn bounded_integer_and_constant_chains() {
+    let p=compile_script("let g=function(x){return (x&255)+100};function f(n){let s=0;for(let i=0;i<n;i++){let x=3,y=4;s+=x*y}return s}g(-1)+g(15)+g(21)+f(40)").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (10000, 10000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().integer_calls > 0);
+}
+
+#[test]
+fn only_immediately_called_closed_functions_are_virtual() {
+    let p =
+        compile_script("function f(n){let s=0;for(let i=0;i<n;i++)s+=((x)=>x+1)(i);return s}f(80)")
+            .unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (10000, 10000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().virtual_calls > 0);
+}
+
+#[test]
+fn full_window_keeps_strict_addition_order() {
+    let p=compile_script("function g(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s}let a=new Float64Array(198);for(let i=0;i<198;i++)a[i]=i%3===0?1e20:i%3===1?1:-1e20;g(a,198)").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (100000, 100000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().direct_windows > 0);
+}
+
+#[test]
+fn string_units_and_native_target_guards() {
+    let p=compile_script("let f=function(s){return s.length+1};let op=Math.abs;function g(n){let a=0;for(let i=-20;i<n;i++)a+=op(i);return a}let t=g(70);op=function(x){return x+1};t+g(70)+f('😀')+f('xx')+f('a')").unwrap();
+    let mut a = Task::start(&p, 65536).unwrap();
+    let mut b = Task::start(&p, 65536).unwrap();
+    enable(&mut b);
+    let (mut x, mut y) = (100000, 100000);
+    assert_eq!(a.resume(&mut x), b.resume(&mut y));
+    assert_eq!(x, y);
+    assert!(b.jit_stats().builtin_calls > 0);
+    assert!(b.jit_stats().string_lengths > 0);
+}
+
+#[test]
+fn biased_path_preserves_the_rare_successor() {
+    let p = compile_script(
+        "let f=function(x){if(x<0)x=-x;return x+1};let s=0;for(let i=0;i<1500;i++)s+=f(i);s+f(-2)",
+    )
+    .unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    enable(&mut t);
+    assert_eq!(
+        t.resume(&mut 100000),
+        Progress::Done(Value::Number(1125753.))
+    );
+    t.freeze_jit();
+    let compiled = t.jit_stats().compiled;
+    t.restart().unwrap();
+    assert_eq!(
+        t.resume(&mut 100000),
+        Progress::Done(Value::Number(1125753.))
+    );
+    assert_eq!(compiled, t.jit_stats().compiled);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn bounded_cache_reuses_an_inactive_page() {
+    let calls = "b(2);".repeat(40);
+    let p=compile_script(&format!("let a=function(x){{return x*x+1}},b=function(x){{return x*x+2}},c=function(x){{return x*x+3}};a(1);a(1);a(1);{calls}c(2);c(2);c(2)")).unwrap();
+    let mut t = Task::start(&p, 65536).unwrap();
+    assert!(install(
+        &mut t,
+        Config {
+            threshold: 2,
+            cache_bytes: 8192,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(t.resume(&mut 10000), Progress::Done(Value::Number(7.)));
+    assert!(t.jit_stats().code_bytes <= 8192);
+    assert!(t.jit_stats().evictions > 0, "{:?}", t.jit_stats());
+}

@@ -42,7 +42,7 @@ fn main() {
             t.restart().unwrap();
         }
         if i == 5 {
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", feature = "baseline"))]
             {
                 t.freeze_jit();
                 eprintln!("warm {:?}", t.jit_stats());
@@ -69,7 +69,7 @@ fn main() {
                 mem("Private_Dirty:")
             );
         }
-        #[cfg(feature = "jit")]
+        #[cfg(any(feature = "jit", feature = "baseline"))]
         if i == 19 {
             eprintln!("end {:?} paid={paid}", t.jit_stats());
         }

@@ -10,9 +10,11 @@ license-file = "../../LICENSE"
 
 [features]
 default = []
-jit = ["ruvex-vm/jit","dep:cranelift-codegen","dep:cranelift-frontend","dep:cranelift-native","dep:libc"]
+baseline = ["ruvex-vm/jit","dep:libc"]
+jit = ["ruvex-vm/jit","dep:ruvex-intrinsics","dep:cranelift-codegen","dep:cranelift-frontend","dep:cranelift-native","dep:libc"]
 
 [dependencies]
+ruvex-intrinsics = {path="../../crates/intrinsics",optional=true}
 ruvex-engine = { path="../../crates/engine" }
 ruvex-vm = { path="../../crates/vm" }
 ruvex-bytecode = { path="../../crates/bytecode" }

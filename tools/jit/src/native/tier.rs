@@ -14,12 +14,33 @@ pub(super) struct Tier {
     current: Mapping,
     source: Option<Region>,
     heat: u64,
+    // One forward skip has an exact outcome in the existing fuel refund.
+    // Multiple branches need separate edge counters, so stay unbiased.
+    edge: Option<usize>,
+    samples: std::cell::Cell<(u64, u64)>,
     job: Option<Job>,
     busy: Arc<AtomicBool>,
 }
 impl Tier {
     pub(super) fn new(current: Mapping, r: &Region, busy: Arc<AtomicBool>) -> Self {
+        let ops = r.instructions();
+        let edge = if r.control_flow()
+            && !r.cyclic()
+            && ops.last().is_some_and(|d| d.op == Return)
+            && ops[..ops.len() - 1]
+                .iter()
+                .filter(|d| matches!(d.op, IfTrue | IfFalse | Jump | Return))
+                .count()
+                == 1
+        {
+            ops.iter()
+                .position(|d| matches!(d.op, IfTrue | IfFalse) && d.displacement() > 0)
+        } else {
+            None
+        };
         Self {
+            edge,
+            samples: Default::default(),
             current,
             source: Some(r.clone()),
             heat: 0,
@@ -55,7 +76,15 @@ impl Kernel for Tier {
         self.current.ns
     }
     fn run(&self, regs: &mut [f64; 256], cells: &[f64; 96], limit: u64) -> (u64, bool) {
-        self.current.run(regs, cells, limit)
+        let result = self.current.run(regs, cells, limit);
+        if self.edge.is_some() && self.source.is_some() && result == (1, false) {
+            let (n, skip) = self.samples.get();
+            self.samples.set((
+                n.saturating_add(1),
+                skip.saturating_add(u64::from(regs[255] > 0.)),
+            ));
+        }
+        result
     }
     fn run_window(&self, regs: &mut [f64; 256], bytes: &[u8; 512]) -> Option<(u64, bool)> {
         self.current.run_window(regs, bytes)
@@ -71,7 +100,20 @@ impl Kernel for Tier {
         let source = self.source.as_ref()?;
         self.heat = self.heat.saturating_add(n);
         // Bigger functions amortize optimization after fewer entries.
-        if self.heat < 5000 && self.heat.saturating_mul(source.instructions().len() as u64) < 50000
+        let (n, skips) = self.samples.get();
+        let cold = self
+            .edge
+            .filter(|_| n >= 128 && skips.saturating_mul(10) >= n.saturating_mul(9))
+            .map(|pc| pc + 1);
+        let threshold = if cold.is_some() {
+            1000
+        } else if source.cyclic() {
+            1500
+        } else {
+            5000
+        };
+        if self.heat < threshold
+            && self.heat.saturating_mul(source.instructions().len() as u64) < 50000
         {
             return None;
         }
@@ -83,7 +125,7 @@ impl Kernel for Tier {
             .name("ruvex-opt".into())
             .spawn(move || {
                 let t = Instant::now();
-                let code = Backend::with_level(false, "speed")?.lower(&r)?;
+                let code = Backend::with_level(false, "speed")?.lower_linked(&r, None, cold)?;
                 Some((code, t.elapsed().as_nanos() as u64))
             })
             .ok();

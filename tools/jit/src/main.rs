@@ -43,7 +43,7 @@ fn main() -> Result<(), String> {
     let result = task.resume(&mut 10_000_000_000);
     println!("{result:?}");
     let ok = matches!(result, ruvex_engine::Progress::Done(_));
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", feature = "baseline"))]
     if stats {
         eprintln!("{:?}", task.jit_stats());
     }

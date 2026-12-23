@@ -63,9 +63,14 @@ impl Backend {
         })
     }
     fn lower(&self, r: &Region) -> Option<Vec<u8>> {
-        self.lower_linked(r, None)
+        self.lower_linked(r, None, None)
     }
-    fn lower_linked(&self, r: &Region, child: Option<&Mapping>) -> Option<Vec<u8>> {
+    fn lower_linked(
+        &self,
+        r: &Region,
+        child: Option<&Mapping>,
+        cold: Option<usize>,
+    ) -> Option<Vec<u8>> {
         let mut ctx = Context::new();
         let sig = &mut ctx.func.signature;
         sig.call_conv = self.isa.default_call_conv();
@@ -81,6 +86,56 @@ impl Backend {
         b.switch_to_block(entry);
         b.seal_block(entry);
         let [regs, cells, limit] = *b.block_params(entry).first_chunk::<3>()?;
+        // A full validated 64-element window fits in either view. Pack
+        // adjacent loads but keep addition order, including -0 and NaNs.
+        if let [get, add, inc, cmp, jump] = r.instructions()
+            && get.op == Get
+            && add.op == Plus
+            && add.a == add.b
+            && add.c == get.a
+            && inc.op == Increment
+            && inc.a == inc.b
+            && get.c == inc.a
+            && cmp.op == Less
+            && cmp.b == inc.a
+            && jump.op == IfTrue
+            && add.a != get.a
+            && cmp.a != get.a
+            && cmp.a != add.a
+        {
+            let full = b.create_block();
+            let tail = b.create_block();
+            let exact = b.ins().icmp_imm(IntCC::Equal, limit, 64);
+            b.ins().brif(exact, full, &[], tail, &[]);
+            b.switch_to_block(full);
+            b.seal_block(full);
+            let mem = MemFlags::trusted();
+            let flags = MemFlags::new().with_notrap();
+            let addr = |a: u8| i32::from(a) * 8;
+            let mut sum = b.ins().load(F64, mem, regs, addr(add.b));
+            let mut last = None;
+            for i in 0..32 {
+                let pair = b.ins().load(F64X2, flags, cells, 16 * i);
+                let lo = b.ins().extractlane(pair, 0);
+                let hi = b.ins().extractlane(pair, 1);
+                sum = b.ins().fadd(sum, lo);
+                sum = b.ins().fadd(sum, hi);
+                last = Some(hi);
+            }
+            let index = b.ins().load(F64, mem, regs, addr(inc.a));
+            let bound = b.ins().load(F64, mem, regs, addr(cmp.c));
+            let step = b.ins().f64const(64.);
+            let next = b.ins().fadd(index, step);
+            b.ins().store(mem, last?, regs, addr(get.a));
+            b.ins().store(mem, sum, regs, addr(add.a));
+            b.ins().store(mem, next, regs, addr(inc.a));
+            let flag = b.ins().fcmp(FloatCC::LessThan, next, bound);
+            let bit = b.ins().uextend(I64, flag);
+            let result = b.ins().iadd_imm(bit, 128);
+            b.ins().return_(&[result]);
+            b.switch_to_block(tail);
+            b.seal_block(tail);
+        }
         // Collapse a pure unit-stride loop. The signed 32-bit round trip
         // guarantees that every intermediate increment is exact in f64.
         if let [inc, bound, cmp, jump] = r.instructions()
@@ -140,11 +195,40 @@ impl Backend {
                 slots[a as usize] = Some(b.ins().fcvt_to_sint_sat(I32, v));
             }
             let mut invalid = b.ins().iconst(cranelift_codegen::ir::types::I8, 0);
+            let mut bounds = [None::<(i64, i64)>; 256];
+            for &a in r.inputs() {
+                bounds[a as usize] = Some((i32::MIN.into(), i32::MAX.into()));
+            }
             let (ret, ops) = r.instructions().split_last()?;
             if ret.op != Return {
                 return None;
             }
             for (i, d) in ops.iter().enumerate() {
+                let range = match d.op {
+                    Constant => {
+                        let k = r.constants()[i] as i64;
+                        Some((k, k))
+                    }
+                    Copy => bounds[d.b as usize],
+                    BitAnd => bounds[d.c as usize]
+                        .filter(|(lo, _)| *lo >= 0)
+                        .map(|(_, hi)| (0, hi)),
+                    Plus | Minus | Times => bounds[d.b as usize]
+                        .zip(bounds[d.c as usize])
+                        .and_then(|((a, b), (x, y))| {
+                            let (lo, hi) = match d.op {
+                                Plus => (a + x, b + y),
+                                Minus => (a - y, b - x),
+                                _ => {
+                                    let products = [a * x, a * y, b * x, b * y];
+                                    (*products.iter().min()?, *products.iter().max()?)
+                                }
+                            };
+                            (lo >= i32::MIN as i64 && hi <= i32::MAX as i64).then_some((lo, hi))
+                        }),
+                    _ => None,
+                };
+                bounds[d.a as usize] = range;
                 let v = match d.op {
                     Constant => b.ins().iconst(I32, i64::from(r.constants()[i] as i32)),
                     Copy => slots[d.b as usize]?,
@@ -160,6 +244,15 @@ impl Backend {
                             BitXor => b.ins().bxor(x, y),
                             ShiftLeft => b.ins().ishl(x, y),
                             _ => b.ins().sshr(x, y),
+                        }
+                    }
+                    Plus | Minus if range.is_some() => {
+                        let x = slots[d.b as usize]?;
+                        let y = slots[d.c as usize]?;
+                        if d.op == Plus {
+                            b.ins().iadd(x, y)
+                        } else {
+                            b.ins().isub(x, y)
                         }
                     }
                     Plus | Minus | Times => {
@@ -207,11 +300,32 @@ impl Backend {
                 b.def_var(vars[slot as usize], x);
             }
             // Constants and copied cells are invariant for the entire OSR entry.
-            let invariant: Vec<_> = r
-                .instructions()
-                .iter()
-                .enumerate()
-                .map(|(i, d)| match d.op {
+            // One local value fact per SSA definition. Forget facts on
+            // unknown writes and at joins. Keep the original instruction
+            // stream for precise fuel and for reconstructing every output.
+            let mut facts = [None::<f64>; 256];
+            let mut invariant = Vec::with_capacity(r.instructions().len());
+            for (i, d) in r.instructions().iter().enumerate() {
+                let x = facts[d.b as usize];
+                let y = facts[d.c as usize];
+                let known = match d.op {
+                    Constant => Some(r.constants()[i]),
+                    _ if r.control_flow() => None,
+                    Copy | Positive | ToNumeric => x,
+                    Increment => x.map(|v| v + 1.),
+                    Decrement => x.map(|v| v - 1.),
+                    Negate => x.map(|v| -v),
+                    Plus | Minus | Times | Quotient => x.zip(y).map(|(a, b)| match d.op {
+                        Plus => a + b,
+                        Minus => a - b,
+                        Times => a * b,
+                        _ => a / b,
+                    }),
+                    _ => None,
+                }
+                .filter(|v| v.is_finite());
+                facts[d.a as usize] = known;
+                invariant.push(match d.op {
                     Constant => Some(b.ins().f64const(r.constants()[i])),
                     GetLiteral | LoadCell => {
                         Some(
@@ -219,9 +333,9 @@ impl Backend {
                                 .load(F64, MemFlags::trusted(), cells, (8 * i) as i32),
                         )
                     }
-                    _ => None,
-                })
-                .collect();
+                    _ => known.map(|v| b.ins().f64const(v)),
+                });
+            }
             // Carry a pair of independent accumulators across backedges.
             // The induction variable is the only RHS, and neither lane can
             // be read by the comparison or changed by the increment.
@@ -271,6 +385,9 @@ impl Backend {
                 Vec::new()
             };
             if r.control_flow() {
+                if let Some(index) = cold {
+                    b.set_cold_block(*blocks.get(index)?)
+                }
                 b.ins().jump(blocks[0], &[]);
             }
             let mut paired = false;
@@ -321,15 +438,28 @@ impl Backend {
                 }
                 if r.control_flow() {
                     b.switch_to_block(blocks[i]);
-                    b.seal_block(blocks[i]);
+                    if !r.cyclic() {
+                        b.seal_block(blocks[i]);
+                    }
                 }
                 let value = match d.op {
+                    _ if invariant[i].is_some() => invariant[i]?,
                     Less | AtMost | Greater | AtLeast | Equal | StrictEq | NotEqual | StrictNe => {
                         let x = b.use_var(vars[d.b as usize]);
                         let y = b.use_var(vars[d.c as usize]);
                         let flag = b.ins().fcmp(compare(d.op)?, x, y);
                         let bit = b.ins().uextend(I64, flag);
                         b.ins().fcvt_from_sint(F64, bit)
+                    }
+                    Call if r.linked().is_none() => {
+                        let x = b.use_var(vars[d.b as usize]);
+                        match d.c {
+                            0 => b.ins().fabs(x),
+                            1 => b.ins().sqrt(x),
+                            2 => b.ins().floor(x),
+                            3 => b.ins().ceil(x),
+                            _ => return None,
+                        }
                     }
                     Call => {
                         // Only a private immutable child mapping is callable.
@@ -338,7 +468,7 @@ impl Backend {
                         let region = r.linked()?;
                         if region.control_flow()
                             || region.integer()
-                            || region.inputs() != [2]
+                            || region.inputs().iter().any(|x| !(2..6).contains(x))
                             || region.outputs() != [d.c]
                             || d.c >= 16
                             || region.instructions().last()?.op != Return
@@ -349,9 +479,12 @@ impl Backend {
                         {
                             return None;
                         }
-                        let arg = b.use_var(vars[d.b as usize]);
                         let window = b.ins().iadd_imm(regs, 240 * 8);
-                        b.ins().store(MemFlags::trusted(), arg, window, 16);
+                        for &slot in region.inputs() {
+                            let arg = b.use_var(vars[240 + usize::from(slot)]);
+                            b.ins()
+                                .store(MemFlags::trusted(), arg, window, 8 * i32::from(slot));
+                        }
                         let signature = b.import_signature(b.func.signature.clone());
                         let addr = b.ins().iconst(I64, child?.ptr as i64);
                         let one = b.ins().iconst(I64, 1);
@@ -376,9 +509,23 @@ impl Backend {
                     }
                     IfTrue | IfFalse | Jump => {
                         let distance = d.displacement();
-                        let target = blocks[i + 1 + distance as usize];
+                        let target = *blocks.get((i + 1).checked_add_signed(distance as isize)?)?;
                         let prior = b.use_var(skipped);
                         let new = b.ins().iadd_imm(prior, i64::from(distance));
+                        // The scratch window is private until return. Bound speculative
+                        // work even if a guest function never terminates.
+                        if distance < 0 {
+                            let stop = b.create_block();
+                            let go = b.create_block();
+                            let over = b.ins().icmp_imm(IntCC::SignedLessThan, new, -65536);
+                            b.ins().brif(over, stop, &[], go, &[]);
+                            b.switch_to_block(stop);
+                            b.seal_block(stop);
+                            let failed = b.ins().iconst(I64, 0);
+                            b.ins().return_(&[failed]);
+                            b.switch_to_block(go);
+                            b.seal_block(go);
+                        }
                         if d.op == Jump {
                             b.def_var(skipped, new);
                             b.ins().jump(target, &[]);
@@ -404,6 +551,7 @@ impl Backend {
                         let address = b.ins().iadd(cells, offset);
                         b.ins().load(F64, MemFlags::new().with_notrap(), address, 0)
                     }
+                    Empty if r.control_flow() => b.ins().f64const(0.),
                     Constant | GetLiteral | LoadCell => invariant[i]?,
                     _ => {
                         let x = b.use_var(vars[d.b as usize]);
@@ -462,7 +610,13 @@ impl Backend {
             if r.control_flow() {
                 let last = *blocks.last()?;
                 b.switch_to_block(last);
-                b.seal_block(last);
+                if r.cyclic() {
+                    for &block in &blocks {
+                        b.seal_block(block)
+                    }
+                } else {
+                    b.seal_block(last);
+                }
             }
             let result = if branch.op == Return {
                 b.seal_block(body);
@@ -542,15 +696,34 @@ impl Backend {
     }
 }
 impl Compiler for Backend {
+    fn unary_builtin(&self, code: core::num::NonZeroU16) -> Option<u8> {
+        use ruvex_intrinsics::Method;
+        Some(match Method::resolve(code)? {
+            Method::Abs => 0,
+            Method::Sqrt => 1,
+            Method::Floor => 2,
+            Method::Ceil => 3,
+            _ => return None,
+        })
+    }
     fn compile(&mut self, r: &Region) -> Option<Box<dyn Kernel>> {
         let start = std::time::Instant::now();
+        // Cheap leaves start with the compact emitter. Hot sites can
+        // still be promoted by the same Cranelift worker and cache budget.
+        if !self.dump
+            && let Some(bytes) = crate::baseline::emit(r)
+            && let Some(mut page) = Mapping::new(&bytes)
+        {
+            page.ns = start.elapsed().as_nanos() as u64;
+            return Some(Box::new(tier::Tier::new(page, r, self.worker.clone())));
+        }
         let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let child = if let Some(leaf) = r.linked() {
                 Some(Box::new(Mapping::new(&self.lower(leaf)?)?))
             } else {
                 None
             };
-            let mut parent = Mapping::new(&self.lower_linked(r, child.as_deref())?)?;
+            let mut parent = Mapping::new(&self.lower_linked(r, child.as_deref(), None)?)?;
             parent.child = child;
             Some(parent)
         }))
@@ -609,7 +782,7 @@ impl Kernel for Mapping {
         }
         type Entry = unsafe extern "C" fn(*mut f64, *const u8, u64) -> u64;
         // SAFETY: only validated Get mappings have window set. The emitted
-        // load is unaligned, reads 8 bytes at (index & 63)*8, and never
+        // loads are unaligned and bounded to 512 bytes. The kernel never
         // writes through the second pointer. Both borrows outlive the call.
         let v = unsafe {
             let f: Entry = std::mem::transmute(self.ptr);

@@ -8,6 +8,10 @@ use ruvex_bytecode::Decoded;
 
 /// Machine code is task local. Hosts must not reuse it across different regions.
 pub trait Compiler {
+    /// Only the embedding knows the identity of its own native builtins.
+    fn unary_builtin(&self, _code: core::num::NonZeroU16) -> Option<u8> {
+        None
+    }
     fn compile(&mut self, region: &Region) -> Option<Box<dyn Kernel>>;
 }
 
@@ -42,6 +46,7 @@ pub struct Region {
     store: Option<Decoded>,
     integer: bool,
     control_flow: bool,
+    cyclic: bool,
     booleans: Vec<u8>,
     linked: Option<Box<Region>>,
     inline: Option<(usize, usize)>,
@@ -52,6 +57,9 @@ impl Region {
     }
     pub fn integer(&self) -> bool {
         self.integer
+    }
+    pub fn cyclic(&self) -> bool {
+        self.cyclic
     }
     pub fn control_flow(&self) -> bool {
         self.control_flow
@@ -85,6 +93,7 @@ impl Region {
             cells: Vec::new(),
             integer: false,
             control_flow: false,
+            cyclic: false,
             captured: Vec::new(),
             undefined: None,
             store: None,
@@ -138,33 +147,41 @@ impl Region {
             } else {
                 load.a
             };
-            let arg = program.at(base + 2)?;
-            let unary = arg.op == Copy;
-            let call = program.at(base + 2 + usize::from(unary))?;
-            first += 3 + usize::from(unary) + usize::from(method);
-            if a >= 237
+            // Up to four register arguments share the private ABI window.
+            // Reject reads from any temporary overwritten during setup.
+            let mut pc = base + 2;
+            while pc < base + 6 && program.at(pc)?.op == Copy {
+                pc += 1;
+            }
+            let argc = (pc - base - 2) as u8;
+            let call = program.at(pc)?;
+            first = pc + 1;
+            if a >= 234
                 || (!method && (empty.op != Empty || empty.a != a + 1))
-                || (method && (!unary || arg.b == a + 2))
+                || (method && argc == 0)
                 || branch.a != a + 1
                 || call.op != Call
                 || call.a != a
                 || call.b != a
-                || call.c != u8::from(unary)
+                || call.c != argc
                 || first > end - 2
             {
                 return None;
             }
-            if unary {
-                if arg.a != a + 2 || arg.b == a || arg.b == a + 1 || arg.b >= 240 {
+            for i in 0..argc {
+                let arg = program.at(base + 2 + usize::from(i))?;
+                if arg.a != a + 2 + i || arg.b >= 240 || (a..a + 2 + argc).contains(&arg.b) {
                     return None;
                 }
-                region.inputs.push(arg.b);
+                if !region.inputs.contains(&arg.b) {
+                    region.inputs.push(arg.b)
+                }
                 region.outputs.push(arg.a);
                 region.ops.extend([
                     arg,
                     Decoded {
                         op: Copy,
-                        a: 242,
+                        a: 242 + i,
                         b: arg.a,
                         c: 0,
                     },
@@ -172,62 +189,79 @@ impl Region {
                 region.constants.extend([0.; 2]);
             }
             region.outputs.push(a);
-            let ret =
-                (target..target + 32).find(|&i| program.at(i).is_some_and(|d| d.op == Return))?;
-            region.inline = Some((target, ret + 1 - target));
-            if ret == target + 1
-                && program.at(target)?.op == Empty
-                && program.at(target)?.a == program.at(ret)?.a
-            {
-                region.undefined = Some(a);
-            } else {
-                let inner = Self::decode(program, target, ret + 1, true, None)?;
-                if inner.ops.iter().any(|d| d.op == GetLiteral)
-                    || inner.control_flow
-                    || inner.store.is_some()
-                    || (!inner.inputs.is_empty() && (!unary || inner.inputs != [2]))
-                    || inner.ops.len() + end - start > 96
-                {
+            // High sentinels are outside the u32 bytecode address space
+            // on a 64-bit host. No guest value is used as a code address.
+            if target >= usize::MAX - 3 {
+                if argc != 1 {
                     return None;
                 }
-                // Keep larger closed unary functions out of line. The
-                // last 16 numeric slots form the private child ABI window.
-                if unary
-                    && inner.ops.len() > 8
-                    && inner.cells.is_empty()
-                    && inner.inputs == [2]
-                    && inner.outputs[0] < 16
+                region.inline = Some((target, 0));
+                region.ops.push(Decoded {
+                    op: Call,
+                    a,
+                    b: 242,
+                    c: (usize::MAX - target) as u8,
+                });
+                region.constants.push(0.);
+            } else {
+                let ret = (target..target + 32)
+                    .find(|&i| program.at(i).is_some_and(|d| d.op == Return))?;
+                region.inline = Some((target, ret + 1 - target));
+                if ret == target + 1
+                    && program.at(target)?.op == Empty
+                    && program.at(target)?.a == program.at(ret)?.a
                 {
-                    region.ops.push(Decoded {
-                        op: Call,
-                        a,
-                        b: 242,
-                        c: inner.outputs[0],
-                    });
-                    region.constants.push(0.);
-                    region.linked = Some(Box::new(inner));
+                    region.undefined = Some(a);
                 } else {
-                    for (&word, &k) in inner.ops.iter().zip(&inner.constants) {
-                        let mut d = word;
-                        d.a = d.a.checked_add(240)?;
-                        match d.op {
-                            Constant => (),
-                            LoadCell => region.captured.push(region.ops.len()),
-                            _ => {
-                                d.b = d.b.checked_add(240)?;
-                                d.c = d.c.checked_add(240)?
-                            }
-                        }
-                        region.ops.push(d);
-                        region.constants.push(k);
+                    let inner = Self::decode(program, target, ret + 1, true, None)?;
+                    if (load.op == Closure && !inner.cells.is_empty())
+                        || inner.ops.iter().any(|d| d.op == GetLiteral)
+                        || inner.control_flow
+                        || inner.store.is_some()
+                        || inner.inputs.iter().any(|x| !(2..2 + argc).contains(x))
+                        || inner.ops.len() + end - start > 96
+                    {
+                        return None;
                     }
-                    region.ops.push(Decoded {
-                        op: Copy,
-                        a,
-                        b: inner.outputs[0].checked_add(240)?,
-                        c: 0,
-                    });
-                    region.constants.push(0.);
+                    // Keep larger closed numeric functions out of line. The
+                    // last 16 numeric slots form the private child ABI window.
+                    if argc > 0
+                        && inner.ops.len() > 8
+                        && inner.cells.is_empty()
+                        && !inner.inputs.is_empty()
+                        && inner.outputs[0] < 16
+                    {
+                        region.ops.push(Decoded {
+                            op: Call,
+                            a,
+                            b: 242,
+                            c: inner.outputs[0],
+                        });
+                        region.constants.push(0.);
+                        region.linked = Some(Box::new(inner));
+                    } else {
+                        for (&word, &k) in inner.ops.iter().zip(&inner.constants) {
+                            let mut d = word;
+                            d.a = d.a.checked_add(240)?;
+                            match d.op {
+                                Constant => (),
+                                LoadCell => region.captured.push(region.ops.len()),
+                                _ => {
+                                    d.b = d.b.checked_add(240)?;
+                                    d.c = d.c.checked_add(240)?
+                                }
+                            }
+                            region.ops.push(d);
+                            region.constants.push(k);
+                        }
+                        region.ops.push(Decoded {
+                            op: Copy,
+                            a,
+                            b: inner.outputs[0].checked_add(240)?,
+                            c: 0,
+                        });
+                        region.constants.push(0.);
+                    }
                 }
             }
         }
@@ -349,6 +383,12 @@ pub struct Stats {
     pub promotions: u64,
     pub linked_calls: u64,
     pub method_calls: u64,
+    pub cfg_calls: u64,
+    pub virtual_calls: u64,
+    pub builtin_calls: u64,
+    pub string_lengths: u64,
+    pub widenings: u64,
+    pub evictions: u64,
 }
 impl Stats {
     fn observe(&mut self, kernel: &mut dyn Kernel, n: u64, freeze: bool) {
@@ -359,6 +399,10 @@ impl Stats {
     }
 }
 struct Site {
+    last_used: u64,
+    // Four independent polymorphic probes. Only positions survive calls.
+    fields: [[u16; 4]; 4],
+    exits: u8,
     region: Region,
     hints: [u16; 4],
     heat: u32,
@@ -442,17 +486,37 @@ impl Task<'_> {
         if (s.frozen || s.sites.len() >= 1024) && !s.sites.contains_key(&end) {
             return false;
         }
-        let resolve = |hint: &mut u16| {
+        s.admit(false, end);
+        let resolve = |hint: &mut [u16; 4]| {
             let load = self.program.at(start)?;
             let method = load.op == Op::Copy;
-            if !method && load.op != Op::LoadCell {
+            if !method && !matches!(load.op, Op::LoadCell | Op::Closure) {
                 return None;
             }
             let arg = start + 2 + usize::from(method);
-            let at = arg + usize::from(self.program.at(arg)?.op == Op::Copy);
+            let mut at = arg;
+            while at < arg + 4 && self.program.at(at)?.op == Op::Copy {
+                at += 1;
+            }
             let call = self.program.at(at)?;
             if at >= end - 2 || call.op != Op::Call || self.program.tail_call(at) {
                 return None;
+            }
+            if load.op == Op::Closure {
+                // The immediately consumed closure cannot escape. Region
+                // decoding also excludes this, callee and environment reads.
+                let body = self.program.functions().get(usize::from(load.bc()))?;
+                if usize::from(body.parameters) != usize::from(call.c)
+                    || self.strings.has_realms()
+                    || !self.calls.virtual_leaf(
+                        &self.program,
+                        load.bc(),
+                        core::mem::size_of_val(self.frame.slots()),
+                    )
+                {
+                    return None;
+                }
+                return Some((body.start as usize, None));
             }
             let value = if method {
                 let key = self.program.at(start + 1)?;
@@ -466,7 +530,7 @@ impl Task<'_> {
                     return None;
                 }
                 self.strings
-                    .load_literal(
+                    .load_cached_literal(
                         receiver,
                         self.program.text(key.bc())?,
                         hint,
@@ -479,6 +543,19 @@ impl Task<'_> {
                     .ok()??
             };
             let Value::Object(h) = value else { return None };
+            if call.c == 1
+                && self.calls.forwarded().is_none()
+                && !self.strings.has_realms()
+                && self.calls.current_effects().native_phase == 0
+                && self.calls.current_effects().saved.is_none()
+                && let ruvex_heap::CallTarget::Native(code) = self.strings.call_target(h).ok()?
+            {
+                let id = s.compiler.unary_builtin(code)?;
+                if id > 3 || (self.library?.unary_number)(code, 1.).is_none() {
+                    return None;
+                }
+                return Some((usize::MAX - usize::from(id), None));
+            }
             let (pc, count, env) = self.calls.scalar_callback_body(
                 &self.strings,
                 &self.program,
@@ -494,12 +571,15 @@ impl Task<'_> {
                 start,
                 end,
                 false,
-                resolve(&mut 0).map(|x| x.0),
+                resolve(&mut [0; 4]).map(|x| x.0),
             ) else {
                 s.stats.rejected += 1;
                 return None;
             };
             Some(Site {
+                last_used: 0,
+                fields: [[0; 4]; 4],
+                exits: 0,
                 region,
                 heat: 0,
                 hints: [0; 4],
@@ -511,7 +591,7 @@ impl Task<'_> {
         let mut width = width;
         let mut closure = None;
         if let Some((target, extra)) = r.inline {
-            let actual = resolve(&mut site.hints[0]);
+            let actual = resolve(&mut site.fields[0]);
             closure = actual.and_then(|x| x.1);
             if actual.map(|x| x.0) != Some(target) {
                 s.stats.guard_misses += 1;
@@ -564,7 +644,9 @@ impl Task<'_> {
         }
         let slots = self.frame.slots();
         let branch = r.ops.last().unwrap();
-        let mut values = [0.; 256];
+        // All live-ins are checked below. Each remaining slot is defined by
+        // the kernel before use. Reuse the per-task private numeric window.
+        let values = &mut s.scratch;
         let mut cells = [0.; 96];
         for &i in &r.inputs {
             let Value::Number(v) = slots[i as usize] else {
@@ -687,13 +769,13 @@ impl Task<'_> {
         }
         let kernel = site.kernel.as_ref().unwrap();
         let (n, taken) = if let Some(bytes) = direct {
-            let Some(result) = kernel.run_window(&mut values, bytes) else {
+            let Some(result) = kernel.run_window(values, bytes) else {
                 return false;
             };
             s.stats.direct_windows += 1;
             result
         } else {
-            kernel.run(&mut values, &cells, limit)
+            kernel.run(values, &cells, limit)
         };
         if n == 0 || n > limit || (taken && n != limit) {
             return false;
@@ -722,12 +804,19 @@ impl Task<'_> {
             s.stats
                 .observe(site.kernel.as_deref_mut().unwrap(), n, false);
         }
+        if r.inline.is_some() && self.program.at(start).unwrap().op == Op::Closure {
+            s.stats.virtual_calls = s.stats.virtual_calls.saturating_add(n)
+        }
         if r.inline.is_some() && self.program.at(start).unwrap().op == Op::Copy {
             s.stats.method_calls = s.stats.method_calls.saturating_add(n)
+        }
+        if r.inline.is_some_and(|(_, extra)| extra == 0) {
+            s.stats.builtin_calls = s.stats.builtin_calls.saturating_add(n)
         }
         if r.linked.is_some() {
             s.stats.linked_calls = s.stats.linked_calls.saturating_add(n)
         }
+        site.last_used = s.stats.entries.saturating_add(s.stats.leaf_calls);
         s.stats.entries += 1;
         s.stats.iterations = s.stats.iterations.saturating_add(n);
         if taken {
@@ -755,6 +844,38 @@ fn exact_int(x: f64) -> bool {
     f64::from(x as i32).to_bits() == x.to_bits()
 }
 impl State {
+    // No kernel can be running at this boundary. Drop only an inactive
+    // mapping, preserving the verified plan and its field hints.
+    fn admit(&mut self, leaf: bool, pc: usize) {
+        if self.frozen || self.stats.code_bytes < self.cap || self.stats.compiled >= 256 {
+            return;
+        }
+        let map = if leaf { &self.leaves } else { &self.sites };
+        let now = self.stats.entries.saturating_add(self.stats.leaf_calls);
+        match map.get(&pc) {
+            Some(None) => return,
+            Some(Some(s)) if s.kernel.is_some() || s.heat.saturating_add(1) < self.threshold => {
+                return;
+            }
+            None => return,
+            _ => (),
+        }
+        let cold = self
+            .leaves
+            .values_mut()
+            .chain(self.sites.values_mut())
+            .flatten()
+            .filter(|s| s.kernel.is_some() && now.saturating_sub(s.last_used) >= 16)
+            .min_by_key(|s| s.last_used);
+        if let Some(s) = cold
+            && let Some(k) = s.kernel.take()
+        {
+            self.stats.code_bytes -= k.bytes();
+            self.stats.evictions += 1;
+            s.heat = 0;
+            s.exits = 0;
+        }
+    }
     pub(super) fn leaf(
         &mut self,
         program: &Code<'_>,
@@ -766,16 +887,18 @@ impl State {
         if (self.frozen || self.leaves.len() >= 512) && !self.leaves.contains_key(&start) {
             return None;
         }
+        self.admit(true, start);
         let entry = self.leaves.entry(start).or_insert_with(|| {
             // Stop at the first return beyond all outstanding forward
-            // edges. A backward branch remains a loop OSR candidate.
+            // edges. Function CFGs account for repeated words on each backedge.
             let mut frontier = start;
             let mut ret = None;
-            for pc in start..start + 32 {
+            for pc in start..start + 64 {
                 let d = program.at(pc)?;
                 match d.op {
                     Op::IfTrue | Op::IfFalse | Op::Jump => {
-                        frontier = frontier.max(pc + 1 + usize::try_from(d.displacement()).ok()?)
+                        frontier =
+                            frontier.max((pc + 1).checked_add_signed(d.displacement() as isize)?)
                     }
                     Op::Return if pc >= frontier => {
                         ret = Some(pc);
@@ -786,7 +909,25 @@ impl State {
             }
             let ret = ret?;
             let region = Region::decode(program, start, ret + 1, true, None)?;
+            // Prefer the existing OSR kernel for a single loop and exit.
+            if region.cyclic
+                && region
+                    .ops
+                    .iter()
+                    .filter(|d| {
+                        d.op == Op::Return
+                            || (matches!(d.op, Op::IfTrue | Op::IfFalse | Op::Jump)
+                                && d.displacement() < 0)
+                    })
+                    .count()
+                    <= 2
+            {
+                return None;
+            }
             Some(Site {
+                last_used: 0,
+                fields: [[0; 4]; 4],
+                exits: 0,
                 region,
                 heat: 0,
                 hints: [0; 4],
@@ -794,6 +935,25 @@ impl State {
             })
         });
         let site = entry.as_mut()?;
+        // Failed integer kernels never commit stores. The caller's argument
+        // window and PC form the deopt snapshot. Recompile at the next safe
+        // entry after repeated exits, retaining the old mapping on failure.
+        if !self.frozen && site.exits >= 3 && site.region.integer && self.stats.compiled < 256 {
+            site.exits = 0;
+            let old = site.kernel.as_ref()?.bytes();
+            let mut wide = site.region.clone();
+            wide.integer = false;
+            if let Some(k) = self.compiler.compile(&wide).filter(|k| {
+                k.bytes() <= 65536 && k.bytes() <= self.cap - (self.stats.code_bytes - old)
+            }) {
+                self.stats.code_bytes = self.stats.code_bytes - old + k.bytes();
+                self.stats.compiled += 1;
+                self.stats.widenings += 1;
+                self.stats.compile_ns = self.stats.compile_ns.saturating_add(k.compile_ns());
+                site.kernel = Some(k);
+                site.region = wide;
+            }
+        }
         let r = &mut site.region;
         let spent = r.ops.len() as u64 + u64::from(r.store.is_some());
         if spent > budget {
@@ -854,6 +1014,7 @@ impl State {
                 return None;
             };
             if r.integer && !exact_int(*x) {
+                site.exits = site.exits.saturating_add(1);
                 self.stats.guard_misses += 1;
                 return None;
             }
@@ -864,7 +1025,15 @@ impl State {
         for &i in &r.cells {
             let d = r.ops[i];
             let value = if d.op == Op::GetLiteral {
-                let Value::Object(h) = *args.get(d.b as usize)? else {
+                let receiver = *args.get(d.b as usize)?;
+                if let Value::String(key) = receiver
+                    && program.text(program.literal(start + i, d.c))? == b"length".map(u16::from)
+                {
+                    cells[i] = text::string(key, program, heap).len() as f64;
+                    self.stats.string_lengths += 1;
+                    continue;
+                }
+                let Value::Object(h) = receiver else {
                     self.stats.guard_misses += 1;
                     return None;
                 };
@@ -872,7 +1041,7 @@ impl State {
                     return None;
                 }
                 let key = program.text(program.literal(start + i, d.c))?;
-                heap.load_literal(h, key, &mut site.hints[i % 4], global)
+                heap.load_cached_literal(h, key, &mut site.fields[i % 4], global)
                     .ok()?
             } else {
                 heap.cell(env?, d.b, d.c).ok()?
@@ -884,9 +1053,11 @@ impl State {
             cells[i] = x;
         }
         if site.kernel.as_ref()?.run(&mut self.scratch, &cells, 1) != (1, false) {
+            site.exits = site.exits.saturating_add(1);
             self.stats.deopts += 1;
             return None;
         }
+        site.exits = 0;
         if let Some(store) = r.store {
             let value = Value::Number(self.scratch[store.a as usize]);
             if !heap.set_cell(env?, store.b, store.c, value, false).ok()? {
@@ -894,7 +1065,15 @@ impl State {
                 return None;
             }
         }
-        let spent = if r.control_flow {
+        let spent = if r.cyclic {
+            let cost = spent.checked_add_signed(-(self.scratch[255] as i64))?;
+            if cost > budget {
+                self.stats.deopts += 1;
+                return None;
+            }
+            self.stats.cfg_calls += 1;
+            cost
+        } else if r.control_flow {
             spent
                 .checked_sub(self.scratch[255] as u64)
                 .filter(|&n| n > 0)?
@@ -906,6 +1085,7 @@ impl State {
         if !self.frozen {
             self.stats.observe(site.kernel.as_deref_mut()?, 1, false);
         }
+        site.last_used = self.stats.entries.saturating_add(self.stats.leaf_calls);
         self.stats.leaf_calls += 1;
         Some((self.scratch[r.outputs[0] as usize], spent))
     }

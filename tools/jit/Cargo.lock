@@ -365,6 +365,7 @@ dependencies = [
  "libc",
  "ruvex-bytecode",
  "ruvex-engine",
+ "ruvex-intrinsics",
  "ruvex-vm",
 ]
 

@@ -60,7 +60,7 @@ impl Backend {
         for (i, d) in ops.iter().enumerate() {
             let value = match d.op {
                 Constant => b.ins().f64const(r.constants()[i]),
-                LoadCell => b
+                LoadCell | Get => b
                     .ins()
                     .load(F64, MemFlags::trusted(), cells, (8 * i) as i32),
                 _ => {
@@ -173,10 +173,15 @@ impl Mapping {
         if bytes.is_empty() || bytes.len() > 65536 {
             return None;
         }
-        // SAFETY: Linux x86-64 anonymous private pages, 4 KiB granularity.
+        // SAFETY: sysconf queries a constant process property.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        if !page.is_power_of_two() {
+            return None;
+        }
+        let len = bytes.len().checked_next_multiple_of(page)?;
+        // SAFETY: Linux x86-64 anonymous private pages.
         // No Rust references alias this fresh allocation. No RWX mapping.
         unsafe {
-            let len = bytes.len().next_multiple_of(4096);
             let ptr = libc::mmap(
                 std::ptr::null_mut(),
                 len,

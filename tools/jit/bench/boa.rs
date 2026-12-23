@@ -23,7 +23,7 @@ fn main() {
     let file = std::env::args().nth(1).unwrap();
     let src = fs::read_to_string(&file).unwrap();
     let v8 = file.contains("kernels");
-    let (warm, n) = (2, 7);
+    let (warm, n) = (5, 15);
 
     let mut run = {
         use boa_engine::{

@@ -25,6 +25,7 @@ pub struct Region {
     inputs: Vec<u8>,
     outputs: Vec<u8>,
     cells: Vec<usize>,
+    indexed: Vec<usize>,
 }
 impl Region {
     pub fn instructions(&self) -> &[Decoded] {
@@ -48,6 +49,7 @@ impl Region {
             inputs: Vec::new(),
             outputs: Vec::new(),
             cells: Vec::new(),
+            indexed: Vec::new(),
         };
         let branch = program.at(end - 1)?;
         let cmp = program.at(end - 2)?;
@@ -66,6 +68,16 @@ impl Region {
             let reads = match d.op {
                 Constant => {
                     constant = program.constant(d.bc())?;
+                    0
+                }
+                // A read may appear anywhere in a pure body. Both address
+                // operands must still have their loop-entry values. Results
+                // are ordinary SSA inputs to any subsequent arithmetic.
+                Get => {
+                    if region.outputs.contains(&d.b) || region.outputs.contains(&d.c) {
+                        return None;
+                    }
+                    region.indexed.push(pc - start);
                     0
                 }
                 LoadCell => {
@@ -108,6 +120,8 @@ pub struct Stats {
     pub iterations: u64,
     pub code_bytes: usize,
     pub fuel_exits: u64,
+    pub native_fuel: u64,
+    pub indexed_reads: u64,
 }
 struct Site {
     region: Region,
@@ -193,7 +207,7 @@ impl Task<'_> {
             if site.heat < s.threshold {
                 // Give existing scalar batching only enough fuel to reach
                 // the threshold. Cell loads fall back to ordinary dispatch.
-                if r.cells.is_empty() {
+                if r.cells.is_empty() && r.indexed.is_empty() {
                     let mut part = (*budget).min(u64::from(s.threshold - site.heat) * width as u64);
                     let before = part;
                     let branch = *r.ops.last().unwrap();
@@ -243,6 +257,36 @@ impl Task<'_> {
             };
             cells[i] = v;
         }
+        // Resolve only side-effect-free own numeric storage. No proxy,
+        // accessor, detached buffer, shared memory or coercion is allowed.
+        for &pos in &r.indexed {
+            let d = r.ops[pos];
+            let read = || {
+                let Value::Object(h) = slots[d.b as usize] else {
+                    return None;
+                };
+                let Value::Number(index) = slots[d.c as usize] else {
+                    return None;
+                };
+                let i = index as u32;
+                if index != f64::from(i) {
+                    return None;
+                }
+                let i = i as usize;
+                let end = i.checked_add(1)?;
+                if self.strings.indexed_length(h).ok()?.is_some() {
+                    self.strings.numeric_view(h, end)?(i)
+                } else {
+                    self.strings.length(h).ok()??;
+                    self.strings.dense_numbers(h, i..end)?.next()?
+                }
+            };
+            let Some(value) = read() else {
+                s.stats.guard_misses += 1;
+                return false;
+            };
+            cells[pos] = value;
+        }
         if self.recycle
             && self.calls.depth() == 0
             && r.outputs
@@ -252,7 +296,13 @@ impl Task<'_> {
         {
             return false;
         }
-        let limit = (*budget / width as u64).min(1 << 24);
+        // Snapshot reads are valid for one iteration only. Recheck the
+        // receiver, index and bounds on the next entry.
+        let limit = if r.indexed.is_empty() {
+            (*budget / width as u64).min(1 << 24)
+        } else {
+            1
+        };
         let (n, taken) = site
             .kernel
             .as_ref()
@@ -268,6 +318,8 @@ impl Task<'_> {
         *budget -= n * width as u64;
         self.pc = if taken { start } else { end };
         s.stats.entries += 1;
+        s.stats.native_fuel = s.stats.native_fuel.saturating_add(n * width as u64);
+        s.stats.indexed_reads = s.stats.indexed_reads.saturating_add(r.indexed.len() as u64);
         s.stats.iterations = s.stats.iterations.saturating_add(n);
         if taken && *budget < width as u64 {
             s.stats.fuel_exits += 1

@@ -15,7 +15,7 @@ with open('numeric.jsonl','w') as f:
             proc=sp.run(['taskset','-c','2','./'+exe,str(p)],env=env,capture_output=True,text=True,check=True)
             elapsed=time.monotonic_ns()-start
             lines=proc.stdout.splitlines()
-            assert len(lines)==8 and all(float(l.split()[-1])==499999500000 for l in lines[1:])
+            assert len(lines)==16 and all(float(l.split()[-1])==499999500000 for l in lines[1:])
             comp=list(map(int,re.findall(r'compile_ns: (\d+)',proc.stderr)))
             if e=='auto':assert comp[0]>0 and comp[0]==comp[1]
             runs[e].append([st.median(float(l.split()[j]) for l in lines[1:])/1e6 for j in [0,1]]+[int(lines[0].split()[1])/1024,elapsed/1e6,comp[0]/1e6 if comp else 0])

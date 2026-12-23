@@ -36,11 +36,16 @@ fn main() {
     if std::env::var_os("BENCH_JIT").is_some() {
         assert!(ruvex_jit::install(&mut t, Default::default()));
     }
-    for i in 0..9 + usize::from(file.contains("kernels")) {
+    // Optional line protocol lets a parent alternate already warm
+    // processes. Synchronization and output are outside both clocks.
+    let gated = std::env::var_os("BENCH_STEP").is_some();
+    #[cfg(feature = "jit")]
+    let mut paid = 0u64;
+    for i in 0..20 + usize::from(file.contains("kernels")) {
         if i > 0 {
             t.restart().unwrap();
         }
-        if i == 2 {
+        if i == 5 {
             #[cfg(feature = "jit")]
             {
                 t.freeze_jit();
@@ -48,9 +53,14 @@ fn main() {
             }
             println!("base {} {}", mem("Rss:"), mem("Private_Dirty:"));
         }
+        if gated && (5..20).contains(&i) {
+            let mut token = String::new();
+            assert_ne!(std::io::stdin().read_line(&mut token).unwrap(), 0);
+        }
+        let mut fuel = 10_000_000_000;
         let c = cpu();
         let start = Instant::now();
-        let res = std::hint::black_box(t.resume(&mut 10_000_000_000));
+        let res = std::hint::black_box(t.resume(&mut fuel));
         let ns = start.elapsed().as_nanos();
         let used = cpu() - c;
         let out = match res {
@@ -59,7 +69,11 @@ fn main() {
             Progress::Done(Value::Undefined) => "u".into(),
             other => panic!("{other:?}"),
         };
-        if (2..9).contains(&i) {
+        if (5..20).contains(&i) {
+            #[cfg(feature = "jit")]
+            {
+                paid += 10_000_000_000 - fuel;
+            }
             println!(
                 "{ns} {used} {} {} {out}",
                 mem("Rss:"),
@@ -67,8 +81,8 @@ fn main() {
             );
         }
         #[cfg(feature = "jit")]
-        if i == 8 {
-            eprintln!("end {:?}", t.jit_stats());
+        if i == 19 {
+            eprintln!("end {:?} paid={paid}", t.jit_stats());
         }
     }
 }

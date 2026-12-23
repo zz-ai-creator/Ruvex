@@ -165,3 +165,69 @@ fn loop_carried_float_results_preserve_sign_and_nan() {
         assert!(t.jit_stats().iterations > 0);
     }
 }
+fn compare_cuts(source: &str, step: u64) -> ruvex_jit::Stats {
+    let p = compile_script(source).unwrap();
+    let mut a = Task::start(&p, 1 << 20).unwrap();
+    let mut b = Task::start(&p, 1 << 20).unwrap();
+    enable(&mut b);
+    for cut in (0..1300).step_by(step as usize) {
+        let (mut x, mut y) = (cut, cut);
+        let expected = a.resume(&mut x);
+        let paused = matches!(expected, Progress::Paused);
+        assert_eq!(expected, b.resume(&mut y), "{source} cut {cut}");
+        assert_eq!((x, a.position()), (y, b.position()), "{source} cut {cut}");
+        if paused {
+            a.collect().unwrap();
+            b.collect().unwrap();
+            let (mut x, mut y) = (100000, 100000);
+            assert_eq!(a.resume(&mut x), b.resume(&mut y), "{source} cut {cut}");
+            assert_eq!(x, y, "{source} cut {cut}");
+        }
+        a.restart().unwrap();
+        b.restart().unwrap();
+    }
+    b.jit_stats()
+}
+
+#[test]
+fn indexed_values_compose_across_expressions_bounds_and_register_layouts() {
+    for expr in [
+        "a[i]",
+        "a[i]*1",
+        "a[i]*2",
+        "a[i]+1",
+        "a[i]*a[i]",
+        "3+a[i]*2",
+        "a[i]+b[i]/2",
+        "(a[i]-scale)*b[i]",
+    ] {
+        for (params, args, bound) in [
+            ("a,n,b,scale", "a,29,b,7", "n"),
+            ("scale,b,n,a", "7,b,29,a", "29"),
+        ] {
+            let source = format!(
+                "function f({params}){{let s=0;for(let i=0;i<{bound};i++)s+={expr};return s}}const a=new Int32Array(29).fill(3),b=new Float64Array(29).fill(1.5);f({args})"
+            );
+            let stats = compare_cuts(&source, 47);
+            assert!(
+                stats.indexed_reads > 0 && stats.native_fuel > 0,
+                "{source} {stats:?}"
+            );
+            assert_eq!(stats.rejected, 0, "{source}");
+        }
+    }
+}
+
+#[test]
+fn indexed_guards_preserve_effects_and_resume() {
+    for source in [
+        "let k=0;function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s}f({get 0(){return ++k},get 1(){return ++k},get 2(){return ++k}},3)+k",
+        "function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s!==s}f(new Uint8Array(4),10)",
+        "function f(a,n){let s=0;for(let i=-2;i<n;i++)s+=a[i];return s!==s}f(new Float32Array(8),8)",
+        "function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s}f([1,2,3,4,5,6],6)+f([1,'b',3,4],4).length",
+        "function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i];return s}let c=0;f(new Proxy([1,2,3,4],{get(t,k){c++;return t[k]}}),4)+c",
+    ] {
+        let stats = compare_cuts(source, 17);
+        assert!(stats.guard_misses > 0, "{source} {stats:?}");
+    }
+}

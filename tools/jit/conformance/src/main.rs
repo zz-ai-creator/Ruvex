@@ -4,7 +4,7 @@ mod host;
 use ruvex_jit::{Config, Stats};
 use std::io::Write;
 fn record(stats: Stats) {
-    if stats.compiled != 0
+    if (stats.compiled != 0 || stats.rejected != 0)
         && let Some(path) = std::env::var_os("JIT_LOG")
     {
         let mut out = std::fs::OpenOptions::new()
@@ -13,8 +13,15 @@ fn record(stats: Stats) {
             .open(path)
             .unwrap();
         let row = format!(
-            "{},{},{},{}\n",
-            stats.compiled, stats.entries, stats.iterations, stats.compile_ns
+            "{},{},{},{},{},{},{},{}\n",
+            stats.compiled,
+            stats.entries,
+            stats.iterations,
+            stats.compile_ns,
+            stats.rejected,
+            stats.native_fuel,
+            stats.guard_misses,
+            stats.indexed_reads
         );
         out.write_all(row.as_bytes()).unwrap();
     }

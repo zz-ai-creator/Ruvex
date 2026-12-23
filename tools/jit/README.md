@@ -1,5 +1,7 @@
 # Experimental Cranelift numeric loops
 
+See [general JIT rules](../../docs/jit-general.md) before editing this compiler.
+
 This standalone embedding host targets Linux x86-64. It keeps the main
 workspace's dependency audit, no_std libraries and unsafe-code prohibition.
 The optional `ruvex-vm/jit` feature exposes a compiler interface. The
@@ -30,18 +32,24 @@ Use a single task per execution thread.
   already paid for. The cache survives task restart and holds no guest values.
 * Up to 96 words including the final comparison and conditional backedge.
   The body is straight-line copies, constants, unary numeric operations,
-  addition, subtraction, multiplication, division and read-only lexical loads.
+  addition, subtraction, multiplication, division, read-only lexical loads
+  and guarded numeric indexed reads.
   No guest calls, writes to cells, allocation, internal branches, or guest
   memory access from native code. An inner loop may qualify independently.
   Dynamic input types and captured cells are checked again on each entry.
-  Slots read before definition must be numbers. The comparison destination
+  Numeric live-ins must be numbers. Indexed reads take the receiver and
+  index from loop-entry slots before either is overwritten. The VM resolves
+  each read from an in-bounds numeric TypedArray or dense own array element.
+  It passes only copied numbers to compiled code. Computed addresses with
+  in-region definitions and unsupported values stay in ordinary dispatch. The comparison destination
   cannot be a numeric loop-carried input.
 * Heat counts observed backedges and whole iterations consumed by the existing
   numeric batch runner. The default threshold is 1,000. A final fallthrough
   in a warmup batch can also count toward heat. Rejected sites are memoized.
   Unsupported sites keep the existing interpreter optimizations.
 * A native call executes up to min(floor(fuel / width), 2^24) iterations.
-  The loop tests the branch and the remaining count on every iteration.
+  Regions with indexed reads run one iteration per entry to refresh all
+  snapshots. The loop tests the branch and the remaining count on every iteration.
   Return bits encode the count and the final branch outcome. The VM commits
   outputs, the Boolean, PC and fuel together. The interpreter handles any
   partial iteration. Type failure exits before entry with no guest effects.
@@ -85,13 +93,14 @@ Rust 1.100.0 and BOA_HOME can select a separate dependency cache.
   `bash tools/jit/bench/t.sh MODE`, then `bash tools/jit/bench/finish.sh MODE`.
   The latter retries pending cases and compares complete ledgers. Inspect
   summaries and regressions even if comparison returns nonzero. The hits
-  file records compiled regions, native entries, iterations and compile ns
-  per task with code, potentially including retried tasks.
+  file records compiled regions, native entries, iterations, compile ns,
+  rejected sites, native fuel, guard misses and indexed reads per task
+  with compilation or rejection, potentially including retried tasks.
 * On an idle host with CPUs 1 and 2 available run
   `bash tools/jit/bench/full.sh`, then run
   `python3 -B ../../tools/jit/bench/probe.py` from target/j.
   The same JIT-capable binary measures both runtime modes. Each process
-  preloads the program, runs twice, then measures seven calls. Ruvex freezes
+  preloads the program, runs five warmups, then measures 15 calls. Ruvex freezes
   compilation and restarts outside timing. Its small script wrapper and VM
   entry remain in scope. Each engine retains the realm. Runtime allocation
   and collection are included. Boa directly invokes main with optional AST
@@ -111,3 +120,19 @@ without and with `--features jit`, copying each output before the next build.
 Run `strip --strip-all` on copies. Keep performance numbers from release
 separate from tuned sizes. This host is a small embedding example; it is
 not a replacement for the image and module commands in apps/cli.
+
+## Interleaved short comparison
+
+Use a fresh output directory. Pass scripts defining main. An optional
+--before driver must implement the same BENCH_STEP protocol and fuel counters.
+
+```sh
+python3 -B tools/jit/bench/compare.py target/j/build/release/examples/bench target/j/paired target/boa/benches/scripts/basic/call-loop.js
+```
+
+Each process warms independently. The parent alternates the order, checks
+frozen compilation, equal markers and equal total fuel, then writes samples
+and counter snapshots. Native fuel counts complete charged iterations,
+including reads prepared by the VM. It does not measure time in machine code.
+Use the indexed_reads counter to distinguish actual guarded reads from
+compilation alone.

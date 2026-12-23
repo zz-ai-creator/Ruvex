@@ -8,3 +8,7 @@
 - Batch related edits into one push. Do not push without authorization. Local success permits continued development. Only the Check workflow's successful acceptance job for the exact revision completes a stage.
 - Monitor CI while working on independent changes. Prioritize failed jobs, newly lost matches and new faults before advancing the stage. Reproduce failures with focused tests, preserve the previous successful baseline and rerun the complete workflow after a fix. Never weaken gates to clear a failure.
 - Treat CI timings as trend data. Confirm performance claims on fixed hardware. Report coverage against the pinned edition inventory and distinguish unsupported features from regressions.
+
+## Execution architecture
+
+Follow the [long-term execution principles](docs/architecture.md#long-term-execution-principles) for runtime and compiler work. Apply [the general JIT engineering rules](docs/jit-general.md) for all JIT changes, including migrations.

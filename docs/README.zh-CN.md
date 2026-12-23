@@ -15,7 +15,7 @@
 | --- | --- |
 | 在同一环境运行多个脚本 | [脚本组与任务重启](scripts.md) · [内存](memory.md) · [宿主服务](native-modules.md) |
 | 检查编译结果 | [RVBC 格式](bytecode-files.md) · [指令](instructions.md) · [控制流](control.md) |
-| 理解编译器 | [架构](architecture.md) · [数据流分析](flow.md) · [函数与闭包](calls.md) |
+| 理解编译器 | [架构](architecture.md) · [JIT 架构与开发规范](jit-general.md) · [数据流分析](flow.md) · [函数与闭包](calls.md) |
 | 查阅内置对象 | [内置能力](intrinsics.md) · [数组和二进制数据](arrays.md) · [迭代](iteration.md) |
 | 了解特定操作 | [Proxy](proxy.md) · [JSON](json.md) · [模板字符串](templates.md) |
 | 构建与评估 | [模块化构建](build.md) · [评估方法](evaluation.md) · [工具](../tools/README.md) |

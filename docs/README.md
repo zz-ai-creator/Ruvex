@@ -15,7 +15,7 @@
 | --- | --- |
 | Run scripts in one realm | [Script groups and task restart](scripts.md) · [Memory](memory.md) · [Host services](native-modules.md) |
 | Inspect compiled code | [RVBC format](bytecode-files.md) · [Instructions](instructions.md) · [Control flow](control.md) |
-| Understand the compiler | [Architecture](architecture.md) · [Flow analysis](flow.md) · [Functions and closures](calls.md) |
+| Understand the compiler | [Architecture](architecture.md) · [JIT engineering rules](jit-general.md) · [Flow analysis](flow.md) · [Functions and closures](calls.md) |
 | Explore built-ins | [Intrinsics](intrinsics.md) · [Arrays and binary data](arrays.md) · [Iteration](iteration.md) |
 | Follow specific operations | [Proxy](proxy.md) · [JSON](json.md) · [Templates](templates.md) |
 | Build and evaluate | [Build scopes](build.md) · [Evaluation protocol](evaluation.md) · [Tools](../tools/README.md) |

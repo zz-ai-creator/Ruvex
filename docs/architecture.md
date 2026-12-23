@@ -6,6 +6,30 @@ Ruvex starts with a pure Rust interpreter, independent tools and an explicit reg
 
 No existing engine is an implementation dependency, a source of internal design, or an execution fallback. A test coordinator may invoke independently installed programs and compare their public output. A failed optimization returns to ordinary verified register operations. There is no operand-stack dispatcher. Guest function activations, lexical environments, exception records, async tasks and roots have independent representations.
 
+## Long-term execution principles
+
+These commitments apply to the interpreter, shared runtime and every optional
+compiler backend, regardless of branch or target.
+
+1. **One definition of observable behavior.** The interpreter and shared
+   runtime define JavaScript operations. Compiled execution must preserve
+   results, exceptions, effect order, fuel and suspension state. On a failed
+   assumption, resume at the first unperformed effect.
+2. **Shared algorithms.** Put improvements that work without native code in
+   the common engine. For example, improve JSON cycle detection once and test
+   it with JIT disabled. Keep runtime helpers available to all execution tiers.
+3. **General execution acceleration.** Compile operations that compose.
+   Specialize using proven facts or guarded runtime feedback. Never depend
+   on a benchmark identity, a particular register layout or a fixed loop
+   template. Keep native code and feedback out of portable bytecode.
+
+For each optimization, reviewers should identify the shared semantics,
+the assumptions that justify faster execution, and the recovery path.
+Require differential tests with changed inputs and code shapes. Measure
+coverage and elapsed time separately against the same runtime. A new native
+entry alone does not establish a speedup. See the [JIT engineering rules](jit-general.md)
+for the implementation and validation checklist.
+
 ## Permanent portability requirements
 
 1. Implement the engine in pure Rust. Retain a portable Rust interpreter as an execution path throughout the project, even if optional native acceleration becomes available.

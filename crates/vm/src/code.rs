@@ -202,6 +202,10 @@ impl<'p> Code<'p> {
             &self.functions
         }
     }
+    #[cfg(feature = "jit")]
+    pub(super) fn root_program(&self) -> &'p Program {
+        self.root
+    }
     pub fn next_function(&self) -> Result<u16, StorageError> {
         self.functions()
             .len()

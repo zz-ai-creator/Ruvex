@@ -164,7 +164,7 @@ def commands(data, graph, paths, action, affected=False, *, unit=False):
 
 # Explicit file selection can also target the development workspaces. They
 # never become implicit consumers of a shipping edit or a default Git scan.
-AUXILIARY = ("release/ruvex", "tools/conformance/host", "tools/dispatch", "tools/measurement")
+AUXILIARY = ("release/ruvex", "tools/conformance/host", "tools/dispatch", "tools/measurement", "tools/jit")
 
 
 def auxiliary_commands(paths, action, affected):

@@ -160,7 +160,7 @@ impl Task<'_> {
             };
             self.activate_guest(Some(callee))?;
         }
-        self.pc = start as usize;
+        self.enter_function(start as usize);
         self.previous = None;
         Ok(())
     }

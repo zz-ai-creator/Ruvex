@@ -37,6 +37,12 @@ def plan(level, paths):
     for target in ("conformance/host", "dispatch", "measurement"):
         commands.append(["cargo", "test", *ws.FLAGS, "--manifest-path",
                          f"tools/{target}/Cargo.toml", "--all-targets"])
+    jit = ["--manifest-path", "tools/jit/Cargo.toml"]
+    commands += [["cargo", "test", *ws.FLAGS, "-p", "ruvex-vm", "--features", "jit", "--lib"],
+                 ["cargo", "fmt", *jit, "--check"],
+                 ["cargo", "test", *ws.FLAGS, *jit],
+                 ["cargo", "test", *ws.FLAGS, *jit, "--release"],
+                 ["cargo", "clippy", *ws.FLAGS, *jit, "--all-targets", "--", "-D", "warnings"]]
     commands += [["cargo", "build", *ws.FLAGS, "--release", "-p", "ruvex-cli"],
                  py + ["tools/documentation.py", str(Path(os.environ.get("CARGO_TARGET_DIR",ws.ROOT/"target")).resolve() / "release" /
                         ("ruvex.exe" if sys.platform == "win32" else "ruvex"))]]

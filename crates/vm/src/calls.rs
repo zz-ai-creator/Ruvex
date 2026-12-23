@@ -197,6 +197,10 @@ impl Calls {
     pub fn effects(&mut self) -> &mut objects::PropertyState {
         &mut self.active.effects
     }
+    #[cfg(feature = "jit")]
+    pub(super) fn jit_function(&self) -> u16 {
+        self.active.function
+    }
     pub fn depth(&self) -> usize {
         self.parents.len()
     }
@@ -1011,7 +1015,7 @@ impl Task<'_> {
             effects: Default::default(),
         };
         self.activate_guest(Some(handle))?;
-        self.pc = body.start as usize;
+        self.enter_function(body.start as usize);
         self.previous = None;
         Ok(())
     }

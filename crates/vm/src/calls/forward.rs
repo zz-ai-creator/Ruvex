@@ -219,7 +219,7 @@ impl Task<'_> {
             effects: Default::default(),
         };
         self.activate_guest(Some(route.target))?;
-        self.pc = body.start as usize;
+        self.enter_function(body.start as usize);
         self.previous = None;
         Ok(())
     }

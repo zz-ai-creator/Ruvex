@@ -104,6 +104,12 @@ jobs:
       - run: cargo fmt --manifest-path tools/conformance/host/Cargo.toml --check
       - run: cargo clippy --manifest-path tools/conformance/host/Cargo.toml --all-targets --locked --offline -- -D warnings
       - run: cargo test --manifest-path tools/conformance/host/Cargo.toml --locked --offline
+      - run: cargo test --locked --offline -p ruvex-vm --features jit --lib
+      - run: cargo clippy --locked --offline -p ruvex-vm --features jit --all-targets -- -D warnings
+      - run: cargo fmt --manifest-path tools/jit/Cargo.toml --check
+      - run: cargo test --manifest-path tools/jit/Cargo.toml --locked --offline
+      - run: cargo test --manifest-path tools/jit/Cargo.toml --locked --offline --release
+      - run: cargo clippy --manifest-path tools/jit/Cargo.toml --locked --offline --all-targets -- -D warnings
       - run: cargo fmt --manifest-path tools/dispatch/Cargo.toml --check
       - run: cargo clippy --manifest-path tools/dispatch/Cargo.toml --all-targets --locked --offline -- -D warnings
       - run: cargo test --manifest-path tools/dispatch/Cargo.toml --all-targets --locked --offline

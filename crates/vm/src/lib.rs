@@ -7,6 +7,8 @@ use code::Code;
 mod enumeration;
 mod initialization;
 mod integer;
+#[cfg(feature = "jit")]
+pub mod jit;
 #[cfg(feature = "host-memory")]
 pub mod memory;
 mod names;
@@ -48,6 +50,36 @@ fn truthy(v: Slot, program: &Code<'_>, heap: &Heap) -> bool {
         Value::Boolean(b) => b,
         _ => view(&v, program, heap).truthy(),
     }
+}
+
+#[inline]
+fn taken_target(
+    ins: ruvex_bytecode::Decoded,
+    end: usize,
+    slots: &[Slot],
+    program: &Code<'_>,
+    heap: &Heap,
+) -> Option<usize> {
+    (ins.op == Op::Jump
+        || (ins.op == Op::IfTrue) == truthy(slots[usize::from(ins.a)], program, heap))
+    .then(|| (end as i64 + i64::from(ins.displacement())) as usize)
+}
+
+#[inline]
+fn write_scalar(
+    slot: &mut Slot,
+    output: Slot,
+    recycle: bool,
+    calls: &calls::Calls,
+    previous: &mut Option<Handle>,
+) {
+    if let Value::String(Key::Dynamic(old)) = *slot
+        && recycle
+        && calls.depth() == 0
+    {
+        *previous = Some(old);
+    }
+    *slot = output;
 }
 
 pub use ruvex_bytecode::Exception;
@@ -108,6 +140,8 @@ pub struct Task<'p> {
     previous: Option<ruvex_heap::Handle>,
     reused: u64,
     pc: usize,
+    #[cfg(feature = "jit")]
+    jit_entry: Option<jit::Entry>,
     script: u16,
     script_strict: Option<bool>,
     wall_clock: Option<fn() -> i64>,
@@ -220,6 +254,8 @@ impl<'p> Task<'p> {
             previous: None,
             reused: 0,
             pc: 0,
+            #[cfg(feature = "jit")]
+            jit_entry: Some(jit::Entry::Function),
             script: 0,
             script_strict: None,
             wall_clock: None,
@@ -571,7 +607,7 @@ impl<'p> Task<'p> {
         self.frame.slots().fill(Value::Undefined);
         self.nested_skip = None;
         self.previous = None;
-        self.pc = 0;
+        self.enter_function(0);
         self.script = 0;
         self.script_strict = None;
         self.native_steps = 0;
@@ -846,9 +882,22 @@ impl<'p> Task<'p> {
         Ok(true)
     }
 
+    #[inline]
+    fn enter_function(&mut self, start: usize) {
+        self.pc = start;
+        #[cfg(feature = "jit")]
+        {
+            self.jit_entry = Some(jit::Entry::Function);
+        }
+    }
+
     fn dispatch(&mut self, budget: &mut u64) -> Result<Option<Slot>, Failure> {
         let mut rejected = usize::MAX;
         while *budget > 0 {
+            #[cfg(feature = "jit")]
+            {
+                self.jit_entry = None;
+            }
             let ins = self.program.at(self.pc).expect("verified instruction");
             let dst = usize::from(ins.a);
             let x = usize::from(ins.b);
@@ -938,12 +987,19 @@ impl<'p> Task<'p> {
                     continue;
                 }
                 Jump | IfFalse | IfTrue => {
-                    if ins.op == Jump
-                        || (ins.op == IfTrue)
-                            == truthy(self.frame.slots()[dst], &self.program, &self.strings)
-                    {
+                    if let Some(target) = taken_target(
+                        ins,
+                        self.pc,
+                        self.frame.slots(),
+                        &self.program,
+                        &self.strings,
+                    ) {
                         let end = self.pc;
-                        self.pc = (end as i64 + i64::from(ins.displacement())) as usize;
+                        self.pc = target;
+                        #[cfg(feature = "jit")]
+                        if self.pc < end && *budget == 0 {
+                            self.jit_entry = Some(jit::Entry::Backedge { branch: end - 1 });
+                        }
                         // Top-tested loops use an unconditional back edge.
                         // Try a bounded region once, retaining the exact
                         // resume PC on a failed guard or an early return.
@@ -971,13 +1027,13 @@ impl<'p> Task<'p> {
                 let mut target = ins.a;
                 loop {
                     let index = usize::from(target);
-                    if let Value::String(Key::Dynamic(old)) = slots[index]
-                        && self.recycle
-                        && self.calls.depth() == 0
-                    {
-                        self.previous = Some(old);
-                    }
-                    slots[index] = output;
+                    write_scalar(
+                        &mut slots[index],
+                        output,
+                        self.recycle,
+                        &self.calls,
+                        &mut self.previous,
+                    );
                     // Commit each pure result exactly once. Stop before a
                     // non-scalar word and keep comparisons for branch fusion.
                     if *budget == 0 || !matches!(output, Value::Number(_)) {
@@ -1026,6 +1082,10 @@ impl<'p> Task<'p> {
                         let end = self.pc;
                         self.pc = (self.pc as i64 + i64::from(branch.displacement())) as usize;
                         let start = self.pc;
+                        #[cfg(feature = "jit")]
+                        if self.pc < end && *budget == 0 {
+                            self.jit_entry = Some(jit::Entry::Backedge { branch: end - 1 });
+                        }
                         if end != rejected
                             && self.pc < end
                             && *budget >= 128

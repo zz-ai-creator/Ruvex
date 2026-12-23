@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ruvex-jit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../../LICENSE"
+
+[dependencies]
+ruvex-bytecode = { path = "../../crates/bytecode", default-features = false }
+ruvex-vm = { features = ["jit"], path = "../../crates/vm", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+ruvex-value = { path = "../../crates/value", default-features = false }

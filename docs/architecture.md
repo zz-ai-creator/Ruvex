@@ -6,6 +6,17 @@ Ruvex starts with a pure Rust interpreter, independent tools and an explicit reg
 
 No existing engine is an implementation dependency, a source of internal design, or an execution fallback. A test coordinator may invoke independently installed programs and compare their public output. A failed optimization returns to ordinary verified register operations. There is no operand-stack dispatcher. Guest function activations, lexical environments, exception records, async tasks and roots have independent representations.
 
+## Optional execution acceleration
+
+The interpreter and shared runtime own observable semantics and reusable
+algorithms. An optional backend may optimize verified operations using
+proven facts. Feedback-driven specialization requires prior independent
+acceptance under the [mandatory G1 gate](jit-next.md#g1-通用-jit-准入标准).
+Workload-specific code paths are permanently forbidden. Preserve guest effects, exception order,
+roots, suspension and fuel across every transfer. See the
+[JIT architecture and acceptance plan](jit-next.md) and the
+[isolated contract tests](../tools/jit/README.md).
+
 ## Permanent portability requirements
 
 1. Implement the engine in pure Rust. Retain a portable Rust interpreter as an execution path throughout the project, even if optional native acceleration becomes available.

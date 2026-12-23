@@ -32,6 +32,13 @@ impl Region {
                     pc += 1
                 }
                 Copy => pc += 1,
+                Constant
+                    if !method
+                        && flags.enabled(71)
+                        && matches!(p.at(pc + 1)?.op, Call | Copy | Constant) =>
+                {
+                    pc += 1
+                }
                 Constant if !method && !flags.offset => {
                     let op = p.at(pc + 1)?.op;
                     if !(flags.enabled(21)
@@ -183,6 +190,145 @@ impl Region {
         ]);
         self.cells.push(5);
         self.constants.resize(8, 0.);
+        Some(self)
+    }
+    pub(super) fn double_write(self, p: &Code<'_>, s: usize) -> Option<Self> {
+        let key = p.at(s)?;
+        let get = p.at(s + 1)?;
+        let op = p.at(s + 2)?;
+        let set = p.at(s + 3)?;
+        let mut r = self.field_write(p, s + 4)?;
+        let next = p.at(s + 5)?;
+        if key.op != Text
+            || p.at(s + 4)?.op != Text
+            || get.op != Get
+            || get.a != next.a
+            || get.b != next.b
+            || get.c != next.c
+            || key.a != get.c
+            || !matches!(op.op, Plus | Minus | Times)
+            || op.a != get.a
+            || op.b != get.a
+            || op.c != r.inputs[0]
+            || !matches!(set.op, Set | StrictSet)
+            || set.a != get.b
+            || set.b != key.a
+            || set.c != op.a
+            || [get.a, get.b, key.a, op.c].contains(&238)
+        {
+            return None;
+        }
+        r.two_fields = true;
+        r.inputs.push(238);
+        r.outputs.push(238);
+        r.ops.insert(
+            0,
+            Decoded {
+                a: 238,
+                b: 238,
+                ..op
+            },
+        );
+        r.constants.insert(0, 0.);
+        Some(r)
+    }
+    pub(super) fn single_capture(mut self, p: &Code<'_>, s: usize) -> Option<Self> {
+        let at = |i| p.at(s + i);
+        let init = at(0)?;
+        let fun = at(4)?;
+        let body = p.functions().get(usize::from(fun.bc()))?;
+        let child = |i| p.at(body.start as usize + i);
+        let read = child(0)?;
+        let op = child(1)?;
+        let ret = child(2)?;
+        let t = fun.a;
+        let idx = at(1)?.b;
+        let local = at(5)?.a;
+        let flag = at(7)?.a;
+        let arg = at(8)?.a;
+        let sum = at(11)?.a;
+        let mut regs = [idx, t, local, flag, arg, sum];
+        regs.sort_unstable();
+        if regs.windows(2).any(|x| x[0] == x[1])
+            || init.b != init.c
+            || body.parameters != 1
+            || fun.op != NamedClosure
+            || at(1)?.op != Copy
+            || at(1)?.a != t
+            || at(2)?.op != InitCell
+            || at(2)?.a != t
+            || at(2)?.b != 0
+            || at(2)?.c != init.b
+            || at(3)?.op != Text
+            || at(3)?.a != t
+            || at(5)?.op != Copy
+            || at(5)?.b != t
+            || at(6)?.op != Copy
+            || at(6)?.a != t
+            || at(6)?.b != local
+            || at(7)?.op != Empty
+            || t.checked_add(1)? != flag
+            || flag.checked_add(1)? != arg
+            || at(8)?.op != Constant
+            || !matches!(at(9)?.op, Plus | Minus)
+            || at(9)?.a != arg
+            || at(9)?.b != idx
+            || at(9)?.c != arg
+            || at(10)?.op != Call
+            || at(10)?.a != t
+            || at(10)?.b != t
+            || at(10)?.c != 1
+            || p.tail_call(s + 10)
+            || at(11)?.op != Plus
+            || at(11)?.b != sum
+            || at(11)?.c != t
+            || at(12)?.op != Increment
+            || at(12)?.a != idx
+            || at(12)?.b != idx
+            || at(13)?.op != LoadCell
+            || at(13)?.a != flag
+            || at(13)?.b == 0
+            || at(14)?.op != Less
+            || at(14)?.b != idx
+            || at(14)?.c != flag
+            || at(15)?.op != IfTrue
+            || at(15)?.a != flag
+            || at(16)?.op != Return
+            || at(16)?.a != sum
+            || read.op != LoadCell
+            || read.b != 1
+            || read.c != init.b
+            || read.a <= 2
+            || !matches!(op.op, Plus | Minus | Times | Quotient)
+            || op.b != read.a
+            || op.c != 2
+            || ret.op != Return
+            || ret.a != op.a
+        {
+            return None;
+        }
+        self.virtual_body = Some(fun.bc());
+        self.single_capture = true;
+        self.inputs.extend([idx, sum]);
+        self.outputs.extend([idx, sum, t, arg]);
+        self.ops.extend([
+            at(8)?,
+            at(9)?,
+            Decoded {
+                op: op.op,
+                a: t,
+                b: idx,
+                c: arg,
+            },
+            at(11)?,
+            at(12)?,
+            at(13)?,
+            at(14)?,
+            at(15)?,
+        ]);
+        self.cells.push(5);
+        self.constants.resize(8, 0.);
+        self.constants[0] = p.constant(at(8)?.bc())?;
         Some(self)
     }
     pub(super) fn field_write(mut self, p: &Code<'_>, s: usize) -> Option<Self> {

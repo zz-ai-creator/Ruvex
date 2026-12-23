@@ -16,6 +16,37 @@ pub trait Compiler {
     fn compile(&mut self, region: &Region) -> Option<Box<dyn Kernel>>;
 }
 
+/// Fixed tags for checked read-only numeric windows. Layout is shared
+/// by the guarded VM entry and the native load generator.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum ViewKind {
+    I8 = 1,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+}
+impl ViewKind {
+    pub const ALL: [Self; 7] = [
+        Self::I8,
+        Self::U8,
+        Self::I16,
+        Self::U16,
+        Self::I32,
+        Self::U32,
+        Self::F32,
+    ];
+    pub fn width(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            _ => 4,
+        }
+    }
+}
 /// Execute at most limit whole iterations. Return (iterations, backedge taken).
 pub trait Kernel {
     fn run(&self, values: &mut [f64; 256], cells: &[f64; 96], limit: u64) -> (u64, bool);
@@ -26,6 +57,17 @@ pub trait Kernel {
     /// Optional validated whole groups of 64 unaligned Float64 values.
     fn run_span(&self, values: &mut [f64; 256], bytes: &[u8]) -> Option<(u64, bool)> {
         self.run_window(values, bytes.try_into().ok()?)
+    }
+    fn typed_windows(&self) -> bool {
+        false
+    }
+    fn run_typed(
+        &self,
+        _regs: &mut [f64; 256],
+        _bytes: &[u8],
+        _kind: ViewKind,
+    ) -> Option<(u64, bool)> {
+        None
     }
     fn wide_windows(&self) -> bool {
         false
@@ -173,6 +215,9 @@ pub struct Region {
     inner_counter: Option<u8>,
     period: u8,
     field_update: bool,
+    two_fields: bool,
+    property_cell: bool,
+    single_capture: bool,
     chain: bool,
     side_exit: bool,
     virtual_body: Option<u16>,
@@ -303,6 +348,9 @@ impl Region {
             inner_counter: None,
             period: 0,
             field_update: false,
+            two_fields: false,
+            property_cell: false,
+            single_capture: false,
             chain: false,
             side_exit: false,
             virtual_body: None,
@@ -330,6 +378,9 @@ impl Region {
             && !disabled.inline
             && program.at(start)?.op == FreshCells
         {
+            if end - start == 16 && disabled.enabled(72) {
+                return region.single_capture(program, start);
+            }
             return region.virtual_capture(program, start, end);
         }
         if !leaf
@@ -347,9 +398,12 @@ impl Region {
             && !disabled.property
             && callee.is_none()
             && disabled.enabled(49)
-            && end - start == 8
+            && (end - start == 8 || disabled.enabled(70) && end - start == 12)
             && program.at(start)?.op == Text
         {
+            if end - start == 12 {
+                return region.double_write(program, start);
+            }
             return region.field_write(program, start);
         }
         if !leaf
@@ -384,6 +438,27 @@ impl Region {
             return region.forward(program, start, end);
         }
         let mut first = start;
+        // A cell receiver is consumed immediately. The same temporary holds
+        // the resulting number at every observable loop boundary.
+        if !leaf
+            && callee.is_none()
+            && !disabled.property
+            && (disabled.enabled(69) || disabled.enabled(74))
+            && end - start >= 5
+        {
+            let load = program.at(start)?;
+            let get = program.at(start + 1)?;
+            if load.op == LoadCell && get.op == GetLiteral && get.b == load.a && get.a == load.a {
+                region.property_cell = true;
+                region.ops.push(Decoded {
+                    op: LoadCell,
+                    ..load
+                });
+                region.constants.push(0.);
+                region.outputs.push(get.a);
+                first += 2;
+            }
+        }
         if let Some(target) = callee {
             // The implicit receiver is overwritten by the final comparison.
             // No generated instruction may observe its temporary undefined value.
@@ -454,6 +529,26 @@ impl Region {
                         return None;
                     }
                     region.receiver = Some(arg);
+                    continue;
+                }
+                if arg.op == Constant
+                    && disabled.enabled(71)
+                    && matches!(program.at(pos)?.op, Call | Copy | Constant)
+                {
+                    if arg.a != a + 2 + i {
+                        return None;
+                    }
+                    region.ops.extend([
+                        arg,
+                        Decoded {
+                            op: Copy,
+                            a: 242 + i,
+                            b: arg.a,
+                            c: 0,
+                        },
+                    ]);
+                    region.constants.extend([program.constant(arg.bc())?, 0.]);
+                    region.outputs.push(arg.a);
                     continue;
                 }
                 if arg.op == Constant {
@@ -1146,7 +1241,7 @@ impl Task<'_> {
             {
                 return false;
             }
-            width += 5;
+            width += if r.single_capture { 3 } else { 5 };
             if *budget < width as u64 {
                 return false;
             }
@@ -1227,6 +1322,42 @@ impl Task<'_> {
             };
             values[239] = v;
         }
+        if r.property_cell {
+            let load = r.ops[0];
+            let get = self.program.at(start + 1).unwrap();
+            let Some(env) = self.calls.jit_env().1 else {
+                return false;
+            };
+            let Some(key) = self.program.text(self.program.literal(start + 1, get.c)) else {
+                return false;
+            };
+            let Ok(Some(receiver)) = self.strings.cell(env, load.b, load.c) else {
+                return false;
+            };
+            cells[0] = match receiver {
+                Value::Object(h)
+                    if r.disabled.enabled(69)
+                        && Some(h) != self.calls.global
+                        && !self.strings.has_realms() =>
+                {
+                    let Ok(Some(Value::Number(v))) = self.strings.load_cached_literal(
+                        h,
+                        key,
+                        &mut site.fields[0],
+                        self.calls.global,
+                    ) else {
+                        return false;
+                    };
+                    v
+                }
+                Value::String(k) if r.disabled.enabled(74) && key == b"length".map(u16::from) => {
+                    s.stats.string_lengths += 1;
+                    text::string(k, &self.program, &self.strings).len() as f64
+                }
+                _ => return false,
+            };
+        }
+        let mut second = None;
         let mut field = None;
         if r.field_update {
             let get = self.program.at(start + 1).unwrap();
@@ -1246,11 +1377,32 @@ impl Task<'_> {
             let Value::Number(x) = data.value else {
                 return false;
             };
-            values[get.a as usize] = x;
-            field = Some((h, key, get.a));
+            if r.two_fields {
+                let Some(key2) = self.program.text(self.program.at(start + 4).unwrap().bc()) else {
+                    return false;
+                };
+                if key == key2
+                    || self
+                        .strings
+                        .writable_number(h, key, &mut site.hints[0])
+                        .is_none()
+                {
+                    return false;
+                }
+                let Some(y) = self.strings.writable_number(h, key2, &mut site.hints[1]) else {
+                    return false;
+                };
+                values[238] = x;
+                values[get.a as usize] = *y;
+                field = Some((h, key, 238u8));
+                second = Some((h, key2, get.a));
+            } else {
+                values[get.a as usize] = x;
+                field = Some((h, key, get.a));
+            }
         }
         for &i in &r.inputs {
-            if r.field_update && i == r.ops[0].a {
+            if r.field_update && (i == r.ops[0].a || r.two_fields && i == r.ops[1].a) {
                 continue;
             }
             if (i == 239 && r.update.is_some()) || (r.chain && i >= 232) {
@@ -1459,6 +1611,7 @@ impl Task<'_> {
             cells[0] = x;
         }
         let kernel = site.kernel.as_ref().unwrap();
+        let mut typed = None;
         let mut direct: Option<&[u8]> = None;
         let mut converted = 0;
         if first.op == Op::Get {
@@ -1553,6 +1706,20 @@ impl Task<'_> {
                         let size = kind.size();
                         let begin = (i as usize).checked_mul(size)?;
                         let bytes = view.get(begin..begin.checked_add(n * size)?)?;
+                        if kernel.typed_windows() {
+                            let tag = match kind {
+                                Element::Int8 => ViewKind::I8,
+                                Element::Uint8 | Element::Uint8Clamped => ViewKind::U8,
+                                Element::Int16 => ViewKind::I16,
+                                Element::Uint16 => ViewKind::U16,
+                                Element::Int32 => ViewKind::I32,
+                                Element::Uint32 => ViewKind::U32,
+                                Element::Float32 => ViewKind::F32,
+                                _ => return None,
+                            };
+                            typed = Some((bytes, tag));
+                            return Some(n as u64);
+                        }
                         let out = s.converted.get_or_insert_with(|| Box::new([0; 8192]));
                         for (src, dst) in bytes.chunks_exact(size).zip(out.chunks_exact_mut(8)) {
                             if size < 4 {
@@ -1602,7 +1769,13 @@ impl Task<'_> {
             .as_ref()
             .filter(|_| s.disabled.enabled(57))
             .map(|p| (p.0)());
-        let (n, taken) = if converted > 0 {
+        let (n, taken) = if let Some((bytes, tag)) = typed {
+            let Some(result) = kernel.run_typed(values, bytes, tag) else {
+                return false;
+            };
+            s.stats.direct_windows += 1;
+            result
+        } else if converted > 0 {
             let Some(result) = kernel.run_span(values, &s.converted.as_ref().unwrap()[..converted])
             else {
                 return false;
@@ -1639,6 +1812,14 @@ impl Task<'_> {
             )
         {
             return false;
+        }
+        if let Some((h, key, a)) = second {
+            // Both ordinary data fields were checked while exclusively borrowed.
+            // A numeric replacement cannot change the second descriptor.
+            *self
+                .strings
+                .writable_number(h, key, &mut site.hints[1])
+                .expect("stable writable field") = values[a as usize];
         }
         if let Some((handles, obj, tmp, initial, period)) = periodic {
             let offset = (n as usize - 1) % period;

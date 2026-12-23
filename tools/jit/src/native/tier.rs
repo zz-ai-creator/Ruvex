@@ -62,6 +62,7 @@ impl Tier {
         if optimized.len != self.current.len {
             return None;
         }
+        optimized.typed = self.current.typed;
         optimized.window = self.current.window;
         optimized.ns = self.current.ns.saturating_add(ns);
         self.current = optimized;
@@ -91,6 +92,17 @@ impl Kernel for Tier {
     }
     fn run_window(&self, regs: &mut [f64; 256], bytes: &[u8; 512]) -> Option<(u64, bool)> {
         self.current.run_window(regs, bytes)
+    }
+    fn typed_windows(&self) -> bool {
+        self.current.typed_windows()
+    }
+    fn run_typed(
+        &self,
+        regs: &mut [f64; 256],
+        bytes: &[u8],
+        kind: ViewKind,
+    ) -> Option<(u64, bool)> {
+        self.current.run_typed(regs, bytes, kind)
     }
     fn wide_windows(&self) -> bool {
         self.current.wide_windows()

@@ -255,3 +255,103 @@ pub(super) fn bits(b: &mut FunctionBuilder<'_>, r: &Region, regs: Value, limit: 
     b.switch_to_block(slow);
     b.seal_block(slow);
 }
+
+// The ordinary ABI never sets the upper bits. Narrow view entry passes
+// the tag and an independently checked multiple of 64 in the low word.
+pub(super) fn views(
+    b: &mut FunctionBuilder<'_>,
+    r: &Region,
+    regs: Value,
+    cells: Value,
+    packed: Value,
+) {
+    use ViewKind::{F32, I8, I16, I32, U8, U16, U32};
+    let [get, add, inc, cmp, _] = r.instructions() else {
+        unreachable!()
+    };
+    let addr = |x: u8| 8 * i32::from(x);
+    let mem = MemFlags::trusted();
+    let tag = b.ins().ushr_imm(packed, 32);
+    let n = b.ins().band_imm(packed, 2047);
+    let done = b.create_block();
+    b.append_block_param(done, F64);
+    b.append_block_param(done, F64);
+    for kind in ViewKind::ALL {
+        let next = b.create_block();
+        let start = b.create_block();
+        let body = b.create_block();
+        let yes = b.ins().icmp_imm(IntCC::Equal, tag, kind as i64);
+        b.ins().brif(yes, start, &[], next, &[]);
+        b.switch_to_block(start);
+        b.seal_block(start);
+        let acc = b.ins().load(F64, mem, regs, addr(add.a));
+        for ty in [I64, I64, F64] {
+            b.append_block_param(body, ty);
+        }
+        b.ins().jump(body, &[cells.into(), n.into(), acc.into()]);
+        b.switch_to_block(body);
+        let ptr = b.block_params(body)[0];
+        let left = b.block_params(body)[1];
+        let mut sum = b.block_params(body)[2];
+        let ty = match kind {
+            I8 | U8 => cranelift_codegen::ir::types::I8,
+            I16 | U16 => cranelift_codegen::ir::types::I16,
+            I32 | U32 => cranelift_codegen::ir::types::I32,
+            F32 => cranelift_codegen::ir::types::F32,
+        };
+        let mut last = sum;
+        for offset in 0..4 {
+            let raw = b.ins().load(
+                ty,
+                MemFlags::new().with_notrap(),
+                ptr,
+                offset * kind.width() as i32,
+            );
+            last = match kind {
+                F32 => b.ins().fpromote(F64, raw),
+                I8 | I16 | I32 => {
+                    let x = b.ins().sextend(I64, raw);
+                    b.ins().fcvt_from_sint(F64, x)
+                }
+                _ => {
+                    let x = b.ins().uextend(I64, raw);
+                    b.ins().fcvt_from_uint(F64, x)
+                }
+            };
+            sum = b.ins().fadd(sum, last);
+        }
+        let ptr = b.ins().iadd_imm(ptr, 4 * kind.width() as i64);
+        let rest = b.ins().iadd_imm(left, -4);
+        let more = b.ins().icmp_imm(IntCC::NotEqual, rest, 0);
+        b.ins().brif(
+            more,
+            body,
+            &[ptr.into(), rest.into(), sum.into()],
+            done,
+            &[sum.into(), last.into()],
+        );
+        b.seal_block(body);
+        b.switch_to_block(next);
+        b.seal_block(next);
+    }
+    let tail = b.create_block();
+    b.ins().jump(tail, &[]);
+    b.switch_to_block(done);
+    b.seal_block(done);
+    let acc = b.block_params(done)[0];
+    let last = b.block_params(done)[1];
+    let idx = b.ins().load(F64, mem, regs, addr(inc.a));
+    let bound = b.ins().load(F64, mem, regs, addr(cmp.c));
+    let step = b.ins().fcvt_from_sint(F64, n);
+    let next = b.ins().fadd(idx, step);
+    for (a, v) in [(get.a, last), (add.a, acc), (inc.a, next)] {
+        b.ins().store(mem, v, regs, addr(a));
+    }
+    let again = b.ins().fcmp(FloatCC::LessThan, next, bound);
+    let bit = b.ins().uextend(I64, again);
+    let count = b.ins().ishl_imm(n, 1);
+    let result = b.ins().bor(count, bit);
+    b.ins().return_(&[result]);
+    b.switch_to_block(tail);
+    b.seal_block(tail);
+}

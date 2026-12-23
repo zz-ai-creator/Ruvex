@@ -12,7 +12,7 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use ruvex_bytecode::Op::*;
-use ruvex_vm::jit::{Compiler, Kernel, Region};
+use ruvex_vm::jit::{Compiler, Kernel, Region, ViewKind};
 
 // Reduce in binary64 before truncating. Powers of two keep the
 // remainder exact even beyond i64. Saturating conversion maps NaN (also
@@ -65,6 +65,28 @@ pub struct Backend {
     isa: OwnedTargetIsa,
     dump: bool,
 }
+fn view_sum(r: &Region) -> bool {
+    if let [get, add, inc, cmp, jump] = r.instructions()
+        && !r.disabled().unroll
+        && get.op == Get
+        && add.op == Plus
+        && add.a == add.b
+        && add.c == get.a
+        && inc.op == Increment
+        && inc.a == inc.b
+        && get.c == inc.a
+        && cmp.op == Less
+        && cmp.b == inc.a
+        && jump.op == IfTrue
+        && add.a != get.a
+        && cmp.a != get.a
+        && cmp.a != add.a
+    {
+        true
+    } else {
+        false
+    }
+}
 impl Backend {
     pub fn new(dump: bool) -> Option<Self> {
         Self::with_level(dump, "none")
@@ -111,22 +133,12 @@ impl Backend {
         reduction::bits(&mut b, r, regs, limit);
         // A full validated 64-element window fits in either view. Pack
         // adjacent loads but keep addition order, including -0 and NaNs.
-        if let [get, add, inc, cmp, jump] = r.instructions()
-            && !r.disabled().unroll
-            && get.op == Get
-            && add.op == Plus
-            && add.a == add.b
-            && add.c == get.a
-            && inc.op == Increment
-            && inc.a == inc.b
-            && get.c == inc.a
-            && cmp.op == Less
-            && cmp.b == inc.a
-            && jump.op == IfTrue
-            && add.a != get.a
-            && cmp.a != get.a
-            && cmp.a != add.a
+        if let [get, add, inc, cmp, _] = r.instructions()
+            && view_sum(r)
         {
+            if r.disabled().enabled(73) {
+                reduction::views(&mut b, r, regs, cells, limit);
+            }
             let full = b.create_block();
             let tail = b.create_block();
             let exact = b
@@ -1027,6 +1039,7 @@ impl Compiler for Backend {
                         platform::pair(&code, |entry| self.lower_linked(r, Some(entry), None))
                 {
                     return Some(Mapping {
+                        typed: false,
                         image_len: 2048 + code.len(),
                         ptr,
                         len,
@@ -1046,6 +1059,7 @@ impl Compiler for Backend {
         }))
         .ok()??;
         // The Get region has one masked read and no other cell loads.
+        result.typed = r.disabled().enabled(73) && view_sum(r);
         result.window = r.instructions().first()?.op == Get
             && !r
                 .instructions()
@@ -1065,6 +1079,7 @@ impl Compiler for Backend {
 }
 
 struct Mapping {
+    typed: bool,
     image_len: usize,
     child: Option<Box<Mapping>>,
     ptr: *mut libc::c_void,
@@ -1079,6 +1094,7 @@ impl Mapping {
         }
         let (ptr, len) = platform::map(bytes)?;
         Some(Self {
+            typed: false,
             image_len: bytes.len(),
             ptr,
             len,
@@ -1102,6 +1118,33 @@ impl Kernel for Mapping {
     }
     fn run_window(&self, regs: &mut [f64; 256], bytes: &[u8; 512]) -> Option<(u64, bool)> {
         self.run_span(regs, bytes)
+    }
+    fn typed_windows(&self) -> bool {
+        self.typed
+    }
+    fn run_typed(
+        &self,
+        regs: &mut [f64; 256],
+        bytes: &[u8],
+        kind: ViewKind,
+    ) -> Option<(u64, bool)> {
+        let count = bytes.len() / kind.width();
+        if !self.typed
+            || !(64..=1024).contains(&count)
+            || !bytes.len().is_multiple_of(64 * kind.width())
+        {
+            return None;
+        }
+        type Entry = unsafe extern "C" fn(*mut f64, *const u8, u64) -> u64;
+        let packed = ((kind as u64) << 32) | count as u64;
+        // SAFETY: Only a matching view_sum kernel can set typed. Every tag
+        // selects exactly count unaligned reads of kind.width() bytes. The
+        // synchronous call holds both borrows until the last read completes.
+        let v = unsafe {
+            let entry: Entry = std::mem::transmute(self.ptr);
+            entry(regs.as_mut_ptr(), bytes.as_ptr(), packed)
+        };
+        Some((v >> 1, v & 1 != 0))
     }
     fn wide_windows(&self) -> bool {
         self.window

@@ -29,7 +29,11 @@ fn main() {
     let mut task = Task::with_limits(&p, 1 << 20, 1536 << 20).unwrap();
     #[cfg(g1_native)]
     if std::env::var_os("G1_ENABLE").is_some() {
-        ruvex_native::install::<128>(&mut task);
+        if let Ok(phase) = std::env::var("G1_PHASE") {
+            ruvex_native::experiment::<128>(&mut task, phase.parse().unwrap());
+        } else {
+            ruvex_native::install::<128>(&mut task);
+        }
     }
     for i in 0..9 {
         if i > 0 {
@@ -61,6 +65,13 @@ fn main() {
         #[cfg(g1_native)]
         let counts = {
             let s = task.accelerator_stats();
+            if s.timing != before.timing || s.misses != before.misses {
+                eprintln!(
+                    "ns {:?} misses {:?}",
+                    core::array::from_fn::<_, 4, _>(|i| s.timing[i] - before.timing[i]),
+                    core::array::from_fn::<_, 4, _>(|i| s.misses[i] - before.misses[i])
+                );
+            }
             assert_eq!(before.compile_ns, s.compile_ns);
             [
                 s.retired - before.retired,

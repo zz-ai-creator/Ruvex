@@ -268,6 +268,13 @@ pub trait Accelerator: Send + Sync {
     ) -> usize;
     /// Only the VM knows how many returned writes it accepted.
     fn committed(&mut self, paid: usize, requested: usize, entry: Option<Entry>);
+    fn configure(&mut self, _phase: u8) {}
+    fn control(&self) -> bool {
+        false
+    }
+    fn elide_unchanged(&self) -> bool {
+        false
+    }
     fn freeze(&mut self);
     fn stats(&self) -> Stats;
 }
@@ -279,6 +286,12 @@ pub struct NumericStep<'a> {
     slots: &'a [Slot],
 }
 impl NumericStep<'_> {
+    pub fn scalar(&self, r: u8) -> Option<f64> {
+        match self.slots.get(usize::from(r))? {
+            Value::Boolean(b) => Some(u8::from(*b) as f64),
+            _ => self.number(r),
+        }
+    }
     pub fn number(&self, r: u8) -> Option<f64> {
         match self.slots.get(usize::from(r))? {
             Value::Number(n) => Some(*n),
@@ -289,6 +302,8 @@ impl NumericStep<'_> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
+    pub timing: [u128; 4],
+    pub misses: [u64; 4],
     pub retired: u64,
     pub entries: u64,
     pub deopts: u64,
@@ -304,6 +319,11 @@ impl Task<'_> {
     pub fn install_accelerator<A: Accelerator + Default + 'static>(&mut self) {
         self.accelerator = Some(alloc::boxed::Box::<A>::default());
     }
+    pub fn install_experiment<A: Accelerator + Default + 'static>(&mut self, phase: u8) {
+        let mut a = alloc::boxed::Box::<A>::default();
+        a.configure(phase);
+        self.accelerator = Some(a);
+    }
     pub fn freeze_accelerator(&mut self) {
         if let Some(a) = &mut self.accelerator {
             a.freeze();
@@ -315,7 +335,13 @@ impl Task<'_> {
             .map_or_else(Stats::default, |a| a.stats())
     }
     pub(super) fn try_native(&mut self, ins: Decoded, entry: Option<Entry>, fuel: u64) -> usize {
-        if !eligible(ins.op) || self.strings.collection_due() {
+        if !(eligible(ins.op)
+            || (matches!(
+                ins.op,
+                Op::True | Op::False | Op::IfTrue | Op::IfFalse | Op::Jump
+            ) && self.accelerator.as_ref().is_some_and(|a| a.control())))
+            || self.strings.collection_due()
+        {
             return 0;
         }
         let Some((function, _)) = Session::new(self).active() else {
@@ -354,11 +380,31 @@ impl Task<'_> {
         use Op::*;
         let slots = self.frame.slots();
         let p = self.program.root_program();
+        let elide = self
+            .accelerator
+            .as_ref()
+            .is_some_and(|a| a.elide_unchanged());
         for (offset, &n) in out.iter().enumerate() {
-            let Some(d) = p.at(self.pc + offset) else {
+            let Some(d) = p.at(self.pc) else {
                 return offset;
             };
-            if !eligible(d.op) {
+            if matches!(d.op, Jump | IfTrue | IfFalse) {
+                // The machine supplies a direction, never an arbitrary PC.
+                // Revalidate in the canonical frame before paying the edge.
+                if d.op != Jump && !matches!(slots[usize::from(d.a)], Value::Boolean(_)) {
+                    return offset;
+                }
+                let end = self.pc + 1;
+                let taken = taken_target(d, end, slots, &self.program, &self.strings);
+                if (n != 0.) != taken.is_some() {
+                    return offset;
+                }
+                let next = taken.unwrap_or(end);
+                self.jit_entry = (next < end).then_some(Entry::Backedge { branch: self.pc });
+                self.pc = next;
+                continue;
+            }
+            if !eligible(d.op) && !matches!(d.op, True | False) {
                 return offset;
             }
             let Some((mut inputs, _)) = d.register_effects() else {
@@ -368,6 +414,8 @@ impl Task<'_> {
                 return offset;
             }
             let output = match d.op {
+                True => Value::Boolean(true),
+                False => Value::Boolean(false),
                 Less | Greater | AtMost | AtLeast | StrictEq | StrictNe => Value::Boolean(n != 0.),
                 _ => Value::Number(n),
             };
@@ -381,6 +429,18 @@ impl Task<'_> {
                     (Value::Boolean(a), Value::Boolean(b)) => a == b,
                     _ => false,
                 });
+            }
+            self.pc += 1;
+            self.jit_entry = None;
+            // An identical primitive has no heap recycling or alias effects.
+            if elide
+                && match (slots[usize::from(d.a)], output) {
+                    (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+                    (Value::Boolean(a), Value::Boolean(b)) => a == b,
+                    _ => false,
+                }
+            {
+                continue;
             }
             write_scalar(
                 &mut slots[usize::from(d.a)],
@@ -451,5 +511,26 @@ mod tests {
             Reason::Deopt
         );
         assert_eq!(fuel, 2);
+    }
+
+    #[test]
+    fn wrong_direction_commits_only_the_valid_prefix() {
+        use Op::*;
+        let p = Program::verify(
+            1,
+            alloc::vec![
+                True.abc(0, 0, 0),
+                IfTrue.branch(0, 1).unwrap(),
+                False.abc(0, 0, 0),
+                Return.abc(0, 0, 0)
+            ],
+            alloc::vec![],
+        )
+        .unwrap();
+        let mut task = Task::start(&p, 4096).unwrap();
+        assert_eq!(task.apply_native(&[1., 0., 0.]), 1);
+        assert_eq!(task.pc, 1);
+        assert_eq!(task.apply_native(&[1.]), 1);
+        assert_eq!(task.pc, 3);
     }
 }

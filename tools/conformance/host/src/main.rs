@@ -407,7 +407,11 @@ fn execute_configured<T: AsRef<[u8]>>(
         Err(e) => return (storage(e), 0),
     };
     #[cfg(g1_native)]
-    ruvex_native::install::<128>(&mut task);
+    if let Ok(phase) = std::env::var("G1_TEST_PHASE") {
+        ruvex_native::experiment::<1>(&mut task, phase.parse().unwrap());
+    } else {
+        ruvex_native::install::<128>(&mut task);
+    }
     if let Some(host) = &agents {
         task.set_agent_host(host);
         task.set_wait_for_timers(true);

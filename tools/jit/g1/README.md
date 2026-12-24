@@ -72,3 +72,42 @@ tests remain necessary. For each case report VM-confirmed native steps,
 all paid guest steps, machine code entries, deopts, OSR transfers, mapped
 code bytes, compile time and break-even calls. Neither a cold miss nor an
 unsupported instruction counts as an entered deopt. Missing data blocks G1.
+
+## Development rounds 97–114
+
+Follow the isolated environment and inputs above. Keep the reference
+drivers and the interpreter from the frozen baseline in target/j and
+target/g1 respectively. The focused differential expects target/g1/off
+(the interpreter conformance driver). Use a fresh output root.
+
+```sh
+for end in 102 108 114; do
+  bash tools/jit/g1/round.sh "$end" target/work/jit-development || break
+done
+```
+
+Each invocation checks static policy, Debug and Release tests, the pinned
+control-flow and arithmetic Test262 subset (1,272 modes, hot threshold one),
+six three-group paired experiments and one five-group comparison. Stop to
+review experimental evidence before advancing. The aggregate CSV is rebuilt
+from sample ledgers by review.py, which rejects missing cells, unexpected
+results, budget differences and inconsistent totals. Independent semantic
+review is mandatory. No development command grants G1.
+
+The development driver takes G1_PHASE only when G1_ENABLE is set. 96 is the
+control. 97 and 98 are separate diagnostic modes versus 96. 99 also compares
+against 96. Subsequent comparisons use adjacent cumulative settings. 105
+switches from straight-line predecoded reads to a control-flow bank. Phase
+numbers select compiler capabilities at installation only. No input program
+can select one. The regular installer leaves the experiments off.
+
+Short comparisons rotate off/before/after on both Boa basic cases, four
+compute scripts and four variants. Round comparisons include all six Boa
+cases, three applications, four compute scripts, four variants, the pinned
+plain interpreter and both external engines. Holdouts are reserved for G1.
+Use raw.jsonl for per-call counters and env.json for executable hashes and
+sizes. Ratios in summary.json are control divided by candidate, including
+CPU and RSS. RSS in development.csv is candidate divided by control. Time
+includes VM/JIT handoff and any enabled diagnostic instrumentation. The
+original string-length and undefined-result checks are limited. Use the
+separate VM differential tests to validate semantics.

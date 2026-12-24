@@ -905,8 +905,14 @@ impl<'p> Task<'p> {
                 if self.accelerator.is_some() {
                     let paid = self.try_native(ins, entry, *budget);
                     if paid > 0 {
-                        self.pc += paid;
+                        // try_native commits the actual successor, including branches.
                         *budget -= paid as u64;
+                        // Within the same slice a completed native window can
+                        // continue straight in the current function. Preserve
+                        // the paid backedge for OSR across a suspension.
+                        if paid == jit::BURST && *budget != 0 {
+                            self.jit_entry = None;
+                        }
                         continue;
                     }
                 }

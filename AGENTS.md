@@ -16,3 +16,8 @@
 - Before independent G1 acceptance, allow general compilation, static proofs and feedback collection only. Do not introduce feedback-based type specialization, speculative inlining, shape speculation or feedback-driven inline caches, even behind disabled flags. This overrides phase schedules.
 - Require all G1 gates together. Geometric mean speedups must reach 3.00× over the current interpreter, 5.00× over Boa 0.22.0, 1.50× over pinned QuickJS-NG and 2.50× over the current interpreter on independent holdouts. Require ≥85% native step coverage, ≥60% per compute case, ≥90% gain retention on variants, ≤5% stable per-case slowdown and zero new Test262 failures, crashes or timeouts.
 - Require ≥60% CPU time reduction, ≤30% steady RSS growth, ≤5% deopts, ≤1% disabled overhead, a bounded code cache and reported compile cost and break-even counts. Use the four frozen suites and five interleaved warmed pairs defined in the architecture. Keep a historical baseline and requalify after major interpreter changes. Missing evidence blocks admission. Review threshold changes independently with profiling evidence.
+
+- On jit-next read [the roadmap](docs/jit-roadmap.md) before editing. Run
+  `python3 -B tools/jit/g1/audit.py`, differential tests and paired ablations.
+  Record the proof, fallback, counterexample tests, cost and disposition per
+  change. Never promote a development sample to G1 evidence.

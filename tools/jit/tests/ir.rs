@@ -100,3 +100,99 @@ fn verifier_checks_effects_types_and_recovery() {
         assert!(Verified::new(u.clone(), bad).is_err());
     }
 }
+
+#[test]
+fn mixed_phi_is_not_a_number() {
+    let p = Program::verify(
+        3,
+        vec![
+            True.abc(0, 0, 0),
+            IfTrue.branch(0, 2).unwrap(),
+            Constant.indexed(1, 0),
+            Jump.branch(0, 1).unwrap(),
+            False.abc(1, 0, 0),
+            Increment.abc(2, 1, 0),
+            Return.abc(2, 0, 0),
+        ],
+        vec![-0.],
+    )
+    .unwrap();
+    for phase in 103..=114 {
+        let unit = Unit::new(&p, 0, Entry::Function).unwrap();
+        let graph = Graph::build(&unit).unwrap();
+        let mut verified = Verified::new(unit, graph).unwrap();
+        verified.extend_scalars(phase).unwrap();
+        assert!(!verified.operations().any(|n| n.pc == 5));
+    }
+}
+
+#[test]
+fn only_function_root_proves_carried_value() {
+    let p = Program::verify(
+        3,
+        vec![
+            Constant.indexed(0, 0),
+            Constant.indexed(1, 1),
+            Increment.abc(0, 0, 0),
+            Less.abc(2, 0, 1),
+            IfTrue.branch(2, -3).unwrap(),
+            Return.abc(0, 0, 0),
+        ],
+        vec![0., 9.],
+    )
+    .unwrap();
+    for entry in [Entry::Function, Entry::Backedge { branch: 4 }] {
+        let u = Unit::new(&p, 0, entry).unwrap();
+        let graph = Graph::build(&u).unwrap();
+        let mut v = Verified::new(u, graph).unwrap();
+        let loops = v.natural_loops().unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!((loops[0].header, loops[0].latch), (2, 4));
+        v.extend_scalars(110).unwrap();
+        assert_eq!(v.operations().any(|n| n.pc == 2), entry == Entry::Function);
+    }
+}
+
+#[test]
+fn nested_and_multiple_latches() {
+    let p = Program::verify(
+        2,
+        vec![
+            True.abc(0, 0, 0),
+            False.abc(1, 0, 0),
+            IfTrue.branch(1, -1).unwrap(),
+            IfFalse.branch(0, -3).unwrap(),
+            IfTrue.branch(1, -4).unwrap(),
+            Return.abc(0, 0, 0),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let u = Unit::new(&p, 0, Entry::Function).unwrap();
+    let g = Graph::build(&u).unwrap();
+    let v = Verified::new(u, g).unwrap();
+    let loops = v.natural_loops().unwrap();
+    assert_eq!(loops.iter().filter(|l| l.header == 1).count(), 2);
+    assert!(loops.iter().any(|l| l.header == 2 && l.members == [2]));
+}
+
+#[test]
+fn changed_type_on_backedge_invalidates_numeric_use() {
+    let p = Program::verify(
+        3,
+        vec![
+            Constant.indexed(0, 0),
+            Increment.abc(1, 0, 0),
+            True.abc(0, 0, 0),
+            IfTrue.branch(0, -3).unwrap(),
+            Return.abc(1, 0, 0),
+        ],
+        vec![0.],
+    )
+    .unwrap();
+    let u = Unit::new(&p, 0, Entry::Function).unwrap();
+    let g = Graph::build(&u).unwrap();
+    let mut v = Verified::new(u, g).unwrap();
+    v.extend_scalars(114).unwrap();
+    assert!(!v.operations().any(|n| n.pc == 1));
+}

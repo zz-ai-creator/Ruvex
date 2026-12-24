@@ -388,3 +388,192 @@ fn known(g: &Graph, numbers: &[bool], params: &[Vec<bool>], v: Value) -> bool {
         Value::Exception(_) => false,
     }
 }
+
+/// Bottom is a pending edge, never a proof. Unknown includes boxed values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fact {
+    Pending,
+    Number,
+    Boolean,
+    Unknown,
+}
+impl Fact {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Pending, x) | (x, Self::Pending) => x,
+            (a, b) if a == b => a,
+            _ => Self::Unknown,
+        }
+    }
+}
+impl Verified<'_> {
+    /// Monotone SSA analysis. Only a converged solution can extend the
+    /// existing set of verified operations. OSR inputs start at top.
+    pub fn extend_scalars(&mut self, phase: u8) -> Result<(), Error> {
+        use Fact::*;
+        use Op::*;
+        let g = &self.graph;
+        let backedges: alloc::collections::BTreeSet<_> = g.backedges.iter().copied().collect();
+        let base = self.unit.range().start;
+        let mut facts = vec![Pending; g.nodes.len()];
+        let mut args: Vec<_> = g
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                vec![
+                    if i == g.entry || b.idom.is_none() || phase < 104 {
+                        Unknown
+                    } else {
+                        Pending
+                    };
+                    b.params.len()
+                ]
+            })
+            .collect();
+        let get = |v: Value, defs: &[Fact], args: &[Vec<Fact>]| match v {
+            Value::Def(pc) => defs[pc - base],
+            Value::Param(id, r) => g.blocks[id]
+                .params
+                .binary_search(&r)
+                .map_or(Unknown, |i| args[id][i]),
+            Value::Exception(_) => Unknown,
+        };
+        let mut work = 4_000_000usize;
+        loop {
+            let mut changed = false;
+            for (id, b) in g.blocks.iter().enumerate() {
+                if b.idom.is_none() {
+                    continue;
+                }
+                for pc in b.pcs.clone() {
+                    let n = &g.nodes[pc - base];
+                    work = work.checked_sub(n.inputs.len() + 1).ok_or(Error::Limit)?;
+                    let input = n.inputs.iter().map(|&v| get(v, &facts, &args));
+                    let value = match n.op.op {
+                        Constant => Number,
+                        True | False => Boolean,
+                        Copy => input.into_iter().next().unwrap_or(Unknown),
+                        op if n.effect == Effect::Numeric => {
+                            let mut kind = Number;
+                            for x in input {
+                                match x {
+                                    Number => {}
+                                    Pending => kind = Pending,
+                                    _ => {
+                                        kind = Unknown;
+                                        break;
+                                    }
+                                }
+                            }
+                            if kind == Number
+                                && matches!(
+                                    op,
+                                    Less | Greater | AtLeast | AtMost | StrictEq | StrictNe
+                                )
+                            {
+                                Boolean
+                            } else {
+                                kind
+                            }
+                        }
+                        _ => Unknown,
+                    };
+                    let old = &mut facts[pc - base];
+                    let next = old.join(value);
+                    changed |= next != *old;
+                    *old = next;
+                }
+                for edge in &b.successors {
+                    work = work.checked_sub(edge.args.len() + 1).ok_or(Error::Limit)?;
+                    for (i, &v) in edge.args.iter().enumerate() {
+                        let incoming = if phase < 110 && backedges.contains(&(id, edge.target)) {
+                            Unknown
+                        } else {
+                            get(v, &facts, &args)
+                        };
+                        let old = &mut args[edge.target][i];
+                        let next = old.join(incoming);
+                        changed |= next != *old;
+                        *old = next;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for b in &g.blocks {
+            if b.idom.is_none() {
+                continue;
+            }
+            for pc in b.pcs.clone() {
+                let i = pc - base;
+                let n = &g.nodes[i];
+                self.numeric[i] |= match n.op.op {
+                    True | False => phase >= 105,
+                    Jump => phase >= 106,
+                    IfTrue | IfFalse => {
+                        phase >= 106
+                            && n.inputs.len() == 1
+                            && get(n.inputs[0], &facts, &args) == Boolean
+                    }
+                    Copy => facts[i] == Number,
+                    _ => n.effect == Effect::Numeric && matches!(facts[i], Number | Boolean),
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One dominance backedge with the natural loop's bytecode block starts.
+#[derive(Debug)]
+pub struct NaturalLoop {
+    pub latch: usize,
+    pub header: usize,
+    pub members: Vec<usize>,
+    pub carried: Vec<u8>,
+}
+
+impl Verified<'_> {
+    pub fn natural_loops(&self) -> Result<Vec<NaturalLoop>, Error> {
+        let g = &self.graph;
+        let mut budget = 1_000_000usize;
+        let mut result = Vec::new();
+        for &(tail, head) in &g.backedges {
+            let header = &g.blocks[head];
+            let latch = &g.blocks[tail];
+            if !latch
+                .successors
+                .iter()
+                .any(|e| e.target == head && e.catch.is_none())
+            {
+                continue;
+            }
+            budget = budget
+                .checked_sub(1 + header.params.len() + latch.successors.len())
+                .ok_or(Error::Limit)?;
+            let mut members = alloc::collections::BTreeSet::new();
+            members.insert(header.pcs.start);
+            let mut stack = vec![tail];
+            while let Some(id) = stack.pop() {
+                let block = &g.blocks[id];
+                if block.idom.is_none() || !members.insert(block.pcs.start) {
+                    continue;
+                }
+                budget = budget
+                    .checked_sub(block.predecessors.len() + 1)
+                    .ok_or(Error::Limit)?;
+                stack.extend_from_slice(&block.predecessors);
+            }
+            result.push(NaturalLoop {
+                header: header.pcs.start,
+                latch: latch.pcs.end - 1,
+                members: members.into_iter().collect(),
+                carried: header.params.clone(),
+            });
+        }
+        Ok(result)
+    }
+}

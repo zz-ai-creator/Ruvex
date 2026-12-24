@@ -38,6 +38,7 @@ with (out/'raw.jsonl').open('x') as log:
             for engine in names:
                 env=dict(os.environ)
                 env.pop('G1_ENABLE',None)
+                env.pop('G1_PHASE',None)
                 if engine=='jit':env['G1_ENABLE']='1'
                 item=dict(case=case,group=group,engine=engine)
                 remaining=285-(time.monotonic()-start)

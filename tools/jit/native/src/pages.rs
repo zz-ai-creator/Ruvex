@@ -45,6 +45,7 @@ impl Pages {
         }
     }
     pub(super) fn call(&self, pc: u32, bank: &mut [f64; 256 + super::BURST], limit: u32) -> u32 {
+        assert!((1..=super::BURST as u32).contains(&limit));
         // SAFETY: publish guarantees the ABI and bounds. An exclusive bank
         // lives for the call. x86-64 has coherent instruction/data caches.
         unsafe {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Execute from the repository root with a freshly built driver per configuration.
 set -eu
+unset G1_TEST_PHASE
 host=$(realpath "$1")
 base=target/work/test262
 out=target/work/g1-"$2"

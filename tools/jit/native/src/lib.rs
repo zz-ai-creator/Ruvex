@@ -2,6 +2,7 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("This optional executable-memory host requires Linux x86-64");
 mod pages;
+mod pipeline;
 use cranelift_codegen::{
     Context,
     ir::{
@@ -13,6 +14,8 @@ use cranelift_codegen::{
     settings,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+pub use pipeline::ORDER;
+use pipeline::Pipeline;
 use ruvex_bytecode::{Op, Program};
 use ruvex_jit::{
     Entry, Unit,
@@ -25,9 +28,35 @@ use std::{
     time::Instant,
 };
 
+enum Sites {
+    Plain(Vec<bool>),
+    Packed(Vec<u64>),
+}
+impl Sites {
+    fn contains(&self, offset: usize) -> bool {
+        match self {
+            Self::Plain(v) => v.get(offset).copied().unwrap_or(false),
+            Self::Packed(bits) => bits
+                .get(offset / 64)
+                .is_some_and(|x| x & (1 << (offset % 64)) != 0),
+        }
+    }
+    fn new(v: Vec<bool>, pack: bool) -> Self {
+        if !pack {
+            return Self::Plain(v);
+        }
+        let mut bits = vec![0; v.len().div_ceil(64)];
+        for (i, set) in v.into_iter().enumerate() {
+            if set {
+                bits[i / 64] |= 1 << (i % 64)
+            }
+        }
+        Self::Packed(bits)
+    }
+}
 struct Code {
     start: usize,
-    enabled: Vec<bool>,
+    enabled: Sites,
     reads: Vec<Vec<u8>>,
     inputs: Vec<u8>,
     osr_inputs: Option<(usize, Vec<u8>)>,
@@ -74,6 +103,9 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
     if blocks.is_empty() {
         return None;
     }
+    let passes = Pipeline::through(phase);
+    let folded = passes.has(116).then(|| plan.constants());
+    let aliases = passes.has(118).then(|| plan.available_values());
     let region = phase >= 105;
     let mut inputs = std::collections::BTreeSet::new();
     let mut targets = BTreeMap::new();
@@ -82,6 +114,9 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
             inputs.extend(d.register_effects()?.0);
             targets.insert(at, block);
         }
+    }
+    if let Some(a) = &aliases {
+        inputs.extend(a.iter().flatten().copied());
     }
     let loops = if phase >= 109 {
         plan.natural_loops().ok()?
@@ -108,9 +143,26 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
             }
         }
     }
+    // Pure scalar constants can be materialized above all loop entries.
+    // Nothing depending on a mutable slot is moved above the switch.
+    let mut invariants = BTreeMap::new();
+    if passes.has(119)
+        && !loops.is_empty()
+        && let Some(values) = &folded
+    {
+        for value in values.iter().flatten() {
+            invariants
+                .entry(value.to_bits())
+                .or_insert_with(|| b.ins().f64const(*value));
+        }
+    }
+    if passes.has(137) {
+        b.set_cold_block(fallback);
+    }
     let cursor = b.declare_var(I32);
     let zero = b.ins().iconst(I32, 0);
     b.def_var(cursor, zero);
+    let shared = passes.has(138).then(|| b.create_block());
     switch.emit(&mut b, pc, fallback);
     b.switch_to_block(fallback);
     let zero = b.ins().iconst(I32, 0);
@@ -128,57 +180,74 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
         };
         let x = read(&mut b, d.b);
         let y = read(&mut b, d.c);
-        let v = match d.op {
-            True | Jump => b.ins().f64const(1.0),
-            False => b.ins().f64const(0.0),
-            IfTrue | IfFalse => {
-                let c = read(&mut b, d.a);
-                if d.op == IfTrue {
-                    c
-                } else {
+        let v = if let Some(value) = folded.as_ref().and_then(|v| v[at - range.start]) {
+            invariants
+                .get(&value.to_bits())
+                .copied()
+                .unwrap_or_else(|| b.ins().f64const(value))
+        } else if let Some(r) = aliases.as_ref().and_then(|a| a[at - range.start]) {
+            read(&mut b, r)
+        } else {
+            match d.op {
+                True | Jump => b.ins().f64const(1.0),
+                False => b.ins().f64const(0.0),
+                IfTrue | IfFalse => {
+                    let c = read(&mut b, d.a);
+                    if d.op == IfTrue {
+                        c
+                    } else {
+                        let one = b.ins().f64const(1.0);
+                        b.ins().fsub(one, c)
+                    }
+                }
+                Constant => {
+                    let bits = b
+                        .ins()
+                        .iconst(I64, plan.unit().constant(d.bc())?.to_bits() as i64);
+                    b.ins()
+                        .bitcast(F64, cranelift_codegen::ir::MemFlags::new(), bits)
+                }
+                Copy | Positive | ToNumeric => x,
+                Negate => b.ins().fneg(x),
+                Plus => b.ins().fadd(x, y),
+                Minus => b.ins().fsub(x, y),
+                Times => b.ins().fmul(x, y),
+                Quotient => b.ins().fdiv(x, y),
+                Increment | Decrement => {
                     let one = b.ins().f64const(1.0);
-                    b.ins().fsub(one, c)
+                    if d.op == Increment {
+                        b.ins().fadd(x, one)
+                    } else {
+                        b.ins().fsub(x, one)
+                    }
                 }
-            }
-            Constant => {
-                let bits = b
-                    .ins()
-                    .iconst(I64, plan.unit().constant(d.bc())?.to_bits() as i64);
-                b.ins()
-                    .bitcast(F64, cranelift_codegen::ir::MemFlags::new(), bits)
-            }
-            Copy | Positive => x,
-            Negate => b.ins().fneg(x),
-            Plus => b.ins().fadd(x, y),
-            Minus => b.ins().fsub(x, y),
-            Times => b.ins().fmul(x, y),
-            Quotient => b.ins().fdiv(x, y),
-            Increment | Decrement => {
-                let one = b.ins().f64const(1.0);
-                if d.op == Increment {
-                    b.ins().fadd(x, one)
-                } else {
-                    b.ins().fsub(x, one)
+                op => {
+                    let cc = match op {
+                        Less => FloatCC::LessThan,
+                        Greater => FloatCC::GreaterThan,
+                        AtMost => FloatCC::LessThanOrEqual,
+                        AtLeast => FloatCC::GreaterThanOrEqual,
+                        StrictEq | Equal => FloatCC::Equal,
+                        StrictNe | NotEqual => FloatCC::NotEqual,
+                        _ => return None,
+                    };
+                    let yes = b.ins().fcmp(cc, x, y);
+                    let one = b.ins().f64const(1.0);
+                    let zero = b.ins().f64const(0.0);
+                    b.ins().select(yes, one, zero)
                 }
-            }
-            op => {
-                let cc = match op {
-                    Less => FloatCC::LessThan,
-                    Greater => FloatCC::GreaterThan,
-                    AtMost => FloatCC::LessThanOrEqual,
-                    AtLeast => FloatCC::GreaterThanOrEqual,
-                    StrictEq => FloatCC::Equal,
-                    StrictNe => FloatCC::NotEqual,
-                    _ => return None,
-                };
-                let yes = b.ins().fcmp(cc, x, y);
-                let one = b.ins().f64const(1.0);
-                let zero = b.ins().f64const(0.0);
-                b.ins().select(yes, one, zero)
             }
         };
         let branch = matches!(d.op, Jump | IfTrue | IfFalse);
-        if !branch {
+        // Dead bank stores have no observable effect. The recovery
+        // trace remains intact even for a cut immediately after this PC.
+        let dead = passes.has(117)
+            && !branch
+            && plan
+                .unit()
+                .live_in(at + 1)
+                .is_some_and(|l| !l.contains(d.a as usize));
+        if !branch && !dead {
             if let Some(var) = vars[d.a as usize] {
                 b.def_var(var, v);
             } else {
@@ -195,13 +264,16 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
             b.ins().store(flags, v, addr, 256 * 8);
             let used = b.ins().iadd_imm(index, 1);
             b.def_var(cursor, used);
-            let done = b.create_block();
+            let done = shared.unwrap_or_else(|| b.create_block());
 
             let more = b.ins().icmp(
                 cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
                 used,
                 limit,
             );
+            if passes.has(137) {
+                b.set_cold_block(done);
+            }
             let fall = targets.get(&(at + 1)).copied().unwrap_or(done);
             // A single budget edge suffices when there is only one possible
             // continuation. It cannot escape the VM's poll window.
@@ -221,8 +293,10 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
                 } else {
                     b.ins().brif(more, next, &[], done, &[]);
                 }
-                b.switch_to_block(done);
-                b.ins().return_(&[used]);
+                if shared.is_none() {
+                    b.switch_to_block(done);
+                    b.ins().return_(&[used]);
+                }
                 continue;
             }
             let dispatch = b.create_block();
@@ -248,8 +322,10 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
             } else {
                 b.ins().jump(fall, &[]);
             }
-            b.switch_to_block(done);
-            b.ins().return_(&[used]);
+            if shared.is_none() {
+                b.switch_to_block(done);
+                b.ins().return_(&[used]);
+            }
             continue;
         }
         b.ins()
@@ -264,11 +340,16 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
                 used,
                 limit,
             );
-            let done = b.create_block();
+            let done = shared.unwrap_or_else(|| b.create_block());
             b.ins().brif(more, next, &[], done, &[]);
             b.switch_to_block(done);
         }
         b.ins().return_(&[used]);
+    }
+    if let Some(done) = shared {
+        b.switch_to_block(done);
+        let n = b.use_var(cursor);
+        b.ins().return_(&[n]);
     }
     b.seal_all_blocks();
     b.finalize();
@@ -308,7 +389,7 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
         reads,
         inputs: inputs.into_iter().collect(),
         start: range.start,
-        enabled,
+        enabled: Sites::new(enabled, passes.has(135)),
         // SAFETY: verified System V code above has no external relocations.
         // Loads and stores are restricted to the borrowed numeric bank.
         pages: unsafe { pages::Pages::publish(data)? },
@@ -321,6 +402,8 @@ const MAX_FUNCTIONS: usize = 256;
 #[derive(Default)]
 struct Slot {
     hits: usize,
+    threshold: usize,
+    last: u64,
     code: Option<Code>,
 }
 #[derive(Default)]
@@ -329,9 +412,20 @@ struct Compiler<const HOT: usize = 128> {
     stats: Stats,
     frozen: bool,
     phase: u8,
+    passes: Pipeline,
+    calls: pipeline::Calls,
     timer: Option<Instant>,
+    clock: u64,
     scratch: Option<Box<[f64; 256 + BURST]>>,
     index: Vec<Option<Code>>,
+}
+/// Both formal drivers are linked with this same compile-time choice.
+pub fn install_evaluation(task: &mut ruvex_vm::Task<'_>) {
+    if cfg!(feature = "g1-second") {
+        experiment::<128>(task, 140)
+    } else {
+        install::<128>(task)
+    }
 }
 pub fn install<const HOT: usize>(task: &mut ruvex_vm::Task<'_>) {
     task.install_accelerator::<Compiler<HOT>>();
@@ -342,6 +436,7 @@ pub fn experiment<const HOT: usize>(task: &mut ruvex_vm::Task<'_>, phase: u8) {
 impl<const HOT: usize> Accelerator for Compiler<HOT> {
     fn configure(&mut self, phase: u8) {
         self.phase = phase;
+        self.passes = Pipeline::through(phase);
     }
     fn committed(&mut self, paid: usize, requested: usize, entry: Option<Entry>) {
         if let Some(now) = self.timer.take() {
@@ -350,6 +445,53 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         self.stats.retired += paid as u64;
         self.stats.osr += u64::from(paid > 0 && matches!(entry, Some(Entry::Backedge { .. })));
         self.stats.deopts += u64::from(paid != requested);
+    }
+    fn calls(&self) -> bool {
+        self.passes.has(121)
+    }
+    fn admit_call(&mut self, p: &Program, site: ruvex_vm::jit::CallSite) -> bool {
+        self.calls
+            .admit(p, site, self.passes, self.frozen, &mut self.stats)
+    }
+    fn returned(&mut self, _steps: usize) {
+        self.stats.native_calls += 1;
+        self.stats.helpers += 1;
+    }
+    fn transfer(&self, recursive: bool) -> bool {
+        self.passes.has(if recursive { 125 } else { 124 })
+    }
+    fn entered(&mut self, recursive: bool) {
+        self.stats.transfers += 1;
+        self.stats.recursive_entries += u64::from(recursive);
+    }
+    fn fused(&mut self, words: u64) {
+        if self.passes.has(133) {
+            self.stats.fused_words += words;
+        }
+    }
+    fn helper_paid(&mut self) {
+        self.stats.helpers += 1;
+    }
+    fn safepoint(&mut self, _pc: usize, roots: usize, error: bool) {
+        self.stats.helper_exceptions += u64::from(error);
+        self.stats.root_visits += roots as u64;
+    }
+    fn bridge(&self) -> u8 {
+        for (pass, level) in [(132, 6), (131, 5), (130, 4), (129, 3)] {
+            if self.passes.has(pass) {
+                return level;
+            }
+        }
+        if self.passes.has(128) {
+            2
+        } else if self.passes.has(127) {
+            1
+        } else {
+            0
+        }
+    }
+    fn extended(&self) -> bool {
+        self.passes.has(139)
     }
     fn control(&self) -> bool {
         self.phase >= 105
@@ -379,6 +521,9 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
 }
 impl<const HOT: usize> Compiler<HOT> {
     fn run(&mut self, p: &Program, s: NumericStep<'_>, out: &mut [f64; BURST]) -> Option<usize> {
+        if self.passes.has(133) {
+            self.stats.probes += 1;
+        }
         let profile = self.phase == 97;
         let start = profile.then(Instant::now);
         let branch = match s.entry {
@@ -386,6 +531,21 @@ impl<const HOT: usize> Compiler<HOT> {
             _ => None,
         };
         let key = (s.function, branch);
+        if self.passes.has(136) && !self.frozen {
+            self.clock = self.clock.saturating_add(1);
+            if (self.cache.len() >= MAX_FUNCTIONS || self.stats.bytes >= CACHE_BYTES)
+                && !self.cache.contains_key(&key)
+                && let Some(&victim) = self
+                    .cache
+                    .iter()
+                    .min_by_key(|(_, slot)| slot.last)
+                    .map(|(k, _)| k)
+                && let Some(old) = self.cache.remove(&victim)
+                && let Some(code) = old.code
+            {
+                self.stats.bytes -= code.bytes;
+            }
+        }
         let code = if self.frozen && self.phase >= 99 && branch.is_none() && s.function < 4096 {
             self.index.get(s.function as usize).and_then(Option::as_ref)
         } else {
@@ -402,21 +562,51 @@ impl<const HOT: usize> Compiler<HOT> {
             } else {
                 self.cache.entry(key).or_default()
             };
-            if !self.frozen && slot.hits < HOT.max(1) {
+            if !self.frozen {
+                slot.last = self.clock;
+            }
+            if !self.frozen && slot.threshold == 0 {
+                slot.threshold = if self.passes.has(134) {
+                    self.passes.threshold(
+                        &Unit::new(p, s.function, s.entry.unwrap_or(Entry::Function))?,
+                        HOT,
+                    )
+                } else {
+                    HOT.max(1)
+                };
+            }
+            if !self.frozen && slot.hits < slot.threshold {
                 slot.hits += 1;
-                if slot.hits == HOT.max(1) {
+                if slot.hits == slot.threshold {
                     let time = Instant::now();
                     slot.code = (|| {
                         let unit = Unit::new(p, s.function, s.entry.unwrap_or(Entry::Function))?;
                         if unit.range().len() > 2048 {
+                            self.stats.rejected[0] += 1;
                             return None;
                         }
-                        let graph = Graph::build(&unit).ok()?;
-                        let mut plan = Verified::new(unit, graph).ok()?;
+                        if self.passes.has(133) {
+                            self.stats.compile_units += 1;
+                            self.stats.compile_words += unit.range().len() as u64;
+                        }
+                        let mut plan = if self.passes.has(115) {
+                            Verified::from_unit(unit).ok()?
+                        } else {
+                            let graph = Graph::build(&unit).ok()?;
+                            Verified::new(unit, graph).ok()?
+                        };
                         if self.phase >= 103 {
                             plan.extend_scalars(self.phase).ok()?;
                         }
-                        lower(&plan, CACHE_BYTES - self.stats.bytes, self.phase)
+                        if plan.operations().next().is_none() {
+                            self.stats.rejected[1] += 1;
+                            return None;
+                        }
+                        let result = lower(&plan, CACHE_BYTES - self.stats.bytes, self.phase);
+                        if result.is_none() {
+                            self.stats.rejected[2] += 1
+                        }
+                        result
                     })();
                     self.stats.compile_ns += time.elapsed().as_nanos();
                     if let Some(code) = &slot.code {
@@ -433,7 +623,18 @@ impl<const HOT: usize> Compiler<HOT> {
             }
             return None;
         };
-        if !code.enabled.get(s.pc.checked_sub(code.start)?).copied()? {
+        let offset = s.pc.checked_sub(code.start)?;
+        if self.passes.has(140)
+            && self.frozen
+            && s.limit > 1
+            && !code.enabled.contains(offset + 1)
+            && !p
+                .at(s.pc)
+                .is_some_and(|d| matches!(d.op, Op::Jump | Op::IfFalse | Op::IfTrue))
+        {
+            return None;
+        }
+        if !code.enabled.contains(offset) {
             if self.phase == 98 {
                 self.stats.misses[1] += 1;
             }
@@ -460,8 +661,20 @@ impl<const HOT: usize> Compiler<HOT> {
                 Some(_) => return None,
                 None => &code.inputs,
             };
-            for &r in incoming {
-                bank[r as usize] = s.scalar(r).unwrap_or(0.);
+            let live = if self.passes.has(120) {
+                p.live_in(s.pc)
+            } else {
+                None
+            };
+            if self.passes.has(128) {
+                s.load_inputs(incoming, bank, live);
+            } else {
+                for &r in incoming {
+                    if live.as_ref().is_some_and(|l| !l.contains(r as usize)) {
+                        continue;
+                    }
+                    bank[r as usize] = s.scalar(r).unwrap_or(0.);
+                }
             }
             self.stats.entries += 1;
             let used = code.pages.call(s.pc as u32, bank, s.limit as u32) as usize;
@@ -475,7 +688,7 @@ impl<const HOT: usize> Compiler<HOT> {
         let mut defined = [false; 256];
         let mut count = 0;
         for pc in s.pc..s.pc + s.limit {
-            if !code.enabled.get(pc - code.start).copied().unwrap_or(false) {
+            if !code.enabled.contains(pc - code.start) {
                 break;
             }
             let d = p.at(pc)?;

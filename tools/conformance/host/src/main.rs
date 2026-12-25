@@ -410,7 +410,7 @@ fn execute_configured<T: AsRef<[u8]>>(
     if let Ok(phase) = std::env::var("G1_TEST_PHASE") {
         ruvex_native::experiment::<1>(&mut task, phase.parse().unwrap());
     } else {
-        ruvex_native::install::<128>(&mut task);
+        ruvex_native::install_evaluation(&mut task);
     }
     if let Some(host) = &agents {
         task.set_agent_host(host);

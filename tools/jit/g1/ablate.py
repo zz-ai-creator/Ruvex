@@ -9,8 +9,11 @@ phase = int(sys.argv[1])
 out = Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=False)
 full = len(sys.argv) == 4 and sys.argv[3] == 'round'
-groups = 5 if full else 3
-binary = Path(os.environ['CARGO_TARGET_DIR'])/'release/g1-bench'
+paired_round = sys.argv[3:] == ['paired']
+groups = 5 if full or paired_round else 3
+control = int(os.environ['G1_CONTROL']) if phase > 114 else (
+    96 if phase in (98,99) else phase-(6 if full else 1))
+binary = Path(os.getenv('G1_BINARY',str(Path(os.environ['CARGO_TARGET_DIR'])/'release/g1-bench')))
 drivers = dict(off=binary, before=binary, after=binary)
 if full:
     drivers.update(plain=Path('target/g1/plain-bench'), boa=Path('target/j/boa22'), quick=Path('target/j/qjs'))
@@ -47,7 +50,7 @@ with (out/'raw.jsonl').open('x') as log:
                 env.pop('G1_ENABLE',None)
                 if mode in ('before','after'):
                     env['G1_ENABLE']='1'
-                    env['G1_PHASE']=str(phase if mode=='after' else (96 if phase in (98,99) else phase-(6 if full else 1)))
+                    env['G1_PHASE']=str(phase if mode=='after' else control)
                 run = subprocess.run([drivers[mode],cases[case]],env=env,text=True,capture_output=True,
                                      check=True,timeout=min(25,290+batch_start-time.monotonic()))
                 header,*lines = run.stdout.splitlines()
@@ -72,7 +75,7 @@ def ratio(case,mode,i):
 main = [c for c in cases if not c.startswith('variant/')]
 stats = {mode:[geometric_mean(ratio(c,mode,i) for c in main) for i in range(3)] for mode in drivers}
 totals = [sum(v[i] for k,v in data.items() if k[2]=='after') for i in range(3,7)]
-stats.update(counts=totals,coverage=totals[1]/totals[0],seconds=time.monotonic()-start,
+stats.update(control=control,groups=groups,counts=totals,coverage=totals[1]/totals[0],seconds=time.monotonic()-start,
              cases={c:[ratio(c,m,0) for m in drivers] for c in cases},
              regressions={m:[c for c in cases if ratio(c,m,0)<1/1.05 and
                   sum(data[c,g,m][0]<data[c,g,'after'][0] for g in range(groups))>=groups-1]

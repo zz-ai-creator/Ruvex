@@ -269,6 +269,26 @@ pub trait Accelerator: Send + Sync {
     /// Only the VM knows how many returned writes it accepted.
     fn committed(&mut self, paid: usize, requested: usize, entry: Option<Entry>);
     fn configure(&mut self, _phase: u8) {}
+    fn calls(&self) -> bool {
+        false
+    }
+    fn admit_call(&mut self, _program: &Program, _call: CallSite) -> bool {
+        false
+    }
+    fn returned(&mut self, _steps: usize) {}
+    fn transfer(&self, _recursive: bool) -> bool {
+        false
+    }
+    fn entered(&mut self, _recursive: bool) {}
+    fn fused(&mut self, _words: u64) {}
+    fn safepoint(&mut self, _pc: usize, _roots: usize, _error: bool) {}
+    fn helper_paid(&mut self) {}
+    fn bridge(&self) -> u8 {
+        0
+    }
+    fn extended(&self) -> bool {
+        false
+    }
     fn control(&self) -> bool {
         false
     }
@@ -278,6 +298,16 @@ pub trait Accelerator: Send + Sync {
     fn freeze(&mut self);
     fn stats(&self) -> Stats;
 }
+/// Arguments and results remain in VM-owned frames. A call site carries
+/// identities, never object pointers or a cached dynamic target.
+#[derive(Clone, Copy)]
+pub struct CallSite {
+    pub pc: usize,
+    pub caller: u16,
+    pub callee: u16,
+    pub depth: usize,
+    pub fuel: u64,
+}
 pub struct NumericStep<'a> {
     pub function: u16,
     pub pc: usize,
@@ -286,6 +316,26 @@ pub struct NumericStep<'a> {
     slots: &'a [Slot],
 }
 impl NumericStep<'_> {
+    /// No heap reference crosses this boundary. The VM validates the
+    /// static kind again when committing each result.
+    pub fn load_inputs(
+        &self,
+        registers: &[u8],
+        bank: &mut [f64; 256 + BURST],
+        live: Option<LiveIn<'_>>,
+    ) {
+        for &r in registers {
+            let i = r as usize;
+            if live.as_ref().is_some_and(|l| !l.contains(i)) {
+                continue;
+            }
+            bank[i] = match self.slots.get(i) {
+                Some(Value::Number(x)) => *x,
+                Some(Value::Boolean(b)) => u8::from(*b) as f64,
+                _ => 0.,
+            }
+        }
+    }
     pub fn scalar(&self, r: u8) -> Option<f64> {
         match self.slots.get(usize::from(r))? {
             Value::Boolean(b) => Some(u8::from(*b) as f64),
@@ -309,6 +359,21 @@ pub struct Stats {
     pub deopts: u64,
     pub osr: u64,
     pub bytes: usize,
+    pub fused_words: u64,
+    pub rejected: [u64; 3],
+    pub probes: u64,
+    pub transfers: u64,
+    pub compile_units: u64,
+    pub compile_words: u64,
+    pub helper_exceptions: u64,
+    pub root_visits: u64,
+    pub helpers: u64,
+    pub call_sites: u64,
+    pub frames: u64,
+    pub static_calls: u64,
+    pub native_calls: u64,
+    pub recursive_entries: u64,
+    pub summaries: u64,
     pub compile_ns: u128,
     pub functions: usize,
 }
@@ -334,8 +399,125 @@ impl Task<'_> {
             .as_ref()
             .map_or_else(Stats::default, |a| a.stats())
     }
+    /// Nonallocating shared-helper ABI. Only pure VM operations may run
+    /// here. A miss leaves PC, frame and fuel untouched.
+    pub(super) fn bridge_scalar(&mut self, ins: Decoded) -> bool {
+        use Op::*;
+        let min = match ins.op {
+            Null | Empty => 1,
+            IsNullish | Copy => 2,
+            Rem | BitNot | BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight => 3,
+            Equal | NotEqual | ToNumeric
+                if !self.accelerator.as_ref().is_some_and(|a| a.extended()) =>
+            {
+                3
+            }
+            Get | GetLiteral | GetIndex => 4,
+            Text | BigInt | Not => 5,
+            _ => return false,
+        };
+        let level = self.accelerator.as_ref().map_or(0, |a| a.bridge());
+        if level < min || self.strings.collection_due() || Session::new(self).active().is_none() {
+            return false;
+        }
+        let slots = self.frame.slots();
+        let x = ins.b as usize;
+        // Read-only direct helpers do not invoke user code. On a miss or
+        // error dispatch the original word with the original budget.
+        let value = match ins.op {
+            Get | GetLiteral => super::objects::read_direct(
+                &self.strings,
+                &mut self.hints,
+                &self.program,
+                self.calls.global,
+                slots[x],
+                if ins.op == GetLiteral {
+                    Value::String(super::Key::Literal(self.program.literal(self.pc, ins.c)))
+                } else {
+                    slots[ins.c as usize]
+                },
+            )
+            .ok()
+            .flatten(),
+            GetIndex => match slots[x] {
+                Value::Object(h) if Some(h) != self.calls.global => {
+                    self.strings.load_index(h, ins.c as u32).ok().flatten()
+                }
+                _ => None,
+            },
+            _ => scalar::evaluate(ins, slots, &self.program, &self.strings),
+        };
+        let Some(value) = value else { return false };
+        write_scalar(
+            &mut slots[ins.a as usize],
+            value,
+            self.recycle,
+            &self.calls,
+            &mut self.previous,
+        );
+        self.pc += 1;
+        self.accelerator.as_mut().unwrap().helper_paid();
+        true
+    }
+    /// A call can allocate or throw. Preserve the canonical frame and
+    /// count live roots before the VM transfer. Never retain any handle.
+    pub(super) fn bridge_call(&mut self, ins: Decoded) -> Result<(), super::Failure> {
+        let pc = self.pc - 1;
+        let level = self.accelerator.as_ref().map_or(0, |a| a.bridge());
+        if level < 5 || pc >= self.program.root_program().words().len() {
+            return self.control(ins);
+        }
+        let mut roots = 0;
+        if level >= 6
+            && let Some(live) = self.program.live_in(pc)
+        {
+            for (i, v) in self.frame.slots().iter().enumerate() {
+                if live.contains(i) && managed_root(v).is_some() {
+                    roots += 1
+                }
+            }
+        }
+        let result = self.control(ins);
+        if let Some(a) = self.accelerator.as_mut() {
+            a.helper_paid();
+            if level >= 6 {
+                a.safepoint(pc, roots, result.is_err());
+            }
+        }
+        result
+    }
+    /// The VM has already established the new activation and charged
+    /// Call. Transfer through the iterative dispatcher, never native stack
+    /// recursion. A rejected entry has no guest-visible effect.
+    pub(super) fn transfer_call(&mut self, caller: u16, budget: &mut u64) -> bool {
+        if *budget == 0 || self.jit_entry != Some(Entry::Function) {
+            return false;
+        }
+        let recursive = caller == self.calls.jit_function();
+        if !self
+            .accelerator
+            .as_ref()
+            .is_some_and(|a| a.transfer(recursive))
+        {
+            return false;
+        }
+        let Some((_, _, entry)) = Session::new(self).candidate() else {
+            return false;
+        };
+        let Some(d) = self.program.at(self.pc) else {
+            return false;
+        };
+        let paid = self.try_native(d, Some(entry), *budget);
+        if paid != 0 {
+            *budget -= paid as u64;
+            self.accelerator.as_mut().unwrap().entered(recursive);
+        }
+        paid == 0
+    }
     pub(super) fn try_native(&mut self, ins: Decoded, entry: Option<Entry>, fuel: u64) -> usize {
         if !(eligible(ins.op)
+            || (matches!(ins.op, Op::Equal | Op::NotEqual | Op::ToNumeric)
+                && self.accelerator.as_ref().is_some_and(|a| a.extended()))
             || (matches!(
                 ins.op,
                 Op::True | Op::False | Op::IfTrue | Op::IfFalse | Op::Jump
@@ -404,7 +586,7 @@ impl Task<'_> {
                 self.pc = next;
                 continue;
             }
-            if !eligible(d.op) && !matches!(d.op, True | False) {
+            if !eligible(d.op) && !matches!(d.op, True | False | Equal | NotEqual | ToNumeric) {
                 return offset;
             }
             let Some((mut inputs, _)) = d.register_effects() else {
@@ -416,7 +598,9 @@ impl Task<'_> {
             let output = match d.op {
                 True => Value::Boolean(true),
                 False => Value::Boolean(false),
-                Less | Greater | AtMost | AtLeast | StrictEq | StrictNe => Value::Boolean(n != 0.),
+                Less | Greater | AtMost | AtLeast | StrictEq | StrictNe | Equal | NotEqual => {
+                    Value::Boolean(n != 0.)
+                }
                 _ => Value::Number(n),
             };
             #[cfg(debug_assertions)]
@@ -474,6 +658,84 @@ fn eligible(op: Op) -> bool {
             | StrictEq
             | StrictNe
     )
+}
+
+/// VM-owned leaf trampoline. An unsuccessful attempt may touch only
+/// scratch registers and compiler state. The caller and budget stay intact.
+pub(super) fn invoke_leaf(
+    backend: &mut dyn Accelerator,
+    p: &Program,
+    site: CallSite,
+    slots: &mut [Slot],
+) -> Option<(Slot, u64)> {
+    use Op::*;
+    if !backend.admit_call(p, site) {
+        return None;
+    }
+    let f = p.functions().get(usize::from(site.callee))?;
+    let start = f.start as usize;
+    let end = p
+        .functions()
+        .get(usize::from(site.callee) + 1)
+        .map_or(p.words().len(), |f| f.start as usize);
+    let len = end.checked_sub(start + 1)?;
+    if !(1..=BURST).contains(&len) || site.fuel <= len as u64 || f.slots as usize > slots.len() {
+        return None;
+    }
+    let ret = p.at(end - 1)?;
+    if ret.op != Return {
+        return None;
+    }
+    for pc in start..end - 1 {
+        let d = p.at(pc)?;
+        if !eligible(d.op) && !matches!(d.op, True | False) {
+            return None;
+        }
+    }
+    let mut out = [0.; BURST];
+    let used = backend.execute(
+        p,
+        NumericStep {
+            function: site.callee,
+            pc: start,
+            entry: Some(Entry::Function),
+            limit: len,
+            slots,
+        },
+        &mut out,
+    );
+    if used == 0 {
+        return None;
+    }
+    let value = (|| {
+        if used != len {
+            return None;
+        }
+        for (i, &n) in out[..len].iter().enumerate() {
+            let d = p.at(start + i)?;
+            if !d
+                .register_effects()?
+                .0
+                .all(|r| matches!(slots[r as usize], Value::Number(_)))
+            {
+                return None;
+            }
+            slots[d.a as usize] = match d.op {
+                True | False | Less | Greater | AtMost | AtLeast | StrictEq | StrictNe | Equal
+                | NotEqual => Value::Boolean(n != 0.),
+                _ => Value::Number(n),
+            };
+        }
+        Some(slots[ret.a as usize])
+    })();
+    backend.committed(
+        if value.is_some() { used } else { 0 },
+        used,
+        Some(Entry::Function),
+    );
+    let v = value?;
+    backend.returned(used);
+    Some((v, len as u64 + 1))
 }
 
 #[cfg(test)]

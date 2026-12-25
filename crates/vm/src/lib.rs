@@ -897,12 +897,18 @@ impl<'p> Task<'p> {
 
     fn dispatch(&mut self, budget: &mut u64) -> Result<Option<Slot>, Failure> {
         let mut rejected = usize::MAX;
+        #[cfg(feature = "jit")]
+        let mut transfer_missed = false;
         while *budget > 0 {
             let ins = self.program.at(self.pc).expect("verified instruction");
             #[cfg(feature = "jit")]
             {
                 let entry = self.jit_entry.take();
-                if self.accelerator.is_some() {
+                if !core::mem::take(&mut transfer_missed) && self.accelerator.is_some() {
+                    if self.bridge_scalar(ins) {
+                        *budget -= 1;
+                        continue;
+                    }
                     let paid = self.try_native(ins, entry, *budget);
                     if paid > 0 {
                         // try_native commits the actual successor, including branches.
@@ -938,9 +944,18 @@ impl<'p> Task<'p> {
                     // No unused allowance can survive a pause or exception.
                     let available = (*budget).min(u64::from(u16::MAX)) as u16;
                     self.native_steps = available;
+                    #[cfg(feature = "jit")]
+                    let caller = self.calls.jit_function();
+                    #[cfg(feature = "jit")]
+                    let result = self.bridge_call(ins);
+                    #[cfg(not(feature = "jit"))]
                     let result = self.control(ins);
                     *budget -= u64::from(available - core::mem::take(&mut self.native_steps));
                     result?;
+                    #[cfg(feature = "jit")]
+                    {
+                        transfer_missed = self.transfer_call(caller, budget);
+                    }
                     continue;
                 }
                 ModuleAwait | GeneratorStart | Yield | YieldResult | ResumeKind | CheckHeritage
@@ -1014,6 +1029,8 @@ impl<'p> Task<'p> {
                     ) {
                         let end = self.pc;
                         self.pc = target;
+                        #[cfg(feature = "jit")]
+                        let before_region = *budget;
                         // Top-tested loops use an unconditional back edge.
                         // Try a bounded region once, retaining the exact
                         // resume PC on a failed guard or an early return.
@@ -1025,6 +1042,10 @@ impl<'p> Task<'p> {
                             && !self.run_numeric_region(end, ins, budget)
                         {
                             rejected = end;
+                        }
+                        #[cfg(feature = "jit")]
+                        if let Some(a) = self.accelerator.as_mut() {
+                            a.fused(before_region - *budget);
                         }
                         #[cfg(feature = "jit")]
                         if self.pc == target
@@ -1103,6 +1124,8 @@ impl<'p> Task<'p> {
                         let end = self.pc;
                         self.pc = (self.pc as i64 + i64::from(branch.displacement())) as usize;
                         let start = self.pc;
+                        #[cfg(feature = "jit")]
+                        let before_region = *budget;
                         if end != rejected
                             && self.pc < end
                             && *budget >= 128
@@ -1112,6 +1135,10 @@ impl<'p> Task<'p> {
                             && (self.pc != start || !self.run_numeric_region(end, branch, budget))
                         {
                             rejected = end;
+                        }
+                        #[cfg(feature = "jit")]
+                        if let Some(a) = self.accelerator.as_mut() {
+                            a.fused(before_region - *budget);
                         }
                         #[cfg(feature = "jit")]
                         if self.pc == start

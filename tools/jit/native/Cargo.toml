@@ -38,3 +38,6 @@ unexpected_cfgs = { level = "deny", check-cfg = ['cfg(g1_native)'] }
 [[bin]]
 name = "g1-bench"
 path = "../g1/driver.rs"
+
+[features]
+g1-second = []

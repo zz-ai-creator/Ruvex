@@ -298,6 +298,15 @@ impl<'p> Verified<'p> {
         if Graph::build(&unit)? != graph {
             return Err(Error::Invalid);
         }
+        Self::analyze(unit, graph)
+    }
+    /// Internal pipeline: build the canonical graph once. The public
+    /// constructor accepting external IR still re-verifies every edge.
+    pub fn from_unit(unit: Unit<'p>) -> Result<Self, Error> {
+        let graph = Graph::build(&unit)?;
+        Self::analyze(unit, graph)
+    }
+    fn analyze(unit: Unit<'p>, graph: Graph) -> Result<Self, Error> {
         let base = unit.range().start;
         let mut numeric = vec![false; graph.nodes.len()];
         let mut numbers = vec![false; graph.nodes.len()];
@@ -454,7 +463,9 @@ impl Verified<'_> {
                         Constant => Number,
                         True | False => Boolean,
                         Copy => input.into_iter().next().unwrap_or(Unknown),
-                        op if n.effect == Effect::Numeric => {
+                        op if n.effect == Effect::Numeric
+                            || (phase >= 139 && matches!(op, Equal | NotEqual | ToNumeric)) =>
+                        {
                             let mut kind = Number;
                             for x in input {
                                 match x {
@@ -469,7 +480,13 @@ impl Verified<'_> {
                             if kind == Number
                                 && matches!(
                                     op,
-                                    Less | Greater | AtLeast | AtMost | StrictEq | StrictNe
+                                    Less | Greater
+                                        | AtLeast
+                                        | AtMost
+                                        | StrictEq
+                                        | StrictNe
+                                        | Equal
+                                        | NotEqual
                                 )
                             {
                                 Boolean
@@ -519,6 +536,9 @@ impl Verified<'_> {
                             && get(n.inputs[0], &facts, &args) == Boolean
                     }
                     Copy => facts[i] == Number,
+                    Equal | NotEqual | ToNumeric => {
+                        phase >= 139 && matches!(facts[i], Number | Boolean)
+                    }
                     _ => n.effect == Effect::Numeric && matches!(facts[i], Number | Boolean),
                 };
             }
@@ -575,5 +595,175 @@ impl Verified<'_> {
             });
         }
         Ok(result)
+    }
+}
+
+/// Fold only statically proved scalars. Constants are represented by their
+/// exact bits, so joins distinguish both zero signs. Unknown OSR inputs,
+/// exceptional edges and unresolved cycles block the proof.
+impl Verified<'_> {
+    pub fn constants(&self) -> Vec<Option<f64>> {
+        use Op::*;
+        let g = &self.graph;
+        let base = self.unit.range().start;
+        let mut result = vec![None; g.nodes.len()];
+        let mut params: Vec<Vec<Option<f64>>> = g
+            .blocks
+            .iter()
+            .map(|b| vec![None; b.params.len()])
+            .collect();
+        let lookup = |v: Value, defs: &[Option<f64>], args: &[Vec<Option<f64>>]| match v {
+            Value::Def(pc) => defs[pc - base],
+            Value::Param(i, r) => args[i][g.blocks[i].params.binary_search(&r).ok()?],
+            _ => None,
+        };
+        // One conservative forward pass. A later or cyclic predecessor
+        // cannot supply a missing value in this pass.
+        let mut unreachable = vec![false; g.blocks.len()];
+        let mut work = 1_000_000usize;
+        for (id, b) in g.blocks.iter().enumerate() {
+            if b.idom.is_none() {
+                continue;
+            }
+            if id != g.entry {
+                let mut first = true;
+                for &pred in &b.predecessors {
+                    if unreachable[pred] {
+                        continue;
+                    }
+                    let src = &g.blocks[pred];
+                    if src.successors.len() > work {
+                        return result;
+                    }
+                    work -= src.successors.len();
+                    for edge in src.successors.iter().filter(|e| e.target == id) {
+                        if edge.args.len() > work {
+                            return result;
+                        }
+                        work -= edge.args.len();
+                        let last = &g.nodes[src.pcs.end - 1 - base];
+                        if edge.catch.is_none()
+                            && matches!(last.op.op, IfTrue | IfFalse)
+                            && self.numeric[last.pc - base]
+                            && let Some(test) = result[last.pc - base]
+                        {
+                            let target = if test != 0. {
+                                (last.pc + 1).checked_add_signed(last.op.displacement() as isize)
+                            } else {
+                                Some(last.pc + 1)
+                            };
+                            if Some(b.pcs.start) != target {
+                                continue;
+                            }
+                        }
+                        for (k, &v) in edge.args.iter().enumerate() {
+                            let value = lookup(v, &result, &params);
+                            let old = &mut params[id][k];
+                            if first {
+                                *old = value
+                            } else if old.map(f64::to_bits) != value.map(f64::to_bits) {
+                                *old = None
+                            }
+                        }
+                        first = false;
+                    }
+                }
+                if first {
+                    unreachable[id] = true;
+                    continue;
+                }
+            }
+            for pc in b.pcs.clone() {
+                if !self.numeric[pc - base] {
+                    continue;
+                }
+                let n = &g.nodes[pc - base];
+                let arg = |i: usize| lookup(*n.inputs.get(i)?, &result, &params);
+                let f = || {
+                    Some(match n.op.op {
+                        Constant => self.unit.constant(n.op.bc())?,
+                        True | Jump => 1.,
+                        False => 0.,
+                        Copy | Positive | ToNumeric | IfTrue => arg(0)?,
+                        Negate => -arg(0)?,
+                        IfFalse => 1. - arg(0)?,
+                        Plus => arg(0)? + arg(1)?,
+                        Minus => arg(0)? - arg(1)?,
+                        Times => arg(0)? * arg(1)?,
+                        Quotient => arg(0)? / arg(1)?,
+                        Increment => arg(0)? + 1.,
+                        Decrement => arg(0)? - 1.,
+                        op => u8::from(match op {
+                            Less => arg(0)? < arg(1)?,
+                            Greater => arg(0)? > arg(1)?,
+                            AtLeast => arg(0)? >= arg(1)?,
+                            AtMost => arg(0)? <= arg(1)?,
+                            StrictEq | Equal => arg(0)? == arg(1)?,
+                            StrictNe | NotEqual => arg(0)? != arg(1)?,
+                            _ => return None,
+                        }) as f64,
+                    })
+                };
+                result[pc - base] = f().filter(|n| !n.is_nan());
+            }
+        }
+        result
+    }
+}
+
+impl Verified<'_> {
+    /// Reuse a value number only when its original register is still
+    /// live on *every* entry, including a resumption at the consumer.
+    pub fn available_values(&self) -> Vec<Option<u8>> {
+        use Op::*;
+        let g = &self.graph;
+        let base = self.unit.range().start;
+        let mut aliases = vec![None; g.nodes.len()];
+        for block in &g.blocks {
+            let mut numbers = alloc::collections::BTreeMap::new();
+            let mut version = [0usize; 256];
+            for pc in block.pcs.clone() {
+                let i = pc - base;
+                let n = &g.nodes[i];
+                let d = n.op;
+                if !self.numeric[i] {
+                    numbers.clear();
+                    continue;
+                }
+                let Some(dst) = n.dest else { continue };
+                if matches!(
+                    d.op,
+                    Plus | Minus
+                        | Times
+                        | Quotient
+                        | Less
+                        | Greater
+                        | StrictEq
+                        | StrictNe
+                        | AtMost
+                        | AtLeast
+                ) {
+                    let key = (
+                        d.op as u8,
+                        d.b,
+                        version[d.b as usize],
+                        d.c,
+                        version[d.c as usize],
+                    );
+                    if let Some(&(r, stamp)) = numbers.get(&key)
+                        && version[r as usize] == stamp
+                        && self
+                            .unit
+                            .live_in(pc)
+                            .is_some_and(|l| l.contains(r as usize))
+                    {
+                        aliases[i] = Some(r);
+                    }
+                    numbers.insert(key, (dst, i + 1));
+                }
+                version[dst as usize] = i + 1;
+            }
+        }
+        aliases
     }
 }

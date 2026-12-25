@@ -340,3 +340,352 @@ fn paused_at_full_window_reenters_through_osr() {
         assert_eq!(t.accelerator_stats().osr, u64::from(split));
     }
 }
+
+#[test]
+fn pipeline_and_cold_loop() {
+    let mut seen = std::collections::BTreeSet::new();
+    for phase in ruvex_native::ORDER {
+        assert!(seen.insert(phase));
+    }
+    let p = Program::verify(
+        3,
+        vec![
+            Constant.indexed(0, 0),
+            Constant.indexed(1, 1),
+            Increment.abc(0, 0, 0),
+            Less.abc(2, 0, 1),
+            IfTrue.branch(2, -3).unwrap(),
+            Return.abc(0, 0, 0),
+        ],
+        vec![0., 12.],
+    )
+    .unwrap();
+    for phase in [133, 134, 115, 120, 127, 128] {
+        let mut t = Task::start(&p, 4096).unwrap();
+        ruvex_native::experiment::<128>(&mut t, phase);
+        assert_eq!(
+            t.resume(&mut 39),
+            Progress::Done(ruvex_engine::Value::Number(12.))
+        );
+        // The interpreter can fuse a full first activation into one admission.
+        t.restart().unwrap();
+        assert_eq!(
+            t.resume(&mut 39),
+            Progress::Done(ruvex_engine::Value::Number(12.))
+        );
+        let stats = t.accelerator_stats();
+        if phase == 133 {
+            assert_eq!(stats.functions, 0)
+        } else {
+            assert!(stats.compile_units > 0 && stats.retired > 0);
+        }
+        compare_cuts(&p, phase, 38);
+    }
+}
+#[test]
+fn helpers_never_count_as_native() {
+    let p = Program::verify(1, vec![Null.abc(0, 0, 0), Return.abc(0, 0, 0)], vec![]).unwrap();
+    let mut t = Task::start(&p, 4096).unwrap();
+    ruvex_native::experiment::<1>(&mut t, 128);
+    assert_eq!(t.resume(&mut 1), Progress::Paused);
+    let stats = t.accelerator_stats();
+    assert_eq!((stats.helpers, stats.retired, t.position()), (1, 0, 1));
+}
+
+fn script_diff(src: &str, phase: u8) -> ruvex_vm::jit::Stats {
+    use ruvex_engine::{Task, compile_script_with_large_functions};
+    let p = compile_script_with_large_functions(src, 262144).unwrap();
+    let mut vm = Task::with_limits(&p, 1 << 20, 32 << 20).unwrap();
+    let mut t = Task::with_limits(&p, 1 << 20, 32 << 20).unwrap();
+    ruvex_native::experiment::<1>(&mut t, phase);
+    for allowance in [1, 3, 8, 32, 40000] {
+        let (mut a, mut b) = (allowance, allowance);
+        let x = format!("{:?}", t.resume(&mut a));
+        let y = format!("{:?}", vm.resume(&mut b));
+        assert_eq!((&x, a), (&y, b), "{src} at {phase}");
+        if x != "Paused" {
+            assert!(x.starts_with("Done"), "{x}");
+            return t.accelerator_stats();
+        }
+    }
+    panic!("unfinished")
+}
+#[test]
+fn guest_calls() {
+    for phase in 121..=126 {
+        script_diff("function f(x){return x<=0?1:f(x-1)*x} f(7)", phase);
+        script_diff("function h(a,b){return a+b} h(2,4)", phase);
+        script_diff(
+            "function g(){return 7} let s=0; for(let i=0;i<30;i++){s+=g()} s",
+            phase,
+        );
+        use ruvex_bytecode::Function;
+        let f = Function {
+            slots: 3,
+            ..Function::default()
+        };
+        let p = Program::verify_unit(
+            3,
+            vec![
+                Closure.indexed(0, 1),
+                Empty.abc(1, 0, 0),
+                Call.abc(2, 0, 0),
+                Increment.abc(2, 2, 0),
+                Return.abc(2, 0, 0),
+                Constant.indexed(2, 0),
+                Return.abc(2, 0, 0),
+            ],
+            vec![7.],
+            vec![],
+            vec![],
+            vec![f, Function { start: 5, ..f }],
+        )
+        .unwrap();
+        let mut t = Task::start(&p, 1 << 20).unwrap();
+        ruvex_native::experiment::<1>(&mut t, phase);
+        assert_eq!(
+            t.resume(&mut 7),
+            Progress::Done(ruvex_engine::Value::Number(8.))
+        );
+        let stats = t.accelerator_stats();
+        if phase >= 124 {
+            assert!(stats.native_calls > 0, "{stats:?}");
+        }
+        compare_leaf(&p, phase);
+    }
+}
+
+fn compare_leaf(p: &Program, phase: u8) {
+    for cut in 0..7 {
+        let mut t = Task::start(p, 1 << 20).unwrap();
+        ruvex_native::experiment::<1>(&mut t, phase);
+        let mut vm = Task::start(p, 1 << 20).unwrap();
+        assert_eq!(t.resume(&mut { cut }), vm.resume(&mut { cut }));
+        assert_eq!(
+            (t.position(), t.call_depth()),
+            (vm.position(), vm.call_depth())
+        );
+        t.collect().unwrap();
+        vm.collect().unwrap();
+        assert_eq!(t.resume(&mut (7 - cut)), vm.resume(&mut (7 - cut)));
+    }
+}
+
+#[test]
+fn effects_and_cold_edges() {
+    for phase in [129, 130, 131, 132, 116, 117] {
+        for src in [
+            "let o={x:3}; let n=0; for(let i=0;i<4;i++){n+=o.x+(i%2)} n",
+            "let o={get x(){throw 3}}; let n; try {n=o.x} catch(e){n=e} n",
+            "let t='a'; t+=String(2); t.length",
+            "let x=1;if(x<3){x+=3}else{x+=4}x",
+            "function f(a){return a===undefined?0:a} f()+f(3)",
+        ] {
+            script_diff(src, phase);
+        }
+    }
+}
+
+#[test]
+fn folded_diamond_and_overwrites() {
+    let p = Program::verify(
+        3,
+        vec![
+            True.abc(0, 0, 0),
+            IfFalse.branch(0, 2).unwrap(),
+            Constant.indexed(1, 0),
+            Jump.branch(0, 1).unwrap(),
+            Constant.indexed(1, 1),
+            Increment.abc(2, 1, 0),
+            Return.abc(2, 0, 0),
+        ],
+        vec![-0., 10.],
+    )
+    .unwrap();
+    use ruvex_jit::{
+        Entry, Unit,
+        ir::{Graph, Verified},
+    };
+    let u = Unit::new(&p, 0, Entry::Function).unwrap();
+    let g = Graph::build(&u).unwrap();
+    let mut v = Verified::new(u, g).unwrap();
+    v.extend_scalars(114).unwrap();
+    assert_eq!(v.constants()[5], Some(1.));
+    for phase in [116, 117] {
+        compare_cuts(&p, phase, 5);
+    }
+}
+
+#[test]
+fn dead_bank_store_preserves_midpoint() {
+    let p = Program::verify(
+        1,
+        vec![
+            Constant.indexed(0, 0),
+            Constant.indexed(0, 1),
+            Return.abc(0, 0, 0),
+        ],
+        vec![-0., 7.],
+    )
+    .unwrap();
+    compare_cuts(&p, 117, 2);
+    script_diff(
+        "let c=0; let o={get x(){c++;throw 1}};try{o.x}catch(e){} c",
+        132,
+    );
+}
+
+#[test]
+fn packed_exits_and_repeated_values() {
+    let p = Program::verify(
+        4,
+        vec![
+            Constant.indexed(0, 0),
+            Constant.indexed(1, 1),
+            Plus.abc(2, 0, 1),
+            Plus.abc(3, 0, 1),
+            Plus.abc(0, 2, 3),
+            Return.abc(0, 0, 0),
+        ],
+        vec![7., 4.],
+    )
+    .unwrap();
+    use ruvex_jit::{
+        Entry, Unit,
+        ir::{Graph, Verified},
+    };
+    let u = Unit::new(&p, 0, Entry::Function).unwrap();
+    let g = Graph::build(&u).unwrap();
+    let v = Verified::new(u, g).unwrap();
+    assert_eq!(v.available_values()[3], Some(2));
+    for phase in [118, 119, 135, 136, 137, 138, 139, 140] {
+        compare_cuts(&p, phase, 5);
+        script_diff("let v=0;for(let i=0;i<80;i++){v+=i*i+i*i}v", phase);
+    }
+}
+
+#[test]
+fn bounded_recursive_trampoline() {
+    use ruvex_bytecode::Function;
+    let f = Function {
+        slots: 3,
+        ..Function::default()
+    };
+    let p = Program::verify_unit(
+        3,
+        vec![
+            Closure.indexed(0, 1),
+            Empty.abc(1, 0, 0),
+            Call.abc(2, 0, 0),
+            Return.abc(2, 0, 0),
+            Constant.indexed(2, 0),
+            Call.abc(2, 0, 0),
+            Return.abc(2, 0, 0),
+        ],
+        vec![3.],
+        vec![],
+        vec![],
+        vec![f, Function { start: 4, ..f }],
+    )
+    .unwrap();
+    for phase in [125, 126, 138, 140] {
+        let mut t = Task::start(&p, 1 << 20).unwrap();
+        let mut vm = Task::start(&p, 1 << 20).unwrap();
+        ruvex_native::experiment::<1>(&mut t, phase);
+        for n in [32, 1, 80, 5000] {
+            let (mut a, mut b) = (n, n);
+            assert_eq!(t.resume(&mut a), vm.resume(&mut b));
+            assert_eq!(
+                (a, t.call_depth(), t.position()),
+                (b, vm.call_depth(), vm.position())
+            );
+            if n == 32 {
+                assert!(t.accelerator_stats().recursive_entries > 0);
+                t.freeze_accelerator();
+                t.collect().unwrap();
+                vm.collect().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_loop_expression_with_cuts() {
+    let p = Program::verify(
+        5,
+        vec![
+            Constant.indexed(0, 0),
+            Constant.indexed(1, 1),
+            Plus.abc(2, 0, 1),
+            Plus.abc(3, 0, 1),
+            Plus.abc(4, 2, 3),
+            Increment.abc(0, 0, 0),
+            Less.abc(2, 0, 1),
+            IfTrue.branch(2, -6).unwrap(),
+            Return.abc(4, 0, 0),
+        ],
+        vec![0., 7.],
+    )
+    .unwrap();
+    for phase in [118, 138, 140] {
+        compare_cuts(&p, phase, 44);
+    }
+}
+
+#[test]
+fn generalized_layouts_and_numeric_equality() {
+    for (x, y, d) in [(0, 1, 2), (2, 0, 1), (1, 2, 0)] {
+        for (a, b) in [(-0., 0.), (f64::NAN, 4.), (f64::INFINITY, 1.), (3., 3.)] {
+            for op in [Equal, NotEqual] {
+                let p = Program::verify(
+                    3,
+                    vec![
+                        Constant.indexed(x, 0),
+                        Constant.indexed(y, 1),
+                        ToNumeric.abc(x, x, 0),
+                        op.abc(d, x, y),
+                        Return.abc(d, 0, 0),
+                    ],
+                    vec![a, b],
+                )
+                .unwrap();
+                compare_cuts(&p, 140, 4);
+                let mut t = Task::start(&p, 4096).unwrap();
+                ruvex_native::experiment::<1>(&mut t, 140);
+                let _ = t.resume(&mut 5);
+                assert_eq!(t.accelerator_stats().retired, 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn cold_transfer_is_counted_once() {
+    use ruvex_bytecode::Function;
+    let f = Function {
+        slots: 3,
+        ..Function::default()
+    };
+    let p = Program::verify_unit(
+        3,
+        vec![
+            Closure.indexed(0, 1),
+            Empty.abc(1, 0, 0),
+            Call.abc(2, 0, 0),
+            Return.abc(2, 0, 0),
+            Constant.indexed(2, 0),
+            Call.abc(2, 0, 0),
+            Return.abc(2, 0, 0),
+        ],
+        vec![3.],
+        vec![],
+        vec![],
+        vec![f, Function { start: 4, ..f }],
+    )
+    .unwrap();
+    let mut t = Task::start(&p, 1 << 20).unwrap();
+    ruvex_native::experiment::<2>(&mut t, 125);
+    assert_eq!(t.resume(&mut 4), Progress::Paused);
+    assert_eq!(t.accelerator_stats().probes, 1);
+    assert_eq!(t.accelerator_stats().functions, 0);
+}

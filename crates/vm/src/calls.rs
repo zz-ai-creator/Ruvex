@@ -469,6 +469,38 @@ impl Task<'_> {
         let count = usize::from(ins.c.min(body.parameters)) + 2;
         let start = body.start as usize;
         let inputs = &self.frame.slots()[at..at + count];
+        #[cfg(feature = "jit")]
+        if let Some(backend) = self.accelerator.as_mut()
+            && backend.calls()
+            && self.pc <= self.program.root_program().words().len()
+            && usize::from(function.index) < self.program.root_program().functions().len()
+            && self.calls.thrown.is_none()
+            && self.unwinding.is_none()
+            && self.next_service.is_none()
+            && !self.waiting_host
+            && self.waiting_ms.is_none()
+        {
+            let site = jit::CallSite {
+                pc: self.pc - 1,
+                caller: self.calls.jit_function(),
+                callee: function.index,
+                depth: self.calls.depth(),
+                fuel: *budget,
+            };
+            let mut scratch = [Value::Undefined; WIDTH];
+            scratch[..count].copy_from_slice(inputs);
+            if let Some((value, spent)) = jit::invoke_leaf(
+                backend.as_mut(),
+                self.program.root_program(),
+                site,
+                &mut scratch,
+            ) {
+                self.frame.slots()[usize::from(ins.a)] = value;
+                self.previous = None;
+                *budget -= spent;
+                return Some(());
+            }
+        }
         // A direct return or a single pure operation can read the caller's
         // argument window in place. Exclude extra arguments and never read
         // a missing parameter from a neighboring live register.

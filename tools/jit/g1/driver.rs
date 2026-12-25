@@ -32,7 +32,7 @@ fn main() {
         if let Ok(phase) = std::env::var("G1_PHASE") {
             ruvex_native::experiment::<128>(&mut task, phase.parse().unwrap());
         } else {
-            ruvex_native::install::<128>(&mut task);
+            ruvex_native::install_evaluation(&mut task);
         }
     }
     for i in 0..9 {
@@ -42,6 +42,10 @@ fn main() {
         if i == 2 {
             #[cfg(g1_native)]
             task.freeze_accelerator();
+            #[cfg(g1_native)]
+            if std::env::var_os("G1_TRACE").is_some() {
+                eprintln!("warm {:?}", task.accelerator_stats());
+            }
             println!("base {} {}", memory("Rss:"), memory("Private_Dirty:"));
         }
         #[cfg(g1_native)]

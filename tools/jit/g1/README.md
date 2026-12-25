@@ -111,3 +111,55 @@ CPU and RSS. RSS in development.csv is candidate divided by control. Time
 includes VM/JIT handoff and any enabled diagnostic instrumentation. The
 original string-length and undefined-result checks are limited. Use the
 separate VM differential tests to validate semantics.
+
+## Second G1 assessment
+
+Keep the original frozen files, history and external drivers. Build the
+portable conformance driver with the command above and the portable benchmark
+using the plain build in build.sh. Copy them to target/g2/off and
+target/g2/plain-bench. Use fresh evidence directories for the remaining
+commands. In particular, never substitute the historical native-bench.
+
+The second candidate is selected at build time. Both executables use
+install_evaluation with phase 140 and threshold 128. Regular builds still use
+the original installer. Formal scripts clear the diagnostic phase selectors.
+The development runs use explicit phase selectors and a separate code cache
+per process. To reproduce all five screening rounds on the current sources,
+build the ordinary release g1-bench and run the following commands first.
+
+```sh
+for i in 1 2 3 4 5; do
+  bash tools/jit/g1/develop.sh target/g2 "$i" || break
+done
+python3 -B tools/jit/g1/second.py target/g2 --development
+```
+
+These three-group comparisons and five-group round checks use two Boa basic
+cases, four compute cases and four variants. Development baselines use the
+previous setting in the reviewed order, including 114 as the initial control.
+Only the final run opens the independent holdouts. The driver hashes in the
+original ledgers reflect incremental builds. Replaying the same settings on
+the final build may give different numbers.
+
+```sh
+m=tools/jit/native/Cargo.toml
+cargo build --locked --offline --release --manifest-path "$m" --features g1-second --bins
+cp "$CARGO_TARGET_DIR/release/g1-bench" target/g2/native-bench
+cp "$CARGO_TARGET_DIR/release/g1-conformance" target/g2/on
+cargo test --locked --offline --manifest-path "$m" --features g1-second --test native
+cargo test --locked --offline --release --manifest-path "$m" --features g1-second --test native
+cargo clippy --locked --offline --manifest-path "$m" --features g1-second --all-targets -- -D warnings
+bash tools/jit/g1/test262.sh target/g2/off g2-off
+bash tools/jit/g1/test262.sh target/g2/on g2-on
+python3 -B tools/jit/g1/compare.py target/work/g1-g2-off/merged target/work/g1-g2-on/merged target/g2/off target/g2/on >target/g2/compare.json
+python3 -B tools/jit/g1/measure.py target/g2/formal --second
+python3 -B tools/jit/g1/summarize.py target/g2/formal
+bash tools/jit/g1/recheck.sh target/g2
+python3 -B tools/jit/g1/second.py target/g2
+```
+
+second.py verifies evidence integrity and emits gates.json. A valid record
+can report failed gates. It cannot grant admission. The review must also
+inspect source changes, cache bounds, exceptional exits and independent tests.
+Helpers, ordinary dispatch and interpreted call/return steps do not count
+toward native coverage. The candidate never uses a runtime type profile.

@@ -1,20 +1,34 @@
 //! Development passes in dependency order. IDs select compiler options
 //! at installation only. The bytecode and runtime feedback cannot set them.
-pub const ORDER: [u8; 26] = [
+pub const ORDER: [u8; 44] = [
     133, 134, 115, 120, 127, 128, 121, 122, 123, 124, 125, 126, 129, 130, 131, 132, 116, 117, 118,
-    119, 135, 136, 137, 138, 139, 140,
+    119, 135, 136, 137, 138, 139, 140, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
+    157, 158, 159, 160, 161, 162,
 ];
 
 #[derive(Default, Clone, Copy)]
-pub struct Pipeline(u32);
+pub struct Pipeline(u64);
 impl Pipeline {
     pub fn through(id: u8) -> Self {
+        if let 218..=221 = id {
+            let base = Self::through([140, 150, 156, 162][usize::from(id - 218)]);
+            return Self((base.0 | (1 << 26)) & !(1 << 27));
+        }
+        // 200..217 remove one pass from its round endpoint for reverse ablation.
+        if (200..218).contains(&id) {
+            let index = id - 200;
+            let end = 150 + 6 * (index / 6);
+            return Self(Self::through(end).0 & !(1u64 << (26 + index)));
+        }
         match ORDER.iter().position(|&x| x == id) {
             Some(index) => Self((1 << (index + 1)) - 1),
             None => Self(0),
         }
     }
     pub fn has(self, id: u8) -> bool {
+        if (145..=162).contains(&id) {
+            return self.0 & (1u64 << (26 + id - 145)) != 0;
+        }
         ORDER
             .iter()
             .position(|&x| x == id)

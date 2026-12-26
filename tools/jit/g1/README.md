@@ -163,3 +163,39 @@ can report failed gates. It cannot grant admission. The review must also
 inspect source changes, cache bounds, exceptional exits and independent tests.
 Helpers, ordinary dispatch and interpreted call/return steps do not count
 toward native coverage. The candidate never uses a runtime type profile.
+
+## Development phases 145–162
+
+Use a fresh ignored directory, the locked offline toolchain and the pinned
+sources in target/g1/cases. Each round uses a single immutable binary for
+all of its modes. To repeat the design with current sources, use the same
+fresh build for b1, bfix, b2 and b3. Historical per-round drivers and their
+digests are retained with the local experiment. Do not mix runs.
+
+```bash
+out=target/g3-repeat
+mkdir "$out"
+cargo build --offline --locked --release --manifest-path tools/jit/native/Cargo.toml --features g1-second --bin g1-bench
+for name in b1 bfix b2 b3; do cp "$CARGO_TARGET_DIR/release/g1-bench" "$out/$name"; done
+bash tools/jit/g1/regions.sh "$out" 1
+export G1_TRACE=1 G1_BINARY="$out/bfix"
+G1_CONTROL=146 python3 -B tools/jit/g1/ablate.py 147 "$out/fix147"
+G1_CONTROL=150 python3 -B tools/jit/g1/ablate.py 203 "$out/fix203"
+G1_CONTROL=140 python3 -B tools/jit/g1/ablate.py 150 "$out/fix150" paired
+bash tools/jit/g1/regions.sh "$out" 2
+bash tools/jit/g1/regions.sh "$out" 3
+python3 -B tools/jit/g1/region_profile.py "$out"
+G1_BINARY="$out/b3" G1_CONTROL=140 python3 -B tools/jit/g1/ablate.py 162 "$out/total" paired
+python3 -B tools/jit/g1/regions.py "$out" 3
+```
+
+Pass IDs 200–217 remove one option from the corresponding six-pass round
+endpoint. Removal can disable dependent optimizations or be masked by later
+ones. 218–221 enable diagnostic clocks on 140, 150, 156, 162 respectively.
+The first two diagnostic columns are total VM attempt times for misses and
+hits. The next four report backend lookup, preparation, execution and
+commit (including copying), followed by backend miss time. These intervals
+overlap. Clock costs are included. Freeze time covers entry indexing and
+VM contract preparation and is separate from backend compile_ns.
+Only VM-confirmed steps enter coverage. Short development comparisons cannot
+grant G1 admission.

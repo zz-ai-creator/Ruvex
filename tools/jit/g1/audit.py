@@ -34,6 +34,7 @@ def audit():
     if hashlib.sha256(original).hexdigest() != POLICY:
         raise SystemExit('review required for baseline AGENTS.md policy')
     files = [Path('crates/vm/src/jit.rs'), Path('crates/vm/src/lib.rs')]
+    files.extend(Path("crates/vm/src/jit").rglob("*.rs"))
     for lib in (ROOT, ROOT/'native'):
         files.extend((lib/'src').rglob('*.rs'))
         files.append(lib/'Cargo.toml')

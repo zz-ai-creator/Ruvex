@@ -21,7 +21,7 @@ use ruvex_jit::{
     Entry, Unit,
     ir::{Graph, Verified},
 };
-use ruvex_vm::jit::{Accelerator, BURST, NumericStep, Stats};
+use ruvex_vm::jit::{Accelerator, BURST, NumericStep, Stats, WINDOW};
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
@@ -55,9 +55,12 @@ impl Sites {
     }
 }
 struct Code {
+    span: usize,
+    bounds: Vec<u8>,
     start: usize,
     enabled: Sites,
     reads: Vec<Vec<u8>>,
+    prepared: Vec<Option<Vec<u8>>>,
     inputs: Vec<u8>,
     osr_inputs: Option<(usize, Vec<u8>)>,
     pages: pages::Pages,
@@ -124,15 +127,67 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
         vec![]
     };
     let links: std::collections::BTreeSet<_> = loops.iter().map(|l| (l.latch, l.header)).collect();
+    // Acyclic forward edges have known successor lengths in reverse order.
+    // A licensed backedge uses the hard cap. Unsupported successors exit.
+    let mut bounds = Vec::new();
+    if passes.has(157) {
+        bounds.resize(range.len(), 0u8);
+        for &(_, at, d) in blocks.iter().rev() {
+            let continuation = |to: usize| -> u8 {
+                if !targets.contains_key(&to) {
+                    0
+                } else if to > at {
+                    bounds[to - range.start]
+                } else if links.contains(&(at, to)) {
+                    WINDOW as u8
+                } else {
+                    0
+                }
+            };
+            let fall = continuation(at + 1);
+            let next = match d.op {
+                Op::IfFalse | Op::IfTrue | Op::Jump => {
+                    let to = (at + 1).checked_add_signed(d.displacement() as isize)?;
+                    if d.op == Op::Jump {
+                        continuation(to)
+                    } else {
+                        continuation(to).max(fall)
+                    }
+                }
+                _ => fall,
+            };
+            bounds[at - range.start] = next.saturating_add(1).min(WINDOW as u8);
+        }
+    }
     let flags = cranelift_codegen::ir::MemFlags::new();
     // A variable is initialized in the ABI entry block, which dominates
     // every switch arm. Cranelift adds joins for overwritten carried values.
     let mut vars = [None; 256];
     if phase >= 112 {
-        let carried: std::collections::BTreeSet<_> = loops
+        let mut carried: std::collections::BTreeSet<_> = loops
             .iter()
             .flat_map(|l| l.carried.iter().copied())
             .collect();
+        // Cranelift variables receive ABI defaults for every external entry.
+        // Select values live at control-flow joins first, then local temporaries.
+        if passes.has(158) {
+            for &(_, at, d) in &blocks {
+                if matches!(d.op, Op::IfTrue | Op::IfFalse | Op::Jump) {
+                    let to = (at + 1).checked_add_signed(d.displacement() as isize)?;
+                    if let Some(live) = plan.unit().live_in(to) {
+                        carried.extend(
+                            inputs
+                                .iter()
+                                .copied()
+                                .filter(|&r| live.contains(r as usize)),
+                        );
+                    }
+                }
+            }
+        }
+        if passes.has(160) {
+            carried.extend(inputs.iter().copied());
+        }
         // Bound the worst case number of inserted SSA parameters.
         if carried.len() * blocks.len() <= 32_768 {
             for &r in carried.intersection(&inputs) {
@@ -256,7 +311,8 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
         }
         if region {
             // Cursor starts at zero. Only a strictly smaller-than-limit
-            // cursor reaches another instruction. limit is at most BURST.
+            // cursor reaches another instruction. The legacy limit is BURST,
+            // opt-in regions cap at WINDOW and the actual remaining fuel.
             let index = b.use_var(cursor);
             let wide = b.ins().uextend(I64, index);
             let off = b.ins().ishl_imm(wide, 3);
@@ -298,6 +354,35 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
                     b.ins().return_(&[used]);
                 }
                 continue;
+            }
+            // When one arm leaves the region, combine fuel and direction.
+            if passes.has(159) && matches!(d.op, IfTrue | IfFalse) {
+                let to = (at + 1).checked_add_signed(d.displacement() as isize)?;
+                let target = if to > at || links.contains(&(at, to)) {
+                    targets.get(&to).copied().unwrap_or(done)
+                } else {
+                    done
+                };
+                if target == done || fall == done {
+                    let zero = b.ins().f64const(0.);
+                    let dir = b.ins().fcmp(
+                        if target == done {
+                            FloatCC::Equal
+                        } else {
+                            FloatCC::NotEqual
+                        },
+                        v,
+                        zero,
+                    );
+                    let go = b.ins().band(dir, more);
+                    let next = if target == done { fall } else { target };
+                    b.ins().brif(go, next, &[], done, &[]);
+                    if shared.is_none() {
+                        b.switch_to_block(done);
+                        b.ins().return_(&[used]);
+                    }
+                    continue;
+                }
             }
             let dispatch = b.create_block();
             b.ins().brif(more, dispatch, &[], done, &[]);
@@ -384,7 +469,27 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
     } else {
         None
     };
+    // Bound aggregate construction per unit. Missing liveness uses the full bank plan.
+    let prepared = if passes.has(153) && inputs.len().max(1) * range.len() <= 16384 {
+        range
+            .clone()
+            .map(|at| {
+                plan.unit().live_in(at).map(|live| {
+                    inputs
+                        .iter()
+                        .copied()
+                        .filter(|&r| live.contains(r as usize))
+                        .collect()
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Some(Code {
+        span: range.len(),
+        bounds,
+        prepared,
         osr_inputs,
         reads,
         inputs: inputs.into_iter().collect(),
@@ -415,8 +520,9 @@ struct Compiler<const HOT: usize = 128> {
     passes: Pipeline,
     calls: pipeline::Calls,
     timer: Option<Instant>,
+    boundary: Option<Instant>,
     clock: u64,
-    scratch: Option<Box<[f64; 256 + BURST]>>,
+    scratch: Option<Box<[f64; 256 + WINDOW]>>,
     index: Vec<Option<Code>>,
 }
 /// Both formal drivers are linked with this same compile-time choice.
@@ -442,12 +548,88 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         if let Some(now) = self.timer.take() {
             self.stats.timing[3] += now.elapsed().as_nanos();
         }
+        if paid > 0 && self.passes.has(147) {
+            if paid <= BURST {
+                self.stats.lengths[paid - 1] += 1;
+            } else {
+                let i = paid - BURST - 1;
+                self.stats.long_lengths[i / BURST][i % BURST] += 1;
+            }
+        }
         self.stats.retired += paid as u64;
         self.stats.osr += u64::from(paid > 0 && matches!(entry, Some(Entry::Backedge { .. })));
         self.stats.deopts += u64::from(paid != requested);
     }
+    fn options(&self) -> Option<ruvex_vm::jit::Options> {
+        self.passes.has(151).then(|| ruvex_vm::jit::Options {
+            verify: self.passes.has(152),
+            coalesce: self.passes.has(154),
+            batch: self.passes.has(155),
+            prefix: self.passes.has(156),
+            exits: self.passes.has(162),
+        })
+    }
+    fn sites(&self, visit: &mut dyn FnMut(usize)) {
+        for code in self
+            .index
+            .iter()
+            .flatten()
+            .chain(self.cache.values().filter_map(|s| s.code.as_ref()))
+        {
+            for i in 0..code.span {
+                if code.enabled.contains(i) {
+                    visit(code.start + i);
+                }
+            }
+        }
+    }
+    fn contracted(&mut self, count: usize) {
+        self.stats.contracted += count as u64;
+    }
+    fn observing(&self) -> bool {
+        self.passes.has(145) && !self.passes.has(146)
+    }
+    fn measure(&mut self, paid: Option<usize>) {
+        if let Some(n) = paid {
+            if let Some(start) = self.boundary.take() {
+                self.stats.boundary_ns[usize::from(n > 0)] += start.elapsed().as_nanos();
+            }
+        } else {
+            self.boundary = Some(Instant::now());
+        }
+    }
+    fn available(&mut self, function: u16, pc: usize, entry: Option<Entry>) -> bool {
+        if !self.frozen
+            || !(self.passes.has(148) || self.passes.has(149))
+            || matches!(entry, Some(Entry::Backedge { .. }))
+            || function >= 4096
+        {
+            return true;
+        }
+        // Immutable negative cache only after freeze. No value-dependent negatives.
+        let Some(code) = self.index.get(function as usize).and_then(Option::as_ref) else {
+            if !self.passes.has(148) {
+                return true;
+            }
+            if self.passes.has(147) {
+                self.stats.refused[0] += 1;
+            }
+            return false;
+        };
+        if self.passes.has(149)
+            && !pc
+                .checked_sub(code.start)
+                .is_some_and(|i| code.enabled.contains(i))
+        {
+            if self.passes.has(147) {
+                self.stats.refused[1] += 1;
+            }
+            return false;
+        }
+        true
+    }
     fn calls(&self) -> bool {
-        self.passes.has(121)
+        !self.passes.has(150) && self.passes.has(121)
     }
     fn admit_call(&mut self, p: &Program, site: ruvex_vm::jit::CallSite) -> bool {
         self.calls
@@ -458,7 +640,7 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         self.stats.helpers += 1;
     }
     fn transfer(&self, recursive: bool) -> bool {
-        self.passes.has(if recursive { 125 } else { 124 })
+        !self.passes.has(150) && self.passes.has(if recursive { 125 } else { 124 })
     }
     fn entered(&mut self, recursive: bool) {
         self.stats.transfers += 1;
@@ -477,6 +659,9 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         self.stats.root_visits += roots as u64;
     }
     fn bridge(&self) -> u8 {
+        if self.passes.has(150) {
+            return 0;
+        }
         for (pass, level) in [(132, 6), (131, 5), (130, 4), (129, 3)] {
             if self.passes.has(pass) {
                 return level;
@@ -515,16 +700,39 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
     fn stats(&self) -> Stats {
         self.stats
     }
+    fn wide(&self) -> bool {
+        self.passes.has(161)
+    }
+    fn execute_window(
+        &mut self,
+        p: &Program,
+        s: NumericStep<'_>,
+        out: &mut [f64; WINDOW],
+    ) -> usize {
+        self.dispatch(p, s, out)
+    }
     fn execute(&mut self, p: &Program, s: NumericStep<'_>, out: &mut [f64; BURST]) -> usize {
-        self.run(p, s, out).unwrap_or(0)
+        self.dispatch(p, s, out)
     }
 }
 impl<const HOT: usize> Compiler<HOT> {
-    fn run(&mut self, p: &Program, s: NumericStep<'_>, out: &mut [f64; BURST]) -> Option<usize> {
+    fn dispatch(&mut self, p: &Program, s: NumericStep<'_>, out: &mut [f64]) -> usize {
+        let watch = (self.passes.has(145) && !self.passes.has(146)).then(Instant::now);
+        let n = self.run(p, s, out).unwrap_or(0);
+        if n == 0
+            && let Some(t) = watch
+        {
+            self.stats.miss_ns += t.elapsed().as_nanos();
+        }
+        n
+    }
+}
+impl<const HOT: usize> Compiler<HOT> {
+    fn run(&mut self, p: &Program, s: NumericStep<'_>, out: &mut [f64]) -> Option<usize> {
         if self.passes.has(133) {
             self.stats.probes += 1;
         }
-        let profile = self.phase == 97;
+        let profile = self.phase == 97 || (self.passes.has(145) && !self.passes.has(146));
         let start = profile.then(Instant::now);
         let branch = match s.entry {
             Some(Entry::Backedge { branch }) => Some(branch),
@@ -553,7 +761,7 @@ impl<const HOT: usize> Compiler<HOT> {
                 match self.cache.get_mut(&key) {
                     Some(slot) => slot,
                     None => {
-                        if self.phase == 98 {
+                        if self.phase == 98 || self.passes.has(147) {
                             self.stats.misses[3] += 1;
                         }
                         return None;
@@ -577,6 +785,10 @@ impl<const HOT: usize> Compiler<HOT> {
             }
             if !self.frozen && slot.hits < slot.threshold {
                 slot.hits += 1;
+                if self.passes.has(147) && slot.hits < slot.threshold {
+                    self.stats.refused[2] += 1;
+                    return None;
+                }
                 if slot.hits == slot.threshold {
                     let time = Instant::now();
                     slot.code = (|| {
@@ -618,7 +830,7 @@ impl<const HOT: usize> Compiler<HOT> {
             slot.code.as_ref()
         };
         let Some(code) = code else {
-            if self.phase == 98 {
+            if self.phase == 98 || self.passes.has(147) {
                 self.stats.misses[0] += 1;
             }
             return None;
@@ -632,10 +844,13 @@ impl<const HOT: usize> Compiler<HOT> {
                 .at(s.pc)
                 .is_some_and(|d| matches!(d.op, Op::Jump | Op::IfFalse | Op::IfTrue))
         {
+            if self.passes.has(147) {
+                self.stats.refused[4] += 1;
+            }
             return None;
         }
         if !code.enabled.contains(offset) {
-            if self.phase == 98 {
+            if self.phase == 98 || self.passes.has(147) {
                 self.stats.misses[1] += 1;
             }
             return None;
@@ -647,10 +862,10 @@ impl<const HOT: usize> Compiler<HOT> {
         let mut local;
         let bank = if self.phase >= 100 {
             self.scratch
-                .get_or_insert_with(|| Box::new([0.; 256 + BURST]))
+                .get_or_insert_with(|| Box::new([0.; 256 + WINDOW]))
                 .as_mut()
         } else {
-            local = [0.; 256 + BURST];
+            local = [0.; 256 + WINDOW];
             &mut local
         };
         if self.phase >= 105 {
@@ -658,7 +873,12 @@ impl<const HOT: usize> Compiler<HOT> {
             // proven operands are consumed. VM rechecks each before commit.
             let incoming = match &code.osr_inputs {
                 Some((pc, live)) if *pc == s.pc => live,
-                Some(_) => return None,
+                Some(_) => {
+                    if self.passes.has(147) {
+                        self.stats.refused[5] += 1;
+                    }
+                    return None;
+                }
                 None => &code.inputs,
             };
             let live = if self.passes.has(120) {
@@ -666,7 +886,9 @@ impl<const HOT: usize> Compiler<HOT> {
             } else {
                 None
             };
-            if self.passes.has(128) {
+            if let Some(Some(regs)) = code.prepared.get(offset) {
+                s.load_inputs(regs, bank, None);
+            } else if self.passes.has(128) {
                 s.load_inputs(incoming, bank, live);
             } else {
                 for &r in incoming {
@@ -677,11 +899,30 @@ impl<const HOT: usize> Compiler<HOT> {
                 }
             }
             self.stats.entries += 1;
-            let used = code.pages.call(s.pc as u32, bank, s.limit as u32) as usize;
-            if used == 0 || used > s.limit {
-                self.stats.deopts += 1;
+            if let Some(t) = prep {
+                self.stats.timing[1] += t.elapsed().as_nanos();
+            }
+            let native = profile.then(Instant::now);
+            let allowance = code
+                .bounds
+                .get(offset)
+                .map_or(s.limit, |&n| s.limit.min(n as usize))
+                .min(out.len());
+            if allowance == 0 {
                 return None;
             }
+            let used = code.pages.call(s.pc as u32, bank, allowance as u32) as usize;
+            if let Some(t) = native {
+                self.stats.timing[2] += t.elapsed().as_nanos();
+            }
+            if used == 0 || used > allowance {
+                self.stats.deopts += 1;
+                if self.passes.has(147) {
+                    self.stats.refused[3] += 1;
+                }
+                return None;
+            }
+            self.timer = profile.then(Instant::now);
             out[..used].copy_from_slice(&bank[256..256 + used]);
             return Some(used);
         }
@@ -696,7 +937,7 @@ impl<const HOT: usize> Compiler<HOT> {
                 let i = usize::from(r);
                 if !defined[i] {
                     let Some(n) = s.number(r) else {
-                        if self.phase == 98 {
+                        if self.phase == 98 || self.passes.has(147) {
                             self.stats.misses[2] += 1;
                         }
                         return None;

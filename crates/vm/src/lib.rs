@@ -141,6 +141,12 @@ pub struct Task<'p> {
     reused: u64,
     pc: usize,
     #[cfg(feature = "jit")]
+    contracts: Option<jit::Contracts>,
+    #[cfg(feature = "jit")]
+    wide_native: bool,
+    #[cfg(feature = "jit")]
+    observe_native: bool,
+    #[cfg(feature = "jit")]
     jit_entry: Option<jit::Entry>,
     #[cfg(feature = "jit")]
     accelerator: Option<alloc::boxed::Box<dyn jit::Accelerator>>,
@@ -256,6 +262,12 @@ impl<'p> Task<'p> {
             previous: None,
             reused: 0,
             pc: 0,
+            #[cfg(feature = "jit")]
+            contracts: None,
+            #[cfg(feature = "jit")]
+            wide_native: false,
+            #[cfg(feature = "jit")]
+            observe_native: false,
             #[cfg(feature = "jit")]
             jit_entry: Some(jit::Entry::Function),
             #[cfg(feature = "jit")]
@@ -916,7 +928,14 @@ impl<'p> Task<'p> {
                         // Within the same slice a completed native window can
                         // continue straight in the current function. Preserve
                         // the paid backedge for OSR across a suspension.
-                        if paid == jit::BURST && *budget != 0 {
+                        if paid
+                            == (if self.wide_native {
+                                jit::WINDOW
+                            } else {
+                                jit::BURST
+                            })
+                            && *budget != 0
+                        {
                             self.jit_entry = None;
                         }
                         continue;

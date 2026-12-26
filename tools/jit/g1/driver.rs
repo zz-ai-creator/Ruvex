@@ -41,9 +41,12 @@ fn main() {
         }
         if i == 2 {
             #[cfg(g1_native)]
+            let freezing = Instant::now();
+            #[cfg(g1_native)]
             task.freeze_accelerator();
             #[cfg(g1_native)]
             if std::env::var_os("G1_TRACE").is_some() {
+                eprintln!("freeze_ns {}", freezing.elapsed().as_nanos());
                 eprintln!("warm {:?}", task.accelerator_stats());
             }
             println!("base {} {}", memory("Rss:"), memory("Private_Dirty:"));
@@ -69,11 +72,34 @@ fn main() {
         #[cfg(g1_native)]
         let counts = {
             let s = task.accelerator_stats();
+            if s.boundary_ns != before.boundary_ns {
+                eprintln!(
+                    "boundary {} {}",
+                    s.boundary_ns[0] - before.boundary_ns[0],
+                    s.boundary_ns[1] - before.boundary_ns[1]
+                );
+            }
             if s.timing != before.timing || s.misses != before.misses {
                 eprintln!(
                     "ns {:?} misses {:?}",
                     core::array::from_fn::<_, 4, _>(|i| s.timing[i] - before.timing[i]),
                     core::array::from_fn::<_, 4, _>(|i| s.misses[i] - before.misses[i])
+                );
+            }
+            if std::env::var_os("G1_TRACE").is_some() {
+                if s.long_lengths != before.long_lengths {
+                    eprintln!(
+                        "long {:?}",
+                        core::array::from_fn::<_, 96, _>(|k| s.long_lengths[k / 32][k % 32]
+                            - before.long_lengths[k / 32][k % 32])
+                    );
+                }
+                eprintln!(
+                    "detail {} {:?} {:?} {}",
+                    s.miss_ns - before.miss_ns,
+                    core::array::from_fn::<_, 6, _>(|k| s.refused[k] - before.refused[k]),
+                    core::array::from_fn::<_, 32, _>(|k| s.lengths[k] - before.lengths[k]),
+                    s.contracted - before.contracted
                 );
             }
             assert_eq!(before.compile_ns, s.compile_ns);

@@ -2,6 +2,9 @@
 //! Backends may request a transition but cannot manufacture a completion.
 use super::{Op, Program, Slot, Task, Value, managed_root, scalar, taken_target, write_scalar};
 use ruvex_bytecode::{Decoded, LiveIn};
+mod contract;
+pub(crate) use contract::Contracts;
+pub use contract::Options;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -259,6 +262,8 @@ impl<'t, 'p> Session<'t, 'p> {
 /// Trusted host compiler. Only verified arithmetic may be committed.
 /// This bound limits both guest work and the native output window.
 pub const BURST: usize = 32;
+/// Absolute output bound for opt-in region backends. Guest fuel is always tighter.
+pub const WINDOW: usize = 4 * BURST;
 pub trait Accelerator: Send + Sync {
     fn execute(
         &mut self,
@@ -269,6 +274,29 @@ pub trait Accelerator: Send + Sync {
     /// Only the VM knows how many returned writes it accepted.
     fn committed(&mut self, paid: usize, requested: usize, entry: Option<Entry>);
     fn configure(&mut self, _phase: u8) {}
+    fn wide(&self) -> bool {
+        false
+    }
+    fn execute_window(
+        &mut self,
+        _p: &Program,
+        _step: NumericStep<'_>,
+        _out: &mut [f64; WINDOW],
+    ) -> usize {
+        0
+    }
+    fn options(&self) -> Option<Options> {
+        None
+    }
+    fn sites(&self, _visit: &mut dyn FnMut(usize)) {}
+    fn contracted(&mut self, _count: usize) {}
+    fn observing(&self) -> bool {
+        false
+    }
+    fn measure(&mut self, _paid: Option<usize>) {}
+    fn available(&mut self, _function: u16, _pc: usize, _entry: Option<Entry>) -> bool {
+        true
+    }
     fn calls(&self) -> bool {
         false
     }
@@ -318,12 +346,7 @@ pub struct NumericStep<'a> {
 impl NumericStep<'_> {
     /// No heap reference crosses this boundary. The VM validates the
     /// static kind again when committing each result.
-    pub fn load_inputs(
-        &self,
-        registers: &[u8],
-        bank: &mut [f64; 256 + BURST],
-        live: Option<LiveIn<'_>>,
-    ) {
+    pub fn load_inputs(&self, registers: &[u8], bank: &mut [f64], live: Option<LiveIn<'_>>) {
         for &r in registers {
             let i = r as usize;
             if live.as_ref().is_some_and(|l| !l.contains(i)) {
@@ -361,7 +384,13 @@ pub struct Stats {
     pub bytes: usize,
     pub fused_words: u64,
     pub rejected: [u64; 3],
+    pub contracted: u64,
     pub probes: u64,
+    pub boundary_ns: [u128; 2],
+    pub miss_ns: u128,
+    pub refused: [u64; 6],
+    pub lengths: [u64; 32],
+    pub long_lengths: [[u64; 32]; 3],
     pub transfers: u64,
     pub compile_units: u64,
     pub compile_words: u64,
@@ -382,16 +411,23 @@ impl Task<'_> {
     /// Each installation creates a fresh task-local cache. There is no
     /// extraction or reuse API for a previously bound accelerator.
     pub fn install_accelerator<A: Accelerator + Default + 'static>(&mut self) {
+        self.contracts = None;
+        self.wide_native = false;
+        self.observe_native = false;
         self.accelerator = Some(alloc::boxed::Box::<A>::default());
     }
     pub fn install_experiment<A: Accelerator + Default + 'static>(&mut self, phase: u8) {
         let mut a = alloc::boxed::Box::<A>::default();
         a.configure(phase);
+        self.contracts = None;
+        self.wide_native = a.wide();
+        self.observe_native = a.observing();
         self.accelerator = Some(a);
     }
     pub fn freeze_accelerator(&mut self) {
         if let Some(a) = &mut self.accelerator {
             a.freeze();
+            self.contracts = Contracts::new(self.program.root_program(), a.as_ref());
         }
     }
     pub fn accelerator_stats(&self) -> Stats {
@@ -515,6 +551,15 @@ impl Task<'_> {
         paid == 0
     }
     pub(super) fn try_native(&mut self, ins: Decoded, entry: Option<Entry>, fuel: u64) -> usize {
+        if !self.observe_native {
+            return self.attempt_native(ins, entry, fuel);
+        }
+        self.accelerator.as_mut().unwrap().measure(None);
+        let paid = self.attempt_native(ins, entry, fuel);
+        self.accelerator.as_mut().unwrap().measure(Some(paid));
+        paid
+    }
+    fn attempt_native(&mut self, ins: Decoded, entry: Option<Entry>, fuel: u64) -> usize {
         if !(eligible(ins.op)
             || (matches!(ins.op, Op::Equal | Op::NotEqual | Op::ToNumeric)
                 && self.accelerator.as_ref().is_some_and(|a| a.extended()))
@@ -526,11 +571,19 @@ impl Task<'_> {
         {
             return 0;
         }
+        let id = self.calls.jit_function();
+        if !self
+            .accelerator
+            .as_mut()
+            .is_some_and(|a| a.available(id, self.pc, entry))
+        {
+            return 0;
+        }
         let Some((function, _)) = Session::new(self).active() else {
             return 0;
         };
         let slots = self.frame.slots();
-        let limit = fuel.min(BURST as u64) as usize;
+        let limit = fuel.min(if self.wide_native { WINDOW } else { BURST } as u64) as usize;
         let step = NumericStep {
             function,
             pc: self.pc,
@@ -538,17 +591,23 @@ impl Task<'_> {
             limit,
             slots,
         };
-        let mut out = [0.; BURST];
+        let mut out = [0.; WINDOW];
         let p = self.program.root_program();
-        let count = self
-            .accelerator
-            .as_mut()
-            .map_or(0, |a| a.execute(p, step, &mut out));
+        let count = self.accelerator.as_mut().map_or(0, |a| {
+            if self.wide_native {
+                a.execute_window(p, step, &mut out)
+            } else {
+                a.execute(p, step, (&mut out[..BURST]).try_into().unwrap())
+            }
+        });
         if count == 0 {
             return 0;
         }
         let paid = if count > limit {
             0
+        } else if let Some(n) = self.commit_region(&out[..count]) {
+            self.accelerator.as_mut().unwrap().contracted(n);
+            n
         } else {
             self.apply_native(&out[..count])
         };

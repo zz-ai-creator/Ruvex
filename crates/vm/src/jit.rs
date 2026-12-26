@@ -285,6 +285,12 @@ pub trait Accelerator: Send + Sync {
     ) -> usize {
         0
     }
+    fn classify(&self) -> bool {
+        false
+    }
+    fn filter_sites(&self) -> bool {
+        false
+    }
     fn options(&self) -> Option<Options> {
         None
     }
@@ -296,6 +302,21 @@ pub trait Accelerator: Send + Sync {
     fn measure(&mut self, _paid: Option<usize>) {}
     fn available(&mut self, _function: u16, _pc: usize, _entry: Option<Entry>) -> bool {
         true
+    }
+    fn sparse_args(&self) -> bool {
+        false
+    }
+    fn guarded_calls(&self) -> bool {
+        false
+    }
+    fn execute_leaf(
+        &mut self,
+        p: &Program,
+        _site: CallSite,
+        step: NumericStep<'_>,
+        out: &mut [f64; BURST],
+    ) -> usize {
+        self.execute(p, step, out)
     }
     fn calls(&self) -> bool {
         false
@@ -382,9 +403,11 @@ pub struct Stats {
     pub deopts: u64,
     pub osr: u64,
     pub bytes: usize,
+    pub metadata: usize,
     pub fused_words: u64,
     pub rejected: [u64; 3],
     pub contracted: u64,
+    pub paths: [u64; 10],
     pub probes: u64,
     pub boundary_ns: [u128; 2],
     pub miss_ns: u128,
@@ -397,6 +420,7 @@ pub struct Stats {
     pub helper_exceptions: u64,
     pub root_visits: u64,
     pub helpers: u64,
+    pub linked_calls: u64,
     pub call_sites: u64,
     pub frames: u64,
     pub static_calls: u64,
@@ -407,10 +431,27 @@ pub struct Stats {
     pub functions: usize,
 }
 
+#[derive(Default)]
+pub(super) struct Routing {
+    enabled: bool,
+    paths: [u64; 10],
+    sites: Option<alloc::vec::Vec<u64>>,
+}
+impl Routing {
+    pub(super) fn permits(&mut self, pc: usize) -> bool {
+        let Some(bits) = &self.sites else { return true };
+        let ok = bits.get(pc / 64).is_some_and(|b| b & (1 << (pc % 64)) != 0);
+        if !ok && self.enabled {
+            self.paths[0] += 1;
+        }
+        ok
+    }
+}
 impl Task<'_> {
     /// Each installation creates a fresh task-local cache. There is no
     /// extraction or reuse API for a previously bound accelerator.
     pub fn install_accelerator<A: Accelerator + Default + 'static>(&mut self) {
+        self.routing = Routing::default();
         self.contracts = None;
         self.wide_native = false;
         self.observe_native = false;
@@ -419,7 +460,9 @@ impl Task<'_> {
     pub fn install_experiment<A: Accelerator + Default + 'static>(&mut self, phase: u8) {
         let mut a = alloc::boxed::Box::<A>::default();
         a.configure(phase);
+        self.routing = Routing::default();
         self.contracts = None;
+        self.routing.enabled = a.classify();
         self.wide_native = a.wide();
         self.observe_native = a.observing();
         self.accelerator = Some(a);
@@ -427,13 +470,28 @@ impl Task<'_> {
     pub fn freeze_accelerator(&mut self) {
         if let Some(a) = &mut self.accelerator {
             a.freeze();
+            let words = self.program.root_program().words().len();
+            if a.filter_sites() && words <= 1 << 20 {
+                let mut map = alloc::vec![0u64;words.div_ceil(64)];
+                a.sites(&mut |pc| {
+                    if pc < words {
+                        map[pc / 64] |= 1 << (pc % 64);
+                    }
+                });
+                self.routing.sites = Some(map);
+            }
             self.contracts = Contracts::new(self.program.root_program(), a.as_ref());
         }
     }
     pub fn accelerator_stats(&self) -> Stats {
-        self.accelerator
+        let mut stats = self
+            .accelerator
             .as_ref()
-            .map_or_else(Stats::default, |a| a.stats())
+            .map_or_else(Stats::default, |a| a.stats());
+        stats.paths = self.routing.paths;
+        stats.metadata += self.routing.sites.as_ref().map_or(0, |v| 8 * v.capacity())
+            + self.contracts.as_ref().map_or(0, Contracts::metadata);
+        stats
     }
     /// Nonallocating shared-helper ABI. Only pure VM operations may run
     /// here. A miss leaves PC, frame and fuel untouched.
@@ -500,11 +558,12 @@ impl Task<'_> {
     pub(super) fn bridge_call(&mut self, ins: Decoded) -> Result<(), super::Failure> {
         let pc = self.pc - 1;
         let level = self.accelerator.as_ref().map_or(0, |a| a.bridge());
-        if level < 5 || pc >= self.program.root_program().words().len() {
+        let guarded = self.accelerator.as_ref().is_some_and(|a| a.guarded_calls());
+        if (level < 5 && !guarded) || pc >= self.program.root_program().words().len() {
             return self.control(ins);
         }
         let mut roots = 0;
-        if level >= 6
+        if (level >= 6 || guarded)
             && let Some(live) = self.program.live_in(pc)
         {
             for (i, v) in self.frame.slots().iter().enumerate() {
@@ -516,7 +575,12 @@ impl Task<'_> {
         let result = self.control(ins);
         if let Some(a) = self.accelerator.as_mut() {
             a.helper_paid();
-            if level >= 6 {
+            if guarded && result.is_err() {
+                // The caller's Call is paid. No stale OSR continuation may
+                // survive an exceptional transfer into the VM unwinder.
+                self.jit_entry = None;
+            }
+            if level >= 6 || guarded {
                 a.safepoint(pc, roots, result.is_err());
             }
         }
@@ -551,6 +615,38 @@ impl Task<'_> {
         paid == 0
     }
     pub(super) fn try_native(&mut self, ins: Decoded, entry: Option<Entry>, fuel: u64) -> usize {
+        if self.routing.enabled {
+            let paid = self.attempt_native(ins, entry, fuel);
+            use Op::*;
+            let bucket = if paid == 0 {
+                if self.strings.collection_due() {
+                    1
+                } else if matches!(ins.op, Call | CallList) {
+                    2
+                } else if eligible(ins.op)
+                    || matches!(
+                        ins.op,
+                        True | False | Jump | IfTrue | IfFalse | Equal | NotEqual | ToNumeric
+                    )
+                {
+                    3
+                } else {
+                    4
+                }
+            } else if paid as u64 == fuel {
+                5
+            } else if paid == WINDOW {
+                6
+            } else {
+                match self.program.at(self.pc).map(|d| d.op) {
+                    Some(Call | CallList) => 7,
+                    Some(Return) => 8,
+                    _ => 9,
+                }
+            };
+            self.routing.paths[bucket] += 1;
+            return paid;
+        }
         if !self.observe_native {
             return self.attempt_native(ins, entry, fuel);
         }
@@ -725,6 +821,7 @@ pub(super) fn invoke_leaf(
     backend: &mut dyn Accelerator,
     p: &Program,
     site: CallSite,
+    inputs: &[Slot],
     slots: &mut [Slot],
 ) -> Option<(Slot, u64)> {
     use Op::*;
@@ -752,8 +849,20 @@ pub(super) fn invoke_leaf(
         }
     }
     let mut out = [0.; BURST];
-    let used = backend.execute(
+    if backend.sparse_args()
+        && let Some(live) = p.live_in(start)
+    {
+        for (r, &v) in inputs.iter().enumerate() {
+            if live.contains(r) {
+                slots[r] = v;
+            }
+        }
+    } else {
+        slots[..inputs.len()].copy_from_slice(inputs);
+    }
+    let used = backend.execute_leaf(
         p,
+        site,
         NumericStep {
             function: site.callee,
             pc: start,

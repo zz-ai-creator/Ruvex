@@ -143,6 +143,8 @@ pub struct Task<'p> {
     #[cfg(feature = "jit")]
     contracts: Option<jit::Contracts>,
     #[cfg(feature = "jit")]
+    routing: jit::Routing,
+    #[cfg(feature = "jit")]
     wide_native: bool,
     #[cfg(feature = "jit")]
     observe_native: bool,
@@ -264,6 +266,8 @@ impl<'p> Task<'p> {
             pc: 0,
             #[cfg(feature = "jit")]
             contracts: None,
+            #[cfg(feature = "jit")]
+            routing: jit::Routing::default(),
             #[cfg(feature = "jit")]
             wide_native: false,
             #[cfg(feature = "jit")]
@@ -791,6 +795,11 @@ impl<'p> Task<'p> {
     /// or caller unwind consumes exactly one unit and can pause beforehand.
     #[cold]
     fn unwind_step(&mut self, failure: Failure, budget: &mut u64) -> bool {
+        #[cfg(feature = "jit")]
+        if self.accelerator.as_ref().is_some_and(|a| a.guarded_calls()) {
+            // No speculative continuation survives a paused unwind.
+            self.jit_entry = None;
+        }
         let handler = self.program.handler(self.pc);
         if handler.is_none() && self.calls.depth() == 0 {
             self.unwinding = None;
@@ -916,7 +925,10 @@ impl<'p> Task<'p> {
             #[cfg(feature = "jit")]
             {
                 let entry = self.jit_entry.take();
-                if !core::mem::take(&mut transfer_missed) && self.accelerator.is_some() {
+                if !core::mem::take(&mut transfer_missed)
+                    && self.accelerator.is_some()
+                    && self.routing.permits(self.pc)
+                {
                     if self.bridge_scalar(ins) {
                         *budget -= 1;
                         continue;

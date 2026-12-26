@@ -419,6 +419,9 @@ impl Verified<'_> {
     /// Monotone SSA analysis. Only a converged solution can extend the
     /// existing set of verified operations. OSR inputs start at top.
     pub fn extend_scalars(&mut self, phase: u8) -> Result<(), Error> {
+        self.prove_scalars(phase, false)
+    }
+    pub fn prove_scalars(&mut self, phase: u8, normal_results: bool) -> Result<(), Error> {
         use Fact::*;
         use Op::*;
         let g = &self.graph;
@@ -441,6 +444,14 @@ impl Verified<'_> {
             })
             .collect();
         let get = |v: Value, defs: &[Fact], args: &[Vec<Fact>]| match v {
+            // Only the normal continuation inherits the VM result kind.
+            // The producing operation itself still needs its own operand proof.
+            Value::Def(pc) if normal_results => match g.nodes[pc - base].op.op {
+                StrictEq | StrictNe | Equal | NotEqual | Not | IsNullish | Less | Greater
+                | AtLeast | AtMost => Boolean,
+                Positive | LogicalRight => Number,
+                _ => defs[pc - base],
+            },
             Value::Def(pc) => defs[pc - base],
             Value::Param(id, r) => g.blocks[id]
                 .params

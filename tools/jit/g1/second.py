@@ -65,10 +65,11 @@ def development(folder, control, phase, groups, binary):
             totals[1]/totals[0],';'.join(stats['regressions']['before'])]
 
 
-def formal():
+def formal(evaluation=2):
+    tag={2:'g2',3:'g4'}[evaluation]
     folder=ROOT/'formal'
     info=load(folder/'environment.json')
-    require(info['evaluation']==2,'expected second candidate')
+    require(info['evaluation']==evaluation,'wrong evaluation')
     for k,name in [('plain','plain-bench'),('jit','native-bench'),('disabled','native-bench')]:
         require(info['drivers'][k]['sha256']==digest(ROOT/name),k)
     rows={}
@@ -99,14 +100,14 @@ def formal():
         require((tmp/'cases.csv').read_bytes() == (folder/'cases.csv').read_bytes(),
                 'formal cases mismatch')
     comparison = subprocess.run(
-        [sys.executable, '-B', scripts/'compare.py', 'target/work/g1-g2-off/merged',
-         'target/work/g1-g2-on/merged', ROOT/'off', ROOT/'on'],
+        [sys.executable, '-B', scripts/'compare.py', f'target/work/g1-{tag}-off/merged',
+         f'target/work/g1-{tag}-on/merged', ROOT/'off', ROOT/'on'],
         capture_output=True, text=True)
     require(comparison.returncode in (0, 1) and json.loads(comparison.stdout) == diff,
             'ledger comparison mismatch')
     total=sum(diff['after'].values())
     for config in ('off','on'):
-        meta=load(Path(f'target/work/g1-g2-{config}/merged/summary.json'))
+        meta=load(Path(f'target/work/g1-{tag}-{config}/merged/summary.json'))
         require(meta['driver']==digest(ROOT/config) and len(meta['inputs'])==8,config)
         require(meta['total']==total==103864,config)
     main=report['suites']['main']
@@ -129,18 +130,19 @@ def formal():
     (ROOT/'gates.json').write_text(json.dumps(gates,indent=2)+'\n')
 
 
-with (ROOT/'development.csv').open('w',newline='') as out:
-    writer=csv.writer(out)
-    writer.writerow('name before phase groups cpu wall_ratio cpu_ratio rss_ratio speed_off paid native entries deopts coverage slow'.split())
-    last=114
-    for num,phases in enumerate(ROUNDS,1):
-        start=last
-        binary=digest(ROOT/f'driver-{num}')
-        for phase in phases:
-            writer.writerow(development(str(phase),last,phase,3,binary))
-            last=phase
-        writer.writerow(development(f'round-{num}',start,last,5,binary))
-if sys.argv[2:]!=['--development']:
-    for control,phase in ((114,133),(134,115),(127,128),(123,124),(124,125),(125,126),(132,116),(138,139),(139,140)):
-        development(f"recheck/{phase}",control,phase,3,digest(ROOT/"native-bench"))
-    formal()
+if __name__ == '__main__':
+    with (ROOT/'development.csv').open('w',newline='') as out:
+        writer=csv.writer(out)
+        writer.writerow('name before phase groups cpu wall_ratio cpu_ratio rss_ratio speed_off paid native entries deopts coverage slow'.split())
+        last=114
+        for num,phases in enumerate(ROUNDS,1):
+            start=last
+            binary=digest(ROOT/f'driver-{num}')
+            for phase in phases:
+                writer.writerow(development(str(phase),last,phase,3,binary))
+                last=phase
+            writer.writerow(development(f'round-{num}',start,last,5,binary))
+    if sys.argv[2:]!=['--development']:
+        for control,phase in ((114,133),(134,115),(127,128),(123,124),(124,125),(125,126),(132,116),(138,139),(139,140)):
+            development(f"recheck/{phase}",control,phase,3,digest(ROOT/"native-bench"))
+        formal()

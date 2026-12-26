@@ -488,11 +488,12 @@ impl Task<'_> {
                 fuel: *budget,
             };
             let mut scratch = [Value::Undefined; WIDTH];
-            scratch[..count].copy_from_slice(inputs);
+
             if let Some((value, spent)) = jit::invoke_leaf(
                 backend.as_mut(),
                 self.program.root_program(),
                 site,
+                inputs,
                 &mut scratch,
             ) {
                 self.frame.slots()[usize::from(ins.a)] = value;

@@ -18,11 +18,14 @@ def require(ok, name):
         raise ValueError(name)
 
 
-def evaluate(name, binary, control, phase, groups):
+def evaluate(name, binary, control, phase, groups, repeats=7, subset=None):
+    selected=cases if subset is None else subset
+    scored=[c for c in selected if not c.startswith('variant/')]
     folder = root / name
     digest = hashlib.sha256((root / binary).read_bytes()).hexdigest()
     config, full, cpu, drivers = json.loads((folder/'env.json').read_text())
     summary = json.loads((folder/'summary.json').read_text())
+    require(summary.get('repeats',7)==repeats, name)
     require(config == phase and not full and summary['control'] == control and
             summary['seconds'] < 300 and summary['groups'] == groups, name)
     require(all(drivers[m][0] == digest for m in ('off', 'before', 'after')), name)
@@ -33,20 +36,20 @@ def evaluate(name, binary, control, phase, groups):
     for line in (folder/'raw.jsonl').read_text().splitlines():
         case, group, mode, rows, trace = json.loads(line)
         key = case, group, mode
-        require(key not in records and len(rows) == 7, key)
+        require(key not in records and len(rows) == repeats, key)
         records[key] = rows
         if mode == 'after':
             for r in rows:
                 counts = [a+int(b) for a,b in zip(counts, r[5:9], strict=True)]
             details = re.findall(r'^detail \d+ \[.*?\] (\[.*?\])(?: (\d+))?$',trace,re.M)
-            require(len(details) == 7,key)
+            require(len(details) == repeats,key)
             for h, n in details:
                 histogram[:32] = [a+b for a,b in zip(histogram[:32],json.loads(h), strict=True)]
                 contracts += int(n or 0)
             for h in re.findall(r'^long (\[.*?\])$',trace,re.M):
                 histogram[32:] = [a+b for a,b in zip(histogram[32:],json.loads(h),strict=True)]
-    require(len(records) == groups*len(cases)*3 and counts == summary['counts'],name)
-    for c in cases:
+    require(len(records) == groups*len(selected)*3 and counts == summary['counts'],name)
+    for c in selected:
         for g in range(groups):
             ref = records[c,g,'off']
             for m in ('before','after'):
@@ -57,15 +60,15 @@ def evaluate(name, binary, control, phase, groups):
             return median(int(r[i]) for r in records[case,g,m])
         return median(sample(mode,g)/sample('after',g) for g in range(groups))
     for index, mode in enumerate(('off','before','after')):
-        for case in cases:
+        for case in selected:
             require(abs(summary['cases'][case][index]-ratio(case,mode,0))<1e-9,(name,case))
     def metrics(mode):
-        return [geometric_mean(ratio(c,mode,i) for c in main) for i in range(3)]
+        return [geometric_mean(ratio(c,mode,i) for c in scored) for i in range(3)]
     for m in ('before','off'):
         require(all(abs(x-y)<1e-9 for x,y in zip(metrics(m),summary[m],strict=True)),name)
     paid, native, entries, deopts = counts
     require(contracts <= native and native <= paid and summary["coverage"] == native/paid, name)
-    if 147 <= phase <= 162 or phase in range(200,218) and phase != 202:
+    if not name.startswith("sweep/") and (147 <= phase <= 178 or 222 <= phase <= 239 or phase in range(200,218) and phase != 202):
         require(sum(histogram)>0 or native==0,name)
     if sum(histogram):
         require(sum((i+1)*n for i,n in enumerate(histogram)) == native,name)

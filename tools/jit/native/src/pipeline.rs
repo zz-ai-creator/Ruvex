@@ -1,15 +1,52 @@
 //! Development passes in dependency order. IDs select compiler options
 //! at installation only. The bytecode and runtime feedback cannot set them.
-pub const ORDER: [u8; 44] = [
+pub const ORDER: [u8; 59] = [
     133, 134, 115, 120, 127, 128, 121, 122, 123, 124, 125, 126, 129, 130, 131, 132, 116, 117, 118,
     119, 135, 136, 137, 138, 139, 140, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-    157, 158, 159, 160, 161, 162,
+    157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+    176, 177,
 ];
 
 #[derive(Default, Clone, Copy)]
 pub struct Pipeline(u64);
 impl Pipeline {
     pub fn through(id: u8) -> Self {
+        // Only the separate historical ablation driver exposes these IDs.
+        #[cfg(feature = "g1-sweep")]
+        if (179..=236).contains(&id) || id == 240 {
+            let pos = if id == 240 { 58 } else { id - 179 };
+            let base = match pos {
+                0..=25 => 140,
+                26..=43 => 162,
+                44..=49 => 168,
+                50..=55 => 174,
+                _ => 177,
+            };
+            return Self(Self::through(base).0 & !(1u64 << pos));
+        }
+        // Frozen third evaluation. Exclude detailed routing probes and
+        // experimental call transfers. Keep the original admission prior.
+        if id == 178 {
+            let mut options = Self::through(177);
+            for removed in [163, 169, 170, 171, 172, 173, 174, 175] {
+                options.0 &= !(1u64 << (44 + removed - 163));
+            }
+            return options;
+        }
+        if (222..=236).contains(&id) {
+            let index = id - 222;
+            let end = if index < 6 {
+                168
+            } else if index < 12 {
+                174
+            } else {
+                177
+            };
+            return Self(Self::through(end).0 & !(1u64 << (44 + index)));
+        }
+        if (237..=239).contains(&id) {
+            return Self::through(168);
+        }
         if let 218..=221 = id {
             let base = Self::through([140, 150, 156, 162][usize::from(id - 218)]);
             return Self((base.0 | (1 << 26)) & !(1 << 27));
@@ -26,7 +63,7 @@ impl Pipeline {
         }
     }
     pub fn has(self, id: u8) -> bool {
-        if (145..=162).contains(&id) {
+        if (145..=177).contains(&id) {
             return self.0 & (1u64 << (26 + id - 145)) != 0;
         }
         ORDER
@@ -41,6 +78,55 @@ impl Pipeline {
             // word over 32 further activations. Never accelerate admission
             // below the host threshold; report observed payback separately.
             let words = unit.range().len().clamp(1, 2048);
+            if self.has(175) && hot > 1 {
+                // Experimental static prior in ns. Include freeze preparation
+                // and a fixed handoff per contiguous potential region. No
+                // sample timing or guest operand can alter this decision.
+                let mut runs = 0usize;
+                let mut potential = 0usize;
+                let mut in_run = false;
+                for pc in unit.range().take(words) {
+                    use Op::*;
+                    let scalar = unit.instruction(pc).is_some_and(|d| {
+                        matches!(
+                            d.op,
+                            Constant
+                                | True
+                                | False
+                                | Copy
+                                | Negate
+                                | Positive
+                                | Increment
+                                | Decrement
+                                | Plus
+                                | Minus
+                                | Times
+                                | Quotient
+                                | Less
+                                | Greater
+                                | AtMost
+                                | AtLeast
+                                | StrictEq
+                                | StrictNe
+                                | Equal
+                                | NotEqual
+                                | ToNumeric
+                                | Jump
+                                | IfTrue
+                                | IfFalse
+                        )
+                    });
+                    runs += usize::from(scalar && !in_run);
+                    potential += usize::from(scalar);
+                    in_run = scalar;
+                }
+                let cost = 100_000 + 4600 * words;
+                let saved = (8 * potential).saturating_sub(24 * runs);
+                if saved == 0 {
+                    return usize::MAX;
+                }
+                return hot.max(cost.div_ceil(32 * saved));
+            }
             let cost = 100_000 + 4_000 * words;
             let samples = cost.div_ceil(8 * words * 32);
             return if hot <= 1 { 1 } else { hot.max(samples) };
@@ -83,20 +169,35 @@ pub struct Calls {
 impl Calls {
     /// A direct target is proven only by a dominating SSA definition.
     /// No dynamic function identity is installed in the caller.
-    fn targets(p: &Program, id: u16) -> Option<Vec<(usize, u16)>> {
+    fn targets(p: &Program, id: u16, follow: bool) -> Option<Vec<(usize, u16)>> {
         let unit = Unit::new(p, id, Entry::Function)?;
         if unit.range().len() > 2048 {
             return None;
         }
         let graph = Graph::build(&unit).ok()?;
         let mut result = vec![];
+        let mut work = 8192usize;
         for n in &graph.nodes {
             if n.op.op != Op::Call {
                 continue;
             }
-            let Some(&Value::Def(pc)) = n.inputs.first() else {
+            let Some(&Value::Def(mut pc)) = n.inputs.first() else {
                 continue;
             };
+            // Follow only SSA copies within this verified function. Unknown
+            // joins and exception parameters cannot prove a target.
+            while follow && unit.instruction(pc)?.op == Op::Copy {
+                work = work.checked_sub(1)?;
+                let Some(Value::Def(parent)) = graph
+                    .nodes
+                    .get(pc.checked_sub(unit.range().start)?)?
+                    .inputs
+                    .first()
+                else {
+                    break;
+                };
+                pc = *parent;
+            }
             let def = unit.instruction(pc)?;
             if def.op == Op::Closure {
                 result.push((n.pc, def.bc()));
@@ -125,6 +226,18 @@ impl Calls {
             == len)
             .then_some(len)
     }
+    pub fn compact(&mut self) {
+        self.targets.retain(|_, sites| {
+            sites.shrink_to_fit();
+            !sites.is_empty()
+        });
+        self.summaries.retain(|_, summary| summary.is_some());
+    }
+    pub fn linked(&self, site: CallSite) -> bool {
+        self.targets
+            .get(&site.caller)
+            .is_some_and(|sites| sites.binary_search(&(site.pc, site.callee)).is_ok())
+    }
     pub fn admit(
         &mut self,
         p: &Program,
@@ -144,8 +257,10 @@ impl Calls {
         let now = std::time::Instant::now;
         if !frozen && self.targets.len() < 256 && !self.targets.contains_key(&s.caller) {
             let start = now();
-            self.targets
-                .insert(s.caller, Self::targets(p, s.caller).unwrap_or_default());
+            self.targets.insert(
+                s.caller,
+                Self::targets(p, s.caller, passes.has(170)).unwrap_or_default(),
+            );
             stats.compile_ns += start.elapsed().as_nanos();
         }
         let direct = self
@@ -176,6 +291,6 @@ impl Calls {
             .get(&s.callee)
             .is_some_and(|v| v.is_some_and(|len| len as u64 <= s.fuel));
         stats.summaries += u64::from(admitted);
-        admitted
+        admitted && (!passes.has(170) || direct)
     }
 }

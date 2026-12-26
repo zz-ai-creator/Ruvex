@@ -3,11 +3,14 @@
 set -eu
 unset G1_TEST_PHASE
 host=$(realpath "$1")
+if [[ "$2" == g4-on ]]; then
+    test "$("$host" --g1-candidate)" = 178
+fi
 base=target/work/test262
 out=target/work/g1-"$2"
 mkdir "$out"
 export host base out
-seq 0 7 | xargs -n1 -P4 bash -ec '
+seq 0 7 | xargs -n1 -P"${G1_JOBS:-4}" bash -ec '
   export G1_NATIVE_LOG="$out/steps-$0"
   python3 -B tools/conformance/run.py "$base/tests.tar.gz" "$base/index/cases.jsonl" "$host" "$out/part-$0" --partition "$0" 8 >"$out/part-$0.log" || test -s "$out/part-$0/summary.json"'
 parts=()

@@ -682,6 +682,11 @@ fn drive_configured(
     Ok(())
 }
 pub fn main() -> io::Result<()> {
+    #[cfg(g1_native)]
+    if std::env::args().nth(1).as_deref() == Some("--g1-candidate") {
+        println!("{}", ruvex_native::evaluation_phase());
+        return Ok(());
+    }
     run_with(|_| Ok(()))
 }
 

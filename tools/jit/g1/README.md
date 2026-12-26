@@ -199,3 +199,54 @@ overlap. Clock costs are included. Freeze time covers entry indexing and
 VM contract preparation and is separate from backend compile_ns.
 Only VM-confirmed steps enter coverage. Short development comparisons cannot
 grant G1 admission.
+
+### Third evaluation (163–180)
+
+Use the pinned suite, history and external drivers above. Start with a fresh
+target/g4 and set CARGO_TARGET_DIR to an absolute build directory. Keep the
+Test262 archive and index under target/work/test262. Populate references.json
+from the previously frozen history, boa and quick hashes, before measuring.
+Build plain-bench as above with the current driver and no JIT. Build the
+conformance host from tools/conformance/host and copy ruvex-conformance to
+target/g4/off. Use release, locked and offline builds throughout.
+
+```bash
+d=target/g4
+m=tools/jit/native/Cargo.toml
+python3 -B - <<'PY'
+import json
+drivers=json.load(open('target/g2/formal/environment.json'))['drivers']
+with open('target/g4/references.json','x') as f:
+    json.dump({k:drivers[k]['sha256'] for k in ('history','boa','quick')},f)
+PY
+cargo build --release --locked --offline --manifest-path "$m" --features g1-second --bin g1-bench
+for i in 1 2; do
+  cp "$CARGO_TARGET_DIR/release/g1-bench" "$d/b$i"
+  bash tools/jit/g1/third.sh "$d" "$i"
+done
+cargo build --release --locked --offline --manifest-path "$m" --features g1-third --bins
+cp "$CARGO_TARGET_DIR/release/g1-bench" "$d/b3"
+cp "$d/b3" "$d/native-bench"
+cp "$CARGO_TARGET_DIR/release/g1-conformance" "$d/on"
+bash tools/jit/g1/third.sh "$d" 3
+cargo build --release --locked --offline --manifest-path "$m" --features g1-sweep --bin g1-bench
+cp "$CARGO_TARGET_DIR/release/g1-bench" "$d/sweep-bench"
+bash tools/jit/g1/sweep.sh "$d"
+python3 -B tools/jit/g1/third.py "$d" 3 --sweep
+for mode in off on; do
+  G1_JOBS=2 bash tools/jit/g1/test262.sh "$d/$mode" "g4-$mode"
+done
+python3 -B tools/jit/g1/compare.py target/work/g1-g4-off/merged target/work/g1-g4-on/merged "$d/off" "$d/on" >"$d/compare.json" || test "$?" = 1
+python3 -B tools/jit/g1/measure.py "$d/formal" --third
+python3 -B tools/jit/g1/summarize.py "$d/formal"
+python3 -B tools/jit/g1/third.py "$d" 3 --formal
+```
+
+Run each round at its source snapshot for the original build identities.
+Rebuilding all three on the final tree retests the configurations with the
+latest fixes. Development runs use two warmups, three timed executions and
+three groups (five for round pairs and the final candidate pair). The
+separate sweep build reuses numeric IDs, so never substitute it for b3.
+The 59 removals use compute and variant inputs only. Overlapping features
+and prerequisite removals can hide or combine effects. Inspect gates.json
+separately from successful evidence verification.

@@ -8,18 +8,23 @@ cases=json.loads((here/'suite.json').read_text())
 drivers={'plain':base/'plain-bench','jit':base/'native-bench','disabled':base/'native-bench',
          'history':base/'history-bench','boa':Path('target/j/boa22'),'quick':Path('target/j/qjs')}
 second=sys.argv[2:]==['--second']
-if sys.argv[2:] and not second:
-    raise SystemExit('usage: measure.py OUTPUT [--second]')
-if second:
-    root=Path('target/g2')
+third=sys.argv[2:]==['--third']
+if sys.argv[2:] and not (second or third):
+    raise SystemExit('usage: measure.py OUTPUT [--second|--third]')
+if second or third:
+    root=Path('target/g4' if third else 'target/g2')
     drivers.update(plain=root/'plain-bench',jit=root/'native-bench',disabled=root/'native-bench')
+if third:
+    for candidate in (drivers['jit'],root/'on'):
+        if subprocess.check_output([candidate,'--g1-candidate'],text=True).strip()!='178':
+            raise ValueError('candidate mismatch')
 def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 out=Path(sys.argv[1])
 out.mkdir(parents=True,exist_ok=False)
 cpu=sorted(os.sched_getaffinity(0))[0]
 os.sched_setaffinity(0,{cpu})
-info={'evaluation':2 if second else 1,'platform':platform.platform(),'cpu':cpu,'drivers':{}}
+info={'evaluation':3 if third else 2 if second else 1,'platform':platform.platform(),'cpu':cpu,'drivers':{}}
 for key,binary in drivers.items():
     stripped=out/(key+'.stripped')
     subprocess.run(['strip','--strip-all','-o',stripped,binary],check=True)
@@ -45,8 +50,9 @@ with (out/'raw.jsonl').open('x') as log:
                 env=dict(os.environ)
                 env.pop('G1_ENABLE',None)
                 env.pop('G1_PHASE',None)
+                env.pop('G1_SHORT',None)
                 env.pop('G1_TRACE',None)
-                if second and engine=='jit':env['G1_TRACE']='1'
+                if (second or third) and engine=='jit':env['G1_TRACE']='1'
                 if engine=='jit':env['G1_ENABLE']='1'
                 item=dict(case=case,group=group,engine=engine)
                 remaining=285-(time.monotonic()-start)
@@ -54,8 +60,8 @@ with (out/'raw.jsonl').open('x') as log:
                 try:
                     run=subprocess.run([drivers[engine],path],env=env,text=True,capture_output=True,timeout=min(20,remaining))
                     if run.returncode: raise ValueError(run.stderr[-450:])
-                    if second and engine=='jit':
-                        if not run.stderr.startswith('warm Stats {'):
+                    if (second or third) and engine=='jit':
+                        if not any(s.startswith('warm Stats {') for s in run.stderr.splitlines()):
                             raise ValueError('missing warm telemetry')
                         item['warm_stats']=run.stderr.strip()
                     header,*lines=run.stdout.splitlines()

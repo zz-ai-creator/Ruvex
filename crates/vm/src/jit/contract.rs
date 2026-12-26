@@ -96,6 +96,18 @@ pub(crate) struct Contracts {
     table: Vec<Option<Contract>>,
 }
 impl Contracts {
+    pub(super) fn metadata(&self) -> usize {
+        self.table.capacity() * size_of::<Option<Contract>>()
+            + self
+                .table
+                .iter()
+                .flatten()
+                .map(|c| {
+                    c.inputs.capacity() * size_of::<(u8, usize)>()
+                        + c.writes.capacity() * size_of::<Write>()
+                })
+                .sum::<usize>()
+    }
     pub(super) fn new(p: &Program, backend: &dyn Accelerator) -> Option<Self> {
         let options = backend.options()?;
         let mut table = Vec::new();

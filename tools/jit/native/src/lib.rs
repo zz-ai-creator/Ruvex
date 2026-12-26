@@ -67,6 +67,38 @@ struct Code {
     bytes: usize,
 }
 
+impl Code {
+    // Payload capacity only, excluding tree and allocator bookkeeping.
+    fn metadata(&self) -> usize {
+        let sites = match &self.enabled {
+            Sites::Plain(x) => x.capacity(),
+            Sites::Packed(x) => 8 * x.capacity(),
+        };
+        sites
+            + self.bounds.capacity()
+            + self.inputs.capacity()
+            + self.reads.capacity() * size_of::<Vec<u8>>()
+            + self.reads.iter().map(Vec::capacity).sum::<usize>()
+            + self.prepared.capacity() * size_of::<Option<Vec<u8>>>()
+            + self
+                .prepared
+                .iter()
+                .flatten()
+                .map(Vec::capacity)
+                .sum::<usize>()
+            + self.osr_inputs.as_ref().map_or(0, |(_, v)| v.capacity())
+    }
+}
+fn indexed<'a>(dense: &'a [Option<Code>], sparse: &'a [(u16, Code)], id: u16) -> Option<&'a Code> {
+    if sparse.is_empty() {
+        dense.get(id as usize)?.as_ref()
+    } else {
+        sparse
+            .binary_search_by_key(&id, |pair| pair.0)
+            .ok()
+            .map(|i| &sparse[i].1)
+    }
+}
 fn isa() -> Option<&'static dyn TargetIsa> {
     static ISA: OnceLock<Option<Arc<dyn TargetIsa>>> = OnceLock::new();
     ISA.get_or_init(|| {
@@ -126,7 +158,20 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
     } else {
         vec![]
     };
-    let links: std::collections::BTreeSet<_> = loops.iter().map(|l| (l.latch, l.header)).collect();
+    let mut links: std::collections::BTreeSet<_> =
+        loops.iter().map(|l| (l.latch, l.header)).collect();
+    // Irreducible edges need no loop transformation. Both endpoints must
+    // already be verified and the native cursor checks fuel on every edge.
+    if passes.has(165) {
+        for &(_, pc, d) in &blocks {
+            if matches!(d.op, Op::Jump | Op::IfTrue | Op::IfFalse) {
+                let to = (pc + 1).checked_add_signed(d.displacement() as isize)?;
+                if to <= pc && targets.contains_key(&to) && plan.unit().live_in(to).is_some() {
+                    links.insert((pc, to));
+                }
+            }
+        }
+    }
     // Acyclic forward edges have known successor lengths in reverse order.
     // A licensed backedge uses the hard cap. Unsupported successors exit.
     let mut bounds = Vec::new();
@@ -187,6 +232,19 @@ fn lower(plan: &Verified<'_>, capacity: usize, phase: u8) -> Option<Code> {
         }
         if passes.has(160) {
             carried.extend(inputs.iter().copied());
+        }
+        // Prefer loop-carried locations when all live values would exceed
+        // the SSA parameter budget. Others continue through the scalar bank.
+        if passes.has(166) && carried.len() * blocks.len() > 32768 {
+            let mut rank = [0u32; 256];
+            for l in &loops {
+                for &r in &l.carried {
+                    rank[r as usize] += 1;
+                }
+            }
+            let mut regs: Vec<_> = carried.intersection(&inputs).copied().collect();
+            regs.sort_by_key(|&r| core::cmp::Reverse(rank[r as usize]));
+            carried = regs.into_iter().take(32768 / blocks.len()).collect();
         }
         // Bound the worst case number of inserted SSA parameters.
         if carried.len() * blocks.len() <= 32_768 {
@@ -524,13 +582,22 @@ struct Compiler<const HOT: usize = 128> {
     clock: u64,
     scratch: Option<Box<[f64; 256 + WINDOW]>>,
     index: Vec<Option<Code>>,
+    sparse: Vec<(u16, Code)>,
 }
-/// Both formal drivers are linked with this same compile-time choice.
-pub fn install_evaluation(task: &mut ruvex_vm::Task<'_>) {
-    if cfg!(feature = "g1-second") {
-        experiment::<128>(task, 140)
+pub const fn evaluation_phase() -> u8 {
+    if cfg!(feature = "g1-third") {
+        178
+    } else if cfg!(feature = "g1-second") {
+        140
     } else {
-        install::<128>(task)
+        0
+    }
+}
+/// Both formal drivers use this exact compile-time installation.
+pub fn install_evaluation(task: &mut ruvex_vm::Task<'_>) {
+    match evaluation_phase() {
+        0 => install::<128>(task),
+        phase => experiment::<128>(task, phase),
     }
 }
 pub fn install<const HOT: usize>(task: &mut ruvex_vm::Task<'_>) {
@@ -560,6 +627,12 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         self.stats.osr += u64::from(paid > 0 && matches!(entry, Some(Entry::Backedge { .. })));
         self.stats.deopts += u64::from(paid != requested);
     }
+    fn classify(&self) -> bool {
+        self.passes.has(163)
+    }
+    fn filter_sites(&self) -> bool {
+        self.passes.has(168) && self.bridge() == 0
+    }
     fn options(&self) -> Option<ruvex_vm::jit::Options> {
         self.passes.has(151).then(|| ruvex_vm::jit::Options {
             verify: self.passes.has(152),
@@ -574,6 +647,7 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
             .index
             .iter()
             .flatten()
+            .chain(self.sparse.iter().map(|pair| &pair.1))
             .chain(self.cache.values().filter_map(|s| s.code.as_ref()))
         {
             for i in 0..code.span {
@@ -599,6 +673,26 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         }
     }
     fn available(&mut self, function: u16, pc: usize, entry: Option<Entry>) -> bool {
+        if self.frozen
+            && self.passes.has(167)
+            && let Some(Entry::Backedge { branch }) = entry
+        {
+            // Do not use a function entry proof for an OSR predecessor.
+            let ok = self
+                .cache
+                .get(&(function, Some(branch)))
+                .and_then(|v| v.code.as_ref())
+                .is_some_and(|c| {
+                    c.osr_inputs.as_ref().is_some_and(|(at, _)| *at == pc)
+                        && pc
+                            .checked_sub(c.start)
+                            .is_some_and(|i| c.enabled.contains(i))
+                });
+            if !ok {
+                self.stats.refused[5] += 1;
+            }
+            return ok;
+        }
         if !self.frozen
             || !(self.passes.has(148) || self.passes.has(149))
             || matches!(entry, Some(Entry::Backedge { .. }))
@@ -607,7 +701,7 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
             return true;
         }
         // Immutable negative cache only after freeze. No value-dependent negatives.
-        let Some(code) = self.index.get(function as usize).and_then(Option::as_ref) else {
+        let Some(code) = indexed(&self.index, &self.sparse, function) else {
             if !self.passes.has(148) {
                 return true;
             }
@@ -628,8 +722,50 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         }
         true
     }
+    fn sparse_args(&self) -> bool {
+        self.passes.has(172)
+    }
+    fn guarded_calls(&self) -> bool {
+        self.passes.has(174)
+    }
+    fn execute_leaf(
+        &mut self,
+        p: &Program,
+        site: ruvex_vm::jit::CallSite,
+        s: NumericStep<'_>,
+        out: &mut [f64; BURST],
+    ) -> usize {
+        if !self.passes.has(171) || !self.frozen || !self.calls.linked(site) {
+            return self.execute(p, s, out);
+        }
+        // Fully proved, straight-line callee. VM has already resolved the
+        // target and checked frame capacity, fuel, and the return instruction.
+        let Some(code) = indexed(&self.index, &self.sparse, site.callee) else {
+            return 0;
+        };
+        if s.pc != code.start
+            || !(1..=BURST).contains(&s.limit)
+            || s.limit.checked_add(1) != Some(code.span)
+            || !(0..s.limit).all(|i| code.enabled.contains(i))
+        {
+            return 0;
+        }
+        let bank = self
+            .scratch
+            .get_or_insert_with(|| Box::new([0.; 256 + WINDOW]));
+        s.load_inputs(&code.inputs, bank.as_mut(), p.live_in(s.pc));
+        self.stats.entries += 1;
+        let n = code.pages.call(s.pc as u32, bank, s.limit as u32) as usize;
+        if n != s.limit {
+            self.stats.deopts += 1;
+            return 0;
+        }
+        out[..n].copy_from_slice(&bank[256..256 + n]);
+        self.stats.linked_calls += 1;
+        n
+    }
     fn calls(&self) -> bool {
-        !self.passes.has(150) && self.passes.has(121)
+        (self.passes.has(169) || self.phase == 237 || !self.passes.has(150)) && self.passes.has(121)
     }
     fn admit_call(&mut self, p: &Program, site: ruvex_vm::jit::CallSite) -> bool {
         self.calls
@@ -640,7 +776,8 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         self.stats.helpers += 1;
     }
     fn transfer(&self, recursive: bool) -> bool {
-        !self.passes.has(150) && self.passes.has(if recursive { 125 } else { 124 })
+        (self.passes.has(173) && recursive || self.phase == 238 || !self.passes.has(150))
+            && self.passes.has(if recursive { 125 } else { 124 })
     }
     fn entered(&mut self, recursive: bool) {
         self.stats.transfers += 1;
@@ -659,7 +796,7 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         self.stats.root_visits += roots as u64;
     }
     fn bridge(&self) -> u8 {
-        if self.passes.has(150) {
+        if self.passes.has(150) && self.phase != 239 {
             return 0;
         }
         for (pass, level) in [(132, 6), (131, 5), (130, 4), (129, 3)] {
@@ -688,12 +825,40 @@ impl<const HOT: usize> Accelerator for Compiler<HOT> {
         if self.phase >= 99 && !self.frozen {
             for (&(f, branch), slot) in &mut self.cache {
                 if branch.is_none() && f < 4096 {
+                    if self.passes.has(177) {
+                        if let Some(code) = slot.code.take() {
+                            self.sparse.push((f, code));
+                        }
+                        continue;
+                    }
                     if self.index.len() <= f as usize {
                         self.index.resize_with(f as usize + 1, || None);
                     }
                     self.index[f as usize] = slot.code.take();
                 }
             }
+        }
+        if !self.frozen && self.passes.has(176) {
+            self.cache.retain(|_, slot| slot.code.is_some());
+            self.calls.compact();
+            self.index.shrink_to_fit();
+            self.sparse.shrink_to_fit();
+            if self.stats.functions == 0 {
+                self.scratch = None;
+            }
+        }
+        if self.passes.has(163) || self.passes.has(177) {
+            self.stats.metadata = self.index.capacity() * size_of::<Option<Code>>()
+                + self.sparse.capacity() * size_of::<(u16, Code)>()
+                + self.cache.len() * size_of::<Slot>()
+                + self
+                    .index
+                    .iter()
+                    .flatten()
+                    .chain(self.sparse.iter().map(|x| &x.1))
+                    .chain(self.cache.values().filter_map(|s| s.code.as_ref()))
+                    .map(Code::metadata)
+                    .sum::<usize>();
         }
         self.frozen = true;
     }
@@ -755,7 +920,7 @@ impl<const HOT: usize> Compiler<HOT> {
             }
         }
         let code = if self.frozen && self.phase >= 99 && branch.is_none() && s.function < 4096 {
-            self.index.get(s.function as usize).and_then(Option::as_ref)
+            indexed(&self.index, &self.sparse, s.function)
         } else {
             let slot = if self.frozen || self.cache.len() >= MAX_FUNCTIONS {
                 match self.cache.get_mut(&key) {
@@ -808,13 +973,14 @@ impl<const HOT: usize> Compiler<HOT> {
                             Verified::new(unit, graph).ok()?
                         };
                         if self.phase >= 103 {
-                            plan.extend_scalars(self.phase).ok()?;
+                            plan.prove_scalars(self.phase, self.passes.has(164)).ok()?;
                         }
                         if plan.operations().next().is_none() {
                             self.stats.rejected[1] += 1;
                             return None;
                         }
-                        let result = lower(&plan, CACHE_BYTES - self.stats.bytes, self.phase);
+                        let result = lower(&plan, CACHE_BYTES - self.stats.bytes, self.phase)
+                            .filter(|code| !self.passes.has(177) || code.metadata() <= 128 * 1024);
                         if result.is_none() {
                             self.stats.rejected[2] += 1
                         }
@@ -886,7 +1052,9 @@ impl<const HOT: usize> Compiler<HOT> {
             } else {
                 None
             };
-            if let Some(Some(regs)) = code.prepared.get(offset) {
+            if self.passes.has(167) && code.osr_inputs.is_some() {
+                s.load_inputs(incoming, bank, None);
+            } else if let Some(Some(regs)) = code.prepared.get(offset) {
                 s.load_inputs(regs, bank, None);
             } else if self.passes.has(128) {
                 s.load_inputs(incoming, bank, live);

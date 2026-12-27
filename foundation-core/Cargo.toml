@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["kernel", "sequence", "text", "ops", "probe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "LICENSE"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+codegen-units = 8
+[profile.test]
+debug = 0
+codegen-units = 8

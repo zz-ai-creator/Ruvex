@@ -1,0 +1,20 @@
+[package]
+name = "foundation-probe"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+table-atoms = []
+telemetry = ["inline-storage/telemetry"]
+diagnostic-general = ["ruvex-kernel/diagnostic-general", "inline-storage/diagnostic-general", "ruvex-text/diagnostic-general", "ruvex-ops/diagnostic-general"]
+
+[dependencies]
+ruvex-kernel = { path = "../kernel" }
+inline-storage = { path = "../sequence" }
+ruvex-text = { path = "../text" }
+ruvex-ops = { path = "../ops" }

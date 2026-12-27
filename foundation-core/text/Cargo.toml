@@ -1,0 +1,16 @@
+[package]
+name = "ruvex-text"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+diagnostic-general = ["ruvex-kernel/diagnostic-general", "inline-storage/diagnostic-general"]
+
+[dependencies]
+ruvex-kernel = { path = "../kernel" }
+inline-storage = { path = "../sequence" }

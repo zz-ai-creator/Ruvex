@@ -1,0 +1,17 @@
+[package]
+name = "ruvex-ops"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+diagnostic-general = ["ruvex-kernel/diagnostic-general","ruvex-text/diagnostic-general"]
+
+[dependencies]
+ruvex-kernel = { path = "../kernel" }
+ruvex-text = { path = "../text" }
+ryu-js = { version = "=1.0.4", default-features = false }

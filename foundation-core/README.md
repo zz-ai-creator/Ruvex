@@ -6,6 +6,11 @@ Its four libraries use safe Rust with `no_std` and `alloc`. The executable probe
 The workspace has its own dependency lock. An external QuickJS-NG 0.18.0 C driver
 provides differential inputs and comparisons.
 
+The [signed integer experiment](complement/README.md) builds separately.
+Its [operator and storage comparison](complement/WORD-OPERATIONS.md) uses u64
+two's complement as the primary candidate and u32 as the control. Neither
+changes the kernel used by this workspace.
+
 ## Components
 
 | Package | Responsibility |
@@ -49,10 +54,55 @@ The [BigInt path](kernel/src/bigint/power.rs) uses binary powering or direct
 bit placement and shares one work budget across the entire operation.
 A conservative upper bound allows products of up to 128 bits to use
 machine arithmetic. Tight budgets keep the per-product checks. A single
-set bit at an index from 64 through 2047 can use an immutable suffix
-of a static 8 KiB table. This storage does not count toward per-value
-heap capacity. Logical word and work limits still apply. A reusable
-destination can overwrite an existing owned vector when it has capacity.
+set bit at an index from 64 through 4095 can use an immutable suffix
+of a static 16 KiB table. This storage does not count toward per-value
+heap capacity. Logical word and work limits still apply.
+
+Binary powering alternates between two scratch buffers across both squares
+and multiplies. Each buffer holds up to 32 words inline and borrows spare
+capacity from the caller's pool for larger intermediates. The last step
+can write into a reusable destination or take ownership of a spare buffer.
+When a carry could exceed the word limit, the operation resolves it before
+replacing the destination. Ordinary multiplication and powering use the
+same slice arithmetic for multiword products.
+
+For independently owned powers, `BigInt::power_with::<Host>(&exponent, limits)`
+returns an ordinary `BigInt`. A host implements [`BlockStorage`](kernel/src/bigint/blocks.rs)
+and can use [the thread-local example](probe/src/bin/powers.rs) with `Blocks`.
+A live integer owns its allocation. Dropping it offers the block to the
+host on the dropping thread. A result can outlive the creating thread.
+A full cache, thread teardown or reentry can discard a block without
+affecting other results. Callbacks must never panic during destruction.
+
+The four bins hold magnitudes of up to 8, 16, 32 and 64 words. Each
+allocation includes its length and a release callback. On x86-64, at most
+4,080 bytes of idle allocations plus 408 bytes of fixed bookkeeping are
+retained per cache. Live blocks are separate. `Blocks::clear()` frees idle
+storage. A host with a known maximum number of live results can instead
+choose `BlockCache<A, B, C, D>`. Each parameter sets the number of idle
+blocks kept for 8, 16, 32 or 64 limbs, respectively. Zero disables retention
+for that class. On x86-64 the upper bound for idle bytes is
+`48A + 80B + 144C + 272D`, plus `32 + 8(A + B + C + D)` fixed bytes.
+`BigInt::retained_bytes()` includes the active block header and
+unused capacity. Inline integers and shared powers bypass the cache.
+Larger results use ordinary vectors. `BigInt::binary`, explicit `Buffers`
+and `Destination` keep their original allocation policies.
+
+The same policy also covers arithmetic, bitwise operations and shifts.
+Use `value.unary_with::<Host>(op, limits)`,
+`value.binary_with::<Host>(op, &rhs, limits)` or
+`value.div_rem_with::<Host>(&rhs, limits)`. The quotient and remainder
+can be released in either order. Each result has its own lifetime.
+The [integer probe](probe/src/bin/integers.rs) shows both default and
+larger caches. The kernel requires no thread-local storage of its own.
+
+The allocation size follows the space needed while computing the result.
+A carry may require a larger block or a vector. A result that shrinks to
+two words or fewer is stored inline. A larger result can retain its original
+allocation after normalization. Use explicit `Buffers` when the caller
+controls recycling. Choose the host cache for independently dropped values
+after checking [allocation counts and overlapping lifetimes](MEASUREMENTS.md#independent-integer-results).
+
 A negative BigInt exponent returns `bigint::Error::NegativeExponent`
 (RangeError in a JS host). A mixed Number and BigInt pair returns
 `Fault::Type`. A failing operation leaves `Destination::current()` intact.

@@ -65,11 +65,23 @@ fn exponentiation_observes_sign_and_exponent_precedence() {
 
 #[test]
 fn powers_near_rounding_and_range_boundaries() {
+    // A host pow implementation may lose dozens of ulps when a large
+    // exponent magnifies the error in log(x) near one. Round the exact
+    // binary64 inputs raised to integer powers at 180 and 360 decimal
+    // digits, then round once to binary64. Both precisions agree.
+    for (x, y, bits) in [
+        (1.0_f64.next_up(), 1e18, 0x53f4_4a12_826f_5073),
+        (1.0_f64.next_down(), -1e18, 0x49f2_0479_72b7_28a1),
+        (1.0_f64.next_up(), -1e18, 0x2be9_3c23_bab3_4b75),
+        (1.0_f64.next_down(), 1e18, 0x35ec_6ab6_c6b3_f2f9),
+    ] {
+        let got = Binary::Pow.apply(x, y);
+        assert!(
+            got.to_bits().abs_diff(bits) <= 1,
+            "{x:?} ** {y:?} = {got:?}"
+        );
+    }
     for (x, y) in [
-        (1.0_f64.next_up(), 1e18),
-        (1.0_f64.next_down(), -1e18),
-        (1.0_f64.next_up(), -1e18),
-        (1.0_f64.next_down(), 1e18),
         (f64::MAX, 0.5),
         (f64::from_bits(1), 0.5),
         (0.125, 357.75),

@@ -3707,3 +3707,700 @@ Compiler activity overlapped all 300 same-name rounds and 89 of the
 ratio of 0.924 to the original. Scattered reads were effectively flat
 at 0.999. The gains in aggregate time do not extend to every operation
 or every case. No VM or language-level speedup is implied.
+
+## Native power measurements
+
+Build the same `probe/src/bin/powers.rs` against both versions with
+`cargo build --release --offline --locked -p foundation-probe --features diagnostic-general --bin powers`
+from this workspace. Snapshot each executable before building the next one.
+The comparison uses materialized inputs and no parser, bytecode, or VM.
+For the Windows reference, compile `tools/reference/powers.c` with MSVC
+`/O2 /MD /std:c11 /experimental:c11atomics /DNDEBUG /DWIN32_LEAN_AND_MEAN`.
+Use QuickJS-NG 0.18.0 as the include directory and compile its `dtoa.c`,
+`libregexp.c`, and `libunicode.c` alongside the driver. Link with
+`ws2_32.lib bcrypt.lib advapi32.lib user32.lib`. The driver includes
+`quickjs.c` directly to access `js_bigint_pow` and `js_math_pow`.
+Do not compile a second copy of that translation unit.
+
+Run `python tools/power_pairs.py BEFORE CURRENT NG --rounds 24` with the
+three executable paths. Each pair uses a shuffled case and process order,
+then its reverse. Each case starts with three untimed calls. Report the
+median of the per-round ratios for each case and the median across cases.
+A ratio below one favors the numerator. Keep the per-engine medians as
+separate values. Batch percentiles describe variability between batches.
+
+The default `owned` comparison includes construction and release of each
+BigInt result. QuickJS-NG retains its own allocator and a live context.
+For storage diagnostics, repeat with `--mode pool` (two spares),
+`--mode direct` (one reusable destination, no spares), or
+`--mode destination` (one destination and two spares). The spare budget
+is 1,024 words. These modes change Rust ownership only. Their reference is
+the same native QuickJS-NG result lifetime. The retained column measures
+Rust result and pool capacities after each batch. It excludes stack space,
+inputs, allocator overhead and internal engine caches. A zero for the C
+driver means that it relinquished the result.
+
+To compare the host block allocator with ordinary owned results, pass
+`--mode blocks`. Only the candidate uses the block policy. Both other
+executables receive `owned`. All three release each result inside the
+timing loop. The candidate clears its idle bins before each BigInt input
+and warms them with the same three untimed calls. Its retained column
+includes the idle allocation headers but excludes the fixed bin pointers.
+The `owned` mode still calls the original allocator in both Rust builds.
+
+The driver checks the reported result of each BigInt batch against Python
+integer exponentiation.
+Number rows record binary64 results, with NaNs grouped and signed zeros
+distinct. Compare these separately from BigInt. Native math libraries can
+disagree near underflow and for very large exponents near a base of one.
+
+### Power results
+
+Ordinary release, `diagnostic-general`, x86-64 Windows, rustc 1.95.0,
+QuickJS-NG 0.18.0, baseline `380e096`. Each matrix has 24 rounds with
+alternating order. The runs were serial and pinned to one logical processor.
+No compiler process was detected at the recorded round boundaries.
+A win counts a case whose paired median time ratio is below one.
+Small differences around one are inconclusive.
+
+| Type and ownership | Cases | Current / previous | Wins vs previous | Current / NG | Wins vs NG |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BigInt owned | 32 | 0.863 | 28 | 0.722 | 24 |
+| BigInt pooled | 32 | 0.759 | 27 | 0.493 | 32 |
+| BigInt destination with spares | 32 | 0.766 | 24 | 0.457 | 30 |
+| BigInt destination without spares | 32 | 0.830 | 29 | 0.482 | 25 |
+| Number | 26 | 1.005 | 6 | 0.868 | 19 |
+
+For the owned BigInt comparison, the remaining cases at or above the
+reference are shown below. Ratios are medians of paired ratios, so their
+direction can differ from the ratio of the separate time medians.
+
+| Expression | Previous ns | Current ns | NG ns | Current / NG | Faster rounds vs NG |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 37^43 | 343.3 | 330.6 | 179.8 | 1.839 | 0/24 |
+| (2^128 + 19)^3 | 187.1 | 197.0 | 109.0 | 1.810 | 0/24 |
+| (2^96 - 1)^2 | 82.9 | 79.8 | 45.9 | 1.760 | 0/24 |
+| 13^255 | 833.7 | 724.2 | 532.5 | 1.353 | 0/24 |
+| 4^1400 | 168.9 | 168.3 | 139.2 | 1.234 | 0/24 |
+| 97^127 | 756.8 | 666.3 | 616.4 | 1.098 | 1/24 |
+| (-13)^255 | 827.9 | 714.2 | 671.1 | 1.065 | 2/24 |
+| (2^512 - 1)^2 | 279.9 | 229.0 | 229.5 | 1.012 | 11/24 |
+
+The 129-bit cube regressed by 5.0% for owned results. Both destination
+modes regressed by 10–13% on 4^1400, about 2 ns. Repeating the same
+pool across operations changes the costs significantly. In the pooled
+comparison, 31 cases beat the reference in every round and one won 23/24.
+The Number operator was unchanged. The slower Number rows were positive
+and negative one to infinity, 13^256, (-13)^255, 3^(-5), 3.75^(-0.125)
+and 10^pi. Three Number results differed from NG after treating all
+NaNs as equivalent. At 2^(-1075), ties-to-even gives zero and NG returned
+the smallest positive subnormal. For the binary64 predecessor of one raised
+to positive and negative 10^18, NG differed by 49 and 32 ulps respectively
+from the high-precision results. Both Rust builds returned the rounded
+reference in all three cases.
+
+### Isolating the cost of consecutive squares
+
+For BigInt 13^256 the input word counts for the eight squares are
+1, 1, 1, 1, 2, 4, 8 and 15. The first four results fit inline. The exact
+budget remains 390 work units and 30 output words. In a separate 18-round
+comparison, the baseline owned path took 534.7 ns, replacing the multiply
+with symmetric paired-limb squaring took 459.2 ns, and using two heap-only
+work buffers took 623.8 ns. Two alternating banks with 128 inline bytes
+each took 229.3 ns. The final version took 230.0 ns. Writing directly into
+a destination without spares reduced the median from 260.5 to 183.1 ns.
+With two spares the incremental benefit was smaller, 195.2 to 185.2 ns.
+The small two-digit square also reduced the median of paired-width times
+in a separate sweep of 15 input widths from 65 to 128 bits. None of the
+algorithms inspect a particular base or exponent from the benchmark.
+
+| 13^256 | Matrix median ns | Isolated median ns | Isolated P99 ns |
+| --- | ---: | ---: | ---: |
+| Previous owned | 522.8 | 553.6 | 587.9 |
+| Current owned | 221.6 | 256.0 | 272.5 |
+| Current pooled | 179.2 | 181.1 | 191.3 |
+| Current destination without spares | 184.0 | 181.7 | 191.7 |
+| Current destination with spares | 183.7 | 183.6 | 196.1 |
+| QuickJS-NG | 379.4 | 378.8 | 425.8 |
+
+The isolated run used 100 rounds of 6,900 calls per batch. P99 is the
+nearest-rank batch mean. Allocator state and batch size differ from the
+mixed matrix. Only compare values within a column.
+
+A separate allocation observation excluded materialized inputs, stacks
+and allocator rounding. For 13^256 the owned path went from four heap
+allocations and 180 peak requested bytes to one allocation and 120 bytes.
+NG peaked at 188 requested bytes including headers, 180 bytes for limbs.
+The pooled path retained 240 bytes before and 120 after warmup. The
+destination with spares retained 360 bytes before and 120 after warmup.
+None of the 32 owned cases increased peak requested storage. Six used
+less. Two inline scratch banks add up to 256 bytes of local limb storage
+for consecutive squaring. Whole-process peak working-set medians for the
+matrix were 3,712 KiB before, 3,716 KiB after and 4,540 KiB for NG.
+Process footprints include different executable and runtime costs.
+
+## Carrying intermediate magnitudes across the full BigInt power chain
+
+The baseline here is the consecutive-square implementation in the previous
+section, rebuilt alongside the new implementation. Both use the same
+inputs, release settings and native drivers. The 24-round matrix ran
+serially on one logical processor on x86-64 Windows with rustc 1.95.0,
+`diagnostic-general` and QuickJS-NG 0.18.0. Each adjacent pair reversed
+both the input and implementation order. No compiler process was observed
+at the recorded round boundaries. Each time is a median of batch means.
+A win requires a paired median time ratio below 1. The ratios below are
+medians across cases. Small differences around 1 are inconclusive.
+
+The comparable independent-result paths include disposal on both sides.
+The Rust recycling pool and reusable destinations have different ownership
+contracts. Their NG column uses the same independent-result reference.
+
+| Native path | Cases | New / previous | Wins over previous | New / NG | Previous wins over NG | New wins over NG |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BigInt independent | 32 | 0.981 | 21 | 0.578 | 25 | 29 |
+| BigInt recycled | 32 | 0.931 | 27 | 0.377 | 32 | 32 |
+| BigInt destination without spares | 32 | 0.939 | 29 | 0.382 | 25 | 30 |
+| BigInt destination with spares | 32 | 0.945 | 29 | 0.388 | 30 | 30 |
+| Number independent | 26 | 1.009 | 4 | 0.904 | 19 | 19 |
+
+### Eight previously slower independent results
+
+Peak bytes count requested heap memory during one call, excluding inputs,
+allocator rounding and stack storage. NG includes object headers. Each
+scratch bank has 128 bytes of inline limb capacity. The two banks alternate
+across squares and multiplies. A final write can use the destination or
+take the inactive buffer. A possible carry at the word limit is resolved
+before the result is published.
+
+| Expression | Previous ns | New ns | NG ns | Faster rounds vs NG | Previous peak B | New peak B | NG peak B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 37^43 | 296.1 | 111.9 | 169.3 | 24/24 | 60 | 32 | 68 |
+| 13^255 | 649.3 | 240.3 | 493.0 | 24/24 | 240 | 120 | 252 |
+| (-13)^255 | 650.3 | 242.0 | 613.5 | 24/24 | 240 | 120 | 252 |
+| 97^127 | 598.6 | 222.6 | 572.5 | 24/24 | 212 | 108 | 228 |
+| (2^512 - 1)^2 | 203.3 | 191.5 | 208.9 | 18/24 | 128 | 128 | 212 |
+| (2^96 - 1)^2 | 70.7 | 68.8 | 42.4 | 0/24 | 24 | 24 | 56 |
+| (2^128 + 19)^3 | 175.5 | 126.3 | 98.2 | 0/24 | 88 | 52 | 100 |
+| 4^1400 | 149.4 | 149.0 | 128.2 | 2/24 | 352 | 352 | 356 |
+
+The first four rows each used one allocation, down from 4, 8, 8 and 8.
+An intermediate implementation using the two banks with scalar product
+rows also removed most of the elapsed time on those four inputs. In
+an 18-round run, 13^255 took 645.1 ns before, 236.7 ns with those banks
+and 242.9 ns in the final build. The shared paired-limb multiplier mainly
+helps wider operands.
+
+A separate 64-round check with larger batches confirmed all four changes
+in every round against both references. The 512-bit square already beat
+NG in the rebuilt baseline. Its new / previous ratio was 1.002 in the
+repeat. Only four of the five wins can be attributed to clear improvements.
+The three slower independent results had repeat ratios of 1.583, 1.290
+and 1.141 against NG. Each needs one result allocation and each beat NG
+with recycling. The 96-bit square has no intermediate product and
+4^1400 places one bit directly. The 129-bit cube reduced allocations from
+two to one. Both destination modes also trailed NG on 0^0 and 0^7.
+The largest relative independent regression was (-37)^1, up about
+0.3 ns in both runs. For 3^4096 a 3.5% increase fell to 0.4% in the repeat.
+
+In a separate 100-round run of 6,900 calls per batch, BigInt 13^256 took
+231.7 ns before, 228.9 ns after and 343.7 ns in NG. The corresponding
+nearest-rank P99 batch means were 244.1, 238.5 and 368.2 ns. Reusing a
+destination without spares took 165.2 ns before and 156.7 ns after.
+
+### Memory and correctness
+
+Across one independent call per BigInt case, new allocations fell from
+61 to 26 and reallocations rose from zero to two. NG made 183 allocations
+and 105 reallocations. Seven Rust peaks decreased and 25 stayed unchanged.
+The largest single-call peak was 2,048 bytes for both Rust builds and
+3,092 bytes for NG. The sum of retained capacities across separately
+warmed pools fell from 8,244 to 7,624 bytes. With two destination spares
+it fell from 10,180 to 8,540 bytes. Both modes performed zero allocations
+after warmup in the matrix. Without destination spares the corresponding
+allocation count fell from 48 to 5. Median process peak working sets were
+3,712 KiB before, 3,716 KiB after and 4,566 KiB for NG, including unrelated
+executable and runtime costs.
+
+All BigInt outputs matched independent integer arithmetic, including 500
+additional signed power inputs and 648 ordinary product inputs per Rust
+storage mode. Number code and result bits were unchanged. The three
+previously documented differences from NG persisted. This measurement
+covers native arithmetic only and makes no VM or Test262 claim.
+
+A separate 32-round multiplication check overlapped a compiler workload.
+Treat it as a screening result only. For independent results, two by three
+and three by three 32-bit words took 5.7% and 6.4% longer than before.
+The corresponding ratios at 32 by 32 and 129 by 129 words were 0.598
+and 0.496. This check is excluded from every power comparison above.
+
+### Independent result allocation and replacement
+
+This follow-up uses the two-bank implementation above as its baseline
+(`power.rs` SHA-256 `da256d083a06d363f9a2ca305a0bb34a1aba9471a305f4a0d83e35aa45b593b1`).
+The release configuration, native inputs and NG 0.18.0 reference are
+unchanged. Each primary comparison uses 24 paired rounds. The runs shared
+the machine with functional checks. No compiler was detected at the sampled
+round boundaries. Timing values are batch means in ns per operation.
+
+| Ownership | Cases | Before wins vs NG | After wins vs NG | After / before | After / NG |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BigInt independent | 32 | 29 | 30 | 1.002 | 0.571 |
+| BigInt pooled | 32 | 32 | 32 | 1.016 | 0.391 |
+| BigInt destination with spares | 32 | 30 | 32 | 0.976 | 0.378 |
+| BigInt destination without spares | 32 | 30 | 32 | 0.973 | 0.373 |
+| Number | 26 | 18 | 19 | 1.000 | 0.839 |
+
+Only the independent comparison gives both sides a fresh result to
+release. The independent median was nearly unchanged. Overwriting two
+inline limbs directly reduced the no-spare cost of `0^0` from 12.78 to
+7.56 ns and `0^7` from 12.94 to 8.02 ns. A 64-round repeat confirmed
+both improvements. The same repeat saw a 6.3% increase on pooled `0^7`.
+The largest independent regression in the main matrix was 2.4% on the
+1,024-bit square. In 100 separate batches of 6,900 operations, independent
+`13^256` went from 226.2 to 230.2 ns (P99 batch mean 242.6 to 247.7 ns).
+NG measured 336.7 ns with a P99 of 363.4 ns.
+
+| Independent power | Before | After | NG | After / NG | Repeat wins vs NG |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| (2^96 - 1)^2 | 66.17 | 67.39 | 39.68 | 1.703 | 0/64 |
+| (2^128 + 19)^3 | 121.21 | 123.87 | 93.48 | 1.325 | 0/64 |
+| 4^1400 | 140.80 | 9.64 | 122.80 | 0.078 | 64/64 |
+
+The first two results still require an owned vector. Their 64-round
+ratios were 1.721 and 1.332. Both also trailed with 8 and 64 independent
+results held live before release. With a reusable destination and no
+spares they took 24.95 and 66.99 ns in the main comparison.
+
+#### What the allocation counts measure
+
+A separate observer counted one warm operation per BigInt input. For the
+square and cube the Rust result required one allocation of 24 and 52 bytes
+respectively. NG made two allocations and one resize for the square,
+three allocations and two resizes for the cube. Neither input needed a
+backing allocator call in NG. Its small-block arena reused existing pages.
+Across 32 inputs NG made 183 logical allocations and 105 resizes, but
+only 8 allocations and 5 resizes reached the backing allocator. Rust went
+from 26 allocations and 2 resizes to 25 and 2. These observations exclude
+input construction and runtime startup. A backing allocator can itself
+reuse memory.
+
+In a separate 24-round control, bypassing the NG small-block arena raised
+the square from 39.76 to 187.98 ns and the cube from 93.17 to 348.99 ns.
+Recycling the Rust result reduced those costs from 68.20 to 26.64 ns
+and 125.88 to 70.73 ns. Reserving and dropping an empty Rust vector with
+the same capacities cost about 38 ns. Zero initialization brought those
+totals to 40 and 42 ns. The allocator controls change lifetime or policy
+and are excluded from the primary comparison.
+
+For `4^1400` a fresh NG arena page requested 3,880 backing bytes. Holding
+one additional allocation in the same size class reduced NG from 120.23
+to 17.86 ns. Rust now uses a 16 KiB immutable table for single-bit indices
+64 through 4095, up from 8 KiB. This removes a 352-byte allocation for
+this input. Across sampled indices 2048 through 4095 the median went
+from 98.9 to 9.8 ns. Higher indices retain the allocation path. A fitting
+writable destination can still be reused.
+
+#### Storage alternatives
+
+In the 18-round component comparison, routing independent results through
+an initially empty destination increased the median paired ratio to 1.038.
+Skipping first-row clearing gave 1.007 and preparing short squares in local
+storage gave 1.001. Neither initialization change established a general win.
+
+Inlining three through six limbs reduced the square to 24.86 ns but grew
+each BigInt from 32 to 40 bytes on this target. On 12 additional powers
+spanning three to six result limbs the prototype beat NG in all 12 by
+median time. It could not hold the 13-limb cube. A three-limb limit kept
+the 32-byte size and won 5 of 12, the same count as the baseline.
+
+| 8,192 mixed results | Live bytes | Replace ns | Read ns | Swap ns |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 385,640 | 64.68 | 0.82 | 1.81 |
+| Three-limb limit | 377,444 | 55.30 | 1.23 | 1.88 |
+| Six-limb limit | 404,064 | 41.98 | 1.54 | 2.52 |
+
+This diagnostic cycles through widths 0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 9
+and 12. It measures constructing squares while replacing the previous
+batch, reading normalized lengths and top limbs, and swapping pairs.
+Live bytes include the result vector and limb capacities. The additional
+inline variants remain experimental because of the read and storage costs.
+
+Eight alternating rounds of 16,447,104 independent BigInt operations per
+process gave the following medians. CPU time includes the driver and has
+coarse timer resolution. Working sets include runtime and executable pages.
+
+| Build | Timed operations ms | Process CPU ms | Peak working set KiB | Peak commit KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 528.42 | 539.06 | 3,732 | 788 |
+| After | 533.33 | 539.06 | 3,740 | 788 |
+| NG | 1,338.99 | 1,335.94 | 4,580 | 1,160 |
+
+The largest per-operation observed heap request footprint was 2,048 bytes
+in both Rust builds and 3,092 logical bytes in NG, including its BigInt
+headers. The independent integer checks covered 1,340 additional signed
+and boundary inputs. Number results were unchanged, including the three
+differences from NG described above. The seven Number cases behind NG
+were both signs of one raised to infinity, `13^256`, `(-13)^255`, `3^(-5)`,
+`3.75^(-0.125)` and `10^π` using binary64 π. These are native kernel
+measurements only.
+
+## Independently owned BigInt result blocks
+
+The allocator targets repeated small heap allocations. The hypothesis was
+that repeated requests to the system allocator dominated two short powers
+even though the reference requested more logical objects. The experiment
+keeps the same multiplication, squaring, sign, work limits and normalization.
+It changes where a final result is written and what happens on release.
+It adds no operand or exponent recognition. Shared powers, narrow inline
+values, oversized results and intermediate scratch retain their old paths.
+
+The baseline uses ordinary owned integers. The candidate calls
+`power_with` with a thread-local `Blocks` cache. The control calls the
+original `binary` entry in the candidate executable. QuickJS-NG 0.18.0
+keeps its native context and allocator. The comparison uses x86-64 Windows,
+Rust 1.95 release with `diagnostic-general` and the MSVC reference settings
+above. Inputs are materialized. Each result is constructed and released
+within the timed loop. No VM participates.
+
+### Independent results
+
+The main suite uses 24 rounds in shuffled and reverse order on one logical
+CPU. Ratios are medians of paired times, summarized with equal weight for
+each input. Below one is faster. The separate 100-round confirmation uses
+three times the repetitions per batch and reports medians in ns per power.
+The last column is the candidate's 99th percentile of batch means.
+
+| BigInt input | Before | Blocks | QuickJS-NG | Blocks / NG | Faster than NG | Blocks P99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `(2^96 - 1)^2` | 68.13 | 28.23 | 39.95 | 0.700 | 100/100 | 30.19 |
+| `(2^128 + 19)^3` | 123.95 | 75.13 | 93.47 | 0.806 | 100/100 | 79.94 |
+| `13^256` | 219.22 | 148.71 | 327.62 | 0.455 | 100/100 | 156.88 |
+
+| 24-round suite | Compared with same mode before | Compared with NG | Faster than NG |
+| --- | ---: | ---: | ---: |
+| Before, independent | 1.000 | 0.555 | 29/32 |
+| Control, independent | 1.023 | 0.598 | 29/32 |
+| Blocks vs independent | 0.797 | 0.393 | 32/32 |
+| Explicit spare pool | 0.996 | 0.381 | 32/32 |
+| Reused destination | 1.024 | 0.380 | 32/32 |
+| Destination with spares | 1.003 | 0.383 | 32/32 |
+| Number | 1.001 | 0.859 | 19/26 |
+
+The control still trailed on both short powers. The baseline also narrowly
+trailed on `(2^512 - 1)^2` at 1.002 in the main suite and led on that case
+in the separate 64-round repeat. Blocks were faster than the baseline for
+23 of 32 cases. Two of the nine slower cases exceeded 5% in the main suite,
+`7^12` (+11.2%) and `(-19)^13` (+9.3%). Both stayed inline with zero heap
+requests in either version. The control also slowed on them. These results
+do not isolate an allocator cost for those cases. The probe executable
+grew from 289,280 to 326,656 bytes including both allocator modes.
+
+All 17 cases in the longer repeat and all 60 extra signed width cases beat
+NG by paired median with blocks. The width sweep used exponents 2, 3 and 5
+and bases of magnitude `2^floor((32w - 3) / exponent) + 19` with a negative
+sign for odd w. Widths used 1 through 13, 16, 17, 21, 24, 31, 32 and 33.
+A separate differential check matched 2,090 signed and boundary cases
+against integer exponentiation. The Number code and results did not change.
+The seven slower Number cases and three rounding differences listed in
+the previous section persisted.
+
+### Allocations and live results
+
+One cold and one warm operation were observed separately per input, outside
+the timing run. Across 32 BigInt cases the baseline made 25 allocations
+and two reallocations in each pass. The candidate made 25 and two cold,
+then seven and two warm. The maximum observed requested heap footprint
+was 2,048 bytes in both Rust builds. NG peaked at 3,092 logical bytes
+including its object headers. Its 183 allocation and 105 resize requests
+go through its allocator, which can serve them from existing pages. These
+counts cannot be compared directly to calls to the system allocator.
+
+The two short powers required one fresh allocation each before the change
+and none after warmup. The live allocations grew from 24 to 48 bytes and
+from 52 to 80 bytes, including the header and unused capacity. The owning
+BigInt stayed at 32 bytes. An empty default cache costs 408 fixed bytes
+per host instance on this target. It retains up to 4,080 additional bytes
+across the four classes.
+
+A separate driver kept 1, 8 or 64 results alive, consumed their low limbs
+and released the entire group. It used three warmup groups, 16 paired
+rounds and 16,384 operations per input. The larger host uses
+`BlockCache<64, 64, 64, 64>` in place of `Blocks`. This costs 2,080 fixed
+bytes and can retain up to 34,816 bytes if all four classes fill. Neither
+configuration reserves the result allocations in advance.
+
+| 64 live results, ns per power | Before | Blocks | 64 slots per class | NG |
+| --- | ---: | ---: | ---: | ---: |
+| `(2^96 - 1)^2` | 84.81 | 56.79 | 32.32 | 42.00 |
+| `(2^128 + 19)^3` | 140.92 | 164.07 | 78.29 | 95.58 |
+
+With one or eight live results both caches led NG in all six cases. With
+64 live results the default cache led on four. Its 24 and 12 small slots
+left 40 and 52 new allocations per warm group, respectively. Increasing
+the capacities removed those requests and led on all six cases. For these
+two inputs the larger cache retained 3,072 and 5,120 bytes after release
+instead of 1,152 and 960. The additional four inputs were `(2^89 + 17)^2`,
+`13^32`, `13^256` and `4^1400`. A larger cache trades memory for fewer
+allocations when lifetimes overlap.
+
+### CPU and process memory
+
+Eight rounds per build ran 16,447,104 independent BigInt operations per
+process, using the 32 input counts multiplied by 48. The elapsed column
+sums timed batches. CPU time includes process setup and has coarse
+resolution. Peak working set includes executable and runtime pages.
+
+| Build | Elapsed ms | CPU ms | Peak working set KiB | Peak commit KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 501.78 | 500.00 | 3,740 | 788 |
+| Blocks | 390.21 | 398.44 | 3,770 | 778 |
+| NG | 1,308.52 | 1,320.31 | 4,580 | 1,160 |
+
+Six separate process samples per input measured process cycles divided
+by calls, including startup. The median paired BigInt cycle ratios were
+0.866 against the baseline and 0.431 against NG. For the short square
+the three medians were 170.88, 80.41 and 118.00 cycles in table order.
+For the cube they were 310.29, 199.48 and 256.21. These measurements
+apply to native operations with the indicated lifetimes and host policy.
+
+## Independent integer results
+
+The [Rust driver](probe/src/bin/integers.rs) measures signed integer
+operations with materialized operands. Build it from this workspace with
+`cargo build --locked --offline --release -p foundation-probe --features diagnostic-general --bin integers`.
+Compile the [C driver](tools/reference/integers.c) with the QuickJS-NG
+0.18.0 sources and MSVC options listed under [Native power measurements](#native-power-measurements).
+Use isolated build directories and keep separate copies of the binaries.
+For a baseline without the host API, omit the Rust driver's trailing
+`mod cache` and the two match arms that call it. Leave the timed loop intact.
+
+Use [integer_pairs.py](tools/integer_pairs.py) with three executable paths.
+The baseline uses ordinary owned results by default. The candidate's `--mode` can be
+`owned`, `pool` (explicit recycling), `blocks` (default host cache) or
+`batch` (64 idle slots in each bin).
+
+```text
+python -B tools/integer_pairs.py BEFORE CURRENT NG --mode blocks --rounds 20 --scale 2
+python -B tools/integer_pairs.py BEFORE CURRENT NG --mode blocks --rounds 12 --seed 112988
+python -B tools/integer_pairs.py BEFORE CURRENT NG --mode blocks --rounds 10 --live 8
+python -B tools/integer_pairs.py BEFORE CURRENT NG --mode batch --rounds 10 --live 64
+```
+
+### Scope and timing
+
+Each operation covers 16 widths from 1 to 128 unsigned 32-bit limbs.
+One case uses a positive left operand and equal widths. The other uses
+a negative left operand and a roughly half-width right operand. The
+right operand's sign alternates by width. Shift counts are 13 and 32.
+There are 32 cases per operation. Repetitions are fixed per input across
+builds and reduced for wide multiply, divide and remainder. Each case
+starts with an empty host cache and three untimed groups. Timed groups
+include result creation, a low-word checksum and release. The driver
+checks the entire signed magnitude against Python outside the timer.
+
+The following Windows x86-64 release measurements used Rust 1.95,
+`diagnostic-general` and native QuickJS-NG 0.18.0 with its arena enabled.
+Processes ran serially on one logical CPU. Each shuffled round was paired
+with its reverse. The primary run included the owned and explicit pool
+controls in the rotation. Ratios are medians of paired elapsed times for
+each input, then medians across inputs. A win is a ratio below 1.
+Counts include close calls and do not imply statistical significance.
+
+| Operation | Blocks / before | Wins vs before | Blocks / NG | Wins vs NG | Fresh allocations before → warm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| add | 0.431 | 26 | 1.067 | 14 | 28 → 2 |
+| sub | 0.427 | 26 | 0.901 | 17 | 28 → 2 |
+| mul | 0.579 | 28 | 0.748 | 23 | 30 → 4 |
+| div | 1.030 | 12 | 0.264 | 32 | 16 → 2 |
+| rem | 0.736 | 26 | 0.279 | 32 | 25 → 1 |
+| neg | 0.372 | 26 | 0.679 | 31 | 28 → 2 |
+| and | 0.508 | 26 | 1.265 | 10 | 26 → 2 |
+| or | 0.501 | 27 | 1.322 | 10 | 27 → 1 |
+| xor | 0.465 | 26 | 1.425 | 10 | 28 → 2 |
+| not | 0.386 | 26 | 1.123 | 12 | 28 → 2 |
+| shl | 0.455 | 26 | 1.279 | 11 | 30 → 4 |
+| shr | 0.404 | 25 | 1.308 | 11 | 27 → 2 |
+| all | 0.479 | 300 | 0.907 | 213 | 321 → 26 |
+
+With one live result and seed 74461, the original owned implementation
+won 131 of 384 against NG. The new host policy won 213. Seed 112988
+gave 132 and 212. Of the 171 slower cases in the primary run, 170 also
+lost on the second seed. Bitwise operations and shifts accounted for 128
+of the 171. In both runs 39 cases took over 5% longer than the original
+owned implementation. In 38 of those cases the cache saved no allocation.
+
+On the same executable the median ratio against ordinary owned results
+was 0.471. Against explicit `Buffers<2>` with space for 1,024 words it was
+1.292, with 39 wins. Explicit recycling remains useful when the caller
+can return every result. The host policy allows arbitrary release order.
+
+The C shift kernel accepts a decoded count. Rust accepts a BigInt.
+For a separate 20-round check at four times the base operation counts,
+compile the C driver with `/DMEASURE_SHIFT_COUNT` to include count decoding.
+In that run the median left shift ratio changed from 1.274 to 1.234 and
+the right shift ratio from 1.341 to 1.299. Both versions gave 20 Rust
+wins over 64 shift cases. These results describe native calls only.
+
+### Allocation and overlap
+
+The allocation column counts new requests for one group per case in
+separate instrumented runs. A cold cache made 321 requests, the same as
+the baseline. After one warm group it made 26. Of the 295 cases with
+fewer requests, 291 sped up. Among the other 89, nine sped up. The
+maximum incremental peak storage for a single operation was 1,024 bytes
+for both Rust versions. This counts requested heap payloads, including
+block headers and spare capacity, excluding inline values, the cache's
+fixed storage, input operands, the holder and allocator metadata.
+
+Separate NG instrumentation bypassed the arena to count logical requests
+including integer headers and scratch space. It reported 512 allocations,
+112 resizes and a maximum of 1,048 bytes in one group. Logical counts
+cannot be interpreted as system allocations of the timed NG binary.
+
+| Live values | Host slots per bin | Blocks / before | Blocks / NG | Wins vs NG | Fresh requests before → warm | Max idle bytes per case |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 24/12/8/3 | 0.479 | 0.907 | 213 | 321 → 26 | 272 |
+| 8 | 24/12/8/3 | 0.340 | 0.935 | 199 | 2,568 → 338 | 1,152 |
+| 8 | 64 each | 0.302 | 0.896 | 217 | 2,568 → 208 | 2,176 |
+| 64 | 24/12/8/3 | 1.011 | 2.827 | 124 | 20,544 → 15,974 | 1,152 |
+| 64 | 64 each | 0.327 | 0.885 | 235 | 20,544 → 1,664 | 17,408 |
+
+The default cache can retain 4,080 bytes plus 408 fixed bytes. The
+larger cache can retain 34,816 bytes plus 2,080 fixed bytes. The observed
+maxima above represent one input at a time. A stream mixing size classes
+can retain more. Both policies keep `BigInt` at 32 bytes on this target.
+
+### Process measurements
+
+Eight rounds used 6,702,720 operations per process with one live result,
+five times the base counts. Reported values are medians. Workload totals
+weight each input by repetitions and cost. They answer a different
+question from the equally weighted ratios above. Timed batches exclude
+input setup. Process CPU and cycles include startup and validation.
+Working set includes code and runtime pages. The Rust candidate contains
+both cache policies and the controls.
+
+| Build | Timed ms | CPU ms | Cycles / op | Peak working set KiB | Peak commit KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 384.38 | 390.63 | 133.47 | 3,758 | 784 |
+| Blocks | 212.85 | 218.75 | 75.05 | 3,868 | 816 |
+| QuickJS-NG | 367.77 | 375.00 | 128.44 | 4,448 | 1,576 |
+
+### Independent results with matched storage
+
+Use `--before-mode blocks --mode blocks` to compare two revisions with
+the same default host policy. The baseline mode defaults to `owned` for
+the original comparison above. All timed Rust builds and QuickJS-NG 0.18.0
+use the same numeric inputs, repetitions and live-result count.
+
+```text
+python -B tools/integer_pairs.py BEFORE CURRENT NG --before-mode blocks --mode blocks --rounds 20 --seed 74461 --scale 2
+python -B tools/integer_pairs.py BEFORE CURRENT NG --before-mode blocks --mode blocks --rounds 12 --seed 600477 --scale 2
+python -B tools/integer_pairs.py BEFORE CURRENT NG --before-mode blocks --mode blocks --rounds 10 --live 8
+python -B tools/integer_pairs.py BEFORE CURRENT NG --before-mode blocks --mode blocks --rounds 10 --live 64
+```
+
+The baseline already had 32-byte integers and a bounded host cache.
+The revised implementation shares the equal-width logic writer across
+initialized storage, handles pairs of limbs for 64-bit addition and
+subtraction, and extends paired multiplication to short rows. Both shift
+directions check inline operands before dispatch. Right shifts that leave
+at most two source limbs now round directly in a register, including the
+carry into a third limb. Left shifts compute the final width once and
+write to a reserved slice for partial-word shifts.
+
+For short logic results, only the low 64 bits and sign extension
+are needed. A negative value with two zero low words needs a third
+word. A lease binds the active release callback and initializes the
+visible slice in one capacity dispatch. The provider can return a
+block from a different cache, so the callback is rebound on every loan.
+
+The independent allocation probe can be run with
+`cargo test --locked --offline -p ruvex-kernel --release --features diagnostic-general --lib magnitude_block_stages -- --ignored --nocapture --test-threads=1`.
+It measures eight widths across the four size classes, alternating stage
+order. A fresh request bypasses the host cache but still uses a warm system
+allocator. Each writing variant calls the same single-factor multiplication
+routine. Allocation, binding and release stages have different observable
+work and their timings do not add up to an operation latency.
+
+The following results use Windows x86-64 release builds with
+`diagnostic-general`. Measurements ran serially on one logical CPU
+under shared load with concurrent functional builds. Treat small
+differences as provisional. The primary sample used 20 mirrored rounds
+and included intermediate builds, explicit recycling and ordinary
+owned controls. A second operand seed used 12 rounds with only the three
+principal builds. Each ratio is the median across cases of the paired
+per-round time ratios. A ratio below 1 favors the revision.
+
+| Operation | Revised / previous | Revised / NG | Previous wins vs NG | Revised wins vs NG |
+| --- | ---: | ---: | ---: | ---: |
+| add | 0.950 | 0.981 | 14/32 | 18/32 |
+| sub | 0.949 | 0.870 | 17/32 | 18/32 |
+| mul | 0.953 | 0.686 | 24/32 | 24/32 |
+| div | 1.003 | 0.265 | 32/32 | 32/32 |
+| rem | 1.001 | 0.280 | 32/32 | 32/32 |
+| neg | 0.988 | 0.668 | 30/32 | 32/32 |
+| and | 0.904 | 1.197 | 9/32 | 14/32 |
+| or | 0.918 | 1.204 | 10/32 | 14/32 |
+| xor | 0.961 | 1.305 | 10/32 | 10/32 |
+| not | 0.972 | 1.084 | 12/32 | 12/32 |
+| shl | 0.945 | 1.158 | 11/32 | 13/32 |
+| shr | 0.976 | 1.211 | 10/32 | 12/32 |
+| all | 0.966 | 0.865 | 211/384 | 231/384 |
+
+On the second seed the revision won 317/384 against the previous build
+and 230/384 against NG. In both samples 151 cases remained at
+or above NG's time. In the primary sample 53 cases slowed down and
+one tied. None slowed by more than 5%. Four-word equal-width division
+and 15-word equal-width negation slowed by over 2% on both seeds.
+The median case ratio of batch P95s was 0.949 against the previous
+build. These percentiles describe mean costs across batches.
+
+| Live results | Cache | Revised / NG | Wins vs NG | Warm allocations | Maximum idle bytes |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | blocks | 0.865 | 231/384 | 26 | 272 |
+| 8 | blocks | 0.916 | 211/384 | 338 | 1,152 |
+| 8 | batch | 0.871 | 223/384 | 208 | 2,176 |
+| 64 | blocks | 2.743 | 123/384 | 15,974 | 1,152 |
+| 64 | batch | 0.848 | 248/384 | 1,664 | 17,408 |
+
+The 8- and 64-result samples used ten rounds. For identical
+host limits, the measured allocation counts and peak requested bytes
+were unchanged. The larger batch cache trades retained memory for fewer
+allocations when many results are live. The default limits are unchanged.
+
+An initial eight-run process sample overlapped a memory-pressure event.
+Its medians were 244.3291 ms, 219.1445 ms and
+425.5814 ms in table order. A separate 12-run repeat with at least
+3,419 MiB of available physical memory at process boundaries used
+6,702,720 operations per sample, weighted by the driver's repetition counts. CPU time and cycle
+counts include process setup and checking. Working set and commit are
+process peaks. The following medians are specific to this workload.
+
+| Build | Timed ms | CPU ms | Cycles / op | Peak working set KiB | Peak commit KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 218.00 | 226.56 | 77.25 | 3,866.00 | 804.00 |
+| Revised | 203.64 | 203.12 | 72.26 | 3,882.00 | 804.00 |
+| QuickJS-NG | 373.81 | 375.00 | 131.29 | 4,466.00 | 1,584.00 |
+
+The revised build won all 12 paired intervals on timed work and cycles.
+The median per-pair time ratio was 0.934. Peak working set increased by
+16 KiB compared with the previous build. Measured process values include
+the harness and code pages.
+
+The small-block probe measured median warm lease round trips of
+6.51–6.89 ns, compared with 42.23–45.15 ns for fresh leases across
+eight widths. The binding and release cost still matters on short
+operations. Rewriting all bitwise operations as one chain of two input
+borrows and an output carry slowed two screening samples by 29–31%.
+The revision retains contiguous bulk logic with low-prefix correction.
+The 48 equal-width AND, OR and XOR cases had a median time ratio of
+0.815 against the previous build, versus 0.954 on mixed widths.
+
+The C shift kernels use predecoded shift counts in the main table.
+In a separate 16-round sample with four times the operation counts,
+including NG count decoding changed the median left-shift ratio from
+1.153 to 1.146 and the right-shift ratio from 1.193 to 1.256. The
+direction of such small differences can vary under shared load.
+The tests exercise native integer operations only. No engine execution
+or ECMAScript conformance score is inferred from these timings.

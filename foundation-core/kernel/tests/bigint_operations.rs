@@ -198,3 +198,31 @@ fn carries_still_obey_the_original_work_and_width_charges() {
     }
     assert_eq!(x.words(), &[u32::MAX; 3]);
 }
+
+#[test]
+fn all_one_products_propagate_carries_across_paired_and_odd_rows() {
+    // (B^m - 1)(B^n - 1) = B^(m+n) - B^m - B^n + 1, B = 2^32.
+    for m in [1, 2, 3, 4, 5, 8, 9, 16, 17, 31, 32, 33] {
+        for n in [m, m + 1, m + 2, 63] {
+            let a = integer(true, &vec![u32::MAX; m]);
+            let b = integer(false, &vec![u32::MAX; n]);
+            let mut words = vec![u32::MAX; m + n];
+            words[0] = 1;
+            words[1..m].fill(0);
+            words[n] -= 1;
+            let expected = integer(true, &words);
+            for (lhs, rhs) in [(&a, &b), (&b, &a)] {
+                let exact = Limits {
+                    words: m + n,
+                    ..LIMITS
+                };
+                assert_eq!(lhs.binary(Binary::Multiply, rhs, exact).unwrap(), expected);
+                let short = Limits {
+                    words: m + n - 1,
+                    ..LIMITS
+                };
+                assert_eq!(lhs.binary(Binary::Multiply, rhs, short), Err(Error::Limit));
+            }
+        }
+    }
+}

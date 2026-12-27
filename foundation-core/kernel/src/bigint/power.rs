@@ -1,10 +1,11 @@
-use super::{BigInt, Buffers, Digits, Error, Limits, inline_magnitude};
+use super::blocks::{self, Cached, Plain, Policy};
+use super::{BigInt, Buffers, Digits, Error, Limits, inline_magnitude, multiply_words};
 use alloc::vec::Vec;
 
 // One read-only row per position within a word. All powers with the
-// same high word share suffixes. 8 KiB cover bit indices 64..=2047
+// same high word share suffixes. 16 KiB cover bit indices 64..=4095
 // without allocating a result vector or charging the recycling pool.
-const ROW: usize = 64;
+const ROW: usize = 128;
 static SINGLE_BITS: [[u32; ROW]; 32] = {
     let mut table = [[0; ROW]; 32];
     let mut i = 0;
@@ -44,8 +45,8 @@ fn single_bit<const N: usize>(
     } else {
         let len = (bit >> 5) as usize + 1;
         let mut words = power_buffer(len, pool)?;
-        words.resize(len, 0);
-        words[len - 1] = 1 << (bit & 31);
+        words.resize(len - 1, 0);
+        words.push(1 << (bit & 31));
         Ok(Digits::Large(words))
     }
 }
@@ -99,27 +100,54 @@ impl BigInt {
                     }
                     _ => {
                         let digits = single_bit(bit, remaining, pool)?;
-                        let old = core::mem::replace(&mut dst.digits, digits);
-                        if let Digits::Large(words) = old {
-                            pool.put_buffer(words);
-                        }
+                        dst.replace_power_digits(digits, pool);
                     }
                 }
                 dst.negative = self.negative && n & 1 != 0;
                 return Ok(());
             }
         }
-        let next = self.power_in(exponent, limits, pool)?;
-        pool.recycle(core::mem::replace(dst, next));
+        let next = self.compute_power::<N, Plain>(exponent, limits, pool, Some(dst))?;
+        dst.replace_power_digits(next.digits, pool);
+        dst.negative = next.negative;
         Ok(())
     }
 
+    // A small overwrite replaces both limbs, even for zero. Recycle only
+    // owned storage displaced after a successful computation.
     #[inline(always)]
-    pub(super) fn power_in<const N: usize>(
+    fn replace_power_digits<const N: usize>(&mut self, digits: Digits, pool: &mut Buffers<N>) {
+        match (&mut self.digits, digits) {
+            (Digits::Small(out), Digits::Small(pair)) => *out = pair,
+            (slot, digits) => {
+                if let Digits::Large(words) = core::mem::replace(slot, digits) {
+                    pool.put_buffer(words);
+                }
+            }
+        }
+    }
+
+    /// Produce an independent result using a host pool for short magnitudes.
+    /// Results remain ordinary integers and can outlive the creating thread.
+    /// This uses the same signed arithmetic and budgets as `Binary::Pow`.
+    /// Only final short allocations use the policy. Inline and shared storage,
+    /// scratch buffers and larger outputs keep their usual ownership.
+    #[inline(always)]
+    pub fn power_with<A: super::BlockStorage>(
+        &self,
+        exponent: &Self,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        self.compute_power::<0, Cached<A>>(exponent, limits, &mut Buffers::<0>::new(0), None)
+    }
+
+    #[inline(always)]
+    pub(super) fn compute_power<const N: usize, A: Policy>(
         &self,
         exponent: &Self,
         mut limits: Limits,
         pool: &mut Buffers<N>,
+        dst: Option<&mut Self>,
     ) -> Result<Self, Error> {
         let (base, exp) = (self.words(), exponent.words());
         limits.spend(base.len(), exp.len(), 0)?;
@@ -139,7 +167,14 @@ impl BigInt {
             let digits = match &self.digits {
                 Digits::Small(pair) => Digits::Small(*pair),
                 Digits::Shared(words) => Digits::Shared(words),
-                Digits::Large(src) => {
+                Digits::Large(_) | Digits::Block(_) => {
+                    let src = base;
+                    if blocks::fits::<A>(src.len()) {
+                        return blocks::finish::<A>(src.len(), self.negative, |out| {
+                            out.copy_from_slice(src);
+                            src.len()
+                        });
+                    }
                     let mut words = power_buffer(src.len(), pool)?;
                     words.extend_from_slice(src);
                     Digits::Large(words)
@@ -188,10 +223,18 @@ impl BigInt {
                         Digits::Small(pair)
                     } else {
                         let len = 3 + usize::from(mag >> 96 != 0);
-                        let mut words = power_buffer(len, pool)?;
                         let limbs = [pair[0], pair[1], (mag >> 64) as u32, (mag >> 96) as u32];
-                        words.extend_from_slice(&limbs[..len]);
-                        Digits::Large(words)
+                        return finish_words::<N, A>(
+                            len,
+                            negative,
+                            pool,
+                            dst,
+                            &mut Vec::new(),
+                            |out| {
+                                out.copy_from_slice(&limbs[..len]);
+                                len
+                            },
+                        );
                     };
                     return Ok(Self { negative, digits });
                 }
@@ -199,7 +242,7 @@ impl BigInt {
             if (high_bit * u64::from(*n)) >> 5 >= limits.words as u64 {
                 return Err(Error::Limit);
             }
-            return self.pow_products(u128::from(*n), limits, pool);
+            return self.pow_products::<N, A>(u128::from(*n), limits, pool, dst);
         }
         if base == [1] {
             return Ok(Self::from_i64(if negative { -1 } else { 1 }));
@@ -227,39 +270,282 @@ impl BigInt {
             return Ok(Self { negative, digits });
         }
 
-        self.pow_products(n, limits, pool)
+        self.pow_products::<N, A>(n, limits, pool, dst)
     }
 
-    fn pow_products<const N: usize>(
+    fn pow_products<const N: usize, A: Policy>(
         &self,
         n: u128,
         mut limits: Limits,
         pool: &mut Buffers<N>,
+        dst: Option<&mut Self>,
     ) -> Result<Self, Error> {
+        // The accumulator is the magnitude of the exponent prefix. Every
+        // bit adds a square and every set bit adds a multiply by the base.
+        // Only the last operation can publish a signed value.
         let base = self.words();
-        // n >= 2. Square the borrowed base for the first bit after the
-        // leading one, then multiply for each set bit and square between bits.
-        limits.spend(base.len(), base.len(), 1)?;
-        let mut acc = self.product(pool, self, limits)?;
-        let mut i = n.ilog2() - 1;
-        loop {
-            if (n >> i) & 1 != 0 {
-                limits.spend(acc.words().len(), base.len(), 1)?;
-                let product = acc.product(pool, self, limits)?;
-                pool.recycle(acc);
-                acc = product;
+        if n == 2 {
+            limits.spend(base.len(), base.len(), 1)?;
+            return last_square::<N, A>(base, limits, pool, dst, &mut Vec::new());
+        }
+        let mut banks = [Scratch::default(), Scratch::default()];
+        let result = (|| {
+            let [mut active, mut idle] = banks.each_mut();
+            let mut input = base;
+            let max = limits.words.min(MAX_WORDS);
+            // An even exponent ends in a square, an odd exponent in a
+            // multiply. Leave just that operation for the result buffer.
+            let odd = n & 1 != 0;
+            for bit in (u32::from(!odd)..n.ilog2()).rev() {
+                limits.spend(input.len(), input.len(), 1)?;
+                let size = square_len(input, limits)?;
+                square_words(input, idle.space(size, pool)?);
+                (active, idle) = (idle, active);
+                input = active.words(size);
+                if bit != 0 && n >> bit & 1 != 0 {
+                    limits.spend(input.len(), base.len(), 1)?;
+                    let size = idle.product(base, input, max, pool)?;
+                    (active, idle) = (idle, active);
+                    input = active.words(size);
+                }
             }
-            if i == 0 {
-                return Ok(acc);
+            // Finish the final operation in the destination once its size
+            // and the remaining work budget permit an infallible write.
+            if odd {
+                limits.spend(input.len(), base.len(), 1)?;
+                last_product::<N, A>(base, input, self.negative, max, pool, dst, idle)
+            } else {
+                limits.spend(input.len(), input.len(), 1)?;
+                last_square::<N, A>(input, limits, pool, dst, &mut idle.heap)
             }
-            i -= 1;
-            let len = acc.words().len();
-            limits.spend(len, len, 1)?;
-            let square = acc.product(pool, &acc, limits)?;
-            pool.recycle(acc);
-            acc = square;
+        })();
+        for bank in &mut banks {
+            bank.recycle(pool);
+        }
+        result
+    }
+}
+
+// Cap inline scratch at 128 bytes per bank. Grow only after
+// charging the actual intermediate product, never from an exponent estimate.
+const LOCAL: usize = 32;
+#[derive(Default)]
+struct Scratch {
+    local: [u32; LOCAL],
+    heap: Vec<u32>,
+}
+impl Scratch {
+    fn recycle<const N: usize>(&mut self, pool: &mut Buffers<N>) {
+        if self.heap.capacity() != 0 {
+            pool.put_buffer(core::mem::take(&mut self.heap));
         }
     }
+
+    fn space<const N: usize>(
+        &mut self,
+        len: usize,
+        pool: &mut Buffers<N>,
+    ) -> Result<&mut [u32], Error> {
+        if len <= LOCAL {
+            return Ok(&mut self.local[..len]);
+        }
+        if self.heap.capacity() == 0 {
+            self.heap = pool.take_initialized();
+        }
+        grow(&mut self.heap, len)?;
+        Ok(&mut self.heap)
+    }
+    #[inline(always)]
+    fn product<const N: usize>(
+        &mut self,
+        base: &[u32],
+        input: &[u32],
+        max: usize,
+        pool: &mut Buffers<N>,
+    ) -> Result<usize, Error> {
+        let width = input.len() + base.len() - 1;
+        if width > max {
+            return Err(Error::Limit);
+        }
+        if width < LOCAL {
+            let carry = multiply_words(base, input, &mut self.local[..width]);
+            if width == max && carry != 0 {
+                return Err(Error::Limit);
+            }
+            self.local[width] = carry;
+            return Ok(width + usize::from(carry != 0));
+        }
+        self.wide_product(base, input, width, max, pool)
+    }
+
+    #[inline(never)]
+    fn wide_product<const N: usize>(
+        &mut self,
+        base: &[u32],
+        input: &[u32],
+        width: usize,
+        max: usize,
+        pool: &mut Buffers<N>,
+    ) -> Result<usize, Error> {
+        // Avoid spilling the last inline word for a hypothetical carry.
+        let reserved = if width == LOCAL {
+            width
+        } else {
+            (width + 1).min(max)
+        };
+        let out = self.space(reserved, pool)?;
+        let carry = multiply_words(base, input, &mut out[..width]);
+        if carry == 0 {
+            return Ok(width);
+        }
+        if width == max {
+            return Err(Error::Limit);
+        }
+        if width == LOCAL {
+            self.space(width + 1, pool)?;
+            self.heap[..width].copy_from_slice(&self.local);
+        }
+        self.heap[width] = carry;
+        Ok(width + 1)
+    }
+
+    fn words(&self, len: usize) -> &[u32] {
+        if len <= LOCAL {
+            &self.local[..len]
+        } else {
+            &self.heap[..len]
+        }
+    }
+}
+
+const MAX_WORDS: usize = isize::MAX as usize / size_of::<u32>();
+
+#[inline(always)]
+fn last_square<const N: usize, A: Policy>(
+    input: &[u32],
+    limits: Limits,
+    pool: &mut Buffers<N>,
+    dst: Option<&mut BigInt>,
+    spare: &mut Vec<u32>,
+) -> Result<BigInt, Error> {
+    let size = square_len(input, limits)?;
+    finish_words::<N, A>(size, false, pool, dst, spare, |out| {
+        square_words(input, out);
+        size
+    })
+}
+
+fn last_product<const N: usize, A: Policy>(
+    base: &[u32],
+    input: &[u32],
+    negative: bool,
+    max: usize,
+    pool: &mut Buffers<N>,
+    dst: Option<&mut BigInt>,
+    idle: &mut Scratch,
+) -> Result<BigInt, Error> {
+    let low = input.len() + base.len() - 1;
+    if low > max {
+        return Err(Error::Limit);
+    }
+    // Bound lower limbs by a fractional contribution smaller than one.
+    let upper = |a: &[u32]| u128::from(a[a.len() - 1]) + u128::from(a.len() > 1);
+    let extra = upper(base) * upper(input) >= (1u128 << 32);
+    let size = low + usize::from(extra);
+    if size > max || (low == 2 && extra) {
+        // Resolve an uncertain carry before crossing the inline storage
+        // boundary or the word limit. The destination remains unchanged.
+        let out = idle.space(low, pool)?;
+        let carry = multiply_words(base, input, out);
+        if carry != 0 {
+            if size > max {
+                return Err(Error::Limit);
+            }
+            return finish_words::<N, A>(size, negative, pool, dst, &mut Vec::new(), |v| {
+                v[..low].copy_from_slice(out);
+                v[low] = carry;
+                size
+            });
+        }
+        if low > LOCAL {
+            let mut words = core::mem::take(&mut idle.heap);
+            words.truncate(low);
+            return Ok(BigInt {
+                negative,
+                digits: Digits::Large(words),
+            });
+        }
+        return finish_words::<N, A>(low, negative, pool, dst, &mut Vec::new(), |v| {
+            v.copy_from_slice(out);
+            low
+        });
+    }
+    finish_words::<N, A>(size, negative, pool, dst, &mut idle.heap, |v| {
+        let carry = multiply_words(base, input, &mut v[..low]);
+        if carry != 0 {
+            v[low] = carry;
+        }
+        low + usize::from(carry != 0)
+    })
+}
+
+// Reuse the destination or transfer the inactive allocation directly.
+// A failed reservation leaves the current value intact. No operation
+// after the transfer can fail. The writer returns the normalized length.
+#[inline]
+fn finish_words<const N: usize, A: Policy>(
+    size: usize,
+    negative: bool,
+    pool: &mut Buffers<N>,
+    dst: Option<&mut BigInt>,
+    spare: &mut Vec<u32>,
+    write: impl FnOnce(&mut [u32]) -> usize,
+) -> Result<BigInt, Error> {
+    if size <= 2 {
+        let mut pair = [0; 2];
+        write(&mut pair[..size]);
+        return Ok(BigInt {
+            negative,
+            digits: Digits::Small(pair),
+        });
+    }
+    if blocks::fits::<A>(size) {
+        return blocks::finish::<A>(size, negative, write);
+    }
+    let mut words = if let Some(value) = dst
+        && let Digits::Large(v) = &mut value.digits
+    {
+        grow(v, size)?;
+        let words = core::mem::take(v);
+        *value = BigInt::from_i64(0);
+        words
+    } else {
+        let mut words = if spare.capacity() != 0 {
+            core::mem::take(spare)
+        } else {
+            pool.take_initialized()
+        };
+        grow(&mut words, size)?;
+        words
+    };
+    let used = write(&mut words);
+    debug_assert!(used >= 3);
+    words.truncate(used);
+    Ok(BigInt {
+        negative,
+        digits: Digits::Large(words),
+    })
+}
+
+#[inline]
+fn grow(words: &mut Vec<u32>, size: usize) -> Result<(), Error> {
+    if size > words.capacity() {
+        words
+            .try_reserve_exact(size - words.len())
+            .map_err(|_| Error::Allocation)?;
+    }
+    words.resize(size, 0);
+    Ok(())
 }
 
 #[inline(always)]
@@ -272,4 +558,136 @@ fn power_buffer<const N: usize>(len: usize, pool: &mut Buffers<N>) -> Result<Vec
         .try_reserve_exact(len)
         .map_err(|_| Error::Allocation)?;
     Ok(words)
+}
+
+// If the leading limb is below 2^16, the full magnitude is strictly
+// below 2^(32*(n-1) + 16). Otherwise the square needs all 2*n words.
+#[inline]
+fn square_len(a: &[u32], limits: Limits) -> Result<usize, Error> {
+    let n = a.len();
+    let len = 2 * n - usize::from(a[n - 1] < 1 << 16);
+    if len > limits.words || len > isize::MAX as usize / size_of::<u32>() {
+        return Err(Error::Limit);
+    }
+    Ok(len)
+}
+
+#[inline]
+fn square_words(a: &[u32], dst: &mut [u32]) {
+    if let [x] = a {
+        let p = u64::from(*x) * u64::from(*x);
+        dst[0] = p as u32;
+        if dst.len() > 1 {
+            dst[1] = (p >> 32) as u32;
+        }
+        return;
+    }
+    if let [x, y] = a {
+        let m = u128::from(*x) | (u128::from(*y) << 32);
+        let p = m * m;
+        dst[..3].copy_from_slice(&[p as u32, (p >> 32) as u32, (p >> 64) as u32]);
+        if dst.len() == 4 {
+            dst[3] = (p >> 96) as u32;
+        }
+        return;
+    }
+    // For two radix-2^64 digits all three independent products fit in
+    // registers. The top half cannot overflow because a^2 < 2^256.
+    if let [lo, hi, mid, tail @ ..] = a
+        && tail.len() <= 1
+    {
+        let x = u128::from(inline_magnitude(&[*lo, *hi]));
+        let y = u128::from(*mid) | (u128::from(tail.first().copied().unwrap_or(0)) << 32);
+        let low = x * x;
+        let cross = x * y;
+        let middle = (low >> 64) + (u128::from(cross as u64) << 1);
+        let high = y * y + ((cross >> 64) << 1) + (middle >> 64);
+        let (base, rest) = dst.split_at_mut(4);
+        base.copy_from_slice(&[
+            low as u32,
+            (low >> 32) as u32,
+            middle as u32,
+            (middle >> 32) as u32,
+        ]);
+        let words = [
+            high as u32,
+            (high >> 32) as u32,
+            (high >> 64) as u32,
+            (high >> 96) as u32,
+        ];
+        rest.copy_from_slice(&words[..rest.len()]);
+        return;
+    }
+    square_large(a, dst)
+}
+
+// Group adjacent u32 words into a radix-2^64 digit without changing
+// storage or relying on native endianness. First sum a_i*a_j for i<j.
+// One product, one digit and a carry fit exactly in u128.
+fn square_large(a: &[u32], dst: &mut [u32]) {
+    let (factors, odd) = a.as_chunks::<2>();
+    // The first row reads only the low half. Each subsequent row
+    // includes the preceding carry and initializes its own high end.
+    // The diagonal still needs the untouched top word(s) cleared.
+    dst[..a.len()].fill(0);
+    dst[2 * a.len() - 2..].fill(0);
+    for (i, pair) in factors.iter().enumerate() {
+        let start = 4 * i + 2;
+        let end = 2 * (i + factors.len());
+        if start == end && odd.is_empty() {
+            break;
+        }
+        let x = u128::from(inline_magnitude(pair));
+        let mut carry = 0;
+        for (slot, y) in dst[start..end]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&factors[i + 1..])
+        {
+            let v =
+                x * u128::from(inline_magnitude(y)) + u128::from(inline_magnitude(slot)) + carry;
+            *slot = [v as u32, (v >> 32) as u32];
+            carry = v >> 64;
+        }
+        // The high u32, when present, overlaps the preceding carry
+        // by one word instead of a full pair.
+        if let [y] = odd {
+            carry += x * u128::from(*y) + u128::from(dst[end]);
+            dst[end + 2] = (carry >> 64) as u32;
+        }
+        dst[end] = carry as u32;
+        dst[end + 1] = (carry >> 32) as u32;
+    }
+    // Double the cross terms and add the diagonal. The 65th bit of
+    // either half needs a wider carry. A short last group is exact
+    // because square_len already bounded the full result.
+    let (groups, tail) = dst.as_chunks_mut::<4>();
+    let mut carry = 0;
+    for (g, pair) in groups.iter_mut().zip(factors) {
+        let x = u128::from(inline_magnitude(pair));
+        let diag = x * x;
+        let [lo, hi] = g.as_chunks_mut::<2>().0 else {
+            unreachable!()
+        };
+        let low = (u128::from(inline_magnitude(lo)) << 1) + u128::from(diag as u64) + carry;
+        let high = (u128::from(inline_magnitude(hi)) << 1) + (diag >> 64) + (low >> 64);
+        *lo = [low as u32, (low >> 32) as u32];
+        *hi = [high as u32, (high >> 32) as u32];
+        carry = high >> 64;
+    }
+    if !tail.is_empty() {
+        let x = if let [word] = odd {
+            u128::from(*word)
+        } else {
+            u128::from(inline_magnitude(&factors[groups.len()]))
+        };
+        let mut diag = x * x;
+        for d in tail {
+            let v = (u128::from(*d) << 1) + u128::from(diag as u32) + carry;
+            *d = v as u32;
+            carry = v >> 32;
+            diag >>= 32;
+        }
+    }
 }

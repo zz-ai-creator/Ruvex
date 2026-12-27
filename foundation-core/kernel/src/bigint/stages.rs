@@ -163,6 +163,142 @@ fn magnitude_ownership_stages() {
 
 #[test]
 #[ignore = "run explicitly with --release and --nocapture"]
+fn magnitude_block_stages() {
+    use core::cell::RefCell;
+
+    std::thread_local! {
+        static IDLE: RefCell<Blocks> = const { RefCell::new(Blocks::new()) };
+    }
+    struct Warm;
+    impl BlockStorage for Warm {
+        fn take(words: usize) -> Option<Block> {
+            IDLE.try_with(|cell| cell.try_borrow_mut().ok()?.take(words))
+                .ok()
+                .flatten()
+        }
+        fn recycle(block: Block) {
+            let _ = IDLE.try_with(|cell| {
+                if let Ok(mut idle) = cell.try_borrow_mut() {
+                    idle.recycle(block);
+                }
+            });
+        }
+    }
+
+    // Every request misses. This measures allocation and destruction with
+    // a warm system allocator, without the thread-local cache callbacks.
+    struct Fresh;
+    impl BlockStorage for Fresh {
+        fn take(_: usize) -> Option<Block> {
+            None
+        }
+        fn recycle(_: Block) {}
+    }
+
+    fn acquire<H: BlockStorage>(width: usize) -> blocks::Lease {
+        blocks::Lease::acquire::<Cached<H>>(width).unwrap()
+    }
+
+    // Keep one copy of the production multiplication loop across all writers.
+    // The bounded high input limb guarantees the product fits the given width.
+    const FACTOR: u32 = 0x13579bdf;
+    #[inline(never)]
+    fn write(src: &[u32], dst: &mut [u32]) -> u32 {
+        let carry = multiply_words(&[black_box(FACTOR)], black_box(src), dst);
+        let out = black_box(dst);
+        out[0] ^ out[out.len() - 1] ^ carry
+    }
+
+    fn leased<H: BlockStorage>(src: &[u32]) -> u32 {
+        let mut lease = acquire::<H>(black_box(src.len()));
+        write(src, lease.buffer())
+    }
+
+    fn round_trip<H: BlockStorage>(width: usize) -> u32 {
+        let n = black_box(width);
+        drop(black_box(acquire::<H>(n)));
+        n as u32
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stage {
+        Direct,
+        Host,
+        Lease,
+        FreshLease,
+        HeldWrite,
+        WarmWrite,
+        FreshWrite,
+    }
+    use Stage::*;
+
+    println!();
+    for width in [3, 8, 9, 16, 17, 32, 33, 64] {
+        let mut input = [0xace13579u32; 64];
+        input[0] ^= width as u32;
+        input[width - 1] = 1;
+        let src = &input[..width];
+        let factor = BigInt::from_i64(i64::from(FACTOR));
+        let reference = BigInt::from_words(false, src, LIMITS)
+            .unwrap()
+            .binary(Binary::Multiply, &factor, LIMITS)
+            .unwrap();
+        assert_eq!(reference.words().len(), width);
+        let sample = reference.words()[0] ^ reference.words()[width - 1];
+
+        IDLE.with_borrow_mut(Blocks::clear);
+        let mut held = acquire::<Warm>(width);
+        let bytes = held.bytes();
+        let dst = held.buffer();
+        assert_eq!(write(src, dst), sample);
+        assert_eq!(&*dst, reference.words());
+        // Seed one idle block while the preborrowed destination stays live.
+        assert_eq!(leased::<Warm>(src), sample);
+        assert_eq!(leased::<Fresh>(src), sample);
+        assert_eq!(IDLE.with_borrow(Blocks::retained_bytes), bytes);
+
+        let mut stages = [
+            Direct, Host, Lease, FreshLease, HeldWrite, WarmWrite, FreshWrite,
+        ];
+        for pass in 0..8 {
+            let order = if pass % 2 == 0 { "forward" } else { "reverse" };
+            for stage in stages {
+                let (ns, sum) = match stage {
+                    Direct => IDLE.with_borrow_mut(|idle| {
+                        measure(|| {
+                            let n = black_box(width);
+                            let block = idle.take(n).unwrap();
+                            idle.recycle(black_box(block));
+                            n as u32
+                        })
+                    }),
+                    Host => measure(|| {
+                        let n = black_box(width);
+                        Warm::recycle(black_box(Warm::take(n).unwrap()));
+                        n as u32
+                    }),
+                    Lease => measure(|| round_trip::<Warm>(width)),
+                    FreshLease => measure(|| round_trip::<Fresh>(width)),
+                    HeldWrite => measure(|| write(src, dst)),
+                    WarmWrite => measure(|| leased::<Warm>(src)),
+                    FreshWrite => measure(|| leased::<Fresh>(src)),
+                };
+                let expected = match stage {
+                    Direct | Host | Lease | FreshLease => width as u32,
+                    HeldWrite | WarmWrite | FreshWrite => sample,
+                };
+                assert_eq!(sum, expected.wrapping_mul(RUNS as u32));
+                assert_eq!(IDLE.with_borrow(Blocks::retained_bytes), bytes);
+                println!("block {width} {pass} {order} {stage:?} {RUNS} {ns} {sum}");
+            }
+            stages.reverse();
+        }
+    }
+    IDLE.with_borrow_mut(Blocks::clear);
+}
+
+#[test]
+#[ignore = "run explicitly with --release and --nocapture"]
 fn magnitude_sign_stages() {
     // Same XOR and operand widths. Control where the input borrow, output
     // carry and high cancellation stop. Check all words outside timing.

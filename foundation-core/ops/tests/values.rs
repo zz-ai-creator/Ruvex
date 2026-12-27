@@ -1,17 +1,15 @@
-use ruvex_kernel::{
-    bigint::{self, BigInt},
-    collection::{self, Map},
-    identity::{Domain, Error, with_domain},
-    object,
-    primitive::{Binary, Equality, Relation},
-    value::{
-        Layout, Mixed, Packed,
-        Scalar::{self, *},
-        Wide,
-    },
-};
+use ruvex_collection::{self as collection, Map};
+use ruvex_identity::{Domain, Error, with_domain};
+use ruvex_magnitude::{self as bigint, BigInt};
+use ruvex_number::primitive::{Binary, Equality, Relation};
+use ruvex_object as object;
 use ruvex_ops::{Fault, Hint, Limits, Values};
 use ruvex_text::{View::Latin1, store::Budget};
+use ruvex_value::{
+    Layout, Mixed, Packed,
+    Scalar::{self, *},
+    Wide,
+};
 use std::num::NonZeroU64;
 
 fn limits() -> Limits {

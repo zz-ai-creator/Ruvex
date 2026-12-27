@@ -1,19 +1,17 @@
 use core::num::NonZeroU64;
-use ruvex_kernel::{
-    bigint::{self, BigInt},
-    identity::{Domain, Error, SLOTS, with_domain},
-    object::{self, Objects},
-    primitive::Binary,
-    value::{
-        Layout, Mixed, Packed,
-        Scalar::{Bool, Number, String},
-        Wide,
-    },
-};
+use ruvex_identity::{Domain, Error, SLOTS, with_domain};
+use ruvex_magnitude::{self as bigint, BigInt};
+use ruvex_number::primitive::Binary;
+use ruvex_object::{self as object, Objects};
 use ruvex_ops::{Fault, Limits, Values};
 use ruvex_text::{
     View::{Latin1, Utf16},
     store::Budget,
+};
+use ruvex_value::{
+    Layout, Mixed, Packed,
+    Scalar::{Bool, Number, String},
+    Wide,
 };
 
 fn limits() -> Limits {

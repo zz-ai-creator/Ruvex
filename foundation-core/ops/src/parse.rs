@@ -1,7 +1,7 @@
 //! String-to-Number conversion over UTF-16 code units. Invalid literals
 //! produce NaN. Resource failures remain visible to the caller.
 use alloc::vec::Vec;
-use ruvex_kernel::identity::Error;
+use ruvex_identity::Error;
 
 // ECMAScript WhiteSpace and LineTerminator include the byte order mark.
 // Unicode's broader whitespace predicate would also consume U+0085.

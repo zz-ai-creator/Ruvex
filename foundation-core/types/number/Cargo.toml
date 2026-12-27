@@ -1,0 +1,19 @@
+[package]
+name = "ruvex-number"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+diagnostic-general = ["ruvex-value/diagnostic-general"]
+
+[dependencies]
+ruvex-value.workspace = true
+libm = "=0.2.16"
+
+[dev-dependencies]
+ruvex-identity.workspace = true

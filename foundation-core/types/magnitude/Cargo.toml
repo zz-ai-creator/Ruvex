@@ -1,0 +1,15 @@
+[package]
+name = "ruvex-magnitude"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+diagnostic-general = ["ruvex-number/diagnostic-general"]
+
+[dependencies]
+ruvex-number.workspace = true

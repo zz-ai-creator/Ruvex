@@ -1,8 +1,6 @@
 use core::cmp::Ordering::{self, Equal, Greater, Less};
-use ruvex_kernel::{
-    bigint::{BigInt, Limits},
-    identity::Error,
-};
+use ruvex_identity::Error;
+use ruvex_magnitude::{BigInt, Limits};
 use ruvex_ops::compare::{number, text};
 use ruvex_text::View;
 

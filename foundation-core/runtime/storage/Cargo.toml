@@ -1,0 +1,16 @@
+[package]
+name = "ruvex-storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+diagnostic-general = ["ruvex-identity/diagnostic-general", "ruvex-memory/diagnostic-general"]
+
+[dependencies]
+ruvex-identity.workspace = true
+ruvex-memory.workspace = true

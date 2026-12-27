@@ -2,9 +2,9 @@
 //! Validation inspects the entire list without touching any column. The same
 //! list and callback can then be used with either literal policy. No operand
 //! type is inferred, coerced or cached here.
-use ruvex_kernel::identity::Error;
-pub use ruvex_kernel::primitive::Binary;
-use ruvex_kernel::value::{Column, Layout, Scalar};
+use ruvex_identity::Error;
+pub use ruvex_number::primitive::Binary;
+use ruvex_value::{Column, Layout, Scalar};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {

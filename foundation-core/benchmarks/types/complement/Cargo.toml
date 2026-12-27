@@ -1,0 +1,26 @@
+[package]
+name = "complement"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["limb64"]
+limb64 = ["ruvex-bigint/limb64"]
+batch-cache = []
+adaptive-cache = ["ruvex-bigint/adaptive-cache"]
+baseline = ["dep:ruvex-magnitude", "dep:ruvex-number"]
+diagnostic-general = [
+    "ruvex-bigint/diagnostic-general",
+    "ruvex-magnitude?/diagnostic-general",
+    "ruvex-number?/diagnostic-general",
+]
+
+[dependencies]
+ruvex-bigint.workspace = true
+ruvex-magnitude = { workspace = true, optional = true }
+ruvex-number = { workspace = true, optional = true }

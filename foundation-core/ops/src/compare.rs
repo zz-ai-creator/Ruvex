@@ -3,10 +3,8 @@
 use crate::parse::whitespace;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use ruvex_kernel::{
-    bigint::{BigInt, Limits},
-    identity::Error,
-};
+use ruvex_identity::Error;
+use ruvex_magnitude::{BigInt, Limits};
 
 // The right magnitude is the integer part plus a remainder in [0, 1).
 // A nonzero remainder affects the comparison only at an integer tie.

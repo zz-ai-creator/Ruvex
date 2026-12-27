@@ -3,20 +3,22 @@
 version = 4
 
 [[package]]
-name = "foundation-probe"
+name = "complement"
 version = "0.1.0"
 dependencies = [
- "inline-storage",
- "ruvex-kernel",
- "ruvex-ops",
- "ruvex-text",
+ "ruvex-bigint",
+ "ruvex-magnitude",
+ "ruvex-number",
 ]
 
 [[package]]
-name = "inline-storage"
+name = "foundation-probe"
 version = "0.1.0"
 dependencies = [
- "ruvex-memory",
+ "ruvex-kernel",
+ "ruvex-ops",
+ "ruvex-sequence",
+ "ruvex-text",
 ]
 
 [[package]]
@@ -26,6 +28,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "ruvex-array"
+version = "0.1.0"
+dependencies = [
+ "ruvex-identity",
+ "ruvex-memory",
+ "ruvex-value",
+]
+
+[[package]]
+name = "ruvex-bigint"
+version = "0.1.0"
+dependencies = [
+ "ruvex-memory",
+]
+
+[[package]]
+name = "ruvex-collection"
+version = "0.1.0"
+dependencies = [
+ "ruvex-identity",
+ "ruvex-table",
+ "ruvex-value",
+]
+
+[[package]]
 name = "ruvex-identity"
 version = "0.1.0"
 
@@ -33,9 +60,21 @@ version = "0.1.0"
 name = "ruvex-kernel"
 version = "0.1.0"
 dependencies = [
- "libm",
+ "ruvex-array",
+ "ruvex-collection",
  "ruvex-identity",
- "ruvex-table",
+ "ruvex-magnitude",
+ "ruvex-number",
+ "ruvex-object",
+ "ruvex-typed",
+ "ruvex-value",
+]
+
+[[package]]
+name = "ruvex-magnitude"
+version = "0.1.0"
+dependencies = [
+ "ruvex-number",
 ]
 
 [[package]]
@@ -43,12 +82,52 @@ name = "ruvex-memory"
 version = "0.1.0"
 
 [[package]]
+name = "ruvex-number"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "ruvex-identity",
+ "ruvex-value",
+]
+
+[[package]]
+name = "ruvex-object"
+version = "0.1.0"
+dependencies = [
+ "ruvex-identity",
+ "ruvex-memory",
+ "ruvex-storage",
+ "ruvex-table",
+ "ruvex-value",
+]
+
+[[package]]
 name = "ruvex-ops"
 version = "0.1.0"
 dependencies = [
- "ruvex-kernel",
+ "ruvex-collection",
+ "ruvex-identity",
+ "ruvex-magnitude",
+ "ruvex-number",
+ "ruvex-object",
  "ruvex-text",
+ "ruvex-value",
  "ryu-js",
+]
+
+[[package]]
+name = "ruvex-sequence"
+version = "0.1.0"
+dependencies = [
+ "ruvex-memory",
+]
+
+[[package]]
+name = "ruvex-storage"
+version = "0.1.0"
+dependencies = [
+ "ruvex-identity",
+ "ruvex-memory",
 ]
 
 [[package]]
@@ -59,8 +138,25 @@ version = "0.1.0"
 name = "ruvex-text"
 version = "0.1.0"
 dependencies = [
- "inline-storage",
- "ruvex-kernel",
+ "ruvex-identity",
+ "ruvex-sequence",
+]
+
+[[package]]
+name = "ruvex-typed"
+version = "0.1.0"
+dependencies = [
+ "ruvex-identity",
+ "ruvex-number",
+ "ruvex-value",
+]
+
+[[package]]
+name = "ruvex-value"
+version = "0.1.0"
+dependencies = [
+ "ruvex-identity",
+ "ruvex-memory",
 ]
 
 [[package]]

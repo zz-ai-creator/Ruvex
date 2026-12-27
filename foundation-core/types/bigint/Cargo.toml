@@ -1,0 +1,18 @@
+[package]
+name = "ruvex-bigint"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["limb64"]
+adaptive-cache = []
+limb64 = []
+diagnostic-general = ["ruvex-memory/diagnostic-general"]
+
+[dependencies]
+ruvex-memory.workspace = true

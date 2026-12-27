@@ -10,18 +10,16 @@ pub mod stream;
 mod symbols;
 
 use alloc::vec::Vec;
-use ruvex_kernel::{
-    bigint::{self, BigInt},
-    collection::{Content, Context},
-    identity::{Domain, Error, Heap, Local, SLOTS},
-    object::{self, Objects},
-    primitive::{self, Binary, Equality, Relation, Unary},
-    value::{Layout, Scalar},
-};
+use ruvex_collection::{Content, Context};
+use ruvex_identity::{Domain, Error, Heap, Local, SLOTS};
+use ruvex_magnitude::{self as bigint, BigInt};
+use ruvex_number::primitive::{self as primitive, Binary, Equality, Relation, Unary};
+use ruvex_object::{self as object, Objects};
 use ruvex_text::{
     Flat, Limits as TextLimits, View,
     store::{Budget, Store},
 };
+use ruvex_value::{Layout, Scalar};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {

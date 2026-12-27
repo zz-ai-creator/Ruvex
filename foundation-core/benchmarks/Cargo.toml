@@ -1,0 +1,214 @@
+[package]
+name = "foundation-probe"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+autobins = false
+
+[lints]
+workspace = true
+
+[features]
+table-atoms = []
+telemetry = ["ruvex-sequence/telemetry"]
+diagnostic-general = [
+    "ruvex-kernel/diagnostic-general",
+    "ruvex-sequence/diagnostic-general",
+    "ruvex-text/diagnostic-general",
+    "ruvex-ops/diagnostic-general",
+]
+
+[dependencies]
+ruvex-kernel.workspace = true
+ruvex-ops.workspace = true
+ruvex-sequence.workspace = true
+ruvex-text.workspace = true
+
+[[bin]]
+name = "allocation_lifetime"
+path = "runtime/allocation_lifetime.rs"
+
+[[bin]]
+name = "arithmetic"
+path = "ops/arithmetic.rs"
+
+[[bin]]
+name = "array_group"
+path = "types/array_group.rs"
+
+[[bin]]
+name = "array_ragged"
+path = "types/array_ragged.rs"
+
+[[bin]]
+name = "array_stream"
+path = "types/array_stream.rs"
+
+[[bin]]
+name = "buffer_storage"
+path = "types/buffer_storage.rs"
+
+[[bin]]
+name = "column_copy"
+path = "types/column_copy.rs"
+
+[[bin]]
+name = "column_reads"
+path = "types/column_reads.rs"
+
+[[bin]]
+name = "dictionary"
+path = "types/dictionary.rs"
+
+[[bin]]
+name = "dictionary_capacity"
+path = "types/dictionary_capacity.rs"
+
+[[bin]]
+name = "dictionary_growth"
+path = "types/dictionary_growth.rs"
+
+[[bin]]
+name = "dictionary_roots"
+path = "types/dictionary_roots.rs"
+
+[[bin]]
+name = "field_mutation"
+path = "types/field_mutation.rs"
+
+[[bin]]
+name = "field_order"
+path = "types/field_order.rs"
+
+[[bin]]
+name = "field_positions"
+path = "runtime/field_positions.rs"
+
+[[bin]]
+name = "field_reads"
+path = "types/field_reads.rs"
+
+[[bin]]
+name = "flexible"
+path = "types/flexible.rs"
+
+[[bin]]
+name = "history"
+path = "types/history.rs"
+
+[[bin]]
+name = "integer_number"
+path = "ops/integer_number.rs"
+
+[[bin]]
+name = "integers"
+path = "types/integers.rs"
+
+[[bin]]
+name = "layout"
+path = "types/layout.rs"
+
+[[bin]]
+name = "magnitude_cancellation"
+path = "types/magnitude_cancellation.rs"
+
+[[bin]]
+name = "magnitude_cycle"
+path = "types/magnitude_cycle.rs"
+
+[[bin]]
+name = "magnitude_width"
+path = "types/magnitude_width.rs"
+
+[[bin]]
+name = "mixed_order"
+path = "ops/mixed_order.rs"
+
+[[bin]]
+name = "number_predicates"
+path = "ops/number_predicates.rs"
+
+[[bin]]
+name = "observations"
+path = "types/observations.rs"
+
+[[bin]]
+name = "operand_delivery"
+path = "ops/operand_delivery.rs"
+
+[[bin]]
+name = "ordered_storage"
+path = "types/ordered_storage.rs"
+
+[[bin]]
+name = "own_keys"
+path = "types/own_keys.rs"
+
+[[bin]]
+name = "powers"
+path = "types/powers.rs"
+
+[[bin]]
+name = "properties"
+path = "types/properties.rs"
+
+[[bin]]
+name = "property_stream"
+path = "types/property_stream.rs"
+
+[[bin]]
+name = "root_density"
+path = "types/root_density.rs"
+
+[[bin]]
+name = "sequences"
+path = "runtime/sequences.rs"
+
+[[bin]]
+name = "shape_cost"
+path = "types/shape_cost.rs"
+
+[[bin]]
+name = "signed_integer"
+path = "types/signed_integer.rs"
+
+[[bin]]
+name = "symbols"
+path = "types/symbols.rs"
+
+[[bin]]
+name = "system"
+path = "types/system.rs"
+
+[[bin]]
+name = "text_batches"
+path = "types/text_batches.rs"
+
+[[bin]]
+name = "text_index"
+path = "types/text_index.rs"
+
+[[bin]]
+name = "text_scans"
+path = "types/text_scans.rs"
+
+[[bin]]
+name = "transfers"
+path = "ops/transfers.rs"
+
+[[bin]]
+name = "traversal"
+path = "ops/traversal.rs"
+
+[[bin]]
+name = "uint32_ops"
+path = "ops/uint32_ops.rs"
+
+[[bin]]
+name = "view_copy"
+path = "types/view_copy.rs"
+
+[[bin]]
+name = "view_offsets"
+path = "types/view_offsets.rs"

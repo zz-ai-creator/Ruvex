@@ -1,6 +1,43 @@
 [workspace]
 resolver = "3"
-members = ["table", "identity", "memory", "kernel", "sequence", "text", "ops", "probe"]
+members = [
+    "benchmarks",
+    "benchmarks/types/complement",
+    "ops",
+    "runtime/identity",
+    "runtime/memory",
+    "runtime/sequence",
+    "runtime/storage",
+    "runtime/table",
+    "types/array",
+    "types/bigint",
+    "types/collection",
+    "types/kernel",
+    "types/magnitude",
+    "types/number",
+    "types/object",
+    "types/string",
+    "types/typed",
+    "types/value",
+]
+
+[workspace.dependencies]
+ruvex-array = { path = "types/array" }
+ruvex-bigint = { path = "types/bigint", default-features = false }
+ruvex-collection = { path = "types/collection" }
+ruvex-identity = { path = "runtime/identity" }
+ruvex-kernel = { path = "types/kernel" }
+ruvex-magnitude = { path = "types/magnitude" }
+ruvex-memory = { path = "runtime/memory" }
+ruvex-number = { path = "types/number" }
+ruvex-object = { path = "types/object" }
+ruvex-ops = { path = "ops" }
+ruvex-sequence = { path = "runtime/sequence" }
+ruvex-storage = { path = "runtime/storage" }
+ruvex-table = { path = "runtime/table" }
+ruvex-text = { path = "types/string" }
+ruvex-typed = { path = "types/typed" }
+ruvex-value = { path = "types/value" }
 
 [workspace.package]
 version = "0.1.0"

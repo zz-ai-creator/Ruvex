@@ -1,36 +1,49 @@
 # Ruvex Foundations
 
 This independent Cargo workspace measures representation and operator costs directly.
-Its seven libraries use safe Rust with `no_std` and `alloc`. The executable probes use
+Its 16 libraries use safe Rust with `no_std` and `alloc`. The executable probes use
 `std`. No member links a JavaScript runtime, parser, bytecode executor or JIT.
 The workspace has its own dependency lock. An external QuickJS-NG 0.18.0 C driver
 provides differential inputs and comparisons.
 
-The [signed integer experiment](complement/README.md) builds separately.
-Its [operator and storage comparison](complement/WORD-OPERATIONS.md) uses u64
-two's complement as the primary candidate and u32 as the control. Neither
-changes the kernel used by this workspace.
+Start with the [module guide](docs/MODULES.md) for independent builds and
+replacement checks. The [build and execution comparison](docs/MODULES.md#split-workspace-measurements)
+covers warm and clean builds, throughput and peak memory. See [runtime storage](docs/RUNTIME.md) and
+[component measurements](docs/REUSE.md) for ownership, budgets and timing.
 
-See [Runtime foundations](RUNTIME.md) for storage ownership, budgets and comparison results.
+The [signed integer library](types/bigint/README.md) compares
+[u64 and u32 words](types/bigint/WORD-OPERATIONS.md) using the same
+two's complement algorithms. Mixed operators retain their sign-and-magnitude
+implementation.
 
 ## Components
 
 | Package | Responsibility |
 | --- | --- |
-| [ruvex-memory](memory/src/lib.rs) | Charged pages, independent blocks and bounded spare capacity |
-| [ruvex-identity](identity/src/lib.rs) | Domain-scoped handles and paged storage |
-| [ruvex-table](table/src/lib.rs) | Prehashed ordered index over owner-provided data |
-| [ruvex-kernel](kernel/src/lib.rs) | Checked identities, pages, value columns, primitive operations, integers, indexed elements, own named fields, ordered collections and typed data |
-| [inline-storage](sequence/src/lib.rs) | Bounded spill and reuse policy, exact joins, unhinted builders, direct and compact overflow |
-| [ruvex-text](text/src/lib.rs) | Borrowed, inline, flat and pooled UTF-16 code unit sequences, slices, bounded ropes, weak atoms |
+| [ruvex-memory](runtime/memory/src/lib.rs) | Charged pages, independent blocks and bounded spare capacity |
+| [ruvex-identity](runtime/identity/src/lib.rs) | Domain-scoped handles and paged storage |
+| [ruvex-table](runtime/table/src/lib.rs) | Prehashed ordered index over owner-provided data |
+| [ruvex-sequence](runtime/sequence/src/lib.rs) | Bounded spill and reuse policy, exact joins, unhinted builders, direct and compact overflow |
+| [ruvex-storage](runtime/storage/src/lib.rs) | Inline cells and reusable projections |
+| [ruvex-value](types/value/src/lib.rs) | Value layouts, columns and tagged storage |
+| [ruvex-number](types/number/src/lib.rs) | Numeric operations and primitive conversions |
+| [ruvex-array](types/array/src/lib.rs) | Dense and sparse elements |
+| [ruvex-typed](types/typed/src/lib.rs) | Typed byte views |
+| [ruvex-object](types/object/src/lib.rs) | Named fields, shapes and dictionaries |
+| [ruvex-collection](types/collection/src/lib.rs) | Ordered maps and sets |
+| [ruvex-magnitude](types/magnitude/src/lib.rs) | Sign and magnitude integers |
+| [ruvex-bigint](types/bigint/src/lib.rs) | Signed word arithmetic |
+| [ruvex-kernel](types/kernel/src/lib.rs) | Optional re-exports for multi-type probes |
+| [ruvex-text](types/string/src/lib.rs) | Borrowed, inline, flat and pooled UTF-16 code unit sequences, slices, bounded ropes, weak atoms |
 | [ruvex-ops](ops/src/lib.rs) | Value ownership, symbol registry, conversions, primitive and mixed operations, finite operand lists |
-| [foundation-probe](probe/src/bin) | Standalone reproducible workloads, reference checksums, storage and timing observations |
+| [complement](benchmarks/types/complement/src/main.rs) | Standalone signed integer driver and representation controls |
+| [foundation-probe](benchmarks) | Standalone reproducible workloads, reference checksums, storage and timing observations |
 
 Build one package at a time with `-p`. Run these commands from this directory with
 an isolated Cargo target outside the source tree and a populated dependency cache.
 
 ```sh
-cargo test --locked --offline -p ruvex-kernel --features diagnostic-general
+cargo test --locked --offline -p ruvex-object --features diagnostic-general
 cargo test --locked --offline --workspace --features diagnostic-general
 cargo test --locked --offline --workspace --all-features
 cargo test --locked --offline --workspace --release --features diagnostic-general
@@ -43,19 +56,19 @@ change execution costs. An all-features build must never supply performance samp
 
 ## Exponentiation and host conversion
 
-Use `Binary::Pow` for `**`. The [Number path](kernel/src/primitive/power.rs)
+Use `Binary::Pow` for `**`. The [Number path](types/number/src/primitive/power.rs)
 handles signed zero, non-finite operands and exponent parity. The half
 power uses the safe `libm::sqrt` API (including hardware sqrt where
 available). Offline builds need `libm` 0.2.16 in the dependency cache.
 Cubes in the normal fast range round their full significand once.
 Small positive integer powers use exact products or extra significand
 bits with a midpoint check. General powers use [compile-time reduction
-tables](kernel/src/primitive/power/tables.rs) and carry low parts through
+tables](types/number/src/primitive/power/tables.rs) and carry low parts through
 rounding near a midpoint or a range boundary. Only the reciprocal case
 uses a runtime division in the kernel. General results can differ in the
 last bit across math implementations.
 
-The [BigInt path](kernel/src/bigint/power.rs) uses binary powering or direct
+The [BigInt path](types/magnitude/src/power.rs) uses binary powering or direct
 bit placement and shares one work budget across the entire operation.
 A conservative upper bound allows products of up to 128 bits to use
 machine arithmetic. Tight budgets keep the per-product checks. A single
@@ -72,8 +85,8 @@ replacing the destination. Ordinary multiplication and powering use the
 same slice arithmetic for multiword products.
 
 For independently owned powers, `BigInt::power_with::<Host>(&exponent, limits)`
-returns an ordinary `BigInt`. A host implements [`BlockStorage`](kernel/src/bigint/blocks.rs)
-and can use [the thread-local example](probe/src/bin/powers.rs) with `Blocks`.
+returns an ordinary `BigInt`. A host implements [`BlockStorage`](types/magnitude/src/blocks.rs)
+and can use [the thread-local example](benchmarks/types/powers.rs) with `Blocks`.
 A live integer owns its allocation. Dropping it offers the block to the
 host on the dropping thread. A result can outlive the creating thread.
 A full cache, thread teardown or reentry can discard a block without
@@ -98,7 +111,7 @@ Use `value.unary_with::<Host>(op, limits)`,
 `value.binary_with::<Host>(op, &rhs, limits)` or
 `value.div_rem_with::<Host>(&rhs, limits)`. The quotient and remainder
 can be released in either order. Each result has its own lifetime.
-The [integer probe](probe/src/bin/integers.rs) shows both default and
+The [integer probe](benchmarks/types/integers.rs) shows both default and
 larger caches. The kernel requires no thread-local storage of its own.
 
 The allocation size follows the space needed while computing the result.
@@ -106,7 +119,7 @@ A carry may require a larger block or a vector. A result that shrinks to
 two words or fewer is stored inline. A larger result can retain its original
 allocation after normalization. Use explicit `Buffers` when the caller
 controls recycling. Choose the host cache for independently dropped values
-after checking [allocation counts and overlapping lifetimes](MEASUREMENTS.md#independent-integer-results).
+after checking [allocation counts and overlapping lifetimes](docs/MEASUREMENTS.md#independent-integer-results).
 
 A negative BigInt exponent returns `bigint::Error::NegativeExponent`
 (RangeError in a JS host). A mixed Number and BigInt pair returns
@@ -121,20 +134,20 @@ relations use `Hint::Number`. Explicit conversions may request `Hint::String`.
 The methods without callbacks return `Fault::ConversionRequired` when host
 code is needed. Keep all live references rooted across callbacks.
 
-The [comparison](ops/tests/interop.rs) and [overlapping copy](kernel/tests/typed.rs)
+The [comparison](ops/tests/interop.rs) and [overlapping copy](types/typed/tests/typed.rs)
 regressions follow ECMAScript where QuickJS-NG 0.18.0 disagrees. They cover
 negative BigInt versus negative fraction, flat and rope string equality,
 BigInt ordering against a fractional rope, and typed views sharing a buffer.
 
 ## Storage contracts
 
-- [Identities](kernel/src/identity.rs) have a generative lifetime. A local key
+- [Identities](runtime/identity/src/identity.rs) have a generative lifetime. A local key
   carries 12 owner bits, 16 generation bits and 20 position bits. The full word
   participates in the checked access. A host ticket additionally pins the
   exporting namespace. A reused label alone cannot validate a ticket. Large
   page sets require enough owners in their domain. Exhausted generations retire
   their positions. A fresh owner is required to reclaim those positions.
-- [Spill ownership](sequence/src/lib.rs) is move-only. A builder accepts an
+- [Spill ownership](runtime/sequence/src/lib.rs) is move-only. A builder accepts an
   unknown number of elements and ignores size hints. It copies a finished short
   prefix into the inline cell or hands off an owned overflow block. A Direct
   block stores a slice pointer and length in the cell. Compact stores a single
@@ -150,7 +163,7 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   can cover every concurrent spill at maximum capacity, the size-class policy
   admits the previous class throughout a group of overlapping leases. Only
   finished spill lengths refresh it. A tight budget keeps per-lease decay.
-- [Value columns](kernel/src/value/column.rs) select one static layout.
+- [Value columns](types/value/src/column.rs) select one static layout.
   Wide uses 16-byte cells and registers, Packed uses eight for both, and Mixed
   pairs eight-byte cells with 16-byte registers. Packed references carry the
   checked local identity. No pointer truncation or host address serialization
@@ -161,13 +174,13 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   A type mismatch leaves both operands available for the caller.
   Quota failure preserves the previous destination. Empty-table reclamation
   and live alias refresh are explicit operations at an exclusive safe point.
-- [Text](text/src/store.rs) is indexed by UTF-16 code unit. Lone surrogates
+- [Text](types/string/src/store.rs) is indexed by UTF-16 code unit. Lone surrogates
   survive storage, slicing and concatenation. Latin-1 stores one byte per unit.
   Tiny flat text stores up to 22 Latin-1 or 11 UTF-16 units inline. Short or
   disproportionate slices copy instead of retaining a large parent. Rope depth
   is capped at 24. The owner traces all retained edges before collecting.
   The symbol registry is strong within a single namespace. Atom chains are weak.
-- [Own indexed elements](kernel/src/array.rs) keep logical length separate
+- [Own indexed elements](types/array/src/lib.rs) keep logical length separate
   from the initialized dense range, live count and reserved capacity.
   A vacant cell uses a spare representation at either cell width. A stored
   `undefined` is present. Overwriting an occupied dense cell changes neither
@@ -184,8 +197,8 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   storage. Rotation repairs aliases in both regions. Shrinking length clears
   removed roots and retains capacity for reuse. Hole filling here assumes
   the caller has already authorized an own data write.
-- [Properties](kernel/src/object.rs) separate canonical non-index names and
-  symbols from [array elements](kernel/src/array.rs). A layout can share a
+- [Properties](types/object/src/lib.rs) separate canonical non-index names and
+  symbols from [array elements](types/array/src/lib.rs). A layout can share a
   backing path with longer descendants. Each receiver exposes only its prefix.
   Each record stores its first four slot identifiers inline on 64-bit targets
   or two on 32-bit targets. The values themselves remain in the shared column.
@@ -208,7 +221,7 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   iteration and indexed lookup are separate operations. This layer models
   own data storage. Prototype traversal, accessors and descriptor effects
   require a language layer and are outside the measurement boundary.
-- [Flexible receivers](kernel/src/object/flexible.rs) retain the shared
+- [Flexible receivers](types/object/src/flexible.rs) retain the shared
   name lookup table through edits. An independent order per receiver
   tracks moved and missing fields. The first four distinct edits need no
   order allocation. Larger edit sets use inverse ranks and an order log.
@@ -224,8 +237,8 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   The storage does not expose stable pointers or historical shape IDs.
   Use `fields` for immediate reads or `linearize` to compact the order log
   for repeated checked scans. The latter borrows the store for reading
-  after compaction. See the [measurement protocol](MEASUREMENTS.md#flexible-receivers).
-- [Private dictionaries](kernel/src/object/dictionary.rs) use the same name
+  after compaction. See the [measurement protocol](docs/MEASUREMENTS.md#flexible-receivers).
+- [Private dictionaries](types/object/src/dictionary.rs) use the same name
   and value contracts for receivers whose edits do not need persistent layout
   identities. A per-receiver open-addressed index maps full keys to internal
   slots. A doubly linked list of slots preserves insertion order through
@@ -246,11 +259,11 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   payloads and enumeration order. Neither operation shrinks the receiver
   heap, bucket arrays or escape heap. Private tables expose no historical
   shapes.
-- [Field projections](kernel/src/object/projection.rs) copy caller-selected
+- [Field projections](runtime/storage/src/projection.rs) copy caller-selected
   data for repeated read-only scans. Uniform rows share a width. Ragged
   rows add a length table. The caller sets both item and row limits and
   must rebuild after edits if current data is required.
-- [Ordered collections](kernel/src/collection.rs) store Map and Set values
+- [Ordered collections](types/collection/src/lib.rs) store Map and Set values
   separately from bucket heads and order links. One row holds an entry's
   full hash and links plus a bucket head independent of that entry. Row
   reuse retains the head even if its original entry is gone. Bucket selection
@@ -264,4 +277,4 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   does not license replay. There is no feedback, bytecode mutation or cached
   type assumption. Report direct literals separately from the general baseline.
 
-See [measurement protocol](MEASUREMENTS.md) for workload boundaries and comparison rules.
+See [measurement protocol](docs/MEASUREMENTS.md) for workload boundaries and comparison rules.

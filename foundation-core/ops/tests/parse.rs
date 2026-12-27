@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use ruvex_kernel::identity::Error;
+use ruvex_identity::Error;
 use ruvex_ops::parse::number;
 use ruvex_text::View;
 

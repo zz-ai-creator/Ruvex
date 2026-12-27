@@ -1,14 +1,14 @@
 use core::num::NonZeroU64;
-use ruvex_kernel::identity::{Domain, Error, with_domain};
-use ruvex_kernel::value::{
-    Column, Layout, Mixed, Packed,
-    Scalar::{Bool, Number, Object, Undefined},
-    Wide,
-};
+use ruvex_identity::{Domain, Error, with_domain};
 use ruvex_ops::stream::{
     Binary, Failure, Invalid, List, Mode,
     Source::{self, Cell, Literal},
     Step,
+};
+use ruvex_value::{
+    Column, Layout, Mixed, Packed,
+    Scalar::{Bool, Number, Object, Undefined},
+    Wide,
 };
 
 const MODES: [Mode; 2] = [Mode::Materialized, Mode::Direct];

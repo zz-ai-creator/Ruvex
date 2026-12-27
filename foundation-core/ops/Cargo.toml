@@ -9,9 +9,22 @@ license-file.workspace = true
 workspace = true
 
 [features]
-diagnostic-general = ["ruvex-kernel/diagnostic-general","ruvex-text/diagnostic-general"]
+diagnostic-general = [
+    "ruvex-magnitude/diagnostic-general",
+    "ruvex-collection/diagnostic-general",
+    "ruvex-identity/diagnostic-general",
+    "ruvex-number/diagnostic-general",
+    "ruvex-object/diagnostic-general",
+    "ruvex-value/diagnostic-general",
+    "ruvex-text/diagnostic-general",
+]
 
 [dependencies]
-ruvex-kernel = { path = "../kernel" }
-ruvex-text = { path = "../text" }
+ruvex-collection.workspace = true
+ruvex-identity.workspace = true
+ruvex-magnitude.workspace = true
+ruvex-number.workspace = true
+ruvex-object.workspace = true
+ruvex-text.workspace = true
+ruvex-value.workspace = true
 ryu-js = { version = "=1.0.4", default-features = false }

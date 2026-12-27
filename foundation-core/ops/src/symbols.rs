@@ -5,13 +5,11 @@
 use super::Values;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use ruvex_kernel::{
-    collection::Context,
-    identity::{Domain, Error, Local},
-    object::{Key, Root},
-    value::{Layout, Scalar},
-};
+use ruvex_collection::Context;
+use ruvex_identity::{Domain, Error, Local};
+use ruvex_object::{Key, Root};
 use ruvex_text::View;
+use ruvex_value::{Layout, Scalar};
 
 pub(super) struct Entry<'d> {
     description: Option<Local<'d>>,
@@ -32,7 +30,8 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     ///
     /// ```compile_fail
     /// use ruvex_ops::Values;
-    /// use ruvex_kernel::{identity::Local, value::Wide};
+    /// use ruvex_identity::Local;
+    /// use ruvex_value::Wide;
     /// fn foreign<'a, 'b>(values: &mut Values<'a, Wide>, key: Local<'b>) {
     ///     values.fresh_symbol(Some(key)).unwrap();
     /// }

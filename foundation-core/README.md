@@ -1,7 +1,7 @@
 # Ruvex Foundations
 
 This independent Cargo workspace measures representation and operator costs directly.
-Its four libraries use safe Rust with `no_std` and `alloc`. The executable probes use
+Its seven libraries use safe Rust with `no_std` and `alloc`. The executable probes use
 `std`. No member links a JavaScript runtime, parser, bytecode executor or JIT.
 The workspace has its own dependency lock. An external QuickJS-NG 0.18.0 C driver
 provides differential inputs and comparisons.
@@ -11,10 +11,15 @@ Its [operator and storage comparison](complement/WORD-OPERATIONS.md) uses u64
 two's complement as the primary candidate and u32 as the control. Neither
 changes the kernel used by this workspace.
 
+See [Runtime foundations](RUNTIME.md) for storage ownership, budgets and comparison results.
+
 ## Components
 
 | Package | Responsibility |
 | --- | --- |
+| [ruvex-memory](memory/src/lib.rs) | Charged pages, independent blocks and bounded spare capacity |
+| [ruvex-identity](identity/src/lib.rs) | Domain-scoped handles and paged storage |
+| [ruvex-table](table/src/lib.rs) | Prehashed ordered index over owner-provided data |
 | [ruvex-kernel](kernel/src/lib.rs) | Checked identities, pages, value columns, primitive operations, integers, indexed elements, own named fields, ordered collections and typed data |
 | [inline-storage](sequence/src/lib.rs) | Bounded spill and reuse policy, exact joins, unhinted builders, direct and compact overflow |
 | [ruvex-text](text/src/lib.rs) | Borrowed, inline, flat and pooled UTF-16 code unit sequences, slices, bounded ropes, weak atoms |

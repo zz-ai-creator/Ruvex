@@ -1,13 +1,14 @@
 //! Ownership and bounded idle storage. No arithmetic or operand inspection.
 use crate::{Error, Word};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
+use ruvex_memory::Bin;
 
 const UNIT: usize = size_of::<Word>();
 const SMALL: usize = 16 / UNIT;
 const MIN: usize = 32 / UNIT;
 const MAX: usize = 256 / UNIT;
 
-pub struct Block(Box<[Word]>);
+pub type Block = ruvex_memory::Block<Word>;
 
 /// Hosts may discard an idle block, including during teardown or reentry.
 /// The returning thread can differ from the allocating thread. Requests
@@ -17,45 +18,16 @@ pub trait BlockStorage {
     fn recycle(block: Block);
 }
 
-struct Bin<const WIDTH: usize, const COUNT: usize> {
-    idle: [Option<Box<[Word; WIDTH]>>; COUNT],
-    len: usize,
-}
-
-impl<const W: usize, const N: usize> Bin<W, N> {
-    const fn new() -> Self {
-        Self {
-            idle: [const { None }; N],
-            len: 0,
-        }
-    }
-    fn take(&mut self) -> Option<Block> {
-        self.len = self.len.checked_sub(1)?;
-        Some(Block(self.idle[self.len].take()?))
-    }
-    fn put(&mut self, b: Block) {
-        if self.len < N
-            && let Ok(slot) = b.0.try_into()
-        {
-            self.idle[self.len] = Some(slot);
-            self.len += 1;
-        }
-    }
-    fn bytes(&self) -> usize {
-        self.len * W * UNIT
-    }
-}
-
 /// Same four payload capacities and retention counts for either word width.
 pub type Blocks = BlockCache<24, 12, 8, 3>;
 
 /// Host-selected limits on idle slots in the 32, 64, 128 and 256 byte bins.
 /// Each slot costs one pointer. Active results never consume the idle budget.
 pub struct BlockCache<const A: usize, const B: usize, const C: usize, const D: usize> {
-    a: Bin<MIN, A>,
-    b: Bin<{ 2 * MIN }, B>,
-    c: Bin<{ 4 * MIN }, C>,
-    d: Bin<MAX, D>,
+    a: Bin<Word, MIN, A>,
+    b: Bin<Word, { 2 * MIN }, B>,
+    c: Bin<Word, { 4 * MIN }, C>,
+    d: Bin<Word, MAX, D>,
 }
 
 impl<const A: usize, const B: usize, const C: usize, const D: usize> Default
@@ -95,7 +67,7 @@ impl<const A: usize, const B: usize, const C: usize, const D: usize> BlockCache<
         }
     }
     pub fn recycle(&mut self, block: Block) {
-        match block.0.len() {
+        match block.as_slice().len() {
             MIN => self.a.put(block),
             MAX => self.d.put(block),
             n if n == 2 * MIN => self.b.put(block),
@@ -128,7 +100,7 @@ impl Storage {
         }
         if size <= MAX
             && let Some(block) = H::take(size)
-            && block.0.len() >= size
+            && block.as_slice().len() >= size
         {
             return Ok(Self::Heap(block, H::recycle));
         }
@@ -142,11 +114,8 @@ impl Storage {
         } else {
             (size, drop::<Block> as fn(Block))
         };
-        let mut data = Vec::new();
-        data.try_reserve_exact(capacity)
-            .map_err(|_| Error::Allocation)?;
-        data.resize(capacity, 0);
-        Ok(Self::Heap(Block(data.into_boxed_slice()), release))
+        let block = Block::try_new(capacity).map_err(|_| Error::Allocation)?;
+        Ok(Self::Heap(block, release))
     }
 
     /// The writer has already initialized the whole requested slice.
@@ -167,7 +136,7 @@ impl Storage {
     pub(super) fn retained_bytes(&self) -> usize {
         match self {
             Self::Inline(_) => 0,
-            Self::Heap(block, _) => block.0.len() * UNIT,
+            Self::Heap(block, _) => block.as_slice().len() * UNIT,
         }
     }
 
@@ -175,7 +144,7 @@ impl Storage {
     pub(super) fn read(&self) -> &[Word] {
         match self {
             Self::Inline(data) => data,
-            Self::Heap(block, _) => &block.0,
+            Self::Heap(block, _) => block.as_slice(),
         }
     }
 
@@ -183,7 +152,7 @@ impl Storage {
     pub(super) fn write(&mut self, size: usize) -> &mut [Word] {
         match self {
             Self::Inline(data) => &mut data[..size],
-            Self::Heap(block, _) => &mut block.0[..size],
+            Self::Heap(block, _) => &mut block.as_mut_slice()[..size],
         }
     }
 }
@@ -192,8 +161,7 @@ impl Drop for Storage {
     #[inline]
     fn drop(&mut self) {
         if let Self::Heap(block, release) = self {
-            let owned = core::mem::take(&mut block.0);
-            release(Block(owned));
+            release(block.take());
         }
     }
 }

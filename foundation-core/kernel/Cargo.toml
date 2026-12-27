@@ -11,5 +11,9 @@ workspace = true
 [features]
 diagnostic-general = []
 
+[dev-dependencies]
+ruvex-identity = { path = "../identity" }
+
 [dependencies]
+ruvex-table = { path = "../table" }
 libm = "=0.2.16"

@@ -15,6 +15,9 @@ dependencies = [
 [[package]]
 name = "inline-storage"
 version = "0.1.0"
+dependencies = [
+ "ruvex-memory",
+]
 
 [[package]]
 name = "libm"
@@ -23,11 +26,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "ruvex-identity"
+version = "0.1.0"
+
+[[package]]
 name = "ruvex-kernel"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "ruvex-identity",
+ "ruvex-table",
 ]
+
+[[package]]
+name = "ruvex-memory"
+version = "0.1.0"
 
 [[package]]
 name = "ruvex-ops"
@@ -37,6 +50,10 @@ dependencies = [
  "ruvex-text",
  "ryu-js",
 ]
+
+[[package]]
+name = "ruvex-table"
+version = "0.1.0"
 
 [[package]]
 name = "ruvex-text"

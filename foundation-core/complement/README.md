@@ -17,7 +17,7 @@ built from the same kernels. See the [current comparison](WORD-OPERATIONS.md),
 [previous comparison](RESULTS.md) and
 [core optimization policy](../../docs/evaluation.md#core-optimization-policy).
 The baseline feature selects the original library only in the driver. Both candidates
-are dependency-free safe Rust with `no_std` and `alloc`. Each builds the same source
+use [shared typed blocks](../memory/src/lib.rs) in safe Rust with `no_std` and `alloc`. Each builds the same source
 with a different native word type. All three result objects occupy 32 bytes on x64.
 Input and result limits always count **32-bit magnitude words**, including on C.
 

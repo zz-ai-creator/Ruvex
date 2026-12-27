@@ -98,40 +98,7 @@ fn hash<'d>(ctx: &impl Context<'d>, key: Scalar<'d>) -> Result<u64, Error> {
     Ok(x ^ (x >> 31))
 }
 
-// The entry budget fits u32. Multiply-high also handles partial
-// final capacities without rounding the caller's limit.
-#[inline]
-fn bucket(hash: u32, count: usize) -> usize {
-    debug_assert!(count != 0 && u32::try_from(count).is_ok());
-    ((u64::from(hash) * count as u64) >> 32) as usize
-}
-
-const END: u32 = u32::MAX;
-
-// Row i holds the head of bucket i independently of its entry.
-// A vacant row may still anchor a nonempty bucket.
-#[derive(Clone, Copy)]
-struct Link {
-    head: u32,
-    hash: u64,
-    // Hash bucket successor while occupied, free list successor otherwise.
-    chain: u32,
-    previous: u32,
-    next: u32,
-}
-
-impl Link {
-    const EMPTY: Self = Self {
-        head: END,
-        hash: u64::MAX,
-        chain: END,
-        previous: END,
-        next: END,
-    };
-}
-
-const _: () = assert!(size_of::<Link>() == 24);
-
+use ruvex_table::{OrderedIndex, ROW_BYTES};
 // A collection has no scratch registers. Keep only its cells and
 // the numeric payloads they own.
 struct Cells<'d, C> {
@@ -204,16 +171,8 @@ pub type Set<'d, L> = Ordered<'d, L, false>;
 /// Shared storage for [Map] and [Set]. Indices are private to the table.
 pub struct Ordered<'d, L: Layout<'d>, const PAIRS: bool> {
     cells: Cells<'d, L::Cell>,
-    // One initialized row per bucket, including unused positions.
-    links: Vec<Link>,
+    index: OrderedIndex,
     limit: usize,
-    len: usize,
-    free: u32,
-    first: u32,
-    last: u32,
-    // Lower bound on the initial run whose insertion positions match
-    // their row numbers. Reusing the last free row does not prove order.
-    prefix: u32,
 }
 
 impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
@@ -233,22 +192,17 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
         };
         Ok(Self {
             cells: Cells::new(domain, escapes, L::Cell::PACKED || L::Register::PACKED)?,
-            links: Vec::new(),
+            index: OrderedIndex::new(),
             limit,
-            len: 0,
-            free: END,
-            first: END,
-            last: END,
-            prefix: 0,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.index.is_empty()
     }
 
     pub fn escapes(&self) -> usize {
@@ -270,7 +224,7 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.cells.retained_bytes() + self.links.capacity() * size_of::<Link>()
+        self.cells.retained_bytes() + self.index.retained_bytes()
     }
 
     // Compute both vector sizes before reserving either. A large
@@ -278,7 +232,7 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
     // a doubling when any one allocation reaches the platform byte limit.
     fn growth(rows: usize, limit: usize, max_bytes: usize) -> Result<(usize, usize), Error> {
         let ceiling = limit
-            .min(max_bytes / size_of::<Link>())
+            .min(max_bytes / ROW_BYTES)
             .min(max_bytes / size_of::<L::Cell>() / Self::STRIDE);
         if rows >= ceiling {
             return Err(Error::Limit);
@@ -288,74 +242,38 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
         Ok((target, cells))
     }
 
-    fn vacant(&mut self) -> Result<u32, Error> {
-        if self.free != END {
-            return Ok(self.free);
-        }
-        // With no free list the live rows are exactly 0..len, even
-        // when their iteration order has changed.
-        let n = self.len;
-        if n == self.links.len() {
-            let (target, cells) = Self::growth(n, self.limit, isize::MAX as usize)?;
-            self.links
-                .try_reserve_exact(target - n)
-                .map_err(|_| Error::Allocation)?;
-            self.cells.grow(
-                cells.max((32 / size_of::<L::Cell>()).min(self.limit.saturating_mul(Self::STRIDE))),
-            )?;
-            // Only rebuild after all fallible growth is complete.
-            for row in &mut self.links {
-                row.head = END;
+    fn matches(
+        cells: &Cells<'d, L::Cell>,
+        ctx: &impl Context<'d>,
+        key: Scalar<'d>,
+        slot: u32,
+    ) -> Result<bool, Error> {
+        let old = checked(ctx, cells.get(slot as usize * Self::STRIDE)?)?;
+        // Both stored and incoming keys have a single representation
+        // for zero and NaN. Content keys still use the owner's comparison.
+        use Scalar::*;
+        let equal = match (old, key) {
+            (Number(x), Number(y)) => x.to_bits() == y.to_bits(),
+            (Undefined, Undefined) | (Null, Null) => true,
+            (Bool(a), Bool(b)) => a == b,
+            (Object(a), Object(b)) | (Symbol(a), Symbol(b)) => a == b,
+            (String(_), String(_)) | (BigInt { .. }, BigInt { .. }) => {
+                ctx.equal(Content::from_scalar(old)?, Content::from_scalar(key)?)?
             }
-            self.links.resize(target, Link::EMPTY);
-            for slot in 0..n {
-                let index = bucket(self.links[slot].hash as u32, target);
-                self.links[slot].chain = self.links[index].head;
-                self.links[index].head = slot as u32;
-            }
-        }
-        Ok(n as u32)
-    }
+            _ => false,
+        };
 
-    // Return the matching row and its predecessor in the bucket chain.
+        Ok(equal)
+    }
     fn find(
         &self,
         ctx: &impl Context<'d>,
         key: Scalar<'d>,
         hash: u64,
-    ) -> Result<Option<(u32, u32)>, Error> {
-        if self.is_empty() {
-            return Ok(None);
-        }
-        let mut slot = self.links[bucket(hash as u32, self.links.len())].head;
-        let mut previous = END;
-        while slot != END {
-            let link = &self.links[slot as usize];
-            if link.hash == hash {
-                let old = checked(ctx, self.cells.get(slot as usize * Self::STRIDE)?)?;
-                // Both stored and incoming keys have a single representation
-                // for zero and NaN. Content keys still use the owner's comparison.
-                use Scalar::*;
-                let equal = match (old, key) {
-                    (Number(x), Number(y)) => x.to_bits() == y.to_bits(),
-                    (Undefined, Undefined) | (Null, Null) => true,
-                    (Bool(a), Bool(b)) => a == b,
-                    (Object(a), Object(b)) | (Symbol(a), Symbol(b)) => a == b,
-                    (String(_), String(_)) | (BigInt { .. }, BigInt { .. }) => {
-                        ctx.equal(Content::from_scalar(old)?, Content::from_scalar(key)?)?
-                    }
-                    _ => false,
-                };
-                if equal {
-                    return Ok(Some((slot, previous)));
-                }
-            }
-            previous = slot;
-            slot = link.chain;
-        }
-        Ok(None)
+    ) -> Result<Option<u32>, Error> {
+        self.index
+            .find(hash, |slot| Self::matches(&self.cells, ctx, key, slot))
     }
-
     pub fn has(&self, ctx: &impl Context<'d>, key: Scalar<'d>) -> Result<bool, Error> {
         let key = canonical(key);
         Ok(self.find(ctx, key, hash(ctx, key)?)?.is_some())
@@ -372,132 +290,67 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
         if PAIRS {
             checked(ctx, value)?;
         }
-        if let Some((slot, _)) = self.find(ctx, key, hash)? {
+        if let Some(slot) = self.find(ctx, key, hash)? {
             if PAIRS {
                 self.cells.set(slot as usize * Self::STRIDE + 1, value)?;
             }
             return Ok(false);
         }
-        let slot = self.vacant()?;
-        let base = slot as usize * Self::STRIDE;
-        self.cells.set(base, key)?;
-        if PAIRS && let Err(error) = self.cells.set(base + 1, value) {
-            self.cells.set(base, Scalar::Undefined)?;
-            return Err(error);
+
+        if self.index.is_full() {
+            let (target, cells) = Self::growth(self.index.len(), self.limit, isize::MAX as usize)?;
+            self.cells.grow(
+                cells.max((32 / size_of::<L::Cell>()).min(self.limit.saturating_mul(Self::STRIDE))),
+            )?;
+            self.index
+                .grow(target as u32)
+                .map_err(|_| Error::Allocation)?;
         }
-        // No links are published until all required cells are committed.
-        let bucket = bucket(hash as u32, self.links.len());
-        // Read the old head before publishing: the row may itself own
-        // this bucket or the head of a completely unrelated chain.
-        let head = self.links[bucket].head;
-        let row = &mut self.links[slot as usize];
-        if self.free != END {
-            self.free = row.chain;
-        }
-        row.hash = hash;
-        row.chain = head;
-        row.previous = self.last;
-        row.next = END;
-        self.links[bucket].head = slot;
-        if self.last == END {
-            self.first = slot;
-        } else {
-            self.links[self.last as usize].next = slot;
-        }
-        self.last = slot;
-        if self.len == self.prefix as usize && slot == self.prefix {
-            self.prefix += 1;
-        }
-        self.len += 1;
+        self.index
+            .append(hash, |slot| {
+                let base = slot as usize * Self::STRIDE;
+                self.cells.set(base, key)?;
+                if PAIRS && let Err(error) = self.cells.set(base + 1, value) {
+                    self.cells.set(base, Scalar::Undefined)?;
+                    return Err(error);
+                }
+
+                Ok::<_, Error>(())
+            })?
+            .ok_or(Error::Limit)?;
         Ok(true)
     }
-
     pub fn delete(&mut self, ctx: &impl Context<'d>, key: Scalar<'d>) -> Result<bool, Error> {
         let key = canonical(key);
         let hash = hash(ctx, key)?;
-        let Some((slot, predecessor)) = self.find(ctx, key, hash)? else {
-            return Ok(false);
-        };
-        for i in 0..Self::STRIDE {
-            self.cells
-                .set(slot as usize * Self::STRIDE + i, Scalar::Undefined)?;
-        }
-        let Link {
-            chain,
-            previous,
-            next,
-            ..
-        } = self.links[slot as usize];
-        if predecessor == END {
-            let bucket = bucket(hash as u32, self.links.len());
-            self.links[bucket].head = chain;
-        } else {
-            self.links[predecessor as usize].chain = chain;
-        }
-        if previous == END {
-            self.first = next;
-        } else {
-            self.links[previous as usize].next = next;
-        }
-        if next == END {
-            self.last = previous;
-        } else {
-            self.links[next as usize].previous = previous;
-        }
-        self.links[slot as usize].chain = self.free;
-        self.free = slot;
-        // All earlier prefix positions remain valid. Later positions
-        // may shift even when the next insertion reuses this same row.
-        self.prefix = self.prefix.min(slot);
-        self.len -= 1;
-        Ok(true)
-    }
 
+        self.index.remove(hash, |slot| {
+            if !Self::matches(&self.cells, ctx, key, slot)? {
+                return Ok(false);
+            }
+            for i in 0..Self::STRIDE {
+                self.cells
+                    .set(slot as usize * Self::STRIDE + i, Scalar::Undefined)?;
+            }
+
+            Ok(true)
+        })
+    }
     /// Release keys and values, retaining the allocated backing arrays.
     pub fn clear(&mut self) -> Result<(), Error> {
         // Release in physical order. The escape free list reuses the
         // last released slot first, so changing this order can change
         // which slot reaches its generation limit on the next write.
-        let rows = if self.free == END {
-            self.len
-        } else {
-            self.links.len()
-        };
-        for i in 0..rows * Self::STRIDE {
+
+        for i in 0..self.index.extent() * Self::STRIDE {
             self.cells.set(i, Scalar::Undefined)?;
         }
-        for row in &mut self.links {
-            row.head = END;
-        }
-        self.first = END;
-        self.last = END;
-        self.free = END;
-        self.prefix = 0;
-        self.len = 0;
+        self.index.clear();
         Ok(())
     }
-
     fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
-        let n = self.prefix as usize;
-        let mut slot = if n == self.len {
-            END
-        } else if n == 0 {
-            self.first
-        } else {
-            self.links[n - 1].next
-        };
-        (0..n)
-            .map(|i| i * Self::STRIDE)
-            .chain(core::iter::from_fn(move || {
-                if slot == END {
-                    return None;
-                }
-                let index = slot as usize;
-                slot = self.links[index].next;
-                Some(index * Self::STRIDE)
-            }))
+        self.index.indices().map(|i| i * Self::STRIDE)
     }
-
     pub fn keys<'a>(
         &'a self,
         ctx: &'a impl Context<'d>,
@@ -531,7 +384,7 @@ impl<'d, L: Layout<'d>> Ordered<'d, L, true> {
     ) -> Result<Option<Scalar<'d>>, Error> {
         let key = canonical(key);
         self.find(ctx, key, hash(ctx, key)?)?
-            .map(|(slot, _)| checked(ctx, self.cells.get(slot as usize * Self::STRIDE + 1)?))
+            .map(|slot| checked(ctx, self.cells.get(slot as usize * Self::STRIDE + 1)?))
             .transpose()
     }
 
@@ -560,15 +413,6 @@ mod growth_tests {
     use super::*;
     use crate::value::{Mixed, Packed, Wide};
 
-    #[test]
-    fn bucket_endpoints_cover_arbitrary_entry_budgets() {
-        for count in [1, 2, 3, 7, 33, 4093, u32::MAX as usize] {
-            assert_eq!(bucket(0, count), 0);
-            assert_eq!(bucket(u32::MAX, count), count - 1);
-            assert_eq!(bucket(1 << 31, count), count >> 1);
-        }
-    }
-
     // Simulate the 32-bit allocation ceiling without reserving large vectors.
     const BYTES: usize = i32::MAX as usize;
     const ENTRIES: usize = u32::MAX as usize;
@@ -586,7 +430,7 @@ mod growth_tests {
 
     #[test]
     fn links_bound_packed_pairs_and_single_cells() {
-        let last = BYTES / size_of::<Link>();
+        let last = BYTES / ROW_BYTES;
         assert_eq!(
             Map::<Packed>::growth(last - 1, ENTRIES, BYTES),
             Ok((last, last * 2))

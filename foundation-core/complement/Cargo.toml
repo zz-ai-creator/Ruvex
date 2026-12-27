@@ -16,6 +16,7 @@ limb64 = []
 baseline = ["dep:ruvex-kernel"]
 
 [dependencies]
+ruvex-memory = { path = "../memory" }
 ruvex-kernel = { path = "../kernel", optional = true }
 
 [lints.rust]

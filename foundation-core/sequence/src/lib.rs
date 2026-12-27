@@ -7,8 +7,11 @@ extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
 use core::{marker::PhantomData, mem};
 
+mod pooled;
 mod reuse;
+pub use pooled::PooledVec;
 pub use reuse::ReusePolicy;
+pub use ruvex_memory::Buffers;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 #[cfg(feature = "telemetry")]
@@ -404,9 +407,21 @@ impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
         if raw.capacity() > max {
             return Err(Error::Limit);
         }
+        input.append(&mut raw);
+        self.adopt(raw, available, credit, reuse)
+    }
+
+    // Both allocation and ownership transfer commit here. The caller has
+    // checked the spill limit, available bytes and maximum element count.
+    fn adopt(
+        &mut self,
+        mut raw: Vec<T>,
+        available: usize,
+        credit: usize,
+        mut reuse: Option<B>,
+    ) -> Result<B, Error> {
         // Every spill has a nonempty prefix. Keep the tail private and
         // initialized without invoking user Default while a charge is in flight.
-        input.append(&mut raw);
         if raw.len() != raw.capacity() {
             let pad = raw[0];
             raw.resize_with(raw.capacity(), || pad);

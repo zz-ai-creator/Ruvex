@@ -7,6 +7,7 @@ name = "complement"
 version = "0.1.0"
 dependencies = [
  "ruvex-kernel",
+ "ruvex-memory",
 ]
 
 [[package]]
@@ -20,4 +21,13 @@ name = "ruvex-kernel"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "ruvex-table",
 ]
+
+[[package]]
+name = "ruvex-memory"
+version = "0.1.0"
+
+[[package]]
+name = "ruvex-table"
+version = "0.1.0"

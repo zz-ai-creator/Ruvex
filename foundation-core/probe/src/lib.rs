@@ -36,3 +36,6 @@ pub fn measure(
     assert_eq!(different, 0);
     println!("{name},{arm},{operations},{reps},{retained},{expected},{elapsed}");
 }
+
+#[cfg(test)]
+mod runtime_storage;

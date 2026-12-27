@@ -31,6 +31,46 @@ cargo build --locked --offline --release --bins --features diagnostic-general
 Use a separate target for `--features diagnostic-general,telemetry`. Counter updates
 change execution costs. An all-features build must never supply performance samples.
 
+## Exponentiation and host conversion
+
+Use `Binary::Pow` for `**`. The [Number path](kernel/src/primitive/power.rs)
+handles signed zero, non-finite operands and exponent parity. The half
+power uses the safe `libm::sqrt` API (including hardware sqrt where
+available). Offline builds need `libm` 0.2.16 in the dependency cache.
+Cubes in the normal fast range round their full significand once.
+Small positive integer powers use exact products or extra significand
+bits with a midpoint check. General powers use [compile-time reduction
+tables](kernel/src/primitive/power/tables.rs) and carry low parts through
+rounding near a midpoint or a range boundary. Only the reciprocal case
+uses a runtime division in the kernel. General results can differ in the
+last bit across math implementations.
+
+The [BigInt path](kernel/src/bigint/power.rs) uses binary powering or direct
+bit placement and shares one work budget across the entire operation.
+A conservative upper bound allows products of up to 128 bits to use
+machine arithmetic. Tight budgets keep the per-product checks. A single
+set bit at an index from 64 through 2047 can use an immutable suffix
+of a static 8 KiB table. This storage does not count toward per-value
+heap capacity. Logical word and work limits still apply. A reusable
+destination can overwrite an existing owned vector when it has capacity.
+A negative BigInt exponent returns `bigint::Error::NegativeExponent`
+(RangeError in a JS host). A mixed Number and BigInt pair returns
+`Fault::Type`. A failing operation leaves `Destination::current()` intact.
+
+Use [Values](ops/src/lib.rs) for mixed inputs. `to_primitive_with` validates
+the input and calls the host only for an object. The host implements method
+lookup and invocation, including any observable effects. `unary_with`,
+`binary_with`, `relation_with` and `loose_equal_with` accept the same callback.
+Addition and loose equality use `Hint::Default`. Numeric operations and
+relations use `Hint::Number`. Explicit conversions may request `Hint::String`.
+The methods without callbacks return `Fault::ConversionRequired` when host
+code is needed. Keep all live references rooted across callbacks.
+
+The [comparison](ops/tests/interop.rs) and [overlapping copy](kernel/tests/typed.rs)
+regressions follow ECMAScript where QuickJS-NG 0.18.0 disagrees. They cover
+negative BigInt versus negative fraction, flat and rope string equality,
+BigInt ordering against a fractional rope, and typed views sharing a buffer.
+
 ## Storage contracts
 
 - [Identities](kernel/src/identity.rs) have a generative lifetime. A local key

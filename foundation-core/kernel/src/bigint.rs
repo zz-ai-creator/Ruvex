@@ -3,6 +3,7 @@
 //! failures. Integer arithmetic never uses floating point internally.
 use crate::primitive::{Binary, Unary};
 use alloc::vec::Vec;
+mod power;
 mod results;
 #[cfg(test)]
 mod stages;
@@ -28,6 +29,7 @@ pub enum Error {
     Limit,
     Allocation,
     DivisionByZero,
+    NegativeExponent,
     UnaryPlus,
     UnsignedRightShift,
     NonInteger,
@@ -38,7 +40,11 @@ pub enum Error {
 /// both input lengths, plus one per multiplication pair or 96 per division
 /// pair. Division keeps this conservative charge regardless of the number
 /// of quotient digits or corrections. Left shifts add the count of inserted
-/// whole words. This is a size bound, not a timer.
+/// whole words. Powers charge the two inputs once, then every square and
+/// product as a multiplication. For a power-of-two magnitude, direct bit
+/// placement instead charges one per inserted zero word. Trivial powers
+/// (exponent zero or one, base zero or ±1) pay only the input charge.
+/// This is a size bound, not a timer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub words: usize,
@@ -46,7 +52,11 @@ pub struct Limits {
 }
 
 impl Limits {
-    fn check(self, a: usize, b: usize, scale: u64) -> Result<(), Error> {
+    fn check(mut self, a: usize, b: usize, scale: u64) -> Result<(), Error> {
+        self.spend(a, b, scale)
+    }
+
+    fn spend(&mut self, a: usize, b: usize, scale: u64) -> Result<(), Error> {
         if a.max(b) > self.words {
             return Err(Error::Limit);
         }
@@ -57,9 +67,7 @@ impl Limits {
             .and_then(|n| n.checked_add(b as u64))
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::Limit)?;
-        if total > self.work {
-            return Err(Error::Limit);
-        }
+        self.work = self.work.checked_sub(total).ok_or(Error::Limit)?;
         Ok(())
     }
 }
@@ -156,10 +164,19 @@ impl<const N: usize> Buffers<N> {
         buf
     }
 }
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq)]
 enum Digits {
     Small([u32; 2]),
     Large(Vec<u32>),
+    // A normalized constant of at least three words. Only owned buffers
+    // may be used as mutable scratch or put into the recycling pool.
+    Shared(&'static [u32]),
+}
+
+impl PartialEq for Digits {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.words() == rhs.words()
+    }
 }
 
 impl Digits {
@@ -221,11 +238,14 @@ impl Digits {
         match self {
             Self::Small(a) => a,
             Self::Large(a) => a,
+            Self::Shared(_) => unreachable!("scratch must be writable"),
         }
     }
 
+    #[inline(always)]
     fn words(&self) -> &[u32] {
         match self {
+            Self::Shared(words) => words,
             Self::Small([0, 0]) => &[],
             Self::Small(a) if a[1] == 0 => &a[..1],
             Self::Small(a) => a,
@@ -248,6 +268,7 @@ impl Digits {
                 return Err(Error::Limit);
             }
             match &mut self {
+                Self::Shared(_) => unreachable!("scratch must be writable"),
                 Self::Small(a) if n < 2 => a[n] = carry,
                 Self::Small(a) => {
                     let mut next = Self::blank(pool, 3, limits)?;
@@ -500,6 +521,7 @@ impl BigInt {
         };
         if self.negative { -rounded } else { rounded }
     }
+    #[inline]
     pub fn words(&self) -> &[u32] {
         self.digits.words()
     }
@@ -508,13 +530,14 @@ impl BigInt {
         self.words().is_empty()
     }
 
+    #[inline]
     pub fn is_negative(&self) -> bool {
         self.negative
     }
 
     pub fn retained_bytes(&self) -> usize {
         match &self.digits {
-            Digits::Small(_) => 0,
+            Digits::Small(_) | Digits::Shared(_) => 0,
             Digits::Large(v) => v.capacity() * size_of::<u32>(),
         }
     }
@@ -540,6 +563,7 @@ impl BigInt {
                 // Negation preserves the normalized magnitude, including zero.
                 let digits = match &self.digits {
                     Digits::Small(a) => Digits::Small(*a),
+                    Digits::Shared(a) => Digits::Shared(a),
                     Digits::Large(a) => {
                         let mut copy = pool.take();
                         copy.try_reserve_exact(a.len())
@@ -645,7 +669,7 @@ impl BigInt {
         pool: &mut Buffers<N>,
     ) -> Result<Self, Error> {
         use Binary::*;
-        if !matches!(op, And | Or | Xor | Left | Right) {
+        if !matches!(op, And | Or | Xor | Left | Right | Pow) {
             limits.check(
                 self.words().len(),
                 rhs.words().len(),
@@ -655,6 +679,7 @@ impl BigInt {
         match op {
             Add | Subtract => self.sum(pool, rhs, op == Subtract, limits),
             Multiply => self.product(pool, rhs, limits),
+            Pow => self.power_in(rhs, limits, pool),
             Remainder if N == 0 => {
                 let mut value = Self::from_i64(0);
                 self.divide_into::<false>(rhs, &mut Self::from_i64(0), &mut value, limits)?;
@@ -775,7 +800,7 @@ impl BigInt {
                 }
                 v
             }
-            Digits::Small(_) => {
+            Digits::Small(_) | Digits::Shared(_) => {
                 let mut buf = spare.take();
                 buf.try_reserve_exact(cap).map_err(|_| Error::Allocation)?;
                 dst.digits = Digits::Large(buf);
@@ -1572,7 +1597,7 @@ impl BigInt {
                 }
                 v
             }
-            Digits::Small(_) => {
+            Digits::Small(_) | Digits::Shared(_) => {
                 let mut buf = spare.take();
                 buf.try_reserve_exact(capacity)
                     .map_err(|_| Error::Allocation)?;

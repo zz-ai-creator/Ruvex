@@ -4,6 +4,7 @@
 //! Conversion order, concatenation, loose equality and BigInt operations
 //! belong to the enclosing operator.
 use crate::{numeric, value::Scalar};
+mod power;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -116,6 +117,7 @@ pub enum Binary {
     Left,
     Right,
     LogicalRight,
+    Pow,
 }
 
 impl Binary {
@@ -136,6 +138,7 @@ impl Binary {
             Self::Left => f64::from(to_int32(x).wrapping_shl(to_uint32(y))),
             Self::Right => f64::from(to_int32(x).wrapping_shr(to_uint32(y))),
             Self::LogicalRight => f64::from(to_uint32(x).wrapping_shr(to_uint32(y))),
+            Self::Pow => power::pow(x, y),
         }
     }
 

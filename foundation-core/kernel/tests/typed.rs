@@ -301,6 +301,17 @@ fn overlapping_memmoves_preserve_original_bytes_and_endian() {
 }
 
 #[test]
+fn overlapping_uint8_to_clamped_uses_the_original_source() {
+    // SetTypedArrayFromTypedArray reads a snapshot even for equal-width kinds.
+    let mut buffer = Buffer::new(4, 4).unwrap();
+    buffer.as_bytes_mut().copy_from_slice(&[1, 2, 3, 4]);
+    let src = Region::new(Uint8, Little, 0, 3);
+    let dst = Region::new(Uint8Clamped, Little, 1, 3);
+    buffer.copy(dst, src, 3).unwrap();
+    assert_eq!(buffer.as_bytes(), &[1, 1, 2, 3]);
+}
+
+#[test]
 fn overlapping_conversions_have_bounded_scratch_and_atomic_errors() {
     let mut b = Buffer::new(16, 16).unwrap();
     b.as_bytes_mut()[..4].copy_from_slice(&[1, 2, 3, 255]);

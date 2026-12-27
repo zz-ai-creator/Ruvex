@@ -22,6 +22,7 @@ fn destination_matches_owned_results() {
                     Add,
                     Subtract,
                     Multiply,
+                    Pow,
                     Divide,
                     Remainder,
                     And,

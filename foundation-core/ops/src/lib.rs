@@ -55,6 +55,7 @@ pub struct Limits {
 pub enum Hint {
     Default,
     Number,
+    String,
 }
 
 pub struct Values<'d, L: Layout<'d>> {
@@ -157,6 +158,28 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             _ => op.checked(x, y).map_err(|_| Error::Invalid),
         }
     }
+    /// Pass primitives through unchanged. For an object, the host performs
+    /// ToPrimitive with the requested hint, including any method lookups.
+    /// A callback error or non-primitive result never triggers a second call.
+    #[inline]
+    pub fn to_primitive_with(
+        &mut self,
+        value: Scalar<'d>,
+        hint: Hint,
+        mut convert: impl FnMut(&mut Self, Local<'d>, Hint) -> Result<Scalar<'d>, Fault>,
+    ) -> Result<Scalar<'d>, Fault> {
+        self.validate(value)?;
+        let Scalar::Object(id) = value else {
+            return Ok(value);
+        };
+        let result = convert(self, id, hint)?;
+        if matches!(result, Scalar::Object(_)) {
+            return Err(Fault::Type);
+        }
+        self.validate(result)?;
+        Ok(result)
+    }
+
     fn number(&self, v: Scalar<'d>) -> Result<f64, Fault> {
         Ok(match v {
             Scalar::Number(n) => n,
@@ -221,10 +244,21 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     }
     #[inline]
     pub fn unary(&mut self, op: Unary, x: Scalar<'d>) -> Result<Scalar<'d>, Fault> {
+        self.unary_with(op, x, |_, _, _| Err(Fault::ConversionRequired))
+    }
+    /// Convert an object with the number hint before dispatching to Number
+    /// or BigInt. The operator still determines whether BigInt is allowed.
+    #[inline]
+    pub fn unary_with(
+        &mut self,
+        op: Unary,
+        x: Scalar<'d>,
+        convert: impl FnMut(&mut Self, Local<'d>, Hint) -> Result<Scalar<'d>, Fault>,
+    ) -> Result<Scalar<'d>, Fault> {
         if let Scalar::Number(n) = x {
             return Ok(Scalar::Number(op.apply(n)));
         }
-        self.validate(x)?;
+        let x = self.to_primitive_with(x, Hint::Number, convert)?;
         if let Scalar::BigInt { .. } = x {
             let result = self.resolve(x)?.unary(op, self.limits.integer)?;
             return Ok(self.integer(result)?);
@@ -269,17 +303,7 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
         } else {
             Hint::Number
         };
-        let mut primitive = |this: &mut Self, v| {
-            this.validate(v)?;
-            let Object(k) = v else { return Ok(v) };
-            let result = convert(this, k, hint)?;
-            if matches!(result, Object(_)) {
-                return Err(Fault::Type);
-            }
-            this.validate(result)?;
-            Ok(result)
-        };
-        let a = primitive(self, x)?;
+        let a = self.to_primitive_with(x, hint, &mut *convert)?;
         let to_numeric = |this: &Self, v| {
             if matches!(v, BigInt { .. }) {
                 Ok(v)
@@ -292,16 +316,21 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
         } else {
             to_numeric(self, a)?
         };
-        let b = primitive(self, y)?;
-        if op == Binary::Add {
+        let b = self.to_primitive_with(y, hint, convert)?;
+        if matches!(y, Object(_)) {
+            // Host code on the right may have collected the left result.
+            self.validate(a)?;
+        }
+        let a = if op == Binary::Add {
             match (a, b) {
                 (String(l), String(r)) => return Ok(String(self.text.join(l, r)?)),
                 (String(text), v) => return self.concat_primitive(text, v, false).map(String),
                 (v, String(text)) => return self.concat_primitive(text, v, true).map(String),
-                _ => {}
+                _ => to_numeric(self, a)?,
             }
-        }
-        let a = to_numeric(self, a)?;
+        } else {
+            a // Already converted before observing the right operand.
+        };
         let b = to_numeric(self, b)?;
         match (a, b) {
             (Number(a), Number(b)) => Ok(Number(op.apply(a, b))),
@@ -336,11 +365,11 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     /// for objects when identity, null and undefined cannot decide it.
     pub fn loose_equal(&self, a: Scalar<'d>, b: Scalar<'d>) -> Result<bool, Fault> {
         use Scalar::*;
-        self.validate(a)?;
-        self.validate(b)?;
         if primitive::Kind::of(a) == primitive::Kind::of(b) {
             return Ok(self.equals(Equality::Strict, a, b)?);
         }
+        self.validate(a)?;
+        self.validate(b)?;
         Ok(match (a, b) {
             (Null, Undefined) | (Undefined, Null) => true,
             (Null | Undefined, _) | (_, Null | Undefined) => false,
@@ -352,11 +381,59 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
         })
     }
 
+    /// Object identity and comparisons with null or undefined need no host
+    /// code. Otherwise at most one operand requires the default hint.
+    pub fn loose_equal_with(
+        &mut self,
+        a: Scalar<'d>,
+        b: Scalar<'d>,
+        convert: impl FnMut(&mut Self, Local<'d>, Hint) -> Result<Scalar<'d>, Fault>,
+    ) -> Result<bool, Fault> {
+        use Scalar::*;
+        let (object, other) = match (a, b) {
+            (Object(_), Object(_)) | (Null | Undefined, _) | (_, Null | Undefined) => {
+                return self.loose_equal(a, b);
+            }
+            (Object(_), _) => (a, b),
+            (_, Object(_)) => (b, a),
+            _ => return self.loose_equal(a, b),
+        };
+        // Check both operands before host effects. loose_equal checks the
+        // unconverted one again afterwards in case the host reclaimed it.
+        self.validate(other)?;
+        let primitive = self.to_primitive_with(object, Hint::Default, convert)?;
+        self.loose_equal(primitive, other)
+    }
+
+    /// All four relations convert in source order. Both primitive results
+    /// are needed before choosing string, BigInt or Number comparison.
+    pub fn relation_with(
+        &mut self,
+        op: Relation,
+        x: Scalar<'d>,
+        y: Scalar<'d>,
+        mut convert: impl FnMut(&mut Self, Local<'d>, Hint) -> Result<Scalar<'d>, Fault>,
+    ) -> Result<bool, Fault> {
+        if !matches!(x, Scalar::Object(_)) && !matches!(y, Scalar::Object(_)) {
+            return self.relation(op, x, y);
+        }
+        let a = self.to_primitive_with(x, Hint::Number, &mut convert)?;
+        let b = self.to_primitive_with(y, Hint::Number, convert)?;
+        if matches!(y, Scalar::Object(_)) {
+            self.validate(a)?;
+        }
+        self.compare_validated(op, a, b)
+    }
+
     /// Mixed BigInt comparisons require exact rational or integer text
     /// comparison. Never round a BigInt through binary64 to answer them.
     pub fn relation(&self, op: Relation, x: Scalar<'d>, y: Scalar<'d>) -> Result<bool, Fault> {
         self.validate(x)?;
         self.validate(y)?;
+        self.compare_validated(op, x, y)
+    }
+
+    fn compare_validated(&self, op: Relation, x: Scalar<'d>, y: Scalar<'d>) -> Result<bool, Fault> {
         use Scalar::*;
         let ordering = match (x, y) {
             (String(a), String(b)) => self

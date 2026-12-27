@@ -66,6 +66,7 @@ impl<const N: usize> Destination<N> {
                 limits,
             )?,
             Left | Right => x.shift_into(y, op == Left, &mut self.value, limits)?,
+            Pow => x.power_into(y, limits, &mut self.value, &mut self.spare)?,
             Add | Subtract | Multiply => x.arithmetic_into(
                 match op {
                     Add => Arithmetic::Add,

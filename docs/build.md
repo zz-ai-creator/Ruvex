@@ -277,15 +277,15 @@ Place the pinned tests.tar.gz and matching cases.jsonl under target/work/test262
 | L1 | `python -B tools/validate.py 1 crates/calendar/src/lib.rs` | Owner tests or a selected integration target |
 | L2 | `python -B tools/validate.py 2 crates/calendar/src/lib.rs` | Reverse dependency tests and applicable host-memory profiles |
 | L3 | `python -B tools/validate.py 3` | Local workspace matrix, isolated checks, auxiliary tests, CLI and documentation. Run the CI checks for differential suites, lint and target checks as well. |
-| L4 | Check workflow on mainline, weekly schedule, manual dispatch and release | Full matrix including native and WASI execution, frozen suites and build audits |
+| L4 | Check workflow on pull requests, weekly schedule, manual dispatch and published releases | Full matrix including native and WASI execution, frozen suites and build audits |
 
 Use `python -B tools/workspace.py impact --affected crates/calendar/src/lib.rs` to inspect the graph. For a single familiar target use its Cargo alias directly. Avoid repeating the same target through both entry points. Every pull request runs the shipping checks, full inventory and image execution jobs. Superseded pull requests are cancelled.
 
 ## Acceptance and cost
 
-Batch related changes before pushing. The Check workflow runs on mainline pushes, pull requests, releases, weekly and manual triggers. Feature branch pushes use the pull request run to avoid duplicates. The acceptance job checks all required results, including the merged ledger. Fix failures first and verify the replacement revision. Only a green acceptance job closes a stage.
+Branch pushes do not trigger Check directly. Pushing commits to an open pull request still triggers its pull request checks. To validate a specific mainline revision, run **Actions → Check → Run workflow** on `master_dev` while that revision is at the branch tip. Check also runs weekly and when a release is published. The acceptance job checks all required results, including the merged ledger. Fix failures first and verify the replacement revision. Only a green acceptance job closes a stage.
 
-The previous successful mainline push supplies the comparison artifact. Missing or expired artifacts, pin changes and incomplete ledgers fail closed. Preserve an approved baseline before changing the pin. The trend report contains the last 30 measurements and exact regressions and gains. A new fault cannot be offset by another gain. Known mismatches remain visible. The workflow retains this artifact for 90 days subject to repository limits.
+The latest earlier successful manual or scheduled run on `master_dev` supplies the comparison artifact. Historical successful push runs on that branch remain eligible. Missing or expired artifacts, pin changes and incomplete ledgers fail closed. Preserve an approved baseline before changing the pin. The trend report contains the last 30 measurements and exact regressions and gains. A new fault cannot be offset by another gain. Known mismatches remain visible. The workflow retains this artifact for 90 days subject to repository limits.
 
 CLI trend samples include process launch, compilation and execution of a verified integer loop, with one warmup and seven timed runs. Job wall time includes runner setup. Rounded minutes by OS count only jobs completed at inventory time. Check the final Actions usage view for actual consumption and account allowances. macOS and Windows capacity is reserved for platform-specific execution and shipping checks. The eight Linux partitions share a single host build. Parallel execution reduces latency while adding setup and artifact transfer overhead. Keep fixed-hardware performance gates separate.
 
@@ -307,7 +307,7 @@ Use the host's `--source-only` option to diagnose scripts and module graphs with
 
 Compare with `--source-functions` to additionally allow retained function and class spans up to 256 KiB each. The aggregate retained text limit remains 1 MiB. Both source profiles preserve the primary heap, work and scheduling budgets.
 
-On a push to `master_dev`, the **Check** workflow automatically replays the full edition limit cohort when the trend gate finds a new edition limit, including a previously passing mode that hit a limit. For other investigations, enable **Replay resource-limited ECMAScript modes after the primary run** on a manual dispatch to diagnose the merged ledger. Eight parallel partitions reuse the same host, input archive and index. The replay runs even if the subsequent trend gate rejects the primary results. The separate `conformance-diagnostics` artifact contains the verified replay ledger and summary. Supplemental matches never replace primary results or clear an acceptance failure.
+On manual and scheduled runs on `master_dev`, the **Check** workflow automatically replays the full edition limit cohort when the trend gate finds a new edition limit, including a previously passing mode that hit a limit. For other investigations, enable **Replay resource-limited ECMAScript modes after the primary run** on a manual dispatch to diagnose the merged ledger. Eight parallel partitions reuse the same host, input archive and index. The replay runs even if the subsequent trend gate rejects the primary results. The separate `conformance-diagnostics` artifact contains the verified replay ledger and summary. Supplemental matches never replace primary results or clear an acceptance failure.
 
 Replay historical resource limits from a complete merged baseline with a fresh host.
 

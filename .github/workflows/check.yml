@@ -1,7 +1,5 @@
 name: Check
 on:
-  push:
-    branches: [master_dev]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -547,12 +545,18 @@ jobs:
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Locate previous successful mainline acceptance
         id: baseline
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           runs="repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs"
-          base=$(gh api "$runs?branch=master_dev&event=push&status=success&per_page=100" |
-            jq -er --argjson n "$GITHUB_RUN_NUMBER" '[.workflow_runs[] | select(.run_number < $n)] | max_by(.run_number).id')
+          # Keep historical push baselines eligible during the transition.
+          base=$(gh api --paginate "$runs?branch=master_dev&status=success&per_page=100" |
+            jq -ser --argjson n "$GITHUB_RUN_NUMBER" '
+              [.[].workflow_runs[]
+               | select(.run_number < $n)
+               | select(.event == "workflow_dispatch" or .event == "schedule" or .event == "push")]
+              | max_by(.run_number).id')
           echo "id=$base" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > target/work/jobs.json
       - uses: actions/download-artifact@v4
@@ -572,7 +576,7 @@ jobs:
         shell: bash
       - name: Detect new edition limits after the trend gate
         id: diagnose
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/master_dev' && steps.merge.outputs.ready == 'true' }}
+        if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/master_dev' && steps.merge.outputs.ready == 'true' }}
         shell: python
         run: |
           import json, os

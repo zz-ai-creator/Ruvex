@@ -32,6 +32,13 @@ def metadata():
         ["cargo", "metadata", "--format-version", "1", *FLAGS], cwd=ROOT))
 
 
+def member_packages(manifest):
+    """List workspace members without resolving their external dependencies."""
+    return json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps",
+         *FLAGS, "--manifest-path", manifest], cwd=ROOT))["packages"]
+
+
 def validate(data):
     """Fail closed on an unreviewed edge, including dev, build and target edges."""
     paths = {key: (ROOT / folder).resolve() for key, folder in DIRS.items()}
@@ -187,11 +194,8 @@ def auxiliary_commands(paths, action, affected):
         elif paths_here != examples:
             yield base + ["--all-targets"]
         else:
-            info = json.loads(subprocess.check_output(
-                ["cargo", "metadata", "--format-version", "1", "--no-deps",
-                 *FLAGS, "--manifest-path", manifest], cwd=ROOT))
             names = {Path(t["src_path"]).resolve().relative_to(ROOT): t["name"]
-                     for pkg in info["packages"] for t in pkg["targets"]
+                     for pkg in member_packages(manifest) for t in pkg["targets"]
                      if "example" in t["kind"]}
             if examples <= names.keys():
                 yield base + [a for name in sorted({names[p] for p in examples})

@@ -1,9 +1,21 @@
 import re
 import unittest
 from copy import deepcopy
+from functools import cache
 import documentation
 import workspace as ws
 import build_probe
+
+
+@cache
+def member_names(manifest):
+    return frozenset(p["name"] for p in ws.member_packages(manifest))
+
+
+def documented_packages(page):
+    # Match Cargo's manifest search when running a guide's commands in its directory.
+    manifest = next(d / "Cargo.toml" for d in page.parents if (d / "Cargo.toml").is_file())
+    return member_names(manifest)
 
 
 class Graph(unittest.TestCase):
@@ -27,13 +39,21 @@ class Graph(unittest.TestCase):
             self.assertEqual(set() if deps == "none" else set(deps.split(", ")), ws.ALLOWED[name], name)
 
     def test_documented_workspace_packages(self):
-        packages = {p["name"] for p in self.data["packages"]}
         for page in documentation.pages():
             for command in re.findall(r"\bcargo [^\n`]+", page.read_text(encoding="utf8")):
                 if "--manifest-path" in command:
                     continue
                 for name in re.findall(r"(?:-p |--package[= ])([\w-]+)", command):
-                    self.assertIn(name, packages, f"{page.name}: {command}")
+                    self.assertIn(name, documented_packages(page), f"{page.relative_to(ws.ROOT)}: {command}")
+
+    def test_documented_package_scope(self):
+        root = documented_packages(ws.ROOT / "docs/build.md")
+        foundation = documented_packages(ws.ROOT / "foundation-core/README.md")
+        self.assertIn("ruvex-cli", root)
+        self.assertNotIn("ruvex-cli", foundation)
+        self.assertIn("ruvex-kernel", foundation)
+        self.assertNotIn("ruvex-kernel", root)
+        self.assertNotIn("ryu-js", foundation)
 
     def test_documented_alias_targets(self):
         config = (ws.ROOT / ".cargo/config.toml").read_text(encoding="utf8")

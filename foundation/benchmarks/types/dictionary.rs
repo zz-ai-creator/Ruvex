@@ -83,10 +83,11 @@ fn scan_rows<'d, L: ruvex_kernel::value::Layout<'d>, const N: usize>(
         .unwrap()
 }
 
-fn linear_scan<'d, L: ruvex_kernel::value::Layout<'d>>(
+fn visit_scan<'d, L: ruvex_kernel::value::Layout<'d>>(
     store: &mut Objects<'d, L>,
     rows: &[ruvex_kernel::identity::Local<'d>],
     atoms: &field_driver::Atoms<'d>,
+    _: bool,
 ) -> u64 {
     use field_driver::{bits, fold};
     let plan = store.linearize();

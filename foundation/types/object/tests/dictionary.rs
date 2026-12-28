@@ -258,6 +258,11 @@ fn churn<'d, L: Layout<'d>>(d: &mut Domain<'d>, maintain: bool) {
             for &k in &keys {
                 let value = expected.iter().find(|e| e.0 == k).map(|e| e.1);
                 assert_eq!(fields.get(k), Ok(value));
+                let borrowed = fields.get_ref(k).unwrap().map(|field| {
+                    assert_eq!(field.key(), k);
+                    field.value().unwrap()
+                });
+                assert_eq!(borrowed, value);
                 assert_eq!(store.get(row, k), Ok(value));
             }
         }

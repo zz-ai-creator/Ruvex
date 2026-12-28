@@ -1,5 +1,8 @@
 # Foundations measurement protocol
 
+[Direct Object](DIRECT_ORDER.md) compares shared names and ordered slot reuse.
+[Original Direct Object](DIRECT_OBJECT.md) records the private pair design.
+
 ## Build isolation
 
 Run Python commands from the directory containing this guide. Use absolute
@@ -949,16 +952,79 @@ This is a storage policy comparison without a native engine reference.
 
 ### Separating traversal costs
 
-Set `FIELD_SCAN_PARTS` to an unsigned rotation (0 through 3) with
+For a separate [physical-order control](SLOT_ACCESS.md) build the
+flexible probe with `FIELD_PHYSICAL_SCAN=1` and `FIELD_DIRECT_PASSES=1`.
+Leave both scalar and linear controls unset. Use this control only when
+the input is every live receiver in arena order. Verify the ordered
+digest against the handle version. Unset the physical option for
+permutations, subsets, duplicate handles and the primary comparison.
+
+For `flexible`, the default timed scan calls the [read-only visitor](ORDERED_VISIT.md).
+Set `FIELD_ITER_SCAN=1` alone to retain the pull iterator or
+`FIELD_LINEAR_SCAN=1` alone to compact the order logs once inside the timer.
+Keep these controls separate from per-name lookup. For example, build
+`foundation-probe --bin flexible` with `FIELD_INLINE=4`, `FIELD_BRANCHES=4`
+and features `diagnostic-general`. Run `flexible SEED ATOM_BASE --split-delete mixed`
+using the first line from the matching native control as ATOM_BASE.
+Add `table-atoms` for the single-lifetime registry comparison.
+
+Build `flexible` with `FIELD_DIRECT_PASSES=1` to time one traversal of each
+receiver in the [direct access comparison](DIRECT_ACCESS.md). The default
+is 32. This compile-time option affects the visitor and its linearized
+control in `--split-delete`. Leave iterator, lookup, projection and batch
+options unset. Use the same pass count for the native digest loop, then
+compare all output digests before pairing measurements. A single visit
+can follow earlier untimed correctness checks. It measures a pass without
+preparation and does not imply an empty hardware cache.
+
+The flexible direct scan borrows the matching name and cell and checks
+its number projection. Build with `FIELD_SCALAR_SCAN=1` to compare full
+scalar decoding on the same store. Leave it unset for the direct
+projection. Neither setting changes the prepared or linearized modes.
+See [direct field reads](FIELD_REFS.md) for results and limitations.
+
+Use `FIELD_PREPARE_SCAN=rows`, `fields`, `atoms` or `tokens` with the flexible
+binary. The [field access comparison](FIELD_ACCESS.md) tests receiver
+views and full keys paired with borrowed cells. Both resolve names at
+visit time. The [atom batches](BORROWED_FIELDS.md) borrow resolved
+names and cells or place checked payloads next to encoded cells.
+Every mode includes preparation and destruction in the timer.
+The [direct receiver study](DIRECT_SLOTS.md) compares both bound name modes
+with unprepared visits. It separates full scalar decoding from numeric
+projection and reports temporary space independently of receiver storage.
+The [small-object results](SMALL_SCANS.md) separate the frozen borrowed
+control from the frozen direct visitor.
+The [borrowed receiver comparison](RECEIVER_LAYOUT.md) uses
+`FIELD_PREPARE_SCAN=rows` with rebuild intervals of 1, 4 and 32 passes.
+Keep these comparisons separate from the one-pass direct scan.
+The [first-edit measurements](FIRST_EDIT.md) compare both batch forms
+against their corresponding iterators. For launch sensitivity, record the
+first width in the process separately from the first width-one case.
+Repeat with `FIELD_REVERSE_WIDTHS=1` and `FIELD_REVERSE_STRIDES=1`.
+Keep runs from stable and freshly copied executable paths separate.
+With `FIELD_SCAN_REBUILD=fresh`, set `FIELD_SCAN_PASSES` to 1, 2, 4, 8, 16
+or 32. Each run still performs 32 scans. A value of 1 rebuilds before
+each scan. With neither rebuild nor passes set, one batch spans all 32
+passes. Use `FIELD_PROJECT_BYTES=1` for the peak retained capacity of
+these temporary buffers. Keep this separate from store capacity.
+
+Set `FIELD_SCAN_PARTS` to an unsigned rotation (0 through 4) with
 `--split-delete` and the default sequential scan. Leave all alternate
 scan modes unset. For each input row the driver emits a separate stderr
 line with four elapsed nanoseconds followed by four digests, each group
 in brackets. The order of the columns is fixed even as timing order rotates.
+These controls use key and entry iterators. Their timings cannot be
+subtracted to estimate the cost of individual steps of the direct visitor.
 
 1. Visit keys in insertion order and fold one plus the symbol flag.
 2. Resolve keys in the atom owner and fold their payloads.
 3. Consume entries and fold just the numeric value bits.
 4. Consume entries and fold both resolved payload and numeric bits.
+
+A second stderr line, `count NANOSECONDS DIGEST`, reports a fifth timed
+control that folds checked view lengths without consuming any field.
+The four original parts use the external enumeration APIs. The timed
+default scan uses the selected store's ordinary scan path.
 
 Each phase repeats 32 times. The two component checksums must sum modulo
 2^64 to the complete checksum for each receiver and for the full batch.

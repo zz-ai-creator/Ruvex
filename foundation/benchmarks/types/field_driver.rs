@@ -13,6 +13,11 @@
 //! unknown-width construction. Otherwise quotas are tight per case.
 //! Rust scans use ordered entries and atom resolution. FIELD_LOOKUP_SCAN
 //! repeats name lookup for each key as a secondary comparison.
+//! Flexible uses the read-only visitor by default. FIELD_ITER_SCAN keeps
+//! the external iterator control and FIELD_LINEAR_SCAN includes compaction.
+//! FIELD_PREPARE_SCAN=fields holds keys and borrowed cells for repeated reads.
+//! FIELD_PREPARE_SCAN=rows, atoms or tokens borrows receivers, binds
+//! references or stores checked payloads with their cells for repeated scans.
 //! The C scan accesses the stored atom and property pair directly.
 use super::{Objects, limits};
 use ruvex_kernel::{
@@ -301,8 +306,11 @@ impl<'d, L: Layout<'d>> Batch<'d, L> {
                 self.digest(row, atoms)
             );
         }
-        let mut elapsed = [0; 4];
-        let mut results = [0u64; 4];
+        // The count-only control consumes a checked view without walking
+        // the fields. It includes the fold and is not an additive intercept.
+        let count = |this: &Self, row| this.store.fields(row).unwrap().entries().len() as u64;
+        let mut elapsed = [0; 5];
+        let mut results = [0u64; 5];
         macro_rules! time_scan {
             ($i:expr, $part:expr) => {{
                 let start = Instant::now();
@@ -319,17 +327,19 @@ impl<'d, L: Layout<'d>> Batch<'d, L> {
                 results[$i] = total;
             }};
         }
-        for offset in 0..4 {
-            match (rotation + offset) & 3 {
+        for offset in 0..5 {
+            match (rotation % 5 + offset) % 5 {
                 0 => time_scan!(0, order),
                 1 => time_scan!(1, names),
                 2 => time_scan!(2, values),
-                _ => time_scan!(3, |this: &Self, row| this.digest(row, atoms)),
+                3 => time_scan!(3, |this: &Self, row| this.digest(row, atoms)),
+                _ => time_scan!(4, count),
             }
         }
         assert_eq!(results[1].wrapping_add(results[2]), expected);
         assert_eq!(results[3], expected);
-        eprintln!("parts {elapsed:?} {results:?}");
+        eprintln!("parts {:?} {:?}", &elapsed[..4], &results[..4]);
+        eprintln!("count {} {}", elapsed[4], results[4]);
     }
 
     fn checksum(&self, atoms: &Atoms<'d>) -> u64 {
@@ -397,6 +407,11 @@ impl<'d, L: Layout<'d>> Batch<'d, L> {
         let rebuild = std::env::var("FIELD_SCAN_REBUILD").ok();
         let passes = scan_passes().unwrap_or(if rebuild.is_some() { 4 } else { 32 });
         let linear = std::env::var_os("FIELD_LINEAR_SCAN").is_some();
+        let direct = matches!(
+            env!("CARGO_BIN_NAME"),
+            "flexible" | "direct" | "sequence_object"
+        ) && !self.lookup_scan
+            && std::env::var_os("FIELD_ITER_SCAN").is_none();
         let group = std::env::var("FIELD_SCAN_GROUP").ok();
         let interleave = std::env::var_os("FIELD_INTERLEAVE_SCAN").is_some();
         let project = std::env::var_os("FIELD_PROJECT_SCAN").is_some();
@@ -444,8 +459,8 @@ impl<'d, L: Layout<'d>> Batch<'d, L> {
                 rebuild.as_deref(),
                 passes,
             );
-        } else if linear {
-            scanned = super::linear_scan(&mut self.store, &self.rows, atoms);
+        } else if linear || direct {
+            scanned = super::visit_scan(&mut self.store, &self.rows, atoms, linear);
         } else if interleave {
             scanned = match group.as_deref() {
                 Some("2") => self.interleaved::<2>(atoms),
@@ -740,6 +755,17 @@ pub(super) fn run() -> Result<(), &'static str> {
     {
         return Err("choose a power of two from 1 to 32 with fresh or reuse");
     }
+    let borrowed = prepared && env!("CARGO_BIN_NAME") == "flexible";
+    if borrowed
+        && (!matches!(
+            std::env::var("FIELD_PREPARE_SCAN").as_deref(),
+            Ok("rows" | "fields" | "atoms" | "tokens")
+        ) || std::env::var_os("FIELD_ITER_SCAN").is_some()
+            || std::env::var_os("FIELD_SCAN_PARTS").is_some()
+            || std::env::var("FIELD_SCAN_REBUILD").as_deref() == Ok("reuse"))
+    {
+        return Err("borrowed scans require rows, fields, atoms or tokens and fresh views");
+    }
     let interleaved = std::env::var_os("FIELD_INTERLEAVE_SCAN").is_some();
     let linear = std::env::var_os("FIELD_LINEAR_SCAN").is_some();
     if std::env::var_os("FIELD_SCAN_GROUP").is_some()
@@ -756,6 +782,7 @@ pub(super) fn run() -> Result<(), &'static str> {
             mode,
             Mode::Default | Mode::Growth(_) | Mode::Mixed { .. } | Mode::Sharing
         ) || !(env!("CARGO_BIN_NAME") == "dictionary"
+            || borrowed
             || (linear && env!("CARGO_BIN_NAME") == "flexible"))
             || [prepared, interleaved, linear]
                 .into_iter()

@@ -10,6 +10,14 @@ Start with the [module guide](docs/MODULES.md) for independent builds and
 replacement checks. The [build and execution comparison](docs/MODULES.md#split-workspace-measurements)
 covers warm and clean builds, throughput and peak memory. See [runtime storage](docs/RUNTIME.md) and
 [component measurements](docs/REUSE.md) for ownership, budgets and timing.
+[Plain Object](docs/PLAIN_OBJECT.md) measures the cost of adding mutable own data to a checked read.
+[Access site selection](docs/ACCESS_SITES.md) compares ordinary and guarded native lookups.
+[Direct Object](docs/DIRECT_ORDER.md) compares shared names and ordered slot reuse.
+[Original Direct Object](docs/DIRECT_OBJECT.md) records the private pair design.
+[Dynamic containers](docs/LIFECYCLE.md) covers lifecycle costs and growth tails.
+[Capacity profiles](docs/PROFILES.md) compares Throughput, Balanced and Compact.
+[Earlier capacity measurements](docs/CAPACITY.md) cover growth, slot reuse and peak costs.
+
 [Frozen Runtime and validation](docs/FROZEN.md) describes the storage boundary and verification protocol.
 [Sequence contracts and comparisons](docs/SEQUENCES.md) covers owner selection and migration.
 [Runtime collections](docs/COLLECTIONS.md) describes bounded vectors, scratch storage and measured replacement choices.
@@ -17,6 +25,19 @@ covers warm and clean builds, throughput and peak memory. See [runtime storage](
 measurements and remaining regressions.
 [Consumer evaluation](docs/KERNELS.md) compares borrowed text, scratch reuse,
 registry lookups and independent integer results against the frozen Runtime.
+[Borrowed object views](docs/BORROWED_FIELDS.md) covers repeated traversal, name binding and structural limits.
+[Small-object scans](docs/SMALL_SCANS.md) compares borrowed fields with contiguous tokens and encoded cells.
+[First edits and repeated scans](docs/FIRST_EDIT.md) separates cold edits, binding and traversal costs.
+[Direct access](docs/DIRECT_ACCESS.md) compares one pass with repeated traversal and two atom lifetimes.
+[Borrowed receivers](docs/RECEIVER_LAYOUT.md) measures the cost of saving and replaying checked views.
+[Direct field reads](docs/FIELD_REFS.md) compares checked slot projections with full scalar reads.
+[Borrowed slots](docs/SLOT_ACCESS.md) covers receiver order, atom lifetimes and projection costs.
+[Direct receiver access](docs/DIRECT_SLOTS.md) compares one-pass visits, resolved names and full value decoding.
+[Direct and retained field access](docs/FIELD_ACCESS.md) compares short visits with borrowed value addresses.
+
+[Object layout and scan locality](docs/FIELD_LOCALITY.md) compares shared keys, inline values and mutation costs.
+
+[Ordered field traversal](docs/ORDERED_VISIT.md) covers read-only scans, atom ownership and native comparisons.
 [Adaptive object storage](docs/ADAPTIVE.md) compares named property construction,
 layout sharing, editing and enumeration across four storage choices.
 
@@ -235,7 +256,7 @@ BigInt ordering against a fractional rope, and typed views sharing a buffer.
   tracks moved and missing fields. The first four distinct edits need no
   order allocation. Larger edit sets use inverse ranks and an order log.
   New names after an interior deletion or after reaching a shared layout
-  quota go into a private index. The first two private names and a free
+  quota go into a private index. The first three private names and a free
   slot identifier fit in one optional allocation. More names move to an
   ordered table. Growing only the entry buffer preserves the bucket
   indices. The receiver keeps its existing value buffer across these

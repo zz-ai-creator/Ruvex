@@ -31,6 +31,7 @@ fn holes<'d, L: Layout<'d>>(d: &mut Domain<'d>) {
     assert_eq!(a.populated(), 0);
     assert!(!a.is_empty());
     assert_eq!(a.push(Undefined), Err(Error::Limit));
+    assert!(matches!(a.get_ref(u32::MAX), Err(Error::Invalid)));
     assert_eq!(a.get(u32::MAX), Err(Error::Invalid));
     assert_eq!(a.has(u32::MAX), Err(Error::Invalid));
     assert_eq!(a.set(u32::MAX, Null), Err(Error::Invalid));
@@ -226,8 +227,8 @@ fn tracing_checks_kind_generation_and_duplicate_roots() {
     });
 }
 
-fn differential<'d, L: Layout<'d>>(d: &mut Domain<'d>) {
-    let mut a = Array::<L>::new(d, limits(137, 256, 256)).unwrap();
+fn differential<'d, L: Layout<'d>, P: ruvex_memory::Profile>(d: &mut Domain<'d>) {
+    let mut a = Array::<L, P>::new(d, limits(137, 256, 256)).unwrap();
     let mut model = BTreeMap::new();
     let mut length = 0;
     let mut seed = 0xd0f2_197bu32;
@@ -262,6 +263,19 @@ fn differential<'d, L: Layout<'d>>(d: &mut Domain<'d>) {
         }
         assert_eq!((a.len(), a.populated()), (length, model.len()));
         same(a.get(k).unwrap(), model.get(&k).copied());
+        let slot = a.get_ref(k).unwrap();
+        same(slot.map(|v| v.value().unwrap()), model.get(&k).copied());
+        if let Some(slot) = slot {
+            let expected = model[&k];
+            assert_eq!(slot.nullish(), matches!(expected, Null | Undefined));
+            assert_eq!(
+                slot.number().unwrap().map(f64::to_bits),
+                match expected {
+                    Number(n) => Some(n.to_bits()),
+                    _ => None,
+                }
+            );
+        }
         if step % 32 == 0 || step == 4095 {
             for i in (0..151).chain(TOP - 22..=TOP) {
                 assert_eq!(a.has(i).unwrap(), model.contains_key(&i));
@@ -274,9 +288,15 @@ fn differential<'d, L: Layout<'d>>(d: &mut Domain<'d>) {
 #[test]
 fn independent_map_matches_sparse_and_dense_mutations() {
     with_domain(NonZeroU64::MIN, |d| {
-        differential::<Wide>(d);
-        differential::<Packed>(d);
-        differential::<Mixed>(d);
+        differential::<Wide, ruvex_memory::Balanced>(d);
+        differential::<Packed, ruvex_memory::Balanced>(d);
+        differential::<Mixed, ruvex_memory::Balanced>(d);
+        differential::<Wide, ruvex_memory::Compact>(d);
+        differential::<Packed, ruvex_memory::Compact>(d);
+        differential::<Mixed, ruvex_memory::Compact>(d);
+        differential::<Wide, ruvex_memory::Throughput>(d);
+        differential::<Packed, ruvex_memory::Throughput>(d);
+        differential::<Mixed, ruvex_memory::Throughput>(d);
     });
 }
 

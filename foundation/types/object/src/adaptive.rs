@@ -9,6 +9,8 @@
 //! Use the parent store for persistent layout identities or the independent
 //! dictionary for exclusively private tables with shared slot capacity.
 
+pub use ruvex_memory::{Balanced, Compact, Profile, Throughput};
+
 /// Visible storage state of a single live receiver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -22,8 +24,8 @@ pub enum Mode {
 
 /// Four inline values and at most four shared continuations per prefix by
 /// default. Both choices are adjustable without adding receiver metadata.
-pub type Objects<'d, L, const N: usize = 4, const BRANCHES: usize = 4> =
-    super::flexible::Objects<'d, L, N, BRANCHES>;
+pub type Objects<'d, L, const N: usize = 4, const BRANCHES: usize = 4, P = Balanced> =
+    super::flexible::Objects<'d, L, N, BRANCHES, P>;
 
 #[cfg(test)]
 mod tests {
@@ -36,13 +38,13 @@ mod tests {
     use alloc::vec::Vec;
     use core::num::NonZeroU64;
 
-    fn check<L: for<'d> Layout<'d>>() {
+    fn check<L: for<'d> Layout<'d>, P: ruvex_memory::Profile>() {
         with_domain(NonZeroU64::MIN, |d| {
             let mut names = d.heap(12).unwrap();
             let keys: Vec<_> = (0..12)
                 .map(|_| Key::atom(names.insert(()).unwrap()))
                 .collect();
-            let mut store = Objects::<L, 4, 2>::new(
+            let mut store = Objects::<L, 4, 2, P>::new(
                 d,
                 Limits {
                     objects: 4,
@@ -107,9 +109,15 @@ mod tests {
 
     #[test]
     fn branch_budget_preserves_hits_order_and_storage() {
-        check::<Wide>();
-        check::<Packed>();
-        check::<Mixed>();
+        check::<Wide, ruvex_memory::Balanced>();
+        check::<Packed, ruvex_memory::Balanced>();
+        check::<Mixed, ruvex_memory::Balanced>();
+        check::<Wide, ruvex_memory::Compact>();
+        check::<Packed, ruvex_memory::Compact>();
+        check::<Mixed, ruvex_memory::Compact>();
+        check::<Wide, ruvex_memory::Throughput>();
+        check::<Packed, ruvex_memory::Throughput>();
+        check::<Mixed, ruvex_memory::Throughput>();
     }
 
     #[test]

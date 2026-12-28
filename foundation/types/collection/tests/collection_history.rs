@@ -29,9 +29,9 @@ fn exact<'d>(actual: Scalar<'d>, expected: Scalar<'d>) {
     }
 }
 
-fn check<'d, L: Layout<'d>>(
-    map: &Map<'d, L>,
-    set: &Set<'d, L>,
+fn check<'d, L: Layout<'d>, P: ruvex_memory::Profile>(
+    map: &Map<'d, L, P>,
+    set: &Set<'d, L, P>,
     order: &[(u32, Scalar<'d>)],
     packed: bool,
 ) {
@@ -62,14 +62,14 @@ fn check<'d, L: Layout<'d>>(
     assert_eq!((map.escapes(), set.escapes()), (escapes, 0));
 }
 
-fn history<'d, L: Layout<'d>>(d: &mut Domain<'d>, packed: bool) {
+fn history<'d, L: Layout<'d>, P: ruvex_memory::Profile>(d: &mut Domain<'d>, packed: bool) {
     for n in [0u32, 1, 3, 5, 7, 9, 15, 17, 31, 33, 65] {
         let limits = Limits {
             entries: n,
             escapes: n,
         };
-        let mut map = Map::<L>::new(d, limits).unwrap();
-        let mut set = Set::<L>::new(d, limits).unwrap();
+        let mut map = Map::<L, P>::new(d, limits).unwrap();
+        let mut set = Set::<L, P>::new(d, limits).unwrap();
         let mut order = Vec::<(u32, Scalar<'d>)>::new();
         let mut seed = 0x5f74_8b61 ^ n;
         let mut next = || {
@@ -138,9 +138,15 @@ fn history<'d, L: Layout<'d>>(d: &mut Domain<'d>, packed: bool) {
 #[test]
 fn ordered_histories_preserve_key_classes_and_exact_values_at_odd_limits() {
     with_domain(NonZeroU64::MIN, |d| {
-        history::<Wide>(d, false);
-        history::<Packed>(d, true);
-        history::<Mixed>(d, true);
+        history::<Wide, ruvex_memory::Balanced>(d, false);
+        history::<Packed, ruvex_memory::Balanced>(d, true);
+        history::<Mixed, ruvex_memory::Balanced>(d, true);
+        history::<Wide, ruvex_memory::Compact>(d, false);
+        history::<Packed, ruvex_memory::Compact>(d, true);
+        history::<Mixed, ruvex_memory::Compact>(d, true);
+        history::<Wide, ruvex_memory::Throughput>(d, false);
+        history::<Packed, ruvex_memory::Throughput>(d, true);
+        history::<Mixed, ruvex_memory::Throughput>(d, true);
     });
 }
 

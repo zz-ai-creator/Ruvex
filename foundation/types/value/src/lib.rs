@@ -18,7 +18,7 @@ pub trait NumberOp {
 mod column;
 mod storage;
 pub use column::{Column, Layout, Mixed, Packed, Wide};
-pub use storage::{Escapes, Input, Slot};
+pub use storage::{CellRef, Escapes, Input, Slot};
 
 use crate::identity::{Heap, Local};
 #[cfg(test)]
@@ -169,7 +169,7 @@ impl<'d> Boxed<'d> {
             });
         }
         if v >> 48 == NAN {
-            return Some(Number(f64::from_bits(escapes?.bits(self.0.handle()?)?)));
+            return self.decode_escape(escapes);
         }
         let id = self.0.handle()?;
         Some(match v >> 48 {
@@ -183,6 +183,14 @@ impl<'d> Boxed<'d> {
 
             _ => return None,
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_escape(self, escapes: Option<&storage::Escapes<'d>>) -> Option<Scalar<'d>> {
+        Some(Scalar::Number(f64::from_bits(
+            escapes?.bits(self.0.handle()?)?,
+        )))
     }
 }
 #[cfg(test)]

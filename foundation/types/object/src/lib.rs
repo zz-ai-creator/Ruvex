@@ -13,14 +13,42 @@ pub use ruvex_storage::projection;
 use ruvex_value as value;
 pub mod adaptive;
 pub mod dictionary;
+pub mod direct;
+pub mod feedback;
+pub mod plain;
+mod site;
+pub use site::Site;
 pub mod flexible;
 
 use crate::{
     identity::{Domain, Error, Heap, Local, SLOTS},
-    value::{Column, Layout, Scalar},
+    value::{CellRef, Column, Layout, Scalar},
 };
 use core::{marker::PhantomData, num::NonZeroU16};
 use ruvex_memory::StdVec;
+
+// Preserve insertion order within each family. Save the cursor after
+// the first symbol only when one exists. Atom-only scans make one pass.
+fn atoms_first<'d>(
+    mut keys: impl Iterator<Item = Key<'d>> + Clone,
+) -> impl Iterator<Item = Key<'d>> {
+    let mut symbols = None;
+    let mut first = None;
+    core::iter::from_fn(move || {
+        while let Some(key) = keys.next() {
+            if !key.is_symbol() {
+                return Some(key);
+            }
+            if symbols.is_none() {
+                first = Some(key);
+                symbols = Some(keys.clone());
+            }
+        }
+        first
+            .take()
+            .or_else(|| symbols.as_mut()?.find(|k| k.is_symbol()))
+    })
+}
 
 /// A canonical name and its family in one word. A local handle uses
 /// exactly 48 bits. Bit 48 distinguishes a symbol from an atom without
@@ -146,6 +174,9 @@ impl ruvex_table::positions::Identity for Key<'_> {
     }
 }
 
+// Start each descriptor with its ordered atom and symbol column.
+// Sequential readers do not use the point-lookup index that follows.
+#[repr(C)]
 #[derive(Default)]
 struct Descriptor<'d> {
     keys: StdVec<Key<'d>>,
@@ -200,9 +231,10 @@ enum Edges<'d> {
         parent: u32,
         key: Option<Key<'d>>,
         next: u32,
-        // The key has a single fixed position in this immutable shape.
-        // MAX means that following the edge appends the absent key.
-        removed: u32,
+        // Only the general store has deletion edges. It records the
+        // removed position or MAX for append. An append-only tree uses
+        // the same word for the immutable destination descriptor index.
+        detail: u32,
     },
     Sorted(StdVec<(Key<'d>, u32)>),
 }
@@ -220,7 +252,7 @@ impl<'d> Edges<'d> {
             parent,
             key: None,
             next: 0,
-            removed: u32::MAX,
+            detail: u32::MAX,
         }
     }
 
@@ -280,12 +312,15 @@ impl<'d> Edges<'d> {
         }
     }
 
-    fn insert(&mut self, pos: usize, name: Key<'d>, id: u32, removal: Option<usize>) {
+    fn insert(&mut self, pos: usize, name: Key<'d>, id: u32, detail: u32) {
         match self {
             Self::Local {
-                key, next, removed, ..
+                key,
+                next,
+                detail: slot,
+                ..
             } => {
-                *removed = removal.map_or(u32::MAX, |i| i as u32);
+                *slot = detail;
                 debug_assert!(key.is_none());
                 *key = Some(name);
                 *next = id;
@@ -348,6 +383,60 @@ struct Pending<'d> {
     fresh: Option<(Option<usize>, Adjacencies, PathUpdate<'d>)>,
 }
 
+/// A property name and its corresponding live value slot. The borrow
+/// keeps the slot and the escape table together. No encoded root escapes.
+pub struct FieldRef<'s, 'd, L: Layout<'d>> {
+    key: Key<'d>,
+    slot: CellRef<'s, 'd, L::Cell>,
+}
+impl<'s, 'd, L: Layout<'d>> FieldRef<'s, 'd, L> {
+    /// Associate a checked live atom with its value without retaining a token.
+    /// Symbols and stale or foreign names cannot bind to the registry.
+    #[inline]
+    pub fn atom<'a, T>(
+        &self,
+        registry: &'a Heap<'d, T>,
+    ) -> Result<(&'a T, CellRef<'s, 'd, L::Cell>), Error> {
+        Ok((
+            self.key.atom_value(registry).ok_or(Error::Invalid)?,
+            self.slot,
+        ))
+    }
+
+    /// Bind an append-only name under the same family and owner rules.
+    #[inline]
+    pub fn table_atom<'a, T>(
+        &self,
+        registry: &'a crate::identity::Table<'d, T>,
+    ) -> Result<(&'a T, CellRef<'s, 'd, L::Cell>), Error> {
+        Ok((
+            self.key.table_value(registry).ok_or(Error::Invalid)?,
+            self.slot,
+        ))
+    }
+
+    /// The name stored in the shared descriptor or private entry.
+    /// Resolve it against its live registry before using the payload.
+    #[inline]
+    pub fn key(&self) -> Key<'d> {
+        self.key
+    }
+
+    #[inline]
+    pub fn value(&self) -> Result<Scalar<'d>, Error> {
+        self.slot.value()
+    }
+    /// Project a number without coercion. Preserve signed zero and NaN bits.
+    #[inline]
+    pub fn number(&self) -> Result<Option<f64>, Error> {
+        self.slot.number()
+    }
+    #[inline]
+    pub fn nullish(&self) -> bool {
+        self.slot.nullish()
+    }
+}
+
 /// A checked immutable receiver for repeated own-property reads.
 /// Its borrow prevents deleting the recipient, changing the shape or
 /// replacing the backing column until the read session ends.
@@ -357,7 +446,7 @@ pub struct Fields<'s, 'd, L: Layout<'d>> {
     values: &'s Column<'d, L>,
 }
 
-impl<'d, L: Layout<'d>> Fields<'_, 'd, L> {
+impl<'s, 'd, L: Layout<'d>> Fields<'s, 'd, L> {
     /// Raw insertion order with checked values, without a second name lookup.
     pub fn entries(
         &self,
@@ -371,13 +460,20 @@ impl<'d, L: Layout<'d>> Fields<'_, 'd, L> {
 
     #[inline]
     pub fn get(&self, key: Key<'d>) -> Result<Option<Scalar<'d>>, Error> {
+        self.get_ref(key)?.map(|f| f.value()).transpose()
+    }
+    #[inline]
+    pub fn get_ref(&self, key: Key<'d>) -> Result<Option<FieldRef<'s, 'd, L>>, Error> {
         let Some(pos) = self.descriptor.find_prefix(key, self.slots.len()) else {
             return Ok(None);
         };
         let Some(&slot) = self.slots.get(pos) else {
             return Ok(None);
         };
-        self.values.get(slot as usize).map(Some)
+        Ok(Some(FieldRef {
+            key,
+            slot: self.values.get_ref(slot as usize)?,
+        }))
     }
 }
 
@@ -391,7 +487,7 @@ pub struct Objects<'d, L: Layout<'d>> {
 
 // Keep layout interning independent of the receiver arena. The checked
 // receiver can stay borrowed through transition preparation and publication.
-struct Layouts<'d> {
+struct Layouts<'d, const APPEND_ONLY: bool = false> {
     limits: Limits,
     shapes: StdVec<Prefix<'d>>,
     paths: StdVec<Descriptor<'d>>,
@@ -406,7 +502,7 @@ struct Layouts<'d> {
     shape_keys: usize,
 }
 
-impl<'d> Layouts<'d> {
+impl<'d, const APPEND_ONLY: bool> Layouts<'d, APPEND_ONLY> {
     fn new(limits: Limits) -> Result<Self, Error> {
         if limits.shapes == 0 {
             return Err(Error::Limit);
@@ -414,12 +510,14 @@ impl<'d> Layouts<'d> {
         let mut shapes = StdVec::new();
         let mut by_layout = StdVec::new();
         reserve(&mut shapes, 1)?;
-        reserve(&mut by_layout, 1)?;
+        if !APPEND_ONLY {
+            reserve(&mut by_layout, 1)?;
+            by_layout.push_reserved(0);
+        }
         let mut paths = StdVec::new();
         reserve(&mut paths, 1)?;
         paths.push_reserved(Descriptor::default());
         shapes.push_reserved(Prefix::default());
-        by_layout.push_reserved(0);
         Ok(Self {
             limits,
             shapes,
@@ -504,6 +602,9 @@ impl<'d> Layouts<'d> {
         key: Key<'d>,
         remove: Option<usize>,
     ) -> Result<Pending<'d>, Error> {
+        if APPEND_ONLY && remove.is_some() {
+            return Err(Error::Invalid);
+        }
         let source = &self.shapes[from as usize];
         let path = source.path as usize;
         let keys = self.layout_keys(from);
@@ -538,7 +639,14 @@ impl<'d> Layouts<'d> {
             Some(_) => keys.len() - 1,
             None => keys.len().checked_add(1).ok_or(Error::Limit)?,
         };
-        let order = source.order.change(keys, key, remove);
+        // For an append-only tree each ordered sequence has exactly one
+        // parent and final key. The edge lookup above already interns it.
+        // Deletion forks in the general store still need global interning.
+        let order = if APPEND_ONLY {
+            Adjacencies::default()
+        } else {
+            source.order.change(keys, key, remove)
+        };
         let same = |id: u32| {
             let other = &self.shapes[id as usize];
             other.len as usize == len
@@ -549,7 +657,11 @@ impl<'d> Layouts<'d> {
                     .copied()
                     .eq(Descriptor::changed(keys, key, remove).rev())
         };
-        let primary = self.by_layout.get(len).copied();
+        let primary = if APPEND_ONLY {
+            None
+        } else {
+            self.by_layout.get(len).copied()
+        };
         let found = primary.and_then(|id| {
             if same(id) {
                 return Some(id);
@@ -617,7 +729,9 @@ impl<'d> Layouts<'d> {
                     PathUpdate::Fork(next)
                 };
                 reserve_one(&mut self.shapes, self.limits.shapes)?;
-                let index = if primary.is_none() {
+                let index = if APPEND_ONLY {
+                    None
+                } else if primary.is_none() {
                     reserve_one(&mut self.by_layout, self.limits.shapes)?;
                     None
                 } else {
@@ -676,15 +790,20 @@ impl<'d> Layouts<'d> {
             });
             if let Some(bucket) = i {
                 self.alternates[bucket] = next.id;
-            } else {
+            } else if !APPEND_ONLY {
                 debug_assert_eq!(len, self.by_layout.len());
                 self.by_layout.push_reserved(next.id);
             }
         }
         if let Some(i) = next.edge {
+            let detail = if APPEND_ONLY {
+                self.shapes[next.id as usize].path
+            } else {
+                removal.map_or(u32::MAX, |i| i as u32)
+            };
             self.shapes[from as usize]
                 .edges
-                .insert(i, key, next.id, removal);
+                .insert(i, key, next.id, detail);
         }
         next.id
     }
@@ -774,11 +893,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
     /// Non-index atom keys followed by symbols, each in insertion order.
     pub fn own_keys(&self, object: Local<'d>) -> Result<impl Iterator<Item = Key<'d>> + '_, Error> {
         let keys = self.keys(object)?;
-        Ok(keys
-            .iter()
-            .filter(|k| !k.is_symbol())
-            .chain(keys.iter().filter(|k| k.is_symbol()))
-            .copied())
+        Ok(atoms_first(keys.iter().copied()))
     }
 
     #[inline]
@@ -794,7 +909,8 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
     /// An absent field is distinct from a present undefined value.
     #[inline]
     pub fn get(&self, object: Local<'d>, key: Key<'d>) -> Result<Option<Scalar<'d>>, Error> {
-        self.fields(object)?.get(key)
+        self.read_site(object, key, &mut Site::<0>::default())
+            .map(|a| a.value)
     }
     // Reserve one free-list position per physical cell. Receiver removal
     // therefore stays allocation-free. Fresh cells are initialized once.
@@ -838,7 +954,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
             Edges::Local {
                 key: Some(name),
                 next,
-                removed,
+                detail: removed,
                 ..
             } if name == key => {
                 if removed != u32::MAX {
@@ -885,7 +1001,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
             Edges::Local {
                 key: Some(name),
                 next,
-                removed,
+                detail: removed,
                 ..
             } if name == key => {
                 if removed == u32::MAX {
@@ -1297,7 +1413,7 @@ mod index_tests {
                         let mut edges = Edges::local(0);
                         let pos = edges.search(first, last).unwrap_err();
                         edges.prepare(last, 4).unwrap();
-                        edges.insert(pos, first, 2, None);
+                        edges.insert(pos, first, 2, u32::MAX);
                         assert_eq!(edges.retained_bytes(), 0);
                         let pos = edges.search(second, last).unwrap_err();
                         assert_eq!(edges.prepare(last, 2), Err(Error::Limit));
@@ -1306,7 +1422,7 @@ mod index_tests {
                         assert_eq!(edges.search(second, last), Err(pos));
                         assert_eq!(edges.search(tail, last), Ok(0));
                         assert_eq!(edges.search(first, last), Ok(2));
-                        edges.insert(pos, second, 3, None);
+                        edges.insert(pos, second, 3, u32::MAX);
                         for (key, id) in [(tail, 0), (first, 2), (second, 3)] {
                             assert_eq!(edges.search(key, last), Ok(id));
                         }

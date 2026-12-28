@@ -41,6 +41,55 @@ fn verify<'d, L: Layout<'d>, const N: usize>(
     assert_eq!(store.escapes(), 0);
     for (row, model) in rows.into_iter().zip(models) {
         let fields = store.fields(row).unwrap();
+        let mut expected = model.iter();
+        let before = store.retained_bytes();
+        store
+            .try_for_each_field(row, |key, value| {
+                assert_eq!(expected.next(), Some(&(key, value)));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(expected.next(), None);
+        let mut positions = model.iter();
+        let receiver = store.scan(row).unwrap();
+        let checked = receiver.fields();
+        assert_eq!(checked.entries().len(), model.len());
+        receiver
+            .try_for_each_ref(|field| {
+                let &(key, value) = positions.next().unwrap();
+                assert_eq!(field.key(), key);
+                let point = fields.get_ref(key).unwrap();
+                assert_eq!(checked.get_ref(key).unwrap().value()?, value);
+                assert_eq!(point.key(), key);
+                assert_eq!(field.value()?, value);
+                assert_eq!(point.value()?, value);
+                let number = match value {
+                    Scalar::Number(n) => Some(n.to_bits()),
+                    _ => None,
+                };
+                assert_eq!(field.number()?.map(f64::to_bits), number);
+                assert_eq!(point.number()?.map(f64::to_bits), number);
+                assert_eq!(
+                    field.nullish(),
+                    matches!(value, Scalar::Null | Scalar::Undefined)
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(positions.len(), 0);
+        let batch = store.borrow_fields(&[row], model.len()).unwrap();
+        let resolved = batch.rows().next().unwrap();
+        for _ in 0..2 {
+            let mut expected = model.iter();
+            resolved
+                .try_for_each(|key, value| {
+                    assert_eq!(expected.next(), Some(&(key, value)));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(expected.next(), None);
+        }
+        assert_eq!(store.retained_bytes(), before);
         let mut entries = fields.entries();
         for (i, &pair) in model.iter().enumerate() {
             assert_eq!(entries.len(), model.len() - i);
@@ -243,6 +292,24 @@ fn compact<'d, L: Layout<'d>>(d: &mut Domain<'d>, packed: bool) {
     assert_eq!(store.escapes(), usize::from(packed));
     store.set(row, keys[64], text).unwrap();
     store.set(row, keys[128], nan(3)).unwrap();
+    let mut payloads = Vec::new();
+    store
+        .try_for_each_field(row, |key, value| {
+            if let Scalar::Number(n) = value
+                && n.is_nan()
+            {
+                payloads.push((key, n.to_bits()));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        payloads,
+        [
+            (keys[0], bits(Some(nan(1)))),
+            (keys[128], bits(Some(nan(3))))
+        ]
+    );
     let mut expected = shared.clone();
     expected.push(Root::Key(keys[128]));
     expected.extend([Root::Value(object), Root::Value(object), Root::Value(text)]);
@@ -460,6 +527,23 @@ fn scan_edits<'d, L: Layout<'d>, const N: usize>(d: &mut Domain<'d>) {
         verify(&store, rows, &models, &keys);
         if !scan_now {
             return;
+        }
+        assert_eq!(
+            store.try_for_each_field(stale, |_, _| panic!("visited stale row")),
+            Err(Error::Invalid)
+        );
+        for stop in 1..=models[0].len() {
+            let mut calls = 0;
+            let result = store.try_for_each_field(rows[0], |key, value| {
+                assert_eq!(models[0][calls], (key, value));
+                calls += 1;
+                if calls == stop {
+                    Err(Error::Limit)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!((result, calls), (Err(Error::Limit), stop));
         }
         let scan = store.linearize();
         assert_eq!(
@@ -726,5 +810,745 @@ fn failed_private_growth_and_slot_reuse_keep_the_previous_index_and_roots() {
     with_domain(NonZeroU64::MIN, |d| {
         private_failures::<Packed>(d);
         private_failures::<Mixed>(d);
+    });
+}
+
+#[test]
+fn visit_checks_atom_liveness_at_use_and_preserves_name_families() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut heap = d.heap(1).unwrap();
+        let old = heap.insert(89_u32).unwrap();
+        let mut table = d.table(1).unwrap();
+        let stable = table.insert(53_u32).unwrap();
+        let mut store = Objects::<Mixed, 2>::new(
+            d,
+            Limits {
+                objects: 1,
+                shapes: 4,
+                shape_keys: 8,
+                properties: 3,
+                escapes: 0,
+            },
+        )
+        .unwrap();
+        let row = store.create().unwrap();
+        for key in [Key::atom(stable), Key::atom(old), Key::symbol(stable)] {
+            store.set(row, key, Scalar::Null).unwrap();
+        }
+        heap.remove(old);
+        let new = heap.insert(42).unwrap();
+        assert_eq!(Key::atom(new).atom_value(&heap), Some(&42));
+        let mut results = Vec::new();
+        store
+            .try_for_each_field(row, |key, _| {
+                results.push((
+                    key.table_value(&table).copied(),
+                    key.atom_value(&heap).copied(),
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(results, [(Some(53), None), (None, None), (None, None)]);
+    });
+}
+
+#[test]
+fn bound_names_reject_stale_foreign_and_symbol_keys() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut names = d.heap(4).unwrap();
+        let mut table = d.table(4).unwrap();
+        let id = names.insert(5).unwrap();
+        let atom = Key::atom(id);
+        let foreign = table.insert(9).unwrap();
+        let limits = Limits {
+            objects: 3,
+            properties: 8,
+            shapes: 4,
+            shape_keys: 6,
+            escapes: 1,
+        };
+        let mut store = Objects::<Mixed, 4>::new(d, limits).unwrap();
+        let a = store.create().unwrap();
+        let b = store.create().unwrap();
+        store.set(a, atom, nan(5)).unwrap();
+        assert!(matches!(
+            store.bind_atoms(&[a], &names, 0),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            store.bind_table(&[a], &table, 4),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            store.bind_atoms(&[a, b, b, b], &names, 8),
+            Err(Error::Limit)
+        ));
+        let plan = store.bind_atoms(&[b, a, a], &names, 2).unwrap();
+        for _ in 0..2 {
+            let mut rows = plan.rows();
+            assert_eq!(rows.len(), 3);
+            rows.next()
+                .unwrap()
+                .try_for_each(|_, _| panic!("empty row"))
+                .unwrap();
+            for row in rows {
+                row.try_for_each_ref(|&name, cell| {
+                    assert_eq!(name, 5);
+                    assert_eq!(cell.number()?.unwrap().to_bits(), bits(Some(nan(5))));
+                    assert!(!cell.nullish());
+                    Ok(())
+                })
+                .unwrap();
+                row.try_for_each(|&name, v| {
+                    assert_eq!(name, 5);
+                    assert_eq!(bits(Some(v)), bits(Some(nan(5))));
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        drop(plan);
+        store.set(b, Key::symbol(id), Scalar::Null).unwrap();
+        assert!(matches!(
+            store.bind_atoms(&[a, b], &names, 4),
+            Err(Error::Invalid)
+        ));
+        store.remove(b).unwrap();
+        assert!(matches!(store.scan(b), Err(Error::Invalid)));
+        assert!(matches!(store.edit(b), Err(Error::Invalid)));
+        assert!(matches!(
+            store.bind_atoms(&[b], &names, 4),
+            Err(Error::Invalid)
+        ));
+        names.remove(id).unwrap();
+        names.insert(5).unwrap();
+        assert!(matches!(
+            store.bind_atoms(&[a], &names, 4),
+            Err(Error::Invalid)
+        ));
+        store.delete(a, atom).unwrap();
+        store.set(a, Key::atom(foreign), Scalar::Null).unwrap();
+        let plan = store.bind_table(&[a], &table, 1).unwrap();
+        plan.rows()
+            .next()
+            .unwrap()
+            .try_for_each(|&key, v| {
+                assert_eq!((key, v), (9, Scalar::Null));
+                Ok(())
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn hidden_indexed_prefix_reused_by_private_names() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut names = d.heap(32).unwrap();
+        let keys: Vec<_> = (0..32)
+            .map(|i| Key::atom(names.insert(i).unwrap()))
+            .collect();
+        let limits = Limits {
+            objects: 2,
+            properties: 32,
+            shapes: 20,
+            shape_keys: 200,
+            escapes: 1,
+        };
+        let mut store = Objects::<Packed, 4>::new(d, limits).unwrap();
+        let id = store.create().unwrap();
+        for &k in &keys[..16] {
+            store.set(id, k, Scalar::Null).unwrap();
+        }
+        {
+            let mut edit = store.edit(id).unwrap();
+            assert_eq!(edit.replace(keys[1], nan(7)), Ok(true));
+            assert_eq!(edit.replace(keys[2], nan(8)), Err(Error::Limit));
+            assert_eq!(edit.replace(keys[17], Scalar::Null), Ok(false));
+        }
+        assert_eq!(bits(store.get(id, keys[1]).unwrap()), bits(Some(nan(7))));
+        assert_eq!(store.get(id, keys[2]), Ok(Some(Scalar::Null)));
+        for i in 0..16 {
+            assert_eq!(store.delete(id, keys[i]), Ok(true));
+            store.set(id, keys[i + 16], Scalar::Bool(false)).unwrap();
+        }
+        for i in 0..16 {
+            let mut edit = store.edit(id).unwrap();
+            assert_eq!(edit.replace(keys[i], Scalar::Null), Ok(false));
+            assert_eq!(
+                edit.replace(keys[i + 16], Scalar::Number(i as f64)),
+                Ok(true)
+            );
+        }
+        assert_eq!(store.escapes(), 0);
+        let view = store.scan(id).unwrap();
+        let batch = store.bind_atoms(&[id], &names, 16).unwrap();
+        for _ in 0..2 {
+            let mut next = 16;
+            view.try_for_each(|k, v| {
+                assert_eq!((k, v), (keys[next], Scalar::Number((next - 16) as f64)));
+                next += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(next, 32);
+            let mut visited = 0;
+            let stop = batch.rows().next().unwrap().try_for_each(|&k, v| {
+                assert_eq!((k, v), (16 + visited, Scalar::Number(visited as f64)));
+                visited += 1;
+                if visited == 3 {
+                    Err(Error::Limit)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(stop, Err(Error::Limit));
+            assert_eq!(visited, 3);
+        }
+    });
+}
+
+#[test]
+fn tokens_keep_order_without_conflating_equal_payloads() {
+    fn check<L: for<'d> Layout<'d>>() {
+        with_domain(NonZeroU64::MIN, |d| {
+            let mut names = d.heap(8).unwrap();
+            let mut foreign = d.table(1).unwrap();
+            let other = Key::atom(foreign.insert(9u32).unwrap());
+            let keys = [9u32, 9, 7, 2, 1, 3].map(|v| Key::atom(names.insert(v).unwrap()));
+            let mut store = Objects::<L, 2, 1>::new(
+                d,
+                Limits {
+                    objects: 4,
+                    properties: 16,
+                    shapes: 5,
+                    shape_keys: 10,
+                    escapes: 2,
+                },
+            )
+            .unwrap();
+            let id = store.create().unwrap();
+            let empty = store.create().unwrap();
+            let branch = store.create().unwrap();
+            for receiver in [id, branch] {
+                for &key in &keys[..2] {
+                    store.set(receiver, key, Scalar::Null).unwrap();
+                }
+            }
+            for &key in &keys[2..] {
+                store.set(id, key, Scalar::Undefined).unwrap();
+            }
+            store.set(id, keys[0], nan(6)).unwrap();
+            store.set(id, keys[1], Scalar::Bool(false)).unwrap();
+            store.delete(id, keys[2]).unwrap();
+            store.set(id, keys[2], Scalar::Null).unwrap();
+            store.set(branch, other, Scalar::Bool(true)).unwrap();
+            assert!(matches!(
+                store.token_fields(&[id, branch], &names, 9),
+                Err(Error::Invalid)
+            ));
+            assert!(matches!(
+                store.token_fields(&[id, id], &names, 11),
+                Err(Error::Limit)
+            ));
+            assert!(matches!(
+                store.table_token_fields(&[id], &foreign, 6),
+                Err(Error::Invalid)
+            ));
+            let plan = store
+                .token_fields(&[id, empty, id], &names, usize::MAX)
+                .unwrap();
+            let mut seen = Vec::new();
+            for row in plan.rows() {
+                let mut projected = Vec::new();
+                row.try_for_each_ref(|key, slot| {
+                    let v = slot.value()?;
+                    assert_eq!(
+                        slot.nullish(),
+                        matches!(v, Scalar::Null | Scalar::Undefined)
+                    );
+                    let expected = match v {
+                        Scalar::Number(n) => Some(n.to_bits()),
+                        _ => None,
+                    };
+                    assert_eq!(slot.number()?.map(f64::to_bits), expected);
+                    projected.push(key);
+                    Ok(())
+                })
+                .unwrap();
+                let mut current = Vec::new();
+                row.try_for_each(|k, v| {
+                    match current.len() {
+                        0 => assert_eq!(bits(Some(v)), bits(Some(nan(6)))),
+                        1 => assert_eq!(v, Scalar::Bool(false)),
+                        5 => assert_eq!(v, Scalar::Null),
+                        _ => assert_eq!(v, Scalar::Undefined),
+                    }
+                    current.push(k);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(current, projected);
+                seen.push(current);
+            }
+            let mut visited = Vec::new();
+            plan.for_each_row(|row| {
+                let mut tokens = Vec::new();
+                row.try_for_each(|k, _| {
+                    tokens.push(k);
+                    Ok(())
+                })
+                .unwrap();
+                visited.push(tokens);
+            });
+            assert_eq!(visited, seen);
+            assert_eq!(seen[0], seen[2]);
+            assert!(seen[1].is_empty());
+            assert_eq!(seen[0], [9, 9, 2, 1, 3, 7]);
+            let mut count = 0;
+            assert_eq!(
+                plan.rows().next().unwrap().try_for_each(|_, _| {
+                    count += 1;
+                    Err(Error::Invalid)
+                }),
+                Err(Error::Invalid)
+            );
+            assert_eq!(count, 1);
+            drop(plan);
+            store
+                .set(empty, Key::symbol(keys[0].handle()), Scalar::Null)
+                .unwrap();
+            assert!(matches!(
+                store.token_fields(&[empty], &names, 1),
+                Err(Error::Invalid)
+            ));
+            names.remove(keys[0].handle()).unwrap();
+            names.insert(9).unwrap();
+            assert!(matches!(
+                store.token_fields(&[id], &names, 6),
+                Err(Error::Invalid)
+            ));
+            store.remove(id).unwrap();
+            assert_eq!(store.escapes(), 0);
+            assert!(matches!(
+                store.token_fields(&[id], &names, 6),
+                Err(Error::Invalid)
+            ));
+        });
+    }
+    check::<Wide>();
+    check::<Mixed>();
+    check::<Packed>();
+}
+
+#[test]
+fn table_tokens_respect_empty_rows_and_receiver_limits() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut names = d.table(1).unwrap();
+        let k = Key::atom(names.insert(42u32).unwrap());
+        let mut store = Objects::<Mixed, 0>::new(
+            d,
+            Limits {
+                objects: 2,
+                properties: 4,
+                shapes: 4,
+                shape_keys: 4,
+                escapes: 0,
+            },
+        )
+        .unwrap();
+        let id = store.create().unwrap();
+        let empty = store.table_token_fields(&[id, id], &names, 0).unwrap();
+        assert_eq!(empty.rows().len(), 2);
+        let mut count = 0;
+        empty.for_each_row(|row| {
+            row.try_for_each(|_, _| panic!("empty receiver")).unwrap();
+            count += 1;
+        });
+        assert_eq!(count, 2);
+        assert_eq!(empty.retained_bytes(), 0);
+        assert!(matches!(
+            store.table_token_fields(&[id, id, id], &names, 4),
+            Err(Error::Limit)
+        ));
+        store.set(id, k, Scalar::Number(-0.0)).unwrap();
+        let batch = store.table_token_fields(&[id, id], &names, 2).unwrap();
+        for row in batch.rows() {
+            row.try_for_each(|token, v| {
+                assert_eq!(token, 42);
+                assert_eq!(bits(Some(v)), bits(Some(Scalar::Number(-0.0))));
+                Ok(())
+            })
+            .unwrap();
+        }
+    });
+}
+
+#[test]
+fn last_delete_releases_roots_and_restores_shared_append_order() {
+    fn exercise<'d, const N: usize>(d: &mut Domain<'d>) {
+        let mut names = d.heap(3).unwrap();
+        let [a, b, c] = [1u32, 2, 3].map(|n| Key::atom(names.insert(n).unwrap()));
+        let mut store = Objects::<Mixed, N, 1>::new(
+            d,
+            Limits {
+                objects: 6,
+                properties: 16,
+                shapes: 8,
+                shape_keys: 16,
+                escapes: 1,
+            },
+        )
+        .unwrap();
+        let row = store.create().unwrap();
+        for order in [&[a][..], &[a, b], &[b, c], &[c]] {
+            for &key in order {
+                store.set(row, key, Scalar::Null).unwrap();
+            }
+            for &key in &order[..order.len() - 1] {
+                assert!(store.delete(row, key).unwrap());
+            }
+            let last = *order.last().unwrap();
+            store.set(row, last, nan(5)).unwrap();
+            assert_eq!(store.escapes(), 1);
+            assert!(store.delete(row, last).unwrap());
+            assert!(!store.delete(row, last).unwrap());
+            assert_eq!(store.escapes(), 0);
+            assert_eq!(store.property_count(), 0);
+            assert_eq!(store.fields(row).unwrap().entries().len(), 0);
+        }
+        store.set(row, a, nan(7)).unwrap();
+        let plan = store.bind_atoms(&[row; 5], &names, 5).unwrap();
+        let mut seen = Vec::new();
+        plan.for_each_row(|row| {
+            row.try_for_each(|&token, value| {
+                seen.push((token, bits(Some(value))));
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(seen, [(1, bits(Some(nan(7)))); 5]);
+    }
+    with_domain(NonZeroU64::MIN, |d| {
+        exercise::<0>(d);
+        exercise::<4>(d);
+    });
+}
+
+#[test]
+fn direct_scan_tracks_reused_slots_and_moved_private_rows() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut names = d.heap(5).unwrap();
+        let [a, b, c, x, y] = [1u32, 2, 3, 4, 5].map(|n| Key::atom(names.insert(n).unwrap()));
+        let mut store = Objects::<Wide, 4, 1>::new(
+            d,
+            Limits {
+                objects: 2,
+                properties: 10,
+                shapes: 8,
+                shape_keys: 16,
+                escapes: 0,
+            },
+        )
+        .unwrap();
+        let left = store.create().unwrap();
+        let right = store.create().unwrap();
+        for id in [left, right] {
+            for key in [a, b, c] {
+                store.set(id, key, Scalar::Number(2.5)).unwrap();
+            }
+            assert!(store.delete(id, b).unwrap());
+            store.set(id, x, Scalar::Number(4.5)).unwrap();
+            store.set(id, y, Scalar::Number(5.5)).unwrap();
+        }
+        for key in [x, a, c, y] {
+            assert!(store.delete(left, key).unwrap());
+        }
+        let mut seen = Vec::new();
+        store
+            .scan(right)
+            .unwrap()
+            .try_for_each(|k, v| {
+                seen.push((*k.atom_value(&names).unwrap(), bits(Some(v))));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (1, bits(Some(Scalar::Number(2.5)))),
+                (3, bits(Some(Scalar::Number(2.5)))),
+                (4, bits(Some(Scalar::Number(4.5)))),
+                (5, bits(Some(Scalar::Number(5.5)))),
+            ]
+        );
+        assert!(store.delete(right, a).unwrap());
+        assert!(store.delete(right, c).unwrap());
+        assert_eq!(store.keys(right).unwrap().collect::<Vec<_>>(), [x, y]);
+        let mut rest = Vec::new();
+        store
+            .try_for_each_field(right, |key, _| {
+                rest.push(key);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rest, [x, y]);
+    });
+}
+
+#[test]
+fn borrowed_scans_replay_after_early_exit_without_copying_receiver_state() {
+    use ruvex_object::flexible::{Compact, Scan};
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut atoms = d.heap(6).unwrap();
+        let [a, b, c, x, y, z] = [1, 2, 3, 4, 5, 6].map(|n| Key::atom(atoms.insert(n).unwrap()));
+        let mut store = Objects::<Mixed, 2, 1, Compact>::new(
+            d,
+            Limits {
+                objects: 3,
+                properties: 16,
+                shapes: 8,
+                shape_keys: 16,
+                escapes: 1,
+            },
+        )
+        .unwrap();
+        let left = store.create().unwrap();
+        let right = store.create().unwrap();
+        let empty = store.create().unwrap();
+        for key in [a, b, c] {
+            store.set(left, key, Scalar::Number(2.0)).unwrap();
+        }
+        store.set(right, a, Scalar::Number(-0.0)).unwrap();
+        assert!(store.delete(left, b).unwrap());
+        store.set(left, x, nan(6)).unwrap();
+        for key in [y, z] {
+            store.set(left, key, Scalar::Number(3.0)).unwrap();
+        }
+        let views: [Scan<'_, '_, Mixed, 2, 1, Compact>; 4] =
+            [left, empty, right, left].map(|id| store.scan(id).unwrap());
+        assert_eq!(size_of_val(&views[0]), 2 * size_of::<usize>());
+        let mut count = 0;
+        assert_eq!(
+            views[0].try_for_each(|k, _| {
+                count += 1;
+                if k == x { Err(Error::Limit) } else { Ok(()) }
+            }),
+            Err(Error::Limit)
+        );
+        assert_eq!(count, 3);
+        let batch = store.borrow_fields(&[left, empty, right], 6).unwrap();
+        let resolved: Vec<_> = batch.rows().collect();
+        assert_eq!(resolved.len(), 3);
+        assert!(matches!(
+            store.borrow_fields(&[left, right], 5),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            store.borrow_fields(&[right, right], 1),
+            Err(Error::Limit)
+        ));
+        let duplicate = store.borrow_fields(&[right, right], 2).unwrap();
+        assert_eq!(duplicate.rows().count(), 2);
+        let mut visited = 0;
+        assert_eq!(
+            resolved[0].try_for_each(|k, _| {
+                visited += 1;
+                if k == x { Err(Error::Limit) } else { Ok(()) }
+            }),
+            Err(Error::Limit)
+        );
+        assert_eq!(visited, 3);
+        macro_rules! check_replay {
+            ($views:expr, $ids:expr) => {
+                for (view, id) in $views.iter().zip($ids) {
+                    let mut expected = store.fields(id).unwrap().entries();
+                    view.try_for_each(|k, v| {
+                        let (name, value) = expected.next().unwrap()?;
+                        assert_eq!(k, name);
+                        assert_eq!(bits(Some(v)), bits(Some(value)));
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(expected.len(), 0);
+                }
+            };
+        }
+        check_replay!(views, [left, empty, right, left]);
+        check_replay!(resolved, [left, empty, right]);
+    });
+}
+
+#[test]
+fn resolved_spans_do_not_pin_an_unrelated_atom_registry() {
+    with_domain(NonZeroU64::MIN, |domain| {
+        let mut atoms = domain.heap(2).unwrap();
+        let key = Key::atom(atoms.insert(7u32).unwrap());
+        let mut store = Objects::<Packed, 1>::new(
+            domain,
+            Limits {
+                objects: 1,
+                properties: 1,
+                shapes: 2,
+                shape_keys: 1,
+                escapes: 0,
+            },
+        )
+        .unwrap();
+        let id = store.create().unwrap();
+        store.set(id, key, Scalar::Bool(true)).unwrap();
+        let batch = store.borrow_fields(&[id], 1).unwrap();
+        let view = batch.rows().next().unwrap();
+        let read = || {
+            view.try_for_each(|k, v| {
+                assert_eq!(k, key);
+                assert_eq!(v, Scalar::Bool(true));
+                Ok(())
+            })
+        };
+        read().unwrap();
+        atoms.remove(key.handle()).unwrap();
+        let replacement = Key::atom(atoms.insert(8u32).unwrap());
+        assert_ne!(key, replacement);
+        assert_eq!(
+            view.try_for_each(|k, _| { k.atom_value(&atoms).ok_or(Error::Invalid).map(|_| ()) }),
+            Err(Error::Invalid)
+        );
+        read().unwrap();
+        store.remove(id).unwrap();
+        assert!(matches!(store.scan(id), Err(Error::Invalid)));
+        assert!(matches!(store.borrow_fields(&[id], 1), Err(Error::Invalid)));
+    });
+}
+
+#[test]
+fn direct_field_borrows_preserve_identities_and_numeric_bits() {
+    fn check<'d, L: Layout<'d>>(domain: &mut Domain<'d>) {
+        let mut atoms = domain.heap(2).unwrap();
+        let mut table = domain.table(2).unwrap();
+        let a = Key::atom(atoms.insert(11u32).unwrap());
+        let b = Key::atom(table.insert(11u32).unwrap());
+        let sym = Key::symbol(a.handle());
+        let mut store = Objects::<L, 2>::new(
+            domain,
+            Limits {
+                objects: 1,
+                properties: 3,
+                shapes: 3,
+                shape_keys: 3,
+                escapes: 2,
+            },
+        )
+        .unwrap();
+        let row = store.create().unwrap();
+        store.set(row, a, Scalar::Number(-0.0)).unwrap();
+        store.set(row, b, Scalar::Null).unwrap();
+        store.set(row, sym, Scalar::Undefined).unwrap();
+        store.delete(row, b).unwrap();
+        assert!(store.fields(row).unwrap().get_ref(b).is_none());
+        store.set(row, b, nan(77)).unwrap();
+        let fields = store.fields(row).unwrap();
+        let point = fields.get_ref(a).unwrap();
+        assert_eq!(point.key().atom_value(&atoms), Some(&11));
+        assert_eq!(point.key().table_value(&table), None);
+        let (name, cell) = point.atom(&atoms).unwrap();
+        assert_eq!(*name, 11);
+        assert_eq!(
+            cell.number().unwrap().unwrap().to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert!(point.table_atom(&table).is_err());
+        assert!(fields.get_ref(sym).unwrap().atom(&atoms).is_err());
+        let (name, cell) = fields.get_ref(b).unwrap().table_atom(&table).unwrap();
+        assert_eq!(*name, 11);
+        assert_eq!(bits(Some(cell.value().unwrap())), bits(Some(nan(77))));
+        assert!(!cell.nullish());
+        let before = store.retained_bytes();
+        let view = store.scan(row).unwrap();
+        let mut seen = 0;
+        let error = view.try_for_each_ref(|field| {
+            seen += 1;
+            assert_eq!(
+                field.key().atom_value(&atoms).copied(),
+                if seen == 1 { Some(11) } else { None }
+            );
+            if seen == 2 { Err(Error::Limit) } else { Ok(()) }
+        });
+        assert_eq!((error, seen), (Err(Error::Limit), 2));
+        atoms.remove(a.handle()).unwrap();
+        atoms.insert(11u32).unwrap();
+        assert!(matches!(point.atom(&atoms), Err(Error::Invalid)));
+        assert!(point.key().atom_value(&atoms).is_none());
+        let mut expected = [a, sym, b].into_iter();
+        view.try_for_each_ref(|field| {
+            assert_eq!(Some(field.key()), expected.next());
+            assert!(field.key().atom_value(&atoms).is_none());
+            if field.key() == sym {
+                assert!(field.nullish());
+                assert!(field.number()?.is_none());
+            } else {
+                let raw = if field.key() == a {
+                    (-0.0f64).to_bits()
+                } else {
+                    bits(Some(nan(77)))
+                };
+                assert_eq!(field.number()?.unwrap().to_bits(), raw);
+                assert_eq!(
+                    bits(Some(fields.get_ref(field.key()).unwrap().value()?)),
+                    raw
+                );
+            }
+            assert_eq!(
+                field.key().table_value(&table).copied(),
+                (field.key() == b).then_some(11)
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(expected.len(), 0);
+        assert_eq!(store.retained_bytes(), before);
+    }
+    with_domain(NonZeroU64::MIN, |domain| {
+        check::<Wide>(domain);
+        check::<Mixed>(domain);
+        check::<Packed>(domain);
+    });
+}
+
+#[test]
+fn physical_scans_skip_retired_rows_and_return_the_current_identity() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut names = d.heap(1).unwrap();
+        let key = Key::atom(names.insert(7u32).unwrap());
+        let mut store = Objects::<Mixed, 2>::new(
+            d,
+            Limits {
+                objects: 3,
+                properties: 3,
+                shapes: 3,
+                shape_keys: 3,
+                escapes: 2,
+            },
+        )
+        .unwrap();
+        let a = store.create().unwrap();
+        let old = store.create().unwrap();
+        let b = store.create().unwrap();
+        store.set(old, key, nan(13)).unwrap();
+        store.remove(old).unwrap();
+        assert_eq!(store.scans().map(|(id, _)| id).collect::<Vec<_>>(), [a, b]);
+        let current = store.create().unwrap();
+        assert_ne!(current, old);
+        store.set(current, key, Scalar::Null).unwrap();
+        let mut seen = Vec::new();
+        for (id, view) in store.scans() {
+            assert_ne!(id, old);
+            view.try_for_each_ref(|field| {
+                let (name, cell) = field.atom(&names)?;
+                seen.push((id, *name, cell.nullish()));
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(seen, [(current, 7, true)]);
     });
 }

@@ -10,6 +10,9 @@ autobins = false
 workspace = true
 
 [features]
+storage-audit = ["ruvex-kernel/storage-audit"]
+bench-compact = []
+bench-throughput = []
 table-atoms = []
 telemetry = ["ruvex-sequence/telemetry"]
 diagnostic-general = [
@@ -21,13 +24,31 @@ diagnostic-general = [
 
 [dependencies]
 ruvex-kernel.workspace = true
+ruvex-memory.workspace = true
+ruvex-table.workspace = true
 ruvex-ops.workspace = true
 ruvex-sequence.workspace = true
 ruvex-text.workspace = true
 
 [[bin]]
+name = "type_sites"
+path = "types/type_sites.rs"
+
+[[bin]]
+name = "own_lifecycle"
+path = "types/own_lifecycle.rs"
+
+[[bin]]
+name = "access_sites"
+path = "types/access_sites.rs"
+
+[[bin]]
 name = "allocation_lifetime"
 path = "runtime/allocation_lifetime.rs"
+
+[[bin]]
+name = "capacity"
+path = "runtime/capacity.rs"
 
 [[bin]]
 name = "arithmetic"
@@ -40,6 +61,10 @@ path = "types/array_group.rs"
 [[bin]]
 name = "array_ragged"
 path = "types/array_ragged.rs"
+
+[[bin]]
+name = "array_sparse"
+path = "types/array_sparse.rs"
 
 [[bin]]
 name = "array_stream"
@@ -88,6 +113,14 @@ path = "runtime/field_positions.rs"
 [[bin]]
 name = "field_reads"
 path = "types/field_reads.rs"
+
+[[bin]]
+name = "sequence_object"
+path = "types/sequence_object.rs"
+
+[[bin]]
+name = "direct"
+path = "types/direct.rs"
 
 [[bin]]
 name = "flexible"
@@ -212,3 +245,7 @@ path = "types/view_copy.rs"
 [[bin]]
 name = "view_offsets"
 path = "types/view_offsets.rs"
+
+[[bin]]
+name = "lifecycle"
+path = "types/lifecycle.rs"

@@ -625,3 +625,25 @@ fn escaped_sums_cover_first_and_last_slots_of_adjacent_blocks() {
         check::<Mixed>(d);
     });
 }
+
+#[test]
+fn packed_decoding_preserves_every_high_word_and_singleton_boundary() {
+    with_domain(NonZeroU64::MIN, |domain| {
+        let mut values = Column::<Packed>::new(domain, 1, 0, 1).unwrap();
+        for tag in 0..=u16::MAX {
+            for low in [0, 1, 2, 3, 4, 0x100, (1u64 << 48) - 1] {
+                let raw = (u64::from(tag) << 48) | low;
+                values.set(0, Number(f64::from_bits(raw))).unwrap();
+                let slot = values.get_ref(0).unwrap();
+                assert_eq!(bits(slot.value().unwrap()), raw);
+                assert_eq!(slot.number().unwrap().unwrap().to_bits(), raw);
+                assert!(!slot.nullish());
+            }
+        }
+        for item in [Undefined, Null, Bool(false), Bool(true)] {
+            values.set(0, item).unwrap();
+            assert_eq!(values.get(0), Ok(item));
+            assert_eq!(values.get_ref(0).unwrap().number(), Ok(None));
+        }
+    });
+}

@@ -37,10 +37,11 @@ fn scan_rows<'d, L: ruvex_kernel::value::Layout<'d>, const N: usize>(
     unreachable!("private dictionary option")
 }
 
-fn linear_scan<'d, L: ruvex_kernel::value::Layout<'d>>(
+fn visit_scan<'d, L: ruvex_kernel::value::Layout<'d>>(
     _store: &mut Objects<'d, L>,
     _rows: &[ruvex_kernel::identity::Local<'d>],
     _atoms: &field_driver::Atoms<'d>,
+    _: bool,
 ) -> u64 {
     unreachable!("private dictionary option")
 }

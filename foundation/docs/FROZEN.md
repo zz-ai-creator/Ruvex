@@ -1,6 +1,6 @@
 # Runtime snapshot and regression protocol
 
-[Owner guide](SEQUENCES.md) · [Scoped writes](WRITERS.md) · [Measurements](MEASUREMENTS.md)
+[Capacity profiles](PROFILES.md) · [Capacity and reuse](CAPACITY.md) · [Owner guide](SEQUENCES.md) · [Scoped writes](WRITERS.md) · [Measurements](MEASUREMENTS.md)
 
 The frozen unit is the standalone Runtime layer, its tests, manifests and
 the enclosing Cargo workspace inputs. Run `python -B foundation/tools/runtime_snapshot.py`
@@ -51,6 +51,13 @@ consumer benefit. A size hint is never permission to exceed a budget.
   Numeric and semantic caches stay distinct from storage reclamation.
 
 ## Evaluation
+
+For no-IC comparisons, verify both timed paths bypass call-site inline
+caches, including the QuickJS-NG driver. Record the reference version,
+build configuration and entry points. Exclude an unverified path from
+this series. Measure shared shapes, transition tables and other reuse
+separately when they can change the outcome. See the
+[cache controls](CAPACITY.md#cache-boundary).
 
 Use locked, offline release builds with `diagnostic-general`. Run the same
 drivers against immutable before and after inputs. Reverse arm order in pairs,

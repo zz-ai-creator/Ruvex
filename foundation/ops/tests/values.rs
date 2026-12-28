@@ -136,3 +136,42 @@ fn integers_keep_their_precision_in_both_directions() {
         }
     });
 }
+
+#[test]
+fn direct_content_reads_reject_invalid_identical_and_mixed_operands() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut values = Values::<Mixed>::new(d, limits(), 11).unwrap();
+        let mut other = Values::<Mixed>::new(d, limits(), 11).unwrap();
+        let stale = String(values.text.insert(Latin1(b"old")).unwrap());
+        values.text.collect(&[]).unwrap();
+        let live = String(values.text.insert(Latin1(b"new")).unwrap());
+        let foreign = String(other.text.insert(Latin1(b"new")).unwrap());
+        let integer = values.integer(BigInt::from_i64(1)).unwrap();
+        let Scalar::BigInt { words, .. } = integer else {
+            unreachable!()
+        };
+        let wrong_sign = Scalar::BigInt {
+            words,
+            negative: true,
+        };
+        let foreign_int = other.integer(BigInt::from_i64(1)).unwrap();
+        for (bad, valid) in [
+            (stale, live),
+            (foreign, live),
+            (wrong_sign, integer),
+            (foreign_int, integer),
+        ] {
+            assert_eq!(values.truth(bad), Err(Error::Invalid));
+            for peer in [bad, valid, Null] {
+                assert_eq!(
+                    values.equals(Equality::Strict, bad, peer),
+                    Err(Error::Invalid)
+                );
+                assert_eq!(
+                    values.equals(Equality::Strict, peer, bad),
+                    Err(Error::Invalid)
+                );
+            }
+        }
+    });
+}

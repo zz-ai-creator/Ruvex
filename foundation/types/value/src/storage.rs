@@ -84,6 +84,37 @@ impl<'d> Escapes<'d> {
     }
 }
 
+/// Read-only access to one occupied slot. The caller lending a cell
+/// must supply its own escape directory when it has one. No operation
+/// returns a raw packed handle. Missing escapes fail closed.
+#[derive(Clone, Copy)]
+pub struct CellRef<'s, 'd, C: Slot<'d>> {
+    cell: &'s C,
+    escapes: Option<&'s Escapes<'d>>,
+}
+
+impl<'s, 'd, C: Slot<'d>> CellRef<'s, 'd, C> {
+    #[inline]
+    pub fn new(cell: &'s C, escapes: Option<&'s Escapes<'d>>) -> Self {
+        Self { cell, escapes }
+    }
+    #[inline]
+    pub fn value(self) -> Result<Scalar<'d>, Error> {
+        self.cell.read_in(self.escapes)
+    }
+    #[inline]
+    pub fn number(self) -> Result<Option<f64>, Error> {
+        match self.escapes {
+            Some(owner) => self.cell.number(owner),
+            None => self.cell.input().number_in(None),
+        }
+    }
+    #[inline]
+    pub fn nullish(self) -> bool {
+        self.cell.nullish()
+    }
+}
+
 /// A borrowed transfer operand, used only while both endpoints are held by
 /// the same column. A packed word alone never owns a root.
 #[derive(Clone, Copy)]
@@ -94,7 +125,7 @@ pub enum Input<'d> {
 
 impl<'d> Input<'d> {
     #[inline]
-    pub(super) fn number(self, escapes: &Escapes<'d>) -> Result<Option<f64>, Error> {
+    fn number_in(self, escapes: Option<&Escapes<'d>>) -> Result<Option<f64>, Error> {
         match self {
             Self::Wide(v) => Ok(crate::numeric::number(v)),
             Self::Packed(w) => {
@@ -102,7 +133,7 @@ impl<'d> Input<'d> {
                 if bits < BASE {
                     Ok(Some(f64::from_bits(bits)))
                 } else if bits >> 48 == NAN {
-                    Self::escaped(w, escapes).map(Some)
+                    Self::escaped(w, escapes.ok_or(Error::Invalid)?).map(Some)
                 } else {
                     Ok(None)
                 }
@@ -248,7 +279,7 @@ impl<'d> Slot<'d> for Boxed<'d> {
     }
     #[inline]
     fn number(self, escapes: &Escapes<'d>) -> Result<Option<f64>, Error> {
-        self.input().number(escapes)
+        self.input().number_in(Some(escapes))
     }
     #[inline]
     fn nullish(self) -> bool {

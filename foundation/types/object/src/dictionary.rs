@@ -327,7 +327,7 @@ pub struct Fields<'s, 'd, L: Layout<'d>> {
     values: &'s Column<'d, L>,
 }
 
-impl<'d, L: Layout<'d>> Fields<'_, 'd, L> {
+impl<'s, 'd, L: Layout<'d>> Fields<'s, 'd, L> {
     /// Select by insertion position from the nearer end, without allocating.
     /// Only the selected value is decoded. An out-of-range index yields None.
     #[inline]
@@ -370,9 +370,17 @@ impl<'d, L: Layout<'d>> Fields<'_, 'd, L> {
 
     #[inline]
     pub fn get(&self, key: Key<'d>) -> Result<Option<Scalar<'d>>, Error> {
+        self.get_ref(key)?.map(|f| f.value()).transpose()
+    }
+
+    #[inline]
+    pub fn get_ref(&self, key: Key<'d>) -> Result<Option<super::FieldRef<'s, 'd, L>>, Error> {
         match self.row.probe(self.links).lookup(key).1 {
             0 => Ok(None),
-            slot => self.values.get(index(slot)).map(Some),
+            slot => Ok(Some(super::FieldRef {
+                key,
+                slot: self.values.get_ref(index(slot))?,
+            })),
         }
     }
 }

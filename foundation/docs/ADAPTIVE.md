@@ -32,6 +32,13 @@ whole-object transfer to the standalone dictionary. Value growth and
 compaction can still relocate a buffer. Empty receivers reset to shared.
 Failed operations preserve visible keys, order and roots.
 
+Private edit records share a dense directory. A record carries the live
+receiver handle to repair its index when a removal moves the last record.
+The directory releases its buffer once empty. See [lifecycle costs](LIFECYCLE.md)
+for first exchanges, sustained edits and the memory trade-off.
+
+For the subsequent capacity comparison and cache controls, see [Capacity and reuse](CAPACITY.md).
+
 ## Method
 
 The reference is revision `ed162bd`. QuickJS-NG 0.18.0 uses an external C

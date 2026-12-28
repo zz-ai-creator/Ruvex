@@ -6,8 +6,12 @@
 //! Default bytes describe one array's dynamic storage. Lifetime and boundary
 //! rows include the entire group and the array owners. QuickJS-NG uses a distinct object, shape, property and root layout.
 //! Both exclude the permutation, allocator metadata and runtime setup.
+#[path = "../runtime/profile.rs"]
+mod profile;
+type Array<'d, L> = ruvex_kernel::array::Array<'d, L, profile::Selected>;
+
 use ruvex_kernel::{
-    array::{Array, Limits},
+    array::Limits,
     identity::{Domain, with_domain},
     value::{Layout, Mixed, Packed, Scalar::Number, Wide},
 };

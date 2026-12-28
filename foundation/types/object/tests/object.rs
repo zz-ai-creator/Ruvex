@@ -23,10 +23,24 @@ fn sharing<'d, L: Layout<'d>>(d: &mut Domain<'d>) {
     let x = store.create().unwrap();
     let y = store.create().unwrap();
     let z = store.create().unwrap();
+    assert!(store.fields(x).unwrap().get_ref(keys[1]).unwrap().is_none());
     assert_eq!(store.shape(x), store.shape(y));
     for (i, &key) in keys.iter().enumerate() {
         store.set(x, key, Scalar::Number(i as f64)).unwrap();
     }
+    let field = store.fields(x).unwrap().get_ref(keys[1]).unwrap().unwrap();
+    let (name, value) = field.atom(&names).unwrap();
+    assert_eq!((*name, value.number().unwrap()), ('b', Some(1.0)));
+    assert!(
+        store
+            .fields(x)
+            .unwrap()
+            .get_ref(keys[0])
+            .unwrap()
+            .unwrap()
+            .atom(&names)
+            .is_err()
+    );
     assert_eq!((store.shape_count(), store.shape_key_count()), (5, 10));
     for key in keys {
         store.set(y, key, Scalar::Undefined).unwrap();

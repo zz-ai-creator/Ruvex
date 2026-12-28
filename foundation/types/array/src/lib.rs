@@ -11,6 +11,7 @@ use crate::value::{Escapes, Layout, Scalar, Slot};
 use alloc::boxed::Box;
 use ruvex_identity as identity;
 use ruvex_memory::StdVec;
+pub use ruvex_memory::{Balanced, Compact, Profile, Throughput};
 use ruvex_value as value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,7 +57,8 @@ impl<'d, L: Layout<'d>> Side<'d, L> {
     }
 }
 
-pub struct Array<'d, L: Layout<'d>> {
+pub struct Array<'d, L: Layout<'d>, P: Profile = Balanced> {
+    profile: core::marker::PhantomData<P>,
     cells: StdVec<Option<L::Cell>>,
     side: Option<Box<[Side<'d, L>; 1]>>,
     dense_limit: u32,
@@ -65,7 +67,7 @@ pub struct Array<'d, L: Layout<'d>> {
     live: u32,
 }
 
-impl<'d, L: Layout<'d>> Array<'d, L> {
+impl<'d, L: Layout<'d>, P: Profile> Array<'d, L, P> {
     pub fn new(domain: &mut Domain<'d>, limits: Limits) -> Result<Self, Error> {
         if limits.escapes > crate::identity::SLOTS {
             return Err(Error::Limit);
@@ -80,6 +82,7 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
             side = Some(extra);
         }
         Ok(Self {
+            profile: core::marker::PhantomData,
             cells: StdVec::new(),
             side,
             dense_limit: limits.dense,
@@ -166,6 +169,16 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
         Ok(true)
     }
 
+    #[cfg(feature = "storage-audit")]
+    #[doc(hidden)]
+    pub fn storage_observation(&self) -> (usize, usize, usize) {
+        (
+            self.cells.as_ptr().addr(),
+            self.cells.capacity(),
+            self.cells.len() * size_of::<Option<L::Cell>>(),
+        )
+    }
+
     pub fn retained_bytes(&self) -> usize {
         self.cells.retained_bytes()
             + usize::from(self.side.is_some()) * size_of::<Side<'d, L>>()
@@ -191,6 +204,17 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
             return Ok(cell.is_some());
         }
         Ok(self.distant(index)?.is_some())
+    }
+
+    /// Borrow one existing element, preserving the distinction between
+    /// a hole and an occupied slot whose value is undefined.
+    #[inline]
+    pub fn get_ref(&self, index: u32) -> Result<Option<value::CellRef<'_, 'd, L::Cell>>, Error> {
+        let cell = match self.cells.get(index as usize) {
+            Some(cell) => cell.as_ref(),
+            None => self.sparse_word(index)?,
+        };
+        Ok(cell.map(|v| value::CellRef::new(v, self.side.as_deref().map(|[s]| &s.escapes))))
     }
 
     /// None means no own element, including positions beyond the length.
@@ -269,14 +293,14 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
             self.dense_limit as usize,
         );
         if self.cells.capacity() < target {
-            // Reserve at least four cells and 48 bytes when the budget permits.
-            // Keep the logical growth schedule independent of cell size. Sparse admissions
-            // reserve only the new extent, even when this is the first dense cell.
-            self.reserve_dense(
-                target
-                    .max((48 / size_of::<L::Cell>()).max(4))
-                    .min(self.dense_limit as usize),
-            )?;
+            // Only spare capacity varies. Changing the logical dense extent
+            // would also change which sparse writes fit under the quota.
+            // Keep Compact singletons small. Once a second value arrives,
+            // share the regular byte floor to avoid consecutive tiny grows.
+            let regular = (48 / size_of::<L::Cell>()).max(4);
+            let compact = if index == 0 { 1 } else { regular };
+            let floor = P::choose(compact, regular, 8);
+            self.reserve_dense(target.max(floor).min(self.dense_limit as usize))?;
         }
         let owner = self.side.as_deref_mut().map(|[s]| &mut s.escapes);
         let word = Self::fresh(value, owner)?;
@@ -319,7 +343,12 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
         }
         if count > 0 {
             let side = self.ensure_side()?;
-            ruvex_memory::reserve_pair(&mut side.keys, &mut side.sparse, count, limit)?;
+            ruvex_memory::reserve_pair_for::<P, _, _>(
+                &mut side.keys,
+                &mut side.sparse,
+                count,
+                limit,
+            )?;
         }
         let dense = dense as usize;
         self.reserve_dense(dense)?;
@@ -474,5 +503,85 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
             visit(value);
             Ok(())
         })
+    }
+}
+
+/// A borrowed sparse-lane position. Dense lookups need no feedback.
+/// The borrow prevents movements and pins neither a value nor a heap root.
+pub struct Reader<'a, 'd, L: Layout<'d>, P: Profile> {
+    array: &'a Array<'d, L, P>,
+    last: Option<usize>,
+}
+impl<'d, L: Layout<'d>, P: Profile> Array<'d, L, P> {
+    pub fn reader(&self) -> Reader<'_, 'd, L, P> {
+        Reader {
+            array: self,
+            last: None,
+        }
+    }
+}
+impl<'d, L: Layout<'d>, P: Profile> Reader<'_, 'd, L, P> {
+    pub fn clear(&mut self) {
+        self.last = None;
+    }
+    /// Returns the live cell and whether a sparse search was avoided.
+    #[inline]
+    pub fn read(&mut self, index: u32) -> Result<(Option<Scalar<'d>>, bool), Error> {
+        let array = self.array;
+        if let Some(cell) = array.cells.get(index as usize) {
+            return Ok((
+                L::Cell::read_cell(*cell, array.side.as_deref().map(|[s]| &s.escapes))?,
+                false,
+            ));
+        }
+        let Some([side]) = array.side.as_deref() else {
+            return array.get(index).map(|v| (v, false));
+        };
+        let cached = self.last.filter(|&i| side.keys[i] == index);
+        let pos = match cached {
+            Some(i) => i,
+            None => {
+                let Some(i) = array.distant(index)? else {
+                    return Ok((None, false));
+                };
+                self.last = Some(i);
+                i
+            }
+        };
+        Ok((
+            L::Cell::read_cell(Some(side.sparse[pos]), Some(&side.escapes))?,
+            cached.is_some(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+    #[test]
+    fn compact_spare_capacity_does_not_create_dense_slots() {
+        identity::with_domain(core::num::NonZeroU64::MIN, |d| {
+            for dense in 1..=5 {
+                let mut a = Array::<value::Packed, Compact>::new(
+                    d,
+                    Limits {
+                        dense,
+                        sparse: 0,
+                        escapes: 0,
+                    },
+                )
+                .unwrap();
+                for n in 1..=dense {
+                    assert_eq!(a.push(Scalar::Null), Ok(n));
+                    assert_eq!(a.len(), n);
+                    assert_eq!(a.get(n), Ok(None));
+                    if n <= 2 {
+                        assert_eq!(a.cells.len(), n as usize);
+                    }
+                }
+                assert_eq!(a.push(Scalar::Null), Err(Error::Limit));
+                assert_eq!(a.len(), dense);
+            }
+        });
     }
 }

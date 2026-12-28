@@ -11,6 +11,7 @@ use crate::{
 };
 use ruvex_identity as identity;
 use ruvex_memory::StdVec;
+pub use ruvex_memory::{Balanced, Compact, Profile, Throughput};
 use ruvex_value as value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,17 +165,18 @@ impl<'d, C: Slot<'d>> Cells<'d, C> {
         Ok(count)
     }
 }
-pub type Map<'d, L> = Ordered<'d, L, true>;
-pub type Set<'d, L> = Ordered<'d, L, false>;
+pub type Map<'d, L, P = Balanced> = Ordered<'d, L, true, P>;
+pub type Set<'d, L, P = Balanced> = Ordered<'d, L, false, P>;
 
 /// Shared storage for [Map] and [Set]. Indices are private to the table.
-pub struct Ordered<'d, L: Layout<'d>, const PAIRS: bool> {
+pub struct Ordered<'d, L: Layout<'d>, const PAIRS: bool, P: Profile = Balanced> {
+    profile: core::marker::PhantomData<P>,
     cells: Cells<'d, L::Cell>,
     index: OrderedIndex,
     limit: usize,
 }
 
-impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
+impl<'d, L: Layout<'d>, const PAIRS: bool, P: Profile> Ordered<'d, L, PAIRS, P> {
     const STRIDE: usize = 1 + PAIRS as usize;
 
     pub fn new(domain: &mut Domain<'d>, limits: Limits) -> Result<Self, Error> {
@@ -190,6 +192,7 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
             0
         };
         Ok(Self {
+            profile: core::marker::PhantomData,
             cells: Cells::new(domain, escapes, L::Cell::PACKED || L::Register::PACKED)?,
             index: OrderedIndex::new(),
             limit,
@@ -230,7 +233,14 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
     // budget still permits small tables. The final growth may be less than
     // a doubling when any one allocation reaches the platform byte limit.
     fn growth(rows: usize, limit: usize, max_bytes: usize) -> Result<(usize, usize), Error> {
-        ruvex_memory::row_growth::<L::Cell>(rows, limit, max_bytes, ROW_BYTES, Self::STRIDE)
+        ruvex_memory::row_growth_for::<P, L::Cell>(
+            rows,
+            limit,
+            max_bytes,
+            ROW_BYTES,
+            Self::STRIDE,
+            P::choose(1, 1, 4),
+        )
     }
 
     fn matches(
@@ -275,7 +285,10 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
     fn grow_rows(&mut self) -> Result<(), Error> {
         let (target, cells) = Self::growth(self.index.len(), self.limit, isize::MAX as usize)?;
         self.cells.grow(
-            cells.max((32 / size_of::<L::Cell>()).min(self.limit.saturating_mul(Self::STRIDE))),
+            cells.max(
+                (P::choose(0, 32, 64) / size_of::<L::Cell>())
+                    .min(self.limit.saturating_mul(Self::STRIDE)),
+            ),
         )?;
         self.index
             .grow(target as u32)
@@ -364,7 +377,7 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
     }
 }
 
-impl<'d, L: Layout<'d>> Ordered<'d, L, true> {
+impl<'d, L: Layout<'d>, P: Profile> Ordered<'d, L, true, P> {
     /// True for a new key. An overwrite preserves the original key and order.
     pub fn set(
         &mut self,
@@ -399,10 +412,62 @@ impl<'d, L: Layout<'d>> Ordered<'d, L, true> {
     }
 }
 
-impl<'d, L: Layout<'d>> Ordered<'d, L, false> {
+impl<'d, L: Layout<'d>, P: Profile> Ordered<'d, L, false, P> {
     /// True for a new key. Re-adding an existing key preserves its position.
     pub fn add(&mut self, ctx: &impl Context<'d>, key: Scalar<'d>) -> Result<bool, Error> {
         self.insert(ctx, key, Scalar::Undefined)
+    }
+}
+
+/// Read-only Map session. An immutable borrow keeps the last index live.
+/// Only immediate keys may bypass hashing. References always use the
+/// owner's normal validation, hash and content comparison.
+pub struct Reader<'a, 'd, L: Layout<'d>, P: Profile> {
+    map: &'a Map<'d, L, P>,
+    last: Option<u32>,
+}
+impl<'d, L: Layout<'d>, P: Profile> Ordered<'d, L, true, P> {
+    pub fn reader(&self) -> Reader<'_, 'd, L, P> {
+        Reader {
+            map: self,
+            last: None,
+        }
+    }
+}
+impl<'d, L: Layout<'d>, P: Profile> Reader<'_, 'd, L, P> {
+    pub fn clear(&mut self) {
+        self.last = None;
+    }
+    /// Return the value and whether this lookup skipped the hash table.
+    #[inline]
+    pub fn read(
+        &mut self,
+        ctx: &impl Context<'d>,
+        key: Scalar<'d>,
+    ) -> Result<(Option<Scalar<'d>>, bool), Error> {
+        let m = self.map;
+        if key.reference().is_some() {
+            return m.get(ctx, key).map(|v| (v, false));
+        }
+        let key = canonical(key);
+        let (slot, hit) = if let Some(slot) = self.last
+            && Map::<'d, L, P>::matches(&m.cells, ctx, key, slot)?
+        {
+            (slot, true)
+        } else {
+            let Some(slot) = m.find(ctx, key, hash(ctx, key)?)? else {
+                return Ok((None, false));
+            };
+            self.last = Some(slot);
+            (slot, false)
+        };
+        Ok((
+            Some(checked(
+                ctx,
+                m.cells.get(slot as usize * Map::<'d, L, P>::STRIDE + 1)?,
+            )?),
+            hit,
+        ))
     }
 }
 

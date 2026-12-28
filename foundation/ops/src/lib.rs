@@ -139,22 +139,29 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             .ok_or(Error::Invalid)
     }
     pub fn truth(&self, v: Scalar<'d>) -> Result<bool, Error> {
-        self.validate(v)?;
+        // Length and integer resolution already check the live owner.
         match v {
             Scalar::String(id) => Ok(self.text.length(id)? != 0),
             Scalar::BigInt { .. } => Ok(!self.resolve(v)?.is_zero()),
-            _ => primitive::truth(v).map_err(|_| Error::Invalid),
+            _ => {
+                self.validate(v)?;
+                primitive::truth(v).map_err(|_| Error::Invalid)
+            }
         }
     }
     pub fn equals(&self, op: Equality, x: Scalar<'d>, y: Scalar<'d>) -> Result<bool, Error> {
-        self.validate(x)?;
-        self.validate(y)?;
         match (x, y) {
             (Scalar::String(a), Scalar::String(b)) => self.text.equal(a, b),
             (Scalar::BigInt { .. }, Scalar::BigInt { .. }) => {
                 Ok(self.resolve(x)? == self.resolve(y)?)
             }
-            _ => op.checked(x, y).map_err(|_| Error::Invalid),
+            _ => {
+                // Mixed types can compare unequal without reading either
+                // payload. Validate both before taking that shortcut.
+                self.validate(x)?;
+                self.validate(y)?;
+                op.checked(x, y).map_err(|_| Error::Invalid)
+            }
         }
     }
     /// Pass primitives through unchanged. For an object, the host performs

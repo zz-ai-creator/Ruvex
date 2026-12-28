@@ -1,5 +1,5 @@
 use super::storage::{Escapes, Slot};
-use super::{Boxed, Scalar};
+use super::{Boxed, CellRef, Scalar};
 use crate::NumberOp;
 use crate::identity::{Domain, Error, Heap, Local, SLOTS};
 struct Add;
@@ -205,7 +205,7 @@ impl<'d, L: Layout<'d>> Column<'d, L> {
     /// reference or recovering a numerical payload to test its tag.
     #[inline]
     pub fn nullish_at(&self, slot: usize) -> Result<bool, Error> {
-        Ok(self.cells.get(slot).ok_or(Error::Invalid)?.nullish())
+        Ok(self.get_ref(slot)?.nullish())
     }
 
     /// Count null and undefined cells in a checked range without decoding payloads.
@@ -227,10 +227,7 @@ impl<'d, L: Layout<'d>> Column<'d, L> {
     /// non-numeric path. Raw NaNs still round-trip through the column owner.
     #[inline]
     pub fn number_at(&self, slot: usize) -> Result<Option<f64>, Error> {
-        self.cells
-            .get(slot)
-            .ok_or(Error::Invalid)?
-            .number(&self.escapes)
+        self.get_ref(slot)?.number()
     }
 
     /// Borrow a packed numeric reader when no exceptional payloads require a lookup.
@@ -319,11 +316,16 @@ impl<'d, L: Layout<'d>> Column<'d, L> {
     }
 
     #[inline]
+    pub fn get_ref(&self, slot: usize) -> Result<CellRef<'_, 'd, L::Cell>, Error> {
+        Ok(CellRef::new(
+            self.cells.get(slot).ok_or(Error::Invalid)?,
+            Some(&self.escapes),
+        ))
+    }
+
+    #[inline]
     pub fn get(&self, slot: usize) -> Result<Scalar<'d>, Error> {
-        self.cells
-            .get(slot)
-            .ok_or(Error::Invalid)?
-            .read(&self.escapes)
+        self.get_ref(slot)?.value()
     }
 
     #[inline]

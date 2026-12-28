@@ -9,9 +9,11 @@ license-file.workspace = true
 workspace = true
 
 [features]
+storage-audit = []
 diagnostic-general = [
     "ruvex-identity/diagnostic-general",
     "ruvex-memory/diagnostic-general",
+    "ruvex-sequence/diagnostic-general",
     "ruvex-storage/diagnostic-general",
     "ruvex-table/diagnostic-general",
     "ruvex-value/diagnostic-general",
@@ -20,6 +22,7 @@ diagnostic-general = [
 [dependencies]
 ruvex-identity.workspace = true
 ruvex-memory.workspace = true
+ruvex-sequence.workspace = true
 ruvex-storage.workspace = true
 ruvex-table.workspace = true
 ruvex-value.workspace = true

@@ -4,8 +4,15 @@
 //! orders are computed before the clocks. Verification and live storage
 //! accounting run outside the clocks.
 use Scalar::{Bool, Null, Number, Undefined};
+#[path = "../runtime/profile.rs"]
+mod profile;
+type Map<'d, L> = ruvex_kernel::collection::Map<'d, L, profile::Selected>;
+type Set<'d, L> = ruvex_kernel::collection::Set<'d, L, profile::Selected>;
+type Ordered<'d, L, const PAIRS: bool> =
+    ruvex_kernel::collection::Ordered<'d, L, PAIRS, profile::Selected>;
+
 use ruvex_kernel::{
-    collection::{Limits, Map, Ordered, Primitives, Set},
+    collection::{Limits, Primitives},
     identity::{Domain, with_domain},
     value::{Layout, Mixed, Packed, Scalar, Wide},
 };

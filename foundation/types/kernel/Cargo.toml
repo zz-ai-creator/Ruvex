@@ -9,6 +9,7 @@ license-file.workspace = true
 workspace = true
 
 [features]
+storage-audit = ["ruvex-object/storage-audit", "ruvex-array/storage-audit"]
 diagnostic-general = [
     "ruvex-array/diagnostic-general",
     "ruvex-collection/diagnostic-general",

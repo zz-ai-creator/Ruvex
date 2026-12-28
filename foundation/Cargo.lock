@@ -16,8 +16,10 @@ name = "foundation-probe"
 version = "0.1.0"
 dependencies = [
  "ruvex-kernel",
+ "ruvex-memory",
  "ruvex-ops",
  "ruvex-sequence",
+ "ruvex-table",
  "ruvex-text",
 ]
 
@@ -101,6 +103,7 @@ version = "0.1.0"
 dependencies = [
  "ruvex-identity",
  "ruvex-memory",
+ "ruvex-sequence",
  "ruvex-storage",
  "ruvex-table",
  "ruvex-value",

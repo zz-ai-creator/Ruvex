@@ -10,7 +10,17 @@ const INLINE: usize = match option_env!("FIELD_INLINE") {
         _ => panic!("FIELD_INLINE must be 0, 1, 2 or 4"),
     },
 };
-type Objects<'d, L> = ruvex_kernel::object::flexible::Objects<'d, L, INLINE>;
+const BRANCHES: usize = match option_env!("FIELD_BRANCHES") {
+    None => usize::MAX,
+    Some(s) => match s.as_bytes() {
+        b"0" => 0,
+        b"1" => 1,
+        b"2" => 2,
+        b"4" => 4,
+        _ => panic!("FIELD_BRANCHES must be 0, 1, 2 or 4"),
+    },
+};
+type Objects<'d, L> = ruvex_kernel::object::adaptive::Objects<'d, L, INLINE, BRANCHES>;
 
 fn limits(objects: u32, properties: u32, shapes: u32, shape_keys: u32) -> Limits {
     Limits {

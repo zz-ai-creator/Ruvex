@@ -11,6 +11,7 @@ use ruvex_identity as identity;
 use ruvex_storage::cells;
 pub use ruvex_storage::projection;
 use ruvex_value as value;
+pub mod adaptive;
 pub mod dictionary;
 pub mod flexible;
 
@@ -494,6 +495,15 @@ impl<'d> Layouts<'d> {
         key: Key<'d>,
         remove: Option<usize>,
     ) -> Result<Pending<'d>, Error> {
+        self.plan::<{ usize::MAX }>(from, key, remove)
+    }
+
+    fn plan<const BRANCHES: usize>(
+        &mut self,
+        from: u32,
+        key: Key<'d>,
+        remove: Option<usize>,
+    ) -> Result<Pending<'d>, Error> {
         let source = &self.shapes[from as usize];
         let path = source.path as usize;
         let keys = self.layout_keys(from);
@@ -508,6 +518,20 @@ impl<'d> Layouts<'d> {
             }
             Err(i) => i,
         };
+        // Only append-only stores use a finite fanout. Every non-root
+        // prefix there has one reverse edge, which consumes no branch.
+        // Reuse hits above even when admission is closed. Reject before
+        // allocating a path or preparing a larger edge table.
+        if BRANCHES != usize::MAX {
+            debug_assert!(remove.is_none());
+            let children = match &source.edges {
+                Edges::Local { key, .. } => usize::from(key.is_some()),
+                Edges::Sorted(edges) => edges.len() - usize::from(from != 0),
+            };
+            if children >= BRANCHES {
+                return Err(Error::Limit);
+            }
+        }
         // A different arity rules out a layout before visiting any key.
         // A shared prefix can otherwise make an append scan all ancestors.
         let len = match remove {

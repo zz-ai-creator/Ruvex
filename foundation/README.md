@@ -17,6 +17,8 @@ covers warm and clean builds, throughput and peak memory. See [runtime storage](
 measurements and remaining regressions.
 [Consumer evaluation](docs/KERNELS.md) compares borrowed text, scratch reuse,
 registry lookups and independent integer results against the frozen Runtime.
+[Adaptive object storage](docs/ADAPTIVE.md) compares named property construction,
+layout sharing, editing and enumeration across four storage choices.
 
 The [signed integer library](types/bigint/README.md) compares
 [u64 and u32 words](types/bigint/WORD-OPERATIONS.md) using the same

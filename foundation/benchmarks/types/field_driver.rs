@@ -58,6 +58,7 @@ const STRIDES: [usize; 2] = [1, 7919];
 enum Mode {
     Default,
     Growth(usize),
+    Sharing,
     Mixed { holdout: bool },
     Split,
     Independent,
@@ -69,6 +70,7 @@ enum Mode {
 impl Mode {
     fn parse(flag: &str) -> Option<Self> {
         Some(match flag {
+            "--sharing" => Self::Sharing,
             "--growth" => Self::Growth(33),
             "--extended-growth" => Self::Growth(96),
             "--mixed-growth" => Self::Mixed { holdout: false },
@@ -498,6 +500,102 @@ impl<'d, L: Layout<'d>> Batch<'d, L> {
     }
 }
 
+/// Vary sharing independently of width and churn. The fixture includes
+/// replacements outside the original name set. Validate every phase.
+fn sharing<'d, L: Layout<'d>>(domain: &mut Domain<'d>, atoms: &Atoms<'d>, keys: &[Key<'d>]) {
+    const ROWS: usize = 256;
+    for width in [2, 4, 16, 64] {
+        for groups in [1, 2, 4, ROWS] {
+            for edits in [0, 1, 16] {
+                let plans: Vec<_> = (0..ROWS)
+                    .map(|i| {
+                        let mut plan = keys[..width + edits].to_vec();
+                        plan[width / 2] = keys[width + edits + i % groups];
+                        plan
+                    })
+                    .collect();
+                let rows = Vec::with_capacity(ROWS);
+                let start = Instant::now();
+                let store = Objects::new(
+                    domain,
+                    limits(ROWS as u32, (ROWS * width) as u32, 65536, 4194304),
+                )
+                .unwrap();
+                let mut batch = Batch::<L> {
+                    store,
+                    rows,
+                    lookup_scan: false,
+                };
+                for _ in 0..ROWS {
+                    batch.rows.push(batch.store.create().unwrap());
+                }
+                let setup = start.elapsed().as_nanos();
+                let mut write = |range: std::ops::Range<usize>, offset: f64| {
+                    let start = Instant::now();
+                    for (&row, plan) in batch.rows.iter().zip(&plans) {
+                        for (i, &key) in plan[range.clone()].iter().enumerate() {
+                            batch
+                                .store
+                                .set(row, key, Scalar::Number(i as f64 + offset))
+                                .unwrap();
+                        }
+                    }
+                    start.elapsed().as_nanos()
+                };
+                let first = write(0..1, 0.5);
+                let rest = write(1..width, 1.5);
+                let built = batch.checksum(atoms);
+                let before = batch.bytes();
+                let start = Instant::now();
+                for (&row, plan) in batch.rows.iter().zip(&plans) {
+                    for (i, &key) in plan[..width].iter().enumerate() {
+                        batch
+                            .store
+                            .set(row, key, Scalar::Number(-0.5 - i as f64))
+                            .unwrap();
+                    }
+                }
+                let overwrite = start.elapsed().as_nanos();
+                let updated = batch.checksum(atoms);
+                let start = Instant::now();
+                for (&row, plan) in batch.rows.iter().zip(&plans) {
+                    for j in 0..edits {
+                        assert!(batch.store.delete(row, plan[j]).unwrap());
+                        batch
+                            .store
+                            .set(row, plan[width + j], Scalar::Number(j as f64 + 0.5))
+                            .unwrap();
+                    }
+                }
+                let churn = start.elapsed().as_nanos();
+                let last = batch.checksum(atoms);
+                for (&row, plan) in batch.rows.iter().zip(&plans) {
+                    let fields = batch.store.fields(row).unwrap();
+                    assert_eq!(fields.entries().len(), width);
+                    for (i, entry) in fields.entries().enumerate() {
+                        let (key, v) = entry.unwrap();
+                        let j = i + edits;
+                        assert_eq!(key, plan[j]);
+                        let expected = if j < width {
+                            -0.5 - j as f64
+                        } else {
+                            (j - width) as f64 + 0.5
+                        };
+                        assert!(matches!(v, Scalar::Number(x) if x==expected));
+                        assert!(
+                            matches!(fields.get(key).unwrap(),Some(Scalar::Number(x)) if x==expected)
+                        );
+                    }
+                }
+                println!(
+                    "{width} {groups} {edits} {setup} {first} {rest} {overwrite} {churn} {before} {} {built} {updated} {last}",
+                    batch.bytes()
+                );
+            }
+        }
+    }
+}
+
 fn matrix<'d, L: Layout<'d>>(domain: &mut Domain<'d>, seed: u32, base: u32, mode: Mode) {
     let mut atoms = registry(domain, mode.atom_count() as u32).unwrap();
     let ids: Vec<_> = (0..mode.atom_count())
@@ -508,6 +606,11 @@ fn matrix<'d, L: Layout<'d>>(domain: &mut Domain<'d>, seed: u32, base: u32, mode
     }
     println!("{base}");
     match mode {
+        Mode::Sharing => sharing::<L>(
+            domain,
+            &atoms,
+            &select(&ids, 336, (seed as usize & (NAMES - 1)) | 1, seed),
+        ),
         Mode::Mixed { holdout } => {
             if std::env::var_os("FIELD_LAYOUT").is_some() {
                 eprintln!("header {}", size_of::<Objects<L>>().div_ceil(TABLES));
@@ -596,7 +699,7 @@ fn scan_passes() -> Option<usize> {
 pub(super) fn run() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         env!("CARGO_BIN_NAME"),
-        " SEED ATOM_BASE [--growth|--extended-growth|--mixed-growth|--mixed-holdout|--split-delete|--independent-read|--varied-read|--scatter-read|--scatter-miss] [wide|packed|mixed]"
+        " SEED ATOM_BASE [--sharing|--growth|--extended-growth|--mixed-growth|--mixed-holdout|--split-delete|--independent-read|--varied-read|--scatter-read|--scatter-miss] [wide|packed|mixed]"
     );
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [seed, base, tail @ ..] = args.as_slice() else {
@@ -609,7 +712,8 @@ pub(super) fn run() -> Result<(), &'static str> {
         _ => (Mode::Default, tail),
     };
     if let Some(v) = std::env::var_os("FIELD_GROWTH_BYTES")
-        && (env!("CARGO_BIN_NAME") != "dictionary"
+        && (mode == Mode::Sharing
+            || env!("CARGO_BIN_NAME") != "dictionary"
             || v.to_str().and_then(|s| s.parse::<usize>().ok()).is_none()
             || std::env::var_os("FIELD_RESERVE_PROPERTIES").is_some()
             || std::env::var_os("FIELD_RESERVE_INDICES").is_some())
@@ -620,7 +724,8 @@ pub(super) fn run() -> Result<(), &'static str> {
     }
     if (std::env::var_os("FIELD_RESERVE_PROPERTIES").is_some()
         || std::env::var_os("FIELD_RESERVE_INDICES").is_some())
-        && (matches!(mode, Mode::Growth(_)) || env!("CARGO_BIN_NAME") != "dictionary")
+        && (matches!(mode, Mode::Growth(_) | Mode::Sharing)
+            || env!("CARGO_BIN_NAME") != "dictionary")
     {
         return Err("property reservation requires a known-length dictionary build");
     }
@@ -647,9 +752,11 @@ pub(super) fn run() -> Result<(), &'static str> {
         return Err("choose 2, 4 or 8 for an interleaved scan");
     }
     if (prepared || interleaved || linear)
-        && (matches!(mode, Mode::Default | Mode::Growth(_) | Mode::Mixed { .. })
-            || !(env!("CARGO_BIN_NAME") == "dictionary"
-                || (linear && env!("CARGO_BIN_NAME") == "flexible"))
+        && (matches!(
+            mode,
+            Mode::Default | Mode::Growth(_) | Mode::Mixed { .. } | Mode::Sharing
+        ) || !(env!("CARGO_BIN_NAME") == "dictionary"
+            || (linear && env!("CARGO_BIN_NAME") == "flexible"))
             || [prepared, interleaved, linear]
                 .into_iter()
                 .filter(|v| *v)

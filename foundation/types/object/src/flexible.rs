@@ -162,7 +162,9 @@ impl<'d, C: Slot<'d>, const N: usize> Row<'d, C, N> {
 /// An arena of own data properties. N controls how many actual cells fit
 /// inside the receiver. Zero leaves all nonempty value buffers on the heap.
 /// Property limits count live fields, including private suffixes.
-pub struct Objects<'d, L: Layout<'d>, const N: usize = 0> {
+/// BRANCHES bounds the number of shared append successors per prefix.
+/// The standalone flexible store admits all successors within its quotas.
+pub struct Objects<'d, L: Layout<'d>, const N: usize = 0, const BRANCHES: usize = { usize::MAX }> {
     layouts: Layouts<'d>,
     rows: Heap<'d, Row<'d, L::Cell, N>>,
     count: u32,
@@ -320,7 +322,7 @@ impl<'s, 'd, L: Layout<'d>> Fields<'s, 'd, L> {
     }
 }
 
-impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
+impl<'d, L: Layout<'d>, const N: usize, const BRANCHES: usize> Objects<'d, L, N, BRANCHES> {
     pub fn required_owners(limits: Limits) -> usize {
         1 + usize::from(L::Cell::PACKED && limits.escapes != 0)
     }
@@ -353,6 +355,19 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
     pub fn property_count(&self) -> usize {
         self.count as usize
     }
+    /// Inspect current storage without exposing an unstable layout ID.
+    pub fn mode(&self, object: Local<'d>) -> Result<super::adaptive::Mode, Error> {
+        use super::adaptive::Mode;
+        let row = self.rows.get(object).ok_or(Error::Invalid)?;
+        Ok(if row.changes.is_some() {
+            Mode::Private
+        } else if row.order.original() {
+            Mode::Shared
+        } else {
+            Mode::Reordered
+        })
+    }
+
     /// Count of shared prefixes. Local reorderings do not create shapes.
     pub fn shape_count(&self) -> usize {
         self.layouts.shapes.len()
@@ -442,72 +457,101 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
         let limit = self.layouts.limits.properties;
         let from = row.shape;
         let layout = &self.layouts.shapes[from as usize];
-        let width = layout.len as usize;
-        if let Some([c]) = row.changes.as_deref() {
-            let (pos, found) = c.tail.probe(key);
-            if let Some(slot) = found {
-                return row.write(slot as usize, value, &mut self.escapes);
-            }
-            if row.order.gaps() != layout.len
-                && let Some(i) = self.layouts.paths[layout.path as usize].find_prefix(key, width)
-                && row.order.visible(i)
-            {
-                return row.write(i, value, &mut self.escapes);
-            }
-            if self.count == limit {
-                return Err(Error::Limit);
-            }
-            row.add_private(key, pos, value, limit, &mut self.escapes)?;
-        } else if !row.order.original() {
-            if let Some(i) = self.layouts.paths[layout.path as usize].find_prefix(key, width) {
-                if row.order.visible(i) {
-                    return row.write(i, value, &mut self.escapes);
-                }
-                if self.count == limit {
-                    return Err(Error::Limit);
-                }
-                row.write(i, value, &mut self.escapes)?;
-                row.order.restore(width, i);
-            } else {
-                if self.count == limit {
-                    return Err(Error::Limit);
-                }
-                row.start_private(key, value, limit, &mut self.escapes)?;
-            }
-        } else if let Edges::Local {
+        if let Edges::Local {
             key: Some(name),
             next,
             removed: u32::MAX,
             ..
         } = layout.edges
             && name == key
+            && row.changes.is_none()
+            && row.order.original()
         {
             if self.count == limit {
                 return Err(Error::Limit);
             }
             row.append(limit, value, &mut self.escapes)?;
             row.shape = next;
-        } else {
-            if width != 0
-                && let Some(i) = self.layouts.paths[layout.path as usize].find_prefix(key, width)
-            {
-                return row.write(i, value, &mut self.escapes);
+            self.count += 1;
+            return Ok(());
+        }
+        Self::set_general(
+            row,
+            &mut self.layouts,
+            &mut self.escapes,
+            &mut self.count,
+            key,
+            value,
+        )
+    }
+
+    // Overwrites and private edits can be frequent. Keep them out of the
+    // cached append path without marking the entire operation cold.
+    #[inline(never)]
+    fn set_general(
+        row: &mut Row<'d, L::Cell, N>,
+        layouts: &mut Layouts<'d>,
+        escapes: &mut Escapes<'d>,
+        count: &mut u32,
+        key: Key<'d>,
+        value: Scalar<'d>,
+    ) -> Result<(), Error> {
+        let limit = layouts.limits.properties;
+        let from = row.shape;
+        let layout = &layouts.shapes[from as usize];
+        let width = layout.len as usize;
+        if let Some([c]) = row.changes.as_deref() {
+            let (pos, found) = c.tail.probe(key);
+            if let Some(slot) = found {
+                return row.write(slot as usize, value, escapes);
             }
-            if self.count == limit {
+            if row.order.gaps() != layout.len
+                && let Some(i) = layouts.paths[layout.path as usize].find_prefix(key, width)
+                && row.order.visible(i)
+            {
+                return row.write(i, value, escapes);
+            }
+            if *count == limit {
                 return Err(Error::Limit);
             }
-            match self.layouts.transition(from, key, None) {
+            row.add_private(key, pos, value, limit, escapes)?;
+        } else if !row.order.original() {
+            if let Some(i) = layouts.paths[layout.path as usize].find_prefix(key, width) {
+                if row.order.visible(i) {
+                    return row.write(i, value, escapes);
+                }
+                if *count == limit {
+                    return Err(Error::Limit);
+                }
+                row.write(i, value, escapes)?;
+                row.order.restore(width, i);
+            } else {
+                if *count == limit {
+                    return Err(Error::Limit);
+                }
+                row.start_private(key, value, limit, escapes)?;
+            }
+        } else {
+            if width != 0
+                && let Some(i) = layouts.paths[layout.path as usize].find_prefix(key, width)
+            {
+                return row.write(i, value, escapes);
+            }
+            if *count == limit {
+                return Err(Error::Limit);
+            }
+            match layouts.plan::<BRANCHES>(from, key, None) {
                 Ok(next) => {
-                    row.append(limit, value, &mut self.escapes)?;
-                    row.shape = self.layouts.publish(from, key, next, None);
+                    row.append(limit, value, escapes)?;
+                    row.shape = layouts.publish(from, key, next, None);
                 }
                 Err(Error::Limit) => {
-                    row.start_private(key, value, limit, &mut self.escapes)?;
+                    row.start_private(key, value, limit, escapes)?;
                 }
                 Err(error) => return Err(error),
             }
         }
-        self.count += 1;
+        *count += 1;
         Ok(())
     }
 
@@ -608,7 +652,7 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
 
     /// Compact order metadata once for repeated enumeration. No value, key
     /// or reference is copied. The read borrow prevents edits during the scan.
-    pub fn linearize(&mut self) -> LinearScan<'_, 'd, L, N> {
+    pub fn linearize(&mut self) -> LinearScan<'_, 'd, L, N, BRANCHES> {
         self.rows.retain_mut(|_, row| {
             row.order
                 .linearize(self.layouts.shapes[row.shape as usize].len as usize);
@@ -657,9 +701,11 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
 
 /// Checked ordered scans. Only ranks have been compacted. The receiver,
 /// atom and value remain live and validated on every traversal.
-pub struct LinearScan<'s, 'd, L: Layout<'d>, const N: usize>(&'s Objects<'d, L, N>);
+pub struct LinearScan<'s, 'd, L: Layout<'d>, const N: usize, const BRANCHES: usize = { usize::MAX }>(
+    &'s Objects<'d, L, N, BRANCHES>,
+);
 
-impl<'d, L: Layout<'d>, const N: usize> LinearScan<'_, 'd, L, N> {
+impl<'d, L: Layout<'d>, const N: usize, const BRANCHES: usize> LinearScan<'_, 'd, L, N, BRANCHES> {
     #[inline]
     pub fn try_for_each(
         &self,

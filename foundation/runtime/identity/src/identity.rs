@@ -85,9 +85,9 @@ impl<T> Arena<T> {
     }
     #[cold]
     #[inline(never)]
-    fn grow(&mut self) -> Result<(), Error> {
+    fn grow(&mut self, floor: usize) -> Result<(), Error> {
         let n = self.entries.len();
-        let target = n.saturating_mul(2).max(4).min(self.limit as usize);
+        let target = ruvex_memory::next_capacity(n, floor.max(1), self.limit as usize);
         if target <= n {
             return Err(Error::Limit);
         }
@@ -96,7 +96,7 @@ impl<T> Arena<T> {
             .map_err(|_| Error::Allocation)
     }
     #[inline]
-    fn insert(&mut self, value: T) -> Result<Key, (Error, T)> {
+    fn insert(&mut self, value: T, floor: usize) -> Result<Key, (Error, T)> {
         let key = if let Some(key) = self.free {
             let r = &mut self.entries[key.index()];
             let Row::Vacant { next } = *r else {
@@ -111,7 +111,7 @@ impl<T> Arena<T> {
                 return Err((Error::Limit, value));
             }
             if n == self.entries.capacity()
-                && let Err(e) = self.grow()
+                && let Err(e) = self.grow(floor)
             {
                 return Err((e, value));
             }
@@ -305,7 +305,20 @@ impl<'id, T> Heap<'id, T> {
     /// Return ownership to the caller on failure, so it can release any
     /// independent reservations associated with the rejected payload.
     pub fn try_insert(&mut self, value: T) -> Result<Local<'id>, (Error, T)> {
-        self.arena.insert(value).map(|k| Local(k, PhantomData))
+        self.try_insert_with_floor(value, 4)
+    }
+
+    /// Prefer a minimum reservation on growth only. Slot identity and the
+    /// configured limit are independent of the physical reservation.
+    #[inline]
+    pub fn try_insert_with_floor(
+        &mut self,
+        value: T,
+        floor: usize,
+    ) -> Result<Local<'id>, (Error, T)> {
+        self.arena
+            .insert(value, floor)
+            .map(|k| Local(k, PhantomData))
     }
     pub fn len(&self) -> usize {
         self.arena.live as usize

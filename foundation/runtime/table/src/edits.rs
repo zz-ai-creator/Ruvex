@@ -2,7 +2,7 @@
 //! publishing a new name. Positions expire on any intervening mutation.
 use super::positions::{Identity, Index};
 use ruvex_memory::StdVec;
-use ruvex_memory::{Error, bytes, reserve_one};
+use ruvex_memory::{Balanced, Error, Profile, bytes};
 fn reserve<T>(v: &mut StdVec<T>, n: usize) -> Result<(), Error> {
     ruvex_memory::reserve_to(v, n, usize::MAX)
 }
@@ -14,7 +14,7 @@ pub struct Entry<K> {
 
 // Table entries hold one-based indices into the ordered suffix. A deletion
 // closes the probe cluster immediately but leaves a gap in insertion order.
-// Repack the suffix at capacity when at least half of it is dead.
+// Repack on index growth or when a full log is at least half dead.
 impl<K> Default for Entry<K> {
     fn default() -> Self {
         Self {
@@ -39,6 +39,16 @@ pub struct Table<K> {
 }
 
 impl<K: Identity> Table<K> {
+    // Keep the dense reservation in step with the index load ceiling.
+    // Neither reservation changes the logical mask or live entry order.
+    fn reserve_index<P: Profile>(&mut self, capacity: usize, need: usize) -> Result<(), Error> {
+        let room = capacity - capacity.div_ceil(3);
+        // A log can contain tombstones as well as the live entries.
+        let target = P::choose(need, room, capacity);
+        reserve(&mut self.entries, target.min(u32::MAX as usize))?;
+        reserve(&mut self.buckets, capacity)
+    }
+
     // Return both the insertion bucket and the resolved value slot.
     #[inline(always)]
     fn probe(&self, key: K) -> (usize, Option<u32>) {
@@ -61,6 +71,14 @@ impl<K: Identity> Table<K> {
         let i = self.buckets[hole] as usize - 1;
         self.entries[i].name = None;
         self.live -= 1;
+        // Trailing holes have no order to preserve. Reclaim their ordinals
+        // without moving live entries or changing bucket references.
+        if i + 1 == self.entries.len() {
+            self.entries.truncate(i);
+            while self.entries.last().is_some_and(|e| e.name.is_none()) {
+                self.entries.pop();
+            }
+        }
         let mask = self.buckets.len() - 1;
         let mut next = (hole + 1) & mask;
         while self.buckets[next] != 0 {
@@ -79,7 +97,7 @@ impl<K: Identity> Table<K> {
     }
 
     #[inline]
-    fn prepare(&mut self, key: K, pos: usize) -> Result<usize, Error> {
+    fn prepare<P: Profile>(&mut self, key: K, pos: usize) -> Result<usize, Error> {
         let width = self.live + 1;
         if self.entries.len() < self.entries.capacity()
             && self.entries.len() < u32::MAX as usize
@@ -87,20 +105,32 @@ impl<K: Identity> Table<K> {
         {
             return Ok(pos);
         }
-        self.make_room(key, pos)
+        self.make_room::<P>(key, pos)
     }
 
     #[inline(never)]
-    fn make_room(&mut self, key: K, pos: usize) -> Result<usize, Error> {
+    fn make_room<P: Profile>(&mut self, key: K, pos: usize) -> Result<usize, Error> {
         let capacity = Index::capacity_for(self.live + 1)?;
         let grow = self.buckets.len() < capacity;
         let len = self.entries.len();
-        let pack = self.live < len && (self.live <= len / 2 || len == u32::MAX as usize);
+        let dead = len - self.live;
+        let pack = dead != 0
+            && (grow
+                || dead >= P::choose(len.div_ceil(4), len.div_ceil(2), len.div_ceil(2))
+                || len == u32::MAX as usize);
         if grow {
-            reserve(&mut self.buckets, capacity)?;
+            self.reserve_index::<P>(capacity, self.live + 1)?;
         }
         if !pack {
-            reserve_one(&mut self.entries, u32::MAX)?;
+            if len == self.entries.capacity() {
+                let target = P::grow::<Entry<K>>(
+                    len,
+                    len.checked_add(1).ok_or(Error::Limit)?,
+                    u32::MAX as usize,
+                    0,
+                )?;
+                reserve(&mut self.entries, target)?;
+            }
             // Buckets contain one-based ordinal numbers, never pointers.
             // Moving the StdVec preserves both the ordinals and the vacant bucket.
             if !grow {
@@ -134,9 +164,9 @@ impl<K: Identity> Table<K> {
     }
 }
 
-// Linear search is bounded by the space already needed by an external
-// table. Spill only on the next distinct insertion, preserving live order.
-const LOCAL_NAMES: usize = 2;
+// Keep short private edits in the overlay. Spill on the next distinct
+// insertion, preserving insertion order and the original value slots.
+const LOCAL_NAMES: usize = 3;
 pub enum Tail<K> {
     Small {
         entries: [Entry<K>; LOCAL_NAMES],
@@ -201,21 +231,23 @@ impl<K: Identity> Tail<K> {
             }
         }
     }
-    #[inline(never)]
     pub fn reserve_initial(&mut self, n: usize) -> Result<(), Error> {
+        self.reserve_initial_for::<Balanced>(n)
+    }
+    #[inline(never)]
+    pub fn reserve_initial_for<P: Profile>(&mut self, n: usize) -> Result<(), Error> {
         if !matches!(self, Self::Small { .. }) {
             return Err(Error::Invalid);
         }
         if n <= LOCAL_NAMES {
             return Ok(());
         }
+        if n > u32::MAX as usize {
+            return Err(Error::Limit);
+        }
         let mut t = Table::default();
-        reserve(
-            &mut t.entries,
-            n.checked_next_power_of_two().ok_or(Error::Limit)?,
-        )?;
         let size = Index::capacity_for(n)?;
-        reserve(&mut t.buckets, size)?;
+        t.reserve_index::<P>(size, n)?;
         t.buckets.resize_reserved(size, 0);
         for entry in self.entries() {
             let key = entry.name.expect("dense local names");
@@ -227,11 +259,15 @@ impl<K: Identity> Tail<K> {
     }
     #[inline]
     pub fn prepare(&mut self, key: K, pos: usize) -> Result<usize, Error> {
+        self.prepare_for::<Balanced>(key, pos)
+    }
+    #[inline]
+    pub fn prepare_for<P: Profile>(&mut self, key: K, pos: usize) -> Result<usize, Error> {
         match self {
             Self::Small { len, .. } if (*len as usize) < LOCAL_NAMES => Ok(pos),
-            Self::Table(t) => t.prepare(key, pos),
+            Self::Table(t) => t.prepare::<P>(key, pos),
             _ => {
-                self.reserve_initial(LOCAL_NAMES + 1)?;
+                self.reserve_initial_for::<P>(LOCAL_NAMES + 1)?;
                 Ok(self.probe(key).0)
             }
         }

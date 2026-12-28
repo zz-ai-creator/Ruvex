@@ -1,5 +1,5 @@
 use super::Error;
-use crate::StdVec;
+use crate::{Balanced, Profile, StdVec};
 use alloc::boxed::Box;
 
 /// Owned capacities only. Excludes the header on the stack and allocator bookkeeping.
@@ -17,14 +17,18 @@ impl Footprint {
 
 /// Next geometric capacity within a logical and addressable element limit.
 pub fn grow_to<T>(current: usize, need: usize, limit: usize) -> Result<usize, Error> {
-    let ceiling = limit.min(isize::MAX as usize / size_of::<T>().max(1));
-    if need > ceiling || current > ceiling {
-        return Err(Error::Limit);
-    }
-    if need <= current {
-        return Ok(current);
-    }
-    Ok(next_capacity(current, need, ceiling))
+    grow_with_floor::<T>(current, need, limit, 0)
+}
+
+/// Apply a preferred minimum only when growth is required. Unlike the
+/// requested length, the preference can be clipped to either ceiling.
+pub fn grow_with_floor<T>(
+    current: usize,
+    need: usize,
+    limit: usize,
+    floor: usize,
+) -> Result<usize, Error> {
+    Balanced::grow::<T>(current, need, limit, floor)
 }
 
 /// Reserve an absolute element count. No mutation of the live prefix.
@@ -95,12 +99,22 @@ pub fn reserve_pair<K, V>(
     count: usize,
     limit: usize,
 ) -> Result<(), Error> {
+    reserve_pair_for::<Balanced, _, _>(keys, values, count, limit)
+}
+
+/// Keep sparse keys and values under one growth policy.
+pub fn reserve_pair_for<P: Profile, K, V>(
+    keys: &mut StdVec<K>,
+    values: &mut StdVec<V>,
+    count: usize,
+    limit: usize,
+) -> Result<(), Error> {
     let cap = keys.capacity().min(values.capacity());
     if count > limit {
         return Err(Error::Limit);
     }
     if count > cap {
-        let target = grow_to::<V>(cap, count, limit)?;
+        let target = P::grow::<V>(cap, count, limit, 0)?;
         reserve_to(keys, target, limit)?;
         reserve_to(values, target, limit)?;
     }
@@ -134,6 +148,18 @@ pub fn row_growth<T>(
     row_bytes: usize,
     stride: usize,
 ) -> Result<(usize, usize), Error> {
+    row_growth_for::<Balanced, T>(rows, limit, max_bytes, row_bytes, stride, 2)
+}
+
+/// Check the row and all payload lanes before growing either allocation.
+pub fn row_growth_for<P: Profile, T>(
+    rows: usize,
+    limit: usize,
+    max_bytes: usize,
+    row_bytes: usize,
+    stride: usize,
+    floor: usize,
+) -> Result<(usize, usize), Error> {
     let width = size_of::<T>()
         .checked_mul(stride)
         .ok_or(Error::Limit)?
@@ -145,7 +171,7 @@ pub fn row_growth<T>(
     if rows >= ceiling {
         return Err(Error::Limit);
     }
-    let target = grow_to::<u8>(rows, rows + 1, ceiling)?;
+    let target = P::grow::<u8>(rows, rows + 1, ceiling, floor)?;
     Ok((target, target.checked_mul(stride).ok_or(Error::Limit)?))
 }
 

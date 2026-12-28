@@ -10,6 +10,8 @@ fn pair_growth_keeps_the_live_prefix_and_checks_limits() {
     assert_eq!((&x[..], &y[..]), (&[1][..], &[2][..]));
     ensure_len(&mut y, 0, 0).unwrap();
     assert_eq!(y.as_slice(), [2]);
+    assert_eq!(row_growth::<u64>(0, 1, 48, 12, 2), Ok((1, 2)));
+    assert_eq!(row_growth::<u64>(0, 8, 48, 12, 2), Ok((2, 4)));
     assert_eq!(row_growth::<u64>(2, 8, 48, 12, 2), Ok((3, 6)));
     assert_eq!(row_growth::<u64>(3, 8, 48, 12, 2), Err(Error::Limit));
 }
@@ -113,4 +115,62 @@ fn initialized_workspace_preserves_prefix_and_failed_resize() {
     resize_exact(&mut values, 0, 0).unwrap();
     assert!(values.is_empty());
     assert_eq!(values.as_ptr(), ptr);
+}
+
+#[test]
+fn growth_preference_is_bounded_and_never_forces_a_resize() {
+    use ruvex_memory::grow_with_floor;
+    assert_eq!(grow_with_floor::<u64>(4, 4, 8, 16), Ok(4));
+    assert_eq!(grow_with_floor::<u64>(4, 5, 10, 16), Ok(10));
+    assert_eq!(grow_with_floor::<u64>(4, 5, 20, 16), Ok(16));
+    assert_eq!(grow_with_floor::<u64>(4, 5, 4, 16), Err(Error::Limit));
+    let cap = isize::MAX as usize / 8;
+    assert_eq!(
+        grow_with_floor::<u64>(0, 1, usize::MAX, usize::MAX),
+        Ok(cap)
+    );
+    assert_eq!(
+        grow_with_floor::<u64>(0, cap + 1, usize::MAX, 0),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn profiles_saturate_preferences_without_weakening_limits() {
+    use ruvex_memory::{Balanced, Compact, Profile, Throughput, row_growth_for};
+    fn check<P: Profile>() {
+        for limit in 0..35 {
+            for n in 0..=limit {
+                assert_eq!(P::grow::<u32>(n, n, limit, usize::MAX), Ok(n));
+                assert_eq!(P::grow::<u32>(n, limit + 1, limit, 0), Err(Error::Limit));
+                if n < limit {
+                    let result = P::grow::<u32>(n, n + 1, limit, 0).unwrap();
+                    assert!(result > n && result <= limit);
+                }
+            }
+        }
+        let max = isize::MAX as usize / 8;
+        assert_eq!(
+            P::grow::<u64>(max, max + 1, usize::MAX, 0),
+            Err(Error::Limit)
+        );
+        // The storage boundary charges at least one byte per element.
+        let zst_limit = isize::MAX as usize;
+        assert_eq!(
+            P::grow::<()>(zst_limit - 1, zst_limit, usize::MAX, 0),
+            Ok(zst_limit)
+        );
+        assert_eq!(
+            P::grow::<()>(zst_limit, zst_limit + 1, usize::MAX, 0),
+            Err(Error::Limit)
+        );
+        assert_eq!(row_growth_for::<P, u64>(0, 6, 16, 8, 2, 8), Ok((1, 2)));
+        assert_eq!(
+            row_growth_for::<P, u64>(1, 6, 16, 8, 2, 8),
+            Err(Error::Limit)
+        );
+    }
+    check::<Balanced>();
+    check::<Compact>();
+    check::<Throughput>();
 }

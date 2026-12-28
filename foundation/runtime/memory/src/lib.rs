@@ -13,6 +13,8 @@ pub use capabilities::{
 pub use standard::{BatchWriter, StdVec, Writable};
 mod adaptive;
 mod allocation;
+mod profile;
+pub use profile::{Balanced, Compact, Profile, Throughput};
 mod output;
 pub use output::{Output, OutputData, Snapshot};
 mod pages;

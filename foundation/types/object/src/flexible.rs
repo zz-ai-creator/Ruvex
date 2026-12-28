@@ -840,7 +840,7 @@ mod tests {
                 store.set(row, key, Scalar::Null).unwrap();
             }
             let before = store.retained_bytes();
-            for i in 0..2 {
+            for i in 0..3 {
                 store.delete(row, keys[i]).unwrap();
                 store.set(row, keys[4 + i], Scalar::Bool(true)).unwrap();
                 let record = store.rows.get(row).unwrap();
@@ -851,13 +851,14 @@ mod tests {
                 assert_eq!(edits.tail.entries()[i].slot as usize, i);
                 assert_eq!(store.retained_bytes(), before + size_of::<Changes<'_>>());
             }
-            store.delete(row, keys[2]).unwrap();
-            store.set(row, keys[6], Scalar::Null).unwrap();
+            assert!(store.keys(row).unwrap().eq(keys[3..7].iter().copied()));
+            store.delete(row, keys[3]).unwrap();
+            store.set(row, keys[7], Scalar::Null).unwrap();
             assert!(matches!(
                 store.rows.get(row).unwrap().changes.as_ref().unwrap()[0].tail,
                 Tail::Table(_)
             ));
-            assert!(store.keys(row).unwrap().eq(keys[3..7].iter().copied()));
+            assert!(store.keys(row).unwrap().eq(keys[4..8].iter().copied()));
         });
     }
 

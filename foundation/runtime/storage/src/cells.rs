@@ -55,6 +55,16 @@ impl<C: Copy, const N: usize> Cells<C, N> {
     }
 
     pub fn ensure_one(&mut self, len: usize, limit: u32) -> Result<(), Error> {
+        self.ensure_one_for::<ruvex_memory::Balanced>(len, limit)
+    }
+
+    /// Capacity depends only on prior storage and the selected profile.
+    #[inline]
+    pub fn ensure_one_for<P: ruvex_memory::Profile>(
+        &mut self,
+        len: usize,
+        limit: u32,
+    ) -> Result<(), Error> {
         let limit = limit as usize;
         if len >= limit {
             return Err(Error::Limit);
@@ -64,7 +74,18 @@ impl<C: Copy, const N: usize> Cells<C, N> {
             Self::Heap(cells) if len < cells.capacity() => return Ok(()),
             _ => {}
         }
-        let target = ruvex_memory::grow_to::<C>(len, len + 1, limit).map_err(|_| Error::Limit)?;
+        self.grow::<P>(len, limit)
+    }
+
+    // Keep reservation policy and allocation outside the common append.
+    #[inline(never)]
+    fn grow<P: ruvex_memory::Profile>(&mut self, len: usize, limit: usize) -> Result<(), Error> {
+        // Amortize the first spill without imposing a large minimum on wide cells.
+        let floor = match self {
+            Self::Inline(_) => P::choose(0, 0, 16).min(256 / size_of::<C>().max(1)),
+            Self::Heap(_) => 0,
+        };
+        let target = P::grow::<C>(len, len + 1, limit, floor).map_err(|_| Error::Limit)?;
         match self {
             Self::Inline(cells) => {
                 let mut next = StdVec::new();
@@ -142,5 +163,23 @@ mod tests {
         check::<1>();
         check::<2>();
         check::<4>();
+    }
+
+    #[test]
+    fn spill_preferences_respect_a_shorter_budget() {
+        use ruvex_memory::{Balanced, Compact, Profile, Throughput};
+        fn check<P: Profile>(expected: usize, limit: u32) {
+            let mut cells = Cells::<u64, 4>::new(0);
+            for i in 0..5 {
+                cells.ensure_one_for::<P>(i, limit).unwrap();
+                cells.push(i, i as u64);
+            }
+            assert_eq!(cells.slice(5), &[0, 1, 2, 3, 4]);
+            assert_eq!(cells.retained_bytes(), expected * 8);
+        }
+        check::<Compact>(6, 40);
+        check::<Balanced>(8, 40);
+        check::<Throughput>(16, 40);
+        check::<Throughput>(5, 5);
     }
 }

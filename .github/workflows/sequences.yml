@@ -23,6 +23,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: rustup component add rustfmt clippy
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - name: Check standalone storage probes

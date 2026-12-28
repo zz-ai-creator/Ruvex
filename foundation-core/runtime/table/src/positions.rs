@@ -1,6 +1,6 @@
 //! Append-only position indexes with immutable prefix lookup.
-use alloc::vec::Vec;
 use ruvex_memory::Error;
+use ruvex_memory::StdVec;
 pub trait Identity: Copy + Eq {
     fn identity(self) -> u64;
     #[inline]
@@ -18,14 +18,14 @@ pub trait Identity: Copy + Eq {
 // Cache the high-bit shift beside the width tag. It is invariant while
 // the bucket count stays fixed, including during appends and deletion repair.
 pub enum Index {
-    Byte(Vec<u8>, u8),
-    Short(Vec<u16>, u8),
-    Word(Vec<u32>, u8),
+    Byte(StdVec<u8>, u8),
+    Short(StdVec<u16>, u8),
+    Word(StdVec<u32>, u8),
 }
 
 impl Default for Index {
     fn default() -> Self {
-        Self::Byte(Vec::new(), 0)
+        Self::Byte(StdVec::new(), 0)
     }
 }
 
@@ -86,7 +86,7 @@ impl Index {
         keys: &[K],
         removed: K,
         pos: usize,
-    ) -> Result<Vec<T>, Error>
+    ) -> Result<StdVec<T>, Error>
     where
         T: Copy + Ord + From<u8> + Into<u32> + TryFrom<usize> + core::ops::Sub<Output = T>,
     {
@@ -108,9 +108,9 @@ impl Index {
         if parent[hole] != old {
             return Err(Error::Invalid);
         }
-        let mut table = Vec::new();
+        let mut table = StdVec::new();
         ruvex_memory::reserve_to(&mut table, parent.len(), usize::MAX)?;
-        table.extend(parent.iter().map(|&v| v - T::from(u8::from(v > old))));
+        table.extend_reserved(parent.iter().map(|&v| v - T::from(u8::from(v > old))));
         // Backward shift in cyclic probe order. A key moves only across
         // buckets it passed during insertion. Any later key needing the
         // vacated bucket must also have passed the moved key. Thus a lookup
@@ -137,7 +137,7 @@ impl Index {
     fn build<K: Identity, T: Copy + Default + Into<u32> + TryFrom<usize>>(
         keys: &[K],
         capacity: usize,
-    ) -> Result<Vec<T>, Error> {
+    ) -> Result<StdVec<T>, Error> {
         crate::compact::build(keys.len(), capacity, |i| keys[i].bucket(capacity - 1)).map_err(|e| {
             match e {
                 crate::GrowError::Invalid => Error::Limit,

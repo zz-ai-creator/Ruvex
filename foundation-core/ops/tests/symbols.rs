@@ -255,3 +255,27 @@ fn fresh_namespace_recovers_without_reissuing_stale_symbols() {
         assert_eq!(store.reclaim_symbols(d), Ok(0));
     });
 }
+
+#[test]
+fn bounded_root_scratch_failure_does_not_sweep() {
+    use ruvex_sequence::{BoundedVec, ReusableVec};
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut v = Values::<Wide>::new(d, limits(4), 17).unwrap();
+        let id = v.text.insert(Latin1(b"root")).unwrap();
+        let spare = v.text.insert(Latin1(b"unreachable")).unwrap();
+        let roots = [Scalar::String(id); 2];
+        assert_eq!(
+            v.collect_text_with(&roots, &mut BoundedVec::new(1)),
+            Err(Error::Limit)
+        );
+        assert_eq!(v.text.length(spare).unwrap(), 11);
+        let mut buf = ReusableVec::new(2, 128);
+        buf.with_scratch(|keys| v.collect_text_with(&roots, keys))
+            .unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(v.text.length(id).unwrap(), 4);
+        assert!(v.text.length(spare).is_err());
+        v.collect_text_with(&[], &mut buf).unwrap();
+        assert!(v.text.length(id).is_err());
+    });
+}

@@ -1,9 +1,9 @@
 //! Demand-driven, typed size classes sharing one idle byte limit.
 use super::{Block, Error, Footprint, class};
-use alloc::vec::Vec;
+use crate::StdVec;
 
 pub struct AdaptivePool<T> {
-    bins: Vec<Vec<Block<T>>>,
+    bins: StdVec<StdVec<Block<T>>>,
     bytes: Footprint,
     limit: usize,
 }
@@ -11,7 +11,7 @@ pub struct AdaptivePool<T> {
 impl<T> AdaptivePool<T> {
     pub const fn new(idle_bytes: usize) -> Self {
         Self {
-            bins: Vec::new(),
+            bins: StdVec::new(),
             bytes: Footprint {
                 payload: 0,
                 metadata: 0,
@@ -52,7 +52,7 @@ impl<T> AdaptivePool<T> {
             && bin.len() < bin.capacity()
             && bytes <= self.limit - self.bytes.bytes()
         {
-            bin.push(block);
+            bin.push_reserved(block);
             self.bytes.payload += bytes;
             return;
         }
@@ -63,7 +63,7 @@ impl<T> AdaptivePool<T> {
     // starting with the largest. Never churn the incoming class to make space.
     #[inline(never)]
     fn admit(&mut self, k: usize, bytes: usize, block: Block<T>) {
-        let header = size_of::<Vec<Block<T>>>();
+        let header = size_of::<StdVec<Block<T>>>();
         let slot = size_of::<Block<T>>();
         let dir = (k + 1).saturating_sub(self.bins.capacity()) * header;
         let grow = self.bins.get(k).map_or(1, |v| {
@@ -89,7 +89,7 @@ impl<T> AdaptivePool<T> {
                 }
                 self.bytes.payload -= v.len() * (1usize << i) * size_of::<T>();
                 self.bytes.metadata -= v.capacity() * slot;
-                *v = Vec::new();
+                *v = StdVec::new();
                 if self.bytes.bytes() <= self.limit - cost {
                     break;
                 }
@@ -107,7 +107,7 @@ impl<T> AdaptivePool<T> {
             {
                 return;
             }
-            self.bins.resize_with(k + 1, Vec::new);
+            self.bins.resize_with_reserved(k + 1, StdVec::new);
             self.bytes.metadata += (self.bins.capacity() - old) * header;
             if self.bytes.bytes() > self.limit {
                 self.clear();
@@ -127,7 +127,7 @@ impl<T> AdaptivePool<T> {
             self.clear();
             return;
         }
-        bin.push(block);
+        bin.push_reserved(block);
         self.bytes.payload += bytes;
     }
 }

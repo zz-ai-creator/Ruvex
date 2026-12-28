@@ -135,16 +135,18 @@ fn main() {
                     |_, v| *v.last().unwrap(),
                     |_, v| drop(v),
                 );
-                #[cfg(any(inline_vec, paged_vec))]
+                #[cfg(any(inline_vec, paged_vec, fixed_vec))]
                 run(
                     &mut (),
                     n,
                     live,
                     rolling,
                     |_, s| {
-                        use ruvex_sequence::Sequence;
+                        use ruvex_sequence::Growable;
                         #[cfg(inline_vec)]
                         let mut v = ruvex_sequence::InlineVec::<u32, 4>::new(128);
+                        #[cfg(fixed_vec)]
+                        let mut v = ruvex_sequence::FixedVec::<u32, 128>::default();
                         #[cfg(paged_vec)]
                         let mut v = ruvex_sequence::PagedVec::<u32, 32>::new(128);
                         for &x in s {
@@ -192,7 +194,7 @@ fn main() {
                     rolling,
                     |p, s| {
                         let mut v = p.take(s.len()).unwrap();
-                        v.extend_from_slice(s);
+                        v.copy_reserved(s);
                         v
                     },
                     |_, v| *v.last().unwrap(),
@@ -231,7 +233,60 @@ fn main() {
                     )
                     .unwrap();
                 }
-                #[cfg(growing)]
+                #[cfg(any(wrapped, transferred))]
+                run(
+                    &mut (),
+                    n,
+                    live,
+                    rolling,
+                    |_, s| {
+                        use ruvex_sequence::StdVec;
+                        let mut v = StdVec::new();
+                        for &word in s {
+                            v.try_push(word).unwrap();
+                        }
+                        #[cfg(transferred)]
+                        let v = v.into_vec();
+                        v
+                    },
+                    |_, v| *v.last().unwrap(),
+                    |_, v| drop(v),
+                );
+                #[cfg(any(reusable, reused_std, refill, refill_std))]
+                {
+                    #[cfg(any(reusable, refill))]
+                    use ruvex_sequence::{Growable, ReusableVec};
+                    run(
+                        &mut Vec::with_capacity(live + 1),
+                        n,
+                        live,
+                        rolling,
+                        |idle, s| {
+                            #[cfg(any(reusable, refill))]
+                            let mut v = idle.pop().unwrap_or_else(|| ReusableVec::new(128, 512));
+                            #[cfg(any(reused_std, refill_std))]
+                            let mut v = idle.pop().unwrap_or_else(Vec::new);
+                            #[cfg(refill)]
+                            v.try_refill(s).unwrap();
+                            #[cfg(refill_std)]
+                            v.extend_from_slice(s);
+                            #[cfg(any(reusable, reused_std))]
+                            for &word in s {
+                                #[cfg(reusable)]
+                                v.try_push(word).unwrap();
+                                #[cfg(reused_std)]
+                                v.push(word);
+                            }
+                            v
+                        },
+                        |_, v| *v.last().unwrap(),
+                        |idle, mut v| {
+                            v.clear();
+                            idle.push(v)
+                        },
+                    );
+                }
+                #[cfg(any(growing, padded))]
                 run(
                     &mut (),
                     n,
@@ -242,9 +297,15 @@ fn main() {
                         for &x in s {
                             v.push(x);
                         }
+                        #[cfg(padded)]
+                        let v = (v, s.len());
                         v
                     },
-                    |_, v| *v.last().unwrap(),
+                    |_, v| {
+                        #[cfg(padded)]
+                        let v = &v.0;
+                        *v.last().unwrap()
+                    },
                     |_, v| drop(v),
                 );
                 #[cfg(any(previous, direct, builder, previous_builder))]

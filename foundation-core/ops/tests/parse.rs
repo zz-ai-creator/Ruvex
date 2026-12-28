@@ -197,3 +197,50 @@ fn bounded_consumption_includes_invalid_input_and_trailing_space() {
         Ok(175.0)
     );
 }
+
+#[test]
+fn decimal_scratch_replacement_preserves_bits_and_limits() {
+    use ruvex_ops::parse::{number, number_with};
+    use ruvex_sequence::{BoundedVec, FixedVec, ReusableVec};
+    let mut owner = ReusableVec::new(256, 128);
+    let mut plain = BoundedVec::new(256);
+    for s in [
+        "",
+        " -0 ",
+        "0xFFFFFFFFFFFFFFFF",
+        "0b10",
+        "0o77",
+        "3.5e+17",
+        "10 bad",
+        "1234567890123456789012345678901234567890",
+        "1.7976931348623157e308",
+        "-Infinity",
+    ] {
+        let chars: Vec<_> = s.encode_utf16().collect();
+        let iter = chars.iter().copied();
+        let expected = number(iter.clone(), 256).unwrap().to_bits();
+        assert_eq!(
+            number_with(iter.clone(), 256, &mut plain)
+                .unwrap()
+                .to_bits(),
+            expected
+        );
+        assert_eq!(
+            number_with(iter.clone(), 256, &mut owner)
+                .unwrap()
+                .to_bits(),
+            expected
+        );
+        assert_eq!(
+            number(iter.filter(|_| true), 256).unwrap().to_bits(),
+            expected
+        );
+    }
+    let mut tiny = FixedVec::<u8, 1>::default();
+    assert!(number_with("12".encode_utf16(), 4, &mut tiny).is_err());
+    assert_eq!(
+        number_with("0xff".encode_utf16(), 4, &mut tiny).unwrap(),
+        255.0
+    );
+    assert!(number_with("!   ".encode_utf16(), 3, &mut owner).is_err());
+}

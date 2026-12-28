@@ -29,6 +29,47 @@ RUNTIME_ONLY = re.compile(
 )
 
 
+# Match source tokens outside comments, string literals and test-only modules.
+# Do not stop scanning at the first test module: production items may follow.
+LITERALS = re.compile(
+    r'//[^\n]*|/\*.*?\*/|\br(?P<fence>#+)".*?"(?P=fence)|"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\\n])'", re.S)
+TEST_ITEM = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*"
+                       r"(?:use\s+[^;]+;|mod\s+\w+\s*\{)")
+RAW_VECTOR = re.compile(r"\bVec\b|\bvec\s*!|\.\s*to_vec\s*\(|\bvec\s*::\s*\*"
+                        r"|\buse\s+(?:std|alloc)\s*::\s*vec\s*(?:as\s+\w+\s*)?;")
+
+
+def production(text):
+    source = LITERALS.sub(" ", text)
+    offset = 0
+    while match := TEST_ITEM.search(source, offset):
+        yield source[offset:match.start()]
+        offset = match.end()
+        if match.group().endswith("{"):
+            depth = 1
+            for brace in re.finditer(r"[{}]", source[offset:]):
+                depth += 1 if brace.group() == "{" else -1
+                if not depth:
+                    offset += brace.end()
+                    break
+            if depth:
+                raise ValueError("Unbalanced test module")
+    yield source[offset:]
+
+
+def check_sequence(path, text):
+    relative = path.relative_to(ROOT)
+    if relative.parts[0] not in ("runtime", "types", "ops") or "src" not in relative.parts:
+        return
+    if relative.as_posix() == "runtime/memory/src/standard.rs":
+        return
+    for region in production(text):
+        match = RAW_VECTOR.search(region)
+        if match:
+            raise ValueError(f"Direct vector in {relative}: {match.group()}. Use Sequence.")
+
+
 def check_ownership(path, text):
     relative = path.relative_to(ROOT)
     if relative.parts[0] not in ("types", "ops") or "src" not in relative.parts:
@@ -68,6 +109,7 @@ def graph():
                 raise ValueError(f"External source for {name}: {target['name']}")
         for source in dirs[name].rglob("*.rs"):
             text = source.read_text(encoding="utf8")
+            check_sequence(source, text)
             check_ownership(source, text)
             for path in re.findall(r'(?:#\[\s*path\s*=|include!\s*\()\s*"([^"]+)"', text):
                 if not (source.parent / path).resolve().is_relative_to(dirs[name]):

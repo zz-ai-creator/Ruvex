@@ -2,14 +2,14 @@
 //! Each page owns a disjoint owner number. The page table never exposes
 //! physical addresses, including when a page relocates its rows.
 use super::{Arena, Brand, Domain, END, Error, Heap, Local, OWNERS, SLOTS, Ticket};
-use alloc::vec::Vec;
 use core::num::NonZeroU16;
+use ruvex_memory::StdVec;
 struct Page<'id, T> {
     heap: Heap<'id, T>,
     next: u32,
 }
 pub struct Pages<'id, T> {
-    pages: Vec<Page<'id, T>>,
+    pages: StdVec<Page<'id, T>>,
     first_owner: u16,
     available: u32,
     live: u32,
@@ -29,7 +29,7 @@ impl<'id> Domain<'id> {
         if count > u32::from(OWNERS - self.issued) {
             return Err(Error::Limit);
         }
-        let mut pages = Vec::new();
+        let mut pages = StdVec::new();
         pages
             .try_reserve_exact(count as usize)
             .map_err(|_| Error::Allocation)?;
@@ -45,7 +45,7 @@ impl<'id> Domain<'id> {
                 exports: None,
                 brand: Brand::default(),
             };
-            pages.push(Page {
+            pages.push_reserved(Page {
                 heap,
                 next: if i + 1 == count { END } else { i + 1 },
             });
@@ -128,6 +128,7 @@ impl<'id, T> Pages<'id, T> {
 mod tests {
     use super::*;
     use crate::identity::with_domain;
+    use alloc::vec::Vec;
     use core::num::NonZeroU64;
     #[test]
     fn partial_page_holes_do_not_duplicate_free_pages() {

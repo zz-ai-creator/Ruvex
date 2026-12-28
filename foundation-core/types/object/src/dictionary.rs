@@ -10,7 +10,7 @@ use crate::{
     identity::{Domain, Error, Heap, Local, SLOTS},
     value::{Column, Layout, Scalar},
 };
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -180,9 +180,9 @@ impl Row {
             if capacity <= LOCAL_SLOTS && self.order(links).all(|(i, _)| i < u16::MAX as usize) {
                 Slots::default()
             } else {
-                let mut space = Vec::new();
+                let mut space = StdVec::new();
                 reserve(&mut space, capacity)?;
-                space.resize(capacity, 0);
+                space.resize_reserved(capacity, 0);
                 Slots::Spilled(space)
             };
         let capacity = buckets.width();
@@ -386,7 +386,7 @@ pub struct Dictionary<'d, L: Layout<'d>> {
 }
 
 struct Space<'d, L: Layout<'d>> {
-    links: Vec<Link<'d>>,
+    links: StdVec<Link<'d>>,
     values: Column<'d, L>,
     free: u32,
     count: u32,
@@ -554,7 +554,7 @@ impl<'d, L: Layout<'d>> Dictionary<'d, L> {
         Ok(Self {
             rows: domain.heap(limits.objects)?,
             space: Space {
-                links: Vec::new(),
+                links: StdVec::new(),
                 values: Column::new(domain, 0, 0, limits.escapes)?,
                 free: END,
                 count: 0,
@@ -842,13 +842,13 @@ impl<'d, L: Layout<'d>> Dictionary<'d, L> {
         self.compact();
         let space = &mut self.space;
         let len = space.links.len();
-        let mut links = Vec::new();
+        let mut links = StdVec::new();
         if len < space.links.capacity() {
             reserve(&mut links, len)?;
         }
         space.values.trim_empty_tail(len)?;
         if len < space.links.capacity() {
-            links.append(&mut space.links);
+            links.append_reserved(&mut space.links);
             space.links = links;
         }
         Ok(())
@@ -1023,9 +1023,9 @@ impl<'d, L: Layout<'d>> Space<'d, L> {
         if i >= u16::MAX as usize
             && let Slots::Small(a) = &row.buckets
         {
-            let mut v = Vec::new();
+            let mut v = StdVec::new();
             reserve(&mut v, LOCAL_SLOTS)?;
-            v.extend(a.iter().copied().map(u32::from));
+            v.extend_reserved(a.iter().copied().map(u32::from));
             row.buckets = Slots::Spilled(v);
         }
         // Compaction can leave empty cells beyond the live link prefix.
@@ -1053,7 +1053,7 @@ impl<'d, L: Layout<'d>> Space<'d, L> {
             self.free = self.links[i].ahead;
             self.links[i] = link;
         } else {
-            self.links.push(link);
+            self.links.push_reserved(link);
         }
         let slot = i as u32;
         if row.tail == END {

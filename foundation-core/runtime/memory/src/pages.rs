@@ -1,7 +1,7 @@
 //! Owner-scoped typed pages. Slots are linear capabilities. A slot that is
 //! discarded instead of returned stays charged until the pool is destroyed.
 use super::{Budget, Error, class};
-use alloc::vec::Vec;
+use crate::StdVec;
 use core::marker::PhantomData;
 const END: u32 = u32::MAX;
 const PAGE: usize = 4096;
@@ -15,8 +15,8 @@ pub struct Slot<'p> {
     brand: Brand<'p>,
 }
 struct Page<T> {
-    data: Vec<T>,
-    free: Vec<u16>,
+    data: StdVec<T>,
+    free: StdVec<u16>,
     cursor: u16,
     width: usize,
     prev: u32,
@@ -32,7 +32,7 @@ enum Entry<T> {
     Active(Page<T>),
 }
 pub struct PagePool<'p, T> {
-    pages: Vec<Entry<T>>,
+    pages: StdVec<Entry<T>>,
     free: u32,
     heads: [u32; 13],
     budget: Budget,
@@ -61,11 +61,11 @@ pub fn with_pages<T: Default + Copy, R>(
     {
         return Err(Error::Limit);
     }
-    let mut pages = Vec::new();
+    let mut pages = StdVec::new();
     pages.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
     budget.charge(pages.capacity() * size_of::<Entry<T>>())?;
     for i in 0..max_pages {
-        pages.push(Entry::Vacant(if i + 1 == max_pages { END } else { i + 1 }));
+        pages.push_reserved(Entry::Vacant(if i + 1 == max_pages { END } else { i + 1 }));
     }
     Ok(run(&mut PagePool {
         pages,
@@ -152,12 +152,12 @@ impl<'p, T: Copy + Default> PagePool<'p, T> {
         if bytes > self.budget.remaining() {
             return Err(Error::Limit);
         }
-        let mut data = Vec::new();
-        let mut free = Vec::new();
+        let mut data = StdVec::new();
+        let mut free = StdVec::new();
         data.try_reserve_exact(total)
             .map_err(|_| Error::Allocation)?;
         free.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
-        data.resize(total, T::default());
+        data.resize_reserved(total, T::default());
         let page = Page {
             cursor: 0,
             data,
@@ -217,7 +217,7 @@ impl<'p, T: Copy + Default> PagePool<'p, T> {
         let p = self.page(i);
         let k = p.width.ilog2() as usize;
         let full = p.free.is_empty() && p.cursor as usize == p.data.len() >> k;
-        p.free.push(id.index);
+        p.free.push_reserved(id.index);
         if !keep && p.free.len() == p.cursor as usize {
             self.discard(i, k, full);
         } else if full {

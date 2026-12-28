@@ -38,7 +38,10 @@ fn integer(x: i128) -> BigInt {
 
 fn inline(value: BigInt, expected: i128) {
     assert_eq!(value.is_negative(), expected < 0);
-    assert_eq!(value.magnitude_words().unwrap(), digits(expected));
+    assert_eq!(
+        value.magnitude_words().unwrap().as_slice(),
+        digits(expected)
+    );
     assert_eq!(value.retained_bytes(), 0);
 }
 
@@ -108,13 +111,19 @@ fn dirty_shift_padding_and_cancellation_at_the_signed_inline_boundary() {
     // x = 2^192 and y = -(2^192 + 2^127). Their XOR is exactly -2^127.
     let x = apply(&integer(1), Binary::Left, &integer(192));
     assert!(IDLE.with_borrow(Option::is_none));
-    assert_eq!(x.magnitude_words().unwrap(), [0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(
+        x.magnitude_words().unwrap().as_slice(),
+        [0, 0, 0, 0, 0, 0, 1]
+    );
     let y = BigInt::from_words(true, &[0, 0, 0, 1 << 31, 0, 0, 1], LIMITS).unwrap();
     let min = apply(&x, Binary::Xor, &y);
     let positive = min.unary_with::<Host>(Unary::Negate, LIMITS).unwrap();
     inline(min, i128::MIN);
     assert!(!positive.is_negative());
-    assert_eq!(positive.magnitude_words().unwrap(), [0, 0, 0, 1 << 31]);
+    assert_eq!(
+        positive.magnitude_words().unwrap().as_slice(),
+        [0, 0, 0, 1 << 31]
+    );
     assert!(positive.retained_bytes() > 0);
     let restored = positive.unary_with::<Host>(Unary::Negate, LIMITS).unwrap();
     inline(restored, i128::MIN);

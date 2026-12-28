@@ -8,8 +8,9 @@
 extern crate alloc;
 use crate::identity::{Domain, Error, Heap, Local};
 use crate::value::{Escapes, Layout, Scalar, Slot};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use ruvex_identity as identity;
+use ruvex_memory::StdVec;
 use ruvex_value as value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,8 +39,8 @@ struct Side<'d, L: Layout<'d>> {
     escapes: Escapes<'d>,
     // Keep the two lanes in lockstep. Separate keys avoid per-entry padding
     // and let binary search touch only the index lane.
-    keys: Vec<u32>,
-    sparse: Vec<L::Cell>,
+    keys: StdVec<u32>,
+    sparse: StdVec<L::Cell>,
 }
 
 impl<'d, L: Layout<'d>> Side<'d, L> {
@@ -48,15 +49,15 @@ impl<'d, L: Layout<'d>> Side<'d, L> {
     fn allocate() -> Result<Box<[Self; 1]>, Error> {
         ruvex_memory::try_box(Self {
             escapes: Escapes::empty(),
-            keys: Vec::new(),
-            sparse: Vec::new(),
+            keys: StdVec::new(),
+            sparse: StdVec::new(),
         })
         .map_err(|_| Error::Allocation)
     }
 }
 
 pub struct Array<'d, L: Layout<'d>> {
-    cells: Vec<Option<L::Cell>>,
+    cells: StdVec<Option<L::Cell>>,
     side: Option<Box<[Side<'d, L>; 1]>>,
     dense_limit: u32,
     sparse_limit: u32,
@@ -79,7 +80,7 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
             side = Some(extra);
         }
         Ok(Self {
-            cells: Vec::new(),
+            cells: StdVec::new(),
             side,
             dense_limit: limits.dense,
             sparse_limit: limits.sparse,
@@ -281,8 +282,8 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
         }
         let owner = self.side.as_deref_mut().map(|[s]| &mut s.escapes);
         let word = Self::fresh(value, owner)?;
-        self.cells.push(Some(word));
-        self.cells.resize(target, None);
+        self.cells.push_reserved(Some(word));
+        self.cells.resize_reserved(target, None);
         Ok(())
     }
 
@@ -348,7 +349,7 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
     // Move encoded slots, preserving their original ownership.
     #[inline(never)]
     fn publish(&mut self, index: u32, pos: usize, dense: usize, promote: usize, word: L::Cell) {
-        self.cells.resize(dense, None);
+        self.cells.resize_reserved(dense, None);
         if promote != 0 {
             let [side] = self.side.as_deref_mut().expect("sparse region");
             for (key, cell) in side.keys.drain(..promote).zip(side.sparse.drain(..promote)) {
@@ -359,8 +360,8 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
             self.cells[index as usize] = Some(word);
         } else {
             let [side] = self.side.as_deref_mut().expect("sparse region");
-            side.keys.insert(pos - promote, index);
-            side.sparse.insert(pos - promote, word);
+            side.keys.insert_reserved(pos - promote, index);
+            side.sparse.insert_reserved(pos - promote, word);
         }
     }
 

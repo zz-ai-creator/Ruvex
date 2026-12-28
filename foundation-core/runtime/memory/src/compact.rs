@@ -1,6 +1,7 @@
 //! Thin independently owned word buffers. The host owns only idle blocks.
 use super::Error;
-use alloc::{boxed::Box, vec::Vec};
+use crate::StdVec;
+use alloc::boxed::Box;
 use core::{fmt, mem::size_of_val};
 
 #[repr(C)]
@@ -17,9 +18,12 @@ type Slot<const N: usize> = Box<[Payload<N>; 1]>;
 fn new_slot<const N: usize>(release: fn(Block)) -> Result<Slot<N>, Error> {
     // Use fallible reservation before converting the single record into
     // a thin owning pointer. There is no second allocation for the limbs.
-    let mut v = Vec::new();
+    let mut v = StdVec::new();
     v.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
-    v.push(Payload {
+    if v.capacity() != 1 {
+        return Err(Error::Allocation);
+    }
+    v.push_reserved(Payload {
         release,
         len: 0,
         data: [0; N],

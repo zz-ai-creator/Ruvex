@@ -3,13 +3,13 @@ use ruvex_memory::{
 };
 #[test]
 fn pair_growth_keeps_the_live_prefix_and_checks_limits() {
-    let mut x = vec![1u32];
-    let mut y = vec![2u64];
+    let mut x = ruvex_memory::StdVec::from_vec(vec![1u32]);
+    let mut y = ruvex_memory::StdVec::from_vec(vec![2u64]);
     reserve_pair(&mut x, &mut y, 3, 3).unwrap();
     assert_eq!(reserve_pair(&mut x, &mut y, 4, 3), Err(Error::Limit));
     assert_eq!((&x[..], &y[..]), (&[1][..], &[2][..]));
     ensure_len(&mut y, 0, 0).unwrap();
-    assert_eq!(y, [2]);
+    assert_eq!(y.as_slice(), [2]);
     assert_eq!(row_growth::<u64>(2, 8, 48, 12, 2), Ok((3, 6)));
     assert_eq!(row_growth::<u64>(3, 8, 48, 12, 2), Err(Error::Limit));
 }
@@ -63,8 +63,8 @@ fn exact_output_rejects_incomplete_or_excess_chunks_without_growing() {
         data.convert(&[8u8; 2][..len - 1], u16::from).unwrap();
         assert_eq!(data.copy(&[9]), Err(Error::Invalid));
         match data.finish().unwrap() {
-            OutputData::Tiny(v) => assert_eq!(v, [7, 8]),
-            OutputData::Payload(v) => assert_eq!(v, [7, 8, 8]),
+            OutputData::Tiny(v) => assert_eq!(v.as_slice(), [7, 8]),
+            OutputData::Payload(v) => assert_eq!(v.as_slice(), [7, 8, 8]),
         }
         assert_eq!(
             Output::<u16, 2>::new(len, 6).unwrap().finish(),
@@ -90,8 +90,8 @@ fn interrupted_conversion_can_be_retried_without_publishing_a_prefix() {
         assert!(result.is_err());
         data.copy(&[8; 3][..len - 1]).unwrap();
         match data.finish().unwrap() {
-            OutputData::Tiny(v) => assert_eq!(v, [7, 8, 8]),
-            OutputData::Payload(v) => assert_eq!(v, [7, 8, 8, 8]),
+            OutputData::Tiny(v) => assert_eq!(v.as_slice(), [7, 8, 8]),
+            OutputData::Payload(v) => assert_eq!(v.as_slice(), [7, 8, 8, 8]),
         }
     }
 }

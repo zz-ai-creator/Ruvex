@@ -1,8 +1,7 @@
 //! String-to-Number conversion over UTF-16 code units. Invalid literals
 //! produce NaN. Resource failures remain visible to the caller.
-use alloc::vec::Vec;
 use ruvex_identity::Error;
-use ruvex_memory::Reserve;
+use ruvex_sequence::{BoundedVec, Contiguous, InlineVec};
 
 // ECMAScript WhiteSpace and LineTerminator include the byte order mark.
 // Unicode's broader whitespace predicate would also consume U+0085.
@@ -147,7 +146,34 @@ fn decimal(bytes: &[u8]) -> f64 {
 /// Decimal scratch is bounded by the input limit. Radix integers need only
 /// the initial zero in scratch and a fixed-size accumulator.
 pub fn number(units: impl Iterator<Item = u16> + Clone, max_units: usize) -> Result<f64, Error> {
-    let mut bytes = Vec::new();
+    // Keep short inputs local. An inaccurate hint cannot change the budget.
+    const LOCAL: usize = 32;
+    if units.size_hint().0 > LOCAL {
+        return number_with(units, max_units, &mut BoundedVec::new(max_units));
+    }
+    number_with(
+        units,
+        max_units,
+        &mut InlineVec::<u8, LOCAL>::new(max_units),
+    )
+}
+
+/// Parse with caller-supplied contiguous scratch. Previous contents are
+/// cleared on entry. Use ReusableVec::with_scratch for bounded idle storage.
+/// The input budget still counts every code unit, including invalid suffixes.
+pub fn number_with(
+    units: impl Iterator<Item = u16>,
+    max_units: usize,
+    bytes: &mut (impl Contiguous<u8> + ruvex_sequence::Reservable<u8>),
+) -> Result<f64, Error> {
+    bytes.clear();
+    // Cap speculative growth even if an iterator overstates its lower bound.
+    let hint = units
+        .size_hint()
+        .0
+        .min(max_units)
+        .min(bytes.limit())
+        .min(4096);
     let mut integer: Option<Integer> = None;
     let mut trailing = false;
     let mut invalid = false;
@@ -170,23 +196,19 @@ pub fn number(units: impl Iterator<Item = u16> + Clone, max_units: usize) -> Res
             invalid = !acc.push(byte);
             continue;
         }
-        if bytes.as_slice() == b"0"
-            && let Some(acc) = Integer::after_zero(byte)
-        {
-            integer = Some(acc);
-            continue;
-        }
-        if bytes.len() == bytes.capacity() {
-            let target = ruvex_memory::next_capacity(bytes.len(), 8, max_units);
-            if target > isize::MAX as usize {
-                return Err(Error::Limit);
+        if let [first] = bytes.as_slice() {
+            if *first == b'0'
+                && let Some(acc) = Integer::after_zero(byte)
+            {
+                integer = Some(acc);
+                continue;
             }
-            bytes.reserve_additional(target - bytes.len())?;
-            if bytes.capacity() > max_units {
-                return Err(Error::Limit);
+            // Wait until a radix prefix has been ruled out.
+            if hint > bytes.capacity() {
+                ruvex_sequence::Reservable::try_reserve(bytes, hint - 1)?;
             }
         }
-        bytes.push(byte);
+        bytes.try_push(byte)?;
     }
     Ok(if invalid {
         f64::NAN
@@ -195,6 +217,6 @@ pub fn number(units: impl Iterator<Item = u16> + Clone, max_units: usize) -> Res
     } else if bytes.is_empty() {
         0.0
     } else {
-        decimal(&bytes)
+        decimal(bytes.as_slice())
     })
 }

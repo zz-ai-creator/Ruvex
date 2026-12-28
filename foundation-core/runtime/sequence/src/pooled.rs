@@ -1,11 +1,14 @@
 //! Temporary growable storage. The result may be transferred out of the pool.
-use super::{Buffers, Error};
-use alloc::vec::Vec;
+use super::{
+    Buffers, BulkWrite, Error, Growable, Reservable, Sequence, Transferable,
+    api::{required, reserve, slice_traits},
+};
 use core::ops::{Deref, DerefMut};
+use ruvex_memory::StdVec;
 
 pub struct PooledVec<'p, T> {
     pool: &'p mut Buffers<T>,
-    data: Vec<T>,
+    data: StdVec<T>,
     limit: usize,
 }
 impl<'p, T> PooledVec<'p, T> {
@@ -13,34 +16,28 @@ impl<'p, T> PooledVec<'p, T> {
         if hint > limit {
             return Err(Error::Limit);
         }
-        let data = pool.take(hint).map_err(|e| match e {
-            ruvex_memory::Error::Invalid => Error::Invalid,
-            ruvex_memory::Error::Allocation => Error::Allocation,
-            ruvex_memory::Error::Limit => Error::Limit,
-        })?;
+        let data = pool.take(hint)?;
         Ok(Self { pool, data, limit })
     }
+    /// Rent once with the final length as a hint. A normal drop returns
+    /// the buffer. Use into_vec to transfer it without recycling.
+    pub fn copy_in(pool: &'p mut Buffers<T>, src: &[T], limit: usize) -> Result<Self, Error>
+    where
+        T: Copy,
+    {
+        let mut v = Self::new(pool, src.len(), limit)?;
+        v.data.copy_reserved(src);
+        Ok(v)
+    }
     pub fn push(&mut self, item: T) -> Result<(), Error> {
-        if self.data.len() == self.limit {
-            return Err(Error::Limit);
+        if self.data.len() == self.capacity() {
+            self.try_reserve(1)?;
         }
-        if self.data.capacity() == 0 {
-            self.data = self
-                .pool
-                .take(self.limit.min(4))
-                .map_err(|_| Error::Allocation)?;
-        }
-        if self.data.len() == self.data.capacity() {
-            let add = self.data.len().min(self.limit - self.data.len());
-            self.data
-                .try_reserve_exact(add)
-                .map_err(|_| Error::Allocation)?;
-        }
-        self.data.push(item);
+        self.data.push_reserved(item);
         Ok(())
     }
     /// Transfer the allocation unchanged. The caller now owns the capacity.
-    pub fn into_vec(mut self) -> Vec<T> {
+    pub fn into_vec(mut self) -> StdVec<T> {
         core::mem::take(&mut self.data)
     }
 }
@@ -91,5 +88,60 @@ impl<T: Copy + Default> PooledVec<'_, T> {
             },
             core::marker::PhantomData,
         ))
+    }
+}
+
+slice_traits!(['p,T] PooledVec<'p,T>);
+impl<T> Sequence<T> for PooledVec<'_, T> {
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+    fn limit(&self) -> usize {
+        self.limit
+    }
+    fn capacity(&self) -> usize {
+        self.data.capacity().min(self.limit)
+    }
+    fn get(&self, i: usize) -> Option<&T> {
+        self.data.get(i)
+    }
+    fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        self.data.get_mut(i)
+    }
+}
+impl<T> Growable<T> for PooledVec<'_, T> {
+    fn try_push(&mut self, item: T) -> Result<(), Error> {
+        self.push(item)
+    }
+    fn pop(&mut self) -> Option<T> {
+        self.data.pop()
+    }
+    fn truncate(&mut self, n: usize) {
+        self.data.truncate(n)
+    }
+}
+impl<T> Reservable<T> for PooledVec<'_, T> {
+    fn try_reserve(&mut self, extra: usize) -> Result<(), Error> {
+        let need = required(self.data.len(), extra, self.limit)?;
+        if need > 0 && self.data.capacity() == 0 {
+            self.data = self.pool.take(need.max(self.limit.min(4)))?;
+            return Ok(());
+        }
+        reserve(&mut self.data, extra, self.limit)
+    }
+}
+impl<T> BulkWrite<T> for PooledVec<'_, T> {
+    fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), Error>
+    where
+        T: Copy,
+    {
+        self.try_reserve(src.len())?;
+        self.data.copy_reserved(src);
+        Ok(())
+    }
+}
+impl<T> Transferable<T> for PooledVec<'_, T> {
+    fn try_into_vec(self) -> Result<StdVec<T>, Error> {
+        Ok(self.into_vec())
     }
 }

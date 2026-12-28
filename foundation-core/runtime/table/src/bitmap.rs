@@ -1,19 +1,19 @@
 use crate::GrowError;
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 
 /// Bounded membership over a fixed universe. Padding bits are always zero.
 pub struct Bitmap {
-    words: Vec<u64>,
+    words: StdVec<u64>,
     bits: usize,
 }
 impl Bitmap {
     pub fn new(bits: usize) -> Result<Self, GrowError> {
         let len = bits.div_ceil(64);
-        let mut words = Vec::new();
+        let mut words = StdVec::new();
         words
             .try_reserve_exact(len)
             .map_err(|_| GrowError::Allocation)?;
-        words.resize(len, 0);
+        words.resize_reserved(len, 0);
         Ok(Self { words, bits })
     }
     pub fn contains(&self, i: usize) -> bool {

@@ -1,0 +1,43 @@
+name: Foundation sequences
+on:
+  pull_request:
+    paths: ['foundation-core/**', '.github/workflows/sequences.yml']
+  push:
+    paths: ['foundation-core/**', '.github/workflows/sequences.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sequences-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: foundation-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo fetch --locked
+      - run: cargo fmt --all -- --check
+      - name: Check standalone storage probes
+        shell: bash
+        run: |
+          cargo build --locked --offline -p ruvex-memory -p ruvex-sequence --features diagnostic-general
+          out="$(cargo metadata --locked --offline --format-version 1 --no-deps | python -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug"
+          for arm in wrapped transferred reusable reused_std refill refill_std builder handoff direct fixed_vec inline_vec paged_vec buffers pages retained owned adaptive standard growing padded; do
+            rustc --edition=2024 --emit metadata -Dwarnings --cfg "$arm" -L "$out/deps" \
+              --extern "ruvex_sequence=$out/libruvex_sequence.rlib" \
+              --extern "ruvex_memory=$out/libruvex_memory.rlib" \
+              benchmarks/runtime/retention.rs -o "$out/probe-$arm.rmeta"
+          done
+      - run: python -B -m unittest discover -s tools
+      - run: python -B tools/modules.py
+      - run: cargo test --locked --offline --workspace --features diagnostic-general
+      - run: cargo test --locked --offline --workspace --release --features diagnostic-general
+      - run: cargo clippy --locked --offline --workspace --all-features --all-targets -- -D warnings

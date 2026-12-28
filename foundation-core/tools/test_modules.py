@@ -18,6 +18,20 @@ class ModuleTests(unittest.TestCase):
             modules.check_ownership(path, "use ruvex_memory::BufferStack;")
         modules.check_ownership(modules.ROOT / "runtime/memory/src/lib.rs", "struct Scratch;")
 
+    def test_sequence_boundary(self):
+        for folder in ("types/example", "ops", "runtime/table", "runtime/memory"):
+            path = modules.ROOT / folder / "src/lib.rs"
+            for bad in ("use alloc::vec::Vec as X;", "Vec::<T>::new()", "slice.to_vec()",
+                        "vec ! [0]", "use alloc::vec as make;", "use alloc::vec::*;",
+                        "#[cfg(test)] mod tests { fn fixture() {} } type V = Vec<u8>;"):
+                with self.assertRaisesRegex(ValueError, "Direct vector"):
+                    modules.check_sequence(path, bad)
+            modules.check_sequence(path, 'use ruvex_memory::StdVec; // Vec::new()')
+            modules.check_sequence(path, '#[cfg(test)] mod tests { let v = vec![1]; }')
+            modules.check_sequence(path, 'const NAME: &str = "Vec";')
+        modules.check_sequence(modules.ROOT / "runtime/memory/src/standard.rs", "Vec<T>")
+        modules.check_sequence(modules.ROOT / "types/example/tests/model.rs", "Vec<T>")
+
     def test_prerequisites_first(self):
         self.assertEqual(list(modules.order({"upper": {"lower"}, "lower": set()})),
                          ["lower", "upper"])

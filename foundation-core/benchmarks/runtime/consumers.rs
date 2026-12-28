@@ -7,7 +7,7 @@ use ruvex_kernel::{
     typed::{Buffer, Endian, Kind, Region},
     value::{Column, Packed, Scalar},
 };
-use ruvex_sequence::{PagedVec, Sequence};
+use ruvex_sequence::{Growable, PagedVec};
 use ruvex_table::{Bitmap, Cache};
 use ruvex_text::{Flat, Limits as TextLimits};
 use std::{hint::black_box, num::NonZeroU64, time::Instant};

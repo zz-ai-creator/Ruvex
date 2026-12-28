@@ -5,7 +5,7 @@ use ruvex_kernel::{
     object::{self, Key, Objects},
     value::{Column, Layout, Mixed, Packed, Scalar, Wide},
 };
-use ruvex_sequence::{Buffers, InlineVec, PagedVec, PooledVec, Sequence};
+use ruvex_sequence::{Buffers, Growable, InlineVec, PagedVec, PooledVec, Sequence};
 use ruvex_text::{
     View,
     pooled::{Budget, with_pool},

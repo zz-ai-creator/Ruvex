@@ -8,9 +8,9 @@ mod cache;
 pub mod compact;
 pub mod edits;
 pub mod positions;
-use alloc::vec::Vec;
 pub use bitmap::Bitmap;
 pub use cache::Cache;
+use ruvex_memory::StdVec;
 // The entry budget fits u32. Multiply-high also handles partial
 // final capacities without rounding the caller's limit.
 #[inline]
@@ -48,7 +48,7 @@ const _: () = assert!(size_of::<Link>() == 24);
 pub const ROW_BYTES: usize = size_of::<Link>();
 pub struct OrderedIndex {
     // One initialized row per bucket, including unused positions.
-    links: Vec<Link>,
+    links: StdVec<Link>,
     len: usize,
     free: u32,
     first: u32,
@@ -65,7 +65,7 @@ impl Default for OrderedIndex {
 impl OrderedIndex {
     pub const fn new() -> Self {
         Self {
-            links: Vec::new(),
+            links: StdVec::new(),
             len: 0,
             free: END,
             first: END,
@@ -107,7 +107,7 @@ impl OrderedIndex {
         for row in &mut self.links {
             row.head = END;
         }
-        self.links.resize(target, Link::EMPTY);
+        self.links.resize_reserved(target, Link::EMPTY);
         for slot in 0..n {
             let index = bucket(self.links[slot].hash as u32, target);
             self.links[slot].chain = self.links[index].head;
@@ -267,6 +267,7 @@ pub enum GrowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     #[test]
     fn bucket_endpoints_cover_arbitrary_entry_budgets() {
         for count in [1, 2, 3, 7, 33, 4093, u32::MAX as usize] {

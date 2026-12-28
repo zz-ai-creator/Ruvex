@@ -1,13 +1,13 @@
 //! Bounded, point-in-time projections of ordered fields.
-use alloc::vec::Vec;
 use ruvex_identity::Error;
+use ruvex_memory::StdVec;
 
 /// Contiguous copies for repeated scans. A projection does not keep handles
 /// alive or observe later edits. Store owned data or borrow immutable owners.
 pub struct Projection<T> {
-    lengths: Vec<usize>,
+    lengths: StdVec<usize>,
     count: usize,
-    items: Vec<T>,
+    items: StdVec<T>,
     uniform: Option<usize>,
     row_limit: usize,
     item_limit: usize,
@@ -16,8 +16,8 @@ pub struct Projection<T> {
 impl<T> Projection<T> {
     /// Reserve the item budget. Uniform rows require no length array.
     pub fn new(rows: usize, items: usize) -> Result<Self, Error> {
-        let lengths = Vec::new();
-        let mut data = Vec::new();
+        let lengths = StdVec::new();
+        let mut data = StdVec::new();
         data.try_reserve_exact(items)
             .map_err(|_| Error::Allocation)?;
         Ok(Self {
@@ -54,7 +54,7 @@ impl<T> Projection<T> {
                 .map_err(|_| Error::Allocation)?;
         }
         // Restore the previous row boundary even if a producer unwinds.
-        struct Pending<'a, T>(&'a mut Vec<T>, usize);
+        struct Pending<'a, T>(&'a mut StdVec<T>, usize);
         impl<T> Drop for Pending<'_, T> {
             fn drop(&mut self) {
                 self.0.truncate(self.1);
@@ -67,7 +67,7 @@ impl<T> Projection<T> {
             if pending.0.len() == end {
                 return Err(Error::Invalid);
             }
-            pending.0.push(value);
+            pending.0.push_reserved(value);
         }
         if pending.0.len() != end {
             return Err(Error::Invalid);
@@ -75,9 +75,9 @@ impl<T> Projection<T> {
         pending.1 = end;
         if mixed {
             if let Some(previous) = self.uniform.take() {
-                self.lengths.resize(self.count, previous);
+                self.lengths.resize_reserved(self.count, previous);
             }
-            self.lengths.push(n);
+            self.lengths.push_reserved(n);
         } else {
             self.uniform = Some(n);
         }

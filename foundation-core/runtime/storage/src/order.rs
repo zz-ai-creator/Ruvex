@@ -1,7 +1,7 @@
 //! Stable slot ordering for deletions and restorations over a fixed prefix.
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 use ruvex_memory::{Error, bytes};
-fn reserve(v: &mut Vec<u32>, n: usize) -> Result<(), Error> {
+fn reserve(v: &mut StdVec<u32>, n: usize) -> Result<(), Error> {
     ruvex_memory::reserve_to(v, n, usize::MAX)
 }
 // Keep a short list of moved slots followed by absent slots. This pays
@@ -13,7 +13,7 @@ pub const LOCAL_EDITS: usize = 4;
 
 pub enum Sequence {
     Recent { slots: [u32; LOCAL_EDITS], used: u8 },
-    Indexed(Vec<u32>),
+    Indexed(StdVec<u32>),
 }
 
 pub struct Order {
@@ -78,7 +78,7 @@ impl Order {
         let Sequence::Recent { slots, used } = self.sequence else {
             unreachable!()
         };
-        let mut words = Vec::new();
+        let mut words = StdVec::new();
         let slack = width.div_ceil(4).max(LOCAL_EDITS);
         reserve(
             &mut words,
@@ -87,8 +87,8 @@ impl Order {
                 .and_then(|w| w.checked_add(slack))
                 .ok_or(Error::Limit)?,
         )?;
-        words.extend(0..width as u32);
-        words.extend(0..width as u32);
+        words.extend_reserved(0..width as u32);
+        words.extend_reserved(0..width as u32);
         for &i in &slots[..used as usize] {
             words[i as usize] = GAP;
             words[width + i as usize] = GAP;
@@ -96,7 +96,7 @@ impl Order {
         // The first half is also the reverse map for restored slots.
         for &i in &slots[..used as usize - self.gaps as usize] {
             words[i as usize] = (words.len() - width) as u32;
-            words.push(i);
+            words.push_reserved(i);
         }
         self.sequence = Sequence::Indexed(words);
         Ok(())
@@ -157,14 +157,14 @@ impl Order {
                     Self::pack(indices, width);
                 }
                 indices[slot] = (indices.len() - width) as u32;
-                indices.push(slot as u32);
+                indices.push_reserved(slot as u32);
             }
         }
         self.gaps -= 1;
     }
 
     #[inline(never)]
-    fn pack(indices: &mut Vec<u32>, width: usize) {
+    fn pack(indices: &mut StdVec<u32>, width: usize) {
         let (ranks, log) = indices.split_at_mut(width);
         let mut used = 0;
         for i in 0..log.len() {

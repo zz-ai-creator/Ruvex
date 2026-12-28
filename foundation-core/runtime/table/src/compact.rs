@@ -1,6 +1,6 @@
 //! One-based positions over insertion-ordered prefixes. Zero is empty.
 use crate::GrowError;
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 
 /// For trusted integer identities. Shift counts wrap modulo 64.
 /// The caller derives the shift from a power-of-two capacity of at least two.
@@ -18,7 +18,7 @@ pub fn build<T: Copy + Default + Into<u32> + TryFrom<usize>>(
     len: usize,
     capacity: usize,
     mut start: impl FnMut(usize) -> usize,
-) -> Result<Vec<T>, GrowError> {
+) -> Result<StdVec<T>, GrowError> {
     if !capacity.is_power_of_two()
         || len >= capacity
         || T::default().into() != 0
@@ -26,11 +26,11 @@ pub fn build<T: Copy + Default + Into<u32> + TryFrom<usize>>(
     {
         return Err(GrowError::Invalid);
     }
-    let mut buckets = Vec::new();
+    let mut buckets = StdVec::new();
     buckets
         .try_reserve_exact(capacity)
         .map_err(|_| GrowError::Allocation)?;
-    buckets.resize(capacity, T::default());
+    buckets.resize_reserved(capacity, T::default());
     let mask = capacity - 1;
     for pos in 0..len {
         let mut i = start(pos) & mask;

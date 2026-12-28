@@ -16,7 +16,7 @@ fn transfer_cancellation_and_limits() {
     let owned = v.into_vec();
     p.clear();
     assert_eq!(addr, owned.as_ptr());
-    assert_eq!(owned, vec![10]);
+    assert_eq!(owned.as_slice(), [10]);
     let mut v = PooledVec::new(&mut p, 0, 11).unwrap();
     for i in 0..11 {
         v.push(i).unwrap();

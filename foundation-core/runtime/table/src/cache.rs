@@ -1,5 +1,5 @@
 use crate::GrowError;
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 struct Entry<K, V> {
     key: K,
     epoch: u64,
@@ -9,18 +9,18 @@ struct Entry<K, V> {
 /// full keys, including any owner domain. Clear before reusing an epoch.
 /// Expired entries remain owned until replacement, invalidation or clear.
 pub struct Cache<K, V> {
-    entries: Vec<Option<Entry<K, V>>>,
+    entries: StdVec<Option<Entry<K, V>>>,
 }
 impl<K: Eq, V> Cache<K, V> {
     pub fn new(slots: usize) -> Result<Self, GrowError> {
         if !slots.is_power_of_two() {
             return Err(GrowError::Invalid);
         }
-        let mut entries = Vec::new();
+        let mut entries = StdVec::new();
         entries
             .try_reserve_exact(slots)
             .map_err(|_| GrowError::Allocation)?;
-        entries.resize_with(slots, || None);
+        entries.resize_with_reserved(slots, || None);
         Ok(Self { entries })
     }
     fn slot(&self, hash: u64) -> usize {

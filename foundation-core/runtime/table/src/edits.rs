@@ -1,9 +1,9 @@
 //! Ordered suffix of additions over an immutable prefix. Prepare before
 //! publishing a new name. Positions expire on any intervening mutation.
 use super::positions::{Identity, Index};
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 use ruvex_memory::{Error, bytes, reserve_one};
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
+fn reserve<T>(v: &mut StdVec<T>, n: usize) -> Result<(), Error> {
     ruvex_memory::reserve_to(v, n, usize::MAX)
 }
 #[derive(Clone, Copy)]
@@ -26,15 +26,15 @@ impl<K> Default for Entry<K> {
 impl<K> Default for Table<K> {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
-            buckets: Vec::new(),
+            entries: StdVec::new(),
+            buckets: StdVec::new(),
             live: 0,
         }
     }
 }
 pub struct Table<K> {
-    entries: Vec<Entry<K>>,
-    buckets: Vec<u32>,
+    entries: StdVec<Entry<K>>,
+    buckets: StdVec<u32>,
     live: usize,
 }
 
@@ -102,7 +102,7 @@ impl<K: Identity> Table<K> {
         if !pack {
             reserve_one(&mut self.entries, u32::MAX)?;
             // Buckets contain one-based ordinal numbers, never pointers.
-            // Moving the Vec preserves both the ordinals and the vacant bucket.
+            // Moving the StdVec preserves both the ordinals and the vacant bucket.
             if !grow {
                 return Ok(pos);
             }
@@ -110,7 +110,7 @@ impl<K: Identity> Table<K> {
             self.entries.retain(|e| e.name.is_some());
         }
         self.buckets.clear();
-        self.buckets.resize(capacity, 0);
+        self.buckets.resize_reserved(capacity, 0);
         let mask = capacity - 1;
         for (i, entry) in self.entries.iter().enumerate() {
             if let Some(name) = entry.name {
@@ -125,7 +125,7 @@ impl<K: Identity> Table<K> {
     }
 
     fn publish(&mut self, key: K, pos: usize, slot: u32) {
-        self.entries.push(Entry {
+        self.entries.push_reserved(Entry {
             name: Some(key),
             slot,
         });
@@ -216,7 +216,7 @@ impl<K: Identity> Tail<K> {
         )?;
         let size = Index::capacity_for(n)?;
         reserve(&mut t.buckets, size)?;
-        t.buckets.resize(size, 0);
+        t.buckets.resize_reserved(size, 0);
         for entry in self.entries() {
             let key = entry.name.expect("dense local names");
             let pos = t.probe(key).0;

@@ -4,11 +4,19 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+
 use core::{marker::PhantomData, mem};
 
+mod api;
+mod owned;
+pub use owned::{BoundedVec, ReusableVec};
+pub use ruvex_memory::{
+    BulkWrite, Contiguous, Freezable, Growable, Reservable, Reusable, Segmented, Sequence, StdVec,
+    Transferable,
+};
 mod vector;
-pub use vector::{FixedVec, FrozenSlice, InlineVec, PagedVec, Sequence};
+pub use vector::{FixedVec, FrozenSlice, InlineVec, PagedVec};
 mod pooled;
 mod reuse;
 pub use pooled::PooledVec;
@@ -19,12 +27,7 @@ mod telemetry;
 #[cfg(feature = "telemetry")]
 pub use telemetry::PoolStats;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error {
-    Limit,
-    Allocation,
-    Invalid,
-}
+pub use ruvex_memory::Error;
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub live_spills: usize,
@@ -123,7 +126,7 @@ impl<T> Storage<T> for Compact<T> {
 trait Source<T> {
     fn len(&self) -> usize;
     fn write(self, destination: &mut [T]);
-    fn append(self, destination: &mut Vec<T>);
+    fn append(self, destination: &mut StdVec<T>);
 }
 
 impl<T: Copy> Source<T> for (&[T], &[T]) {
@@ -138,9 +141,9 @@ impl<T: Copy> Source<T> for (&[T], &[T]) {
         y.copy_from_slice(self.1);
     }
     #[inline]
-    fn append(self, dst: &mut Vec<T>) {
-        dst.extend_from_slice(self.0);
-        dst.extend_from_slice(self.1);
+    fn append(self, dst: &mut StdVec<T>) {
+        dst.copy_reserved(self.0);
+        dst.copy_reserved(self.1);
     }
 }
 
@@ -157,8 +160,8 @@ impl<T, U: Copy, F: FnMut(U) -> T> Source<T> for Converted<'_, U, F> {
         }
     }
     #[inline]
-    fn append(self, dst: &mut Vec<T>) {
-        dst.extend(self.0.iter().copied().map(self.1))
+    fn append(self, dst: &mut StdVec<T>) {
+        dst.extend_reserved(self.0.iter().copied().map(self.1))
     }
 }
 
@@ -179,13 +182,13 @@ pub struct Pool<'id, T, B: Storage<T> = Direct<T>> {
     active: usize,
     live: usize,
     idle: usize,
-    spare: Vec<B>,
+    spare: StdVec<B>,
     // An initialized block stays available between short builds. This counts as
     // one idle slot, with its capacity charged to the same payload budget.
     stage: Box<[T]>,
     holder: Option<B::Shell>,
     // Empty metadata only. No elements are kept beyond idle_slots.
-    descriptors: Vec<B>,
+    descriptors: StdVec<B>,
     _brand: Brand<'id>,
     _elements: PhantomData<T>,
 }
@@ -233,10 +236,10 @@ pub fn with_pool_policy<T: Copy + Default, B: Storage<T>, R>(
         active: 0,
         live: 0,
         idle: 0,
-        spare: Vec::new(),
+        spare: StdVec::new(),
         stage: Box::default(),
         holder: None,
-        descriptors: Vec::new(),
+        descriptors: StdVec::new(),
         _brand: PhantomData,
         _elements: PhantomData,
     }))
@@ -298,7 +301,7 @@ impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
         self.fit_need = 0;
         self.fit_floor = 0;
         self.spare.clear();
-        self.descriptors = Vec::new();
+        self.descriptors = StdVec::new();
         self.idle = 0;
     }
     #[inline(always)]
@@ -393,7 +396,7 @@ impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
         if let Some(old) = &mut reuse {
             *old.block_mut() = Box::default();
         }
-        let mut raw = Vec::new();
+        let mut raw = StdVec::new();
         raw.try_reserve_exact(goal).map_err(|_| Error::Allocation)?;
         #[cfg(feature = "telemetry")]
         self.stats
@@ -409,7 +412,7 @@ impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
     // checked the spill limit, available bytes and maximum element count.
     fn adopt(
         &mut self,
-        mut raw: Vec<T>,
+        mut raw: StdVec<T>,
         available: usize,
         credit: usize,
         mut reuse: Option<B>,
@@ -418,7 +421,7 @@ impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
         // initialized without invoking user Default while a charge is in flight.
         if raw.len() != raw.capacity() {
             let pad = raw[0];
-            raw.resize_with(raw.capacity(), || pad);
+            raw.resize_with_reserved(raw.capacity(), || pad);
         }
         let block = raw.into_boxed_slice();
         let b = if let Some(mut old) = reuse.take() {
@@ -515,7 +518,7 @@ impl<'id, T: Copy + Default, const N: usize, B: Storage<T>> Inline<'id, T, N, B>
         }
     }
     /// Convert a known-length slice directly into its final block.
-    /// No iterator hint, scratch Vec or observable tail is required.
+    /// No iterator hint, scratch StdVec or observable tail is required.
     #[inline]
     pub fn map_slice<U: Copy>(
         source: &[U],

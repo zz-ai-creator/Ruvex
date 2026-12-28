@@ -9,13 +9,13 @@ pub mod parse;
 pub mod stream;
 mod symbols;
 
-use alloc::vec::Vec;
 use ruvex_collection::{Content, Context};
 use ruvex_identity::{Domain, Error, Heap, Local, SLOTS};
 use ruvex_magnitude::{self as bigint, BigInt};
-use ruvex_memory::Reserve;
+use ruvex_memory::StdVec;
 use ruvex_number::primitive::{self as primitive, Binary, Equality, Relation, Unary};
 use ruvex_object::{self as object, Objects};
+use ruvex_sequence::{BulkWrite, Growable, InlineVec};
 use ruvex_text::{
     Flat, Limits as TextLimits, View,
     store::{Budget, Store},
@@ -62,7 +62,7 @@ pub struct Values<'d, L: Layout<'d>> {
     pub objects: Objects<'d, L>,
     integers: Heap<'d, BigInt>,
     symbols: Heap<'d, symbols::Entry<'d>>,
-    registry: Vec<Local<'d>>,
+    registry: StdVec<Local<'d>>,
     limits: Limits,
 }
 
@@ -84,7 +84,7 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             text: Store::new(d, limits.strings, seed)?,
             integers: d.heap(limits.integers)?,
             symbols: d.heap(limits.symbols)?,
-            registry: Vec::new(),
+            registry: StdVec::new(),
             limits,
         })
     }
@@ -513,7 +513,7 @@ impl<'d, L: Layout<'d>> Context<'d> for Values<'d, L> {
 }
 
 /// Convert base 2^32 limbs to base 10^9 chunks with a bounded work estimate.
-fn decimal_bytes(b: &BigInt, work: u64, room: usize) -> Result<Vec<u8>, Error> {
+fn decimal_bytes(b: &BigInt, work: u64, room: usize) -> Result<InlineVec<u8, 32>, Error> {
     let len = b.words().len();
     // Each additional significant 32-bit word contributes at least nine
     // decimal digits. Reject impossible lengths before quadratic conversion.
@@ -533,9 +533,9 @@ fn decimal_bytes(b: &BigInt, work: u64, room: usize) -> Result<Vec<u8>, Error> {
     if (capacity as u64).saturating_mul(len as u64) > work {
         return Err(Error::Limit);
     }
-    let mut parts = Vec::<u32>::new();
-    parts.reserve_additional(capacity)?;
-    parts.push(0);
+    let mut parts = InlineVec::<u32, 4>::new(capacity);
+    ruvex_sequence::Reservable::try_reserve(&mut parts, capacity)?;
+    parts.try_push(0)?;
     for &w in b.words().iter().rev() {
         let mut carry = u64::from(w);
         for part in &mut parts {
@@ -544,26 +544,28 @@ fn decimal_bytes(b: &BigInt, work: u64, room: usize) -> Result<Vec<u8>, Error> {
             carry = v / 1_000_000_000;
         }
         while carry > 0 {
-            parts.push((carry % 1_000_000_000) as u32);
+            parts.try_push((carry % 1_000_000_000) as u32)?;
             carry /= 1_000_000_000;
         }
     }
-    let mut out = Vec::<u8>::new();
-    out.reserve_additional(max_digits)?;
+    let mut out = InlineVec::<u8, 32>::new(max_digits);
+    ruvex_sequence::Reservable::try_reserve(&mut out, max_digits)?;
     if b.is_negative() {
-        out.push(b'-');
+        out.try_push(b'-')?;
     }
     for (i, &chunk) in parts.iter().rev().enumerate() {
-        let mut divisor = 100_000_000;
-        let mut leading = i == 0;
-        while divisor != 0 {
-            let digit = (chunk / divisor) % 10;
-            leading &= digit == 0 && divisor != 1;
-            if !leading {
-                out.push(b'0' + digit as u8)
-            }
-            divisor /= 10;
+        let mut digits = [0; 9];
+        let mut remaining = chunk;
+        for byte in digits.iter_mut().rev() {
+            *byte = b'0' + (remaining % 10) as u8;
+            remaining /= 10;
         }
+        let start = if i == 0 {
+            digits.iter().position(|&b| b != b'0').unwrap_or(8)
+        } else {
+            0
+        };
+        out.try_extend_from_slice(&digits[start..])?;
     }
     Ok(out)
 }

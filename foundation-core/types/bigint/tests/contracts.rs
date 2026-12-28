@@ -46,7 +46,7 @@ fn integer(negative: bool, digits: &[u32]) -> BigInt {
 fn check(value: &BigInt, negative: bool, digits: &[u32]) {
     assert_eq!(value.is_negative(), negative);
     assert_eq!(value.low_magnitude(), digits.first().copied().unwrap_or(0));
-    assert_eq!(value.magnitude_words().unwrap(), digits);
+    assert_eq!(value.magnitude_words().unwrap().as_slice(), digits);
     if digits.len() <= 2 {
         assert_eq!(value.retained_bytes(), 0);
     }

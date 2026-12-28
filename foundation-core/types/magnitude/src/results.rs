@@ -105,7 +105,7 @@ impl<const N: usize> Destination<N> {
                 let mut words = self.spare.0.take();
                 // Keep the temporary normalized even if validation fails.
                 if words.capacity() >= 3 {
-                    words.extend_from_slice(&[0, 0, 1]);
+                    words.copy_reserved(&[0, 0, 1]);
                     scratch.digits = super::Digits::Large(words);
                 }
             }

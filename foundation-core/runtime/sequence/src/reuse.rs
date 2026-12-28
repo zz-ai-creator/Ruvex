@@ -1,5 +1,6 @@
 use super::{Pool, Storage};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+use ruvex_memory::StdVec;
 
 /// All policies share the same payload, slot and descriptor budgets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,7 +19,7 @@ pub enum ReusePolicy {
 }
 
 // Grow the handle arrays lazily, independently of the caller's upper bound.
-fn reserve_handle<B>(handles: &mut Vec<B>, limit: usize) -> bool {
+fn reserve_handle<B>(handles: &mut StdVec<B>, limit: usize) -> bool {
     let len = handles.len();
     let more = len.max(1).min(limit - len);
     handles.try_reserve_exact(more).is_ok()
@@ -206,7 +207,7 @@ impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
             self.stats
                 .metadata(self.descriptors.capacity() * size_of::<B>());
         }
-        self.descriptors.push(b);
+        self.descriptors.push_reserved(b);
         #[cfg(feature = "telemetry")]
         self.observe();
     }
@@ -267,7 +268,7 @@ impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
                 self.fit_floor = n;
             }
         }
-        self.spare.push(b);
+        self.spare.push_reserved(b);
         #[cfg(feature = "telemetry")]
         self.observe();
     }

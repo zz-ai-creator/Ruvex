@@ -1,9 +1,9 @@
 //! Dense slot identifiers, narrow buckets and reusable vacant positions.
 //! The caller owns logical lengths and prepares storage before publishing.
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 use ruvex_memory::{Error, bytes, reserve_one};
 const GAP: u32 = u32::MAX;
-fn reserve(v: &mut Vec<u32>, n: usize) -> Result<(), Error> {
+fn reserve(v: &mut StdVec<u32>, n: usize) -> Result<(), Error> {
     ruvex_memory::reserve_to(v, n, usize::MAX)
 }
 #[cfg(target_pointer_width = "64")]
@@ -12,7 +12,7 @@ pub const LOCAL_SLOTS: usize = 4;
 pub const LOCAL_SLOTS: usize = 2;
 pub enum Slots {
     Inline { ids: [u32; LOCAL_SLOTS] },
-    Spilled(Vec<u32>),
+    Spilled(StdVec<u32>),
 }
 impl Default for Slots {
     fn default() -> Self {
@@ -49,9 +49,9 @@ impl Slots {
         match self {
             Self::Inline { .. } if len < LOCAL_SLOTS => Ok(()),
             Self::Inline { ids, .. } => {
-                let mut next = Vec::new();
+                let mut next = StdVec::new();
                 reserve(&mut next, (LOCAL_SLOTS * 2).min(limit as usize))?;
-                next.extend_from_slice(ids);
+                next.copy_reserved(ids);
                 *self = Self::Spilled(next);
                 Ok(())
             }
@@ -62,7 +62,7 @@ impl Slots {
     pub fn push(&mut self, len: usize, slot: u32) {
         match self {
             Self::Inline { ids } => ids[len] = slot,
-            Self::Spilled(ids) => ids.push(slot),
+            Self::Spilled(ids) => ids.push_reserved(slot),
         }
     }
     pub fn compact_after(&self, pos: usize) -> Result<Option<Self>, Error> {
@@ -81,10 +81,10 @@ impl Slots {
             local[pos..n].copy_from_slice(&ids[pos + 1..]);
             return Ok(Some(Self::Inline { ids: local }));
         }
-        let mut next = Vec::new();
+        let mut next = StdVec::new();
         reserve(&mut next, n)?;
-        next.extend_from_slice(&ids[..pos]);
-        next.extend_from_slice(&ids[pos + 1..]);
+        next.copy_reserved(&ids[..pos]);
+        next.copy_reserved(&ids[pos + 1..]);
         Ok(Some(Self::Spilled(next)))
     }
     pub fn remove(&mut self, len: usize, pos: usize) {
@@ -103,13 +103,13 @@ impl Slots {
     }
 }
 
-// A small index fits in the space of a Vec. Slot numbers are one-based.
+// A small index fits in the space of a StdVec. Slot numbers are one-based.
 // Compaction only moves slots downward. Growth must widen the index before
 // publishing a slot that cannot fit, even when the row has few names.
 pub const NARROW: usize = if usize::BITS >= 64 { 8 } else { 4 };
 pub enum Buckets {
     Small([u16; NARROW]),
-    Spilled(Vec<u32>),
+    Spilled(StdVec<u32>),
 }
 impl Default for Buckets {
     fn default() -> Self {
@@ -149,12 +149,12 @@ impl Buckets {
 // name with a different one no longer allocates a one-element vector.
 pub struct Vacancies {
     spare: u32,
-    rest: Vec<u32>,
+    rest: StdVec<u32>,
 }
 
 impl Vacancies {
     pub fn new(count: usize) -> Result<Self, Error> {
-        let mut rest = Vec::new();
+        let mut rest = StdVec::new();
         reserve(&mut rest, count.saturating_sub(1))?;
         Ok(Self { spare: GAP, rest })
     }
@@ -179,7 +179,7 @@ impl Vacancies {
     #[inline]
     pub fn push(&mut self, value: u32) {
         if self.spare != GAP {
-            self.rest.push(self.spare);
+            self.rest.push_reserved(self.spare);
         }
         self.spare = value;
     }

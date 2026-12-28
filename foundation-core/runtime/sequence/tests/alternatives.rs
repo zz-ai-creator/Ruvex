@@ -1,5 +1,5 @@
-use ruvex_sequence::{Buffers, Error, FixedVec, InlineVec, PagedVec, PooledVec, Sequence};
-fn check(v: &mut impl Sequence<u32>) {
+use ruvex_sequence::{Buffers, Error, FixedVec, Growable, InlineVec, PagedVec, PooledVec};
+fn check(v: &mut impl Growable<u32>) {
     for i in 0..17 {
         v.try_push(i).unwrap()
     }

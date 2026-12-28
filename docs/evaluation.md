@@ -105,3 +105,18 @@ Before measurement validate outputs on all engines and revalidate throughout. A 
 For each case compute the median cost within each trial and the median of the paired candidate/reference ratios. Smaller is better. Report each engine's median across trials, strict wins based on those medians, ties, losses, totals, median of per-case ratios, sample counts and confidence intervals with paired resampling. Regression criterion is ratio above 1.05 and at least 12 of 16 trials slower, or the same 75% fraction in a larger predeclared sample. Use a predeclared 95% percentile interval (10,000 bootstrap resamples with a recorded seed over whole trial pairs, retaining within-trial correlations). Strict observed win counts use the engine medians. Report a verified win only with a strict observed win, paired median below one and paired upper confidence limit below one. Uncertainty cannot count toward final verified wins. Schedule one mandatory 16-pair reverse replication and at most one predeclared additional 32-pair batch for inconclusive cases. Preserve and report every batch and the pooled result, with no further optional retesting on that revision. A final verified win also requires a strict observed win on the independent replication. Treat intervals as pointwise and report multiplicity-adjusted inference separately for suite-wide claims. Investigate any stable regression. No reweighting after seeing results. Repeated optimization against a holdout makes it a development suite. Preserve those results and arrange an untouched holdout before the next acceptance claim.
 
 For end-to-end measurements freeze the input order, warmup length and measurement window. Report outputs, median, 95th and 99th percentile, worst time, missed deadlines, allocation rate, peak memory, steady live bytes and collection pauses. Use nearest-rank percentiles and resample whole paired processes to preserve correlations. Measure task creation, execution and release independently. Report context lifetime and isolation for every participant.
+
+## Foundation sequence policy
+
+- Use Sequence implementations for all dynamic vectors in Foundation runtime,
+  types and operators. Only the StdVec backend may name the standard vector
+  or perform a raw ownership handoff. Independent controls and test fixtures
+  may use the standard type. Preserve borrowed slices and fixed arrays.
+- Accept the smallest useful capability. Prefer static dispatch. Keep budgets,
+  growth, reuse and fallible ownership transfer in Runtime. Reserve before
+  publishing state. Do not expose mutable access to an unbounded vector.
+- Select storage by measured lifetime, size distribution, access pattern,
+  live owner count and retained bytes. Extend the relevant general container
+  when a capability is missing. Keep controls, holdouts and regressions visible.
+- Run the [sequence checks](../foundation-core/docs/SEQUENCES.md) for changes to
+  storage owners, interfaces and consumer paths. Do not add VM dependencies.

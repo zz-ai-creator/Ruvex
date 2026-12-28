@@ -3,12 +3,12 @@
 //! identity heap, but never enter the registry, even for equal descriptions.
 //! All description storage is charged to the existing text store.
 use super::Values;
-use alloc::vec::Vec;
 use core::cmp::Ordering;
 use ruvex_collection::Context;
 use ruvex_identity::{Domain, Error, Local};
 use ruvex_memory::Reserve;
 use ruvex_object::{Key, Root};
+use ruvex_sequence::{BoundedVec, Contiguous};
 use ruvex_text::View;
 use ruvex_value::{Layout, Scalar};
 
@@ -119,7 +119,7 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             registered: true,
             marked: false,
         })?;
-        self.registry.insert(low, id);
+        self.registry.insert_reserved(low, id);
         Ok(Scalar::Symbol(id))
     }
 
@@ -216,12 +216,18 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     /// values, and all live symbol descriptions. Sweep fresh symbols first
     /// when both categories are to be reclaimed in the same cycle.
     pub fn collect_text(&mut self, roots: &[Scalar<'d>]) -> Result<usize, Error> {
-        let mut keys = Vec::new();
-        let mut add = |id: Local<'d>| -> Result<(), Error> {
-            ruvex_memory::reserve_one(&mut keys, u32::MAX)?;
-            keys.push(id);
-            Ok(())
-        };
+        self.collect_text_with(roots, &mut BoundedVec::new(u32::MAX as usize))
+    }
+
+    /// Reuse a caller-owned root list. No heap sweep begins until every
+    /// root has been validated and the scratch list is complete.
+    pub fn collect_text_with(
+        &mut self,
+        roots: &[Scalar<'d>],
+        keys: &mut (impl Contiguous<Local<'d>> + ruvex_sequence::Growable<Local<'d>>),
+    ) -> Result<usize, Error> {
+        keys.clear();
+        let mut add = |id: Local<'d>| -> Result<(), Error> { keys.try_push(id) };
         let mut result = Ok(());
         self.visit_symbol_roots(|id| {
             if result.is_ok() {
@@ -245,6 +251,6 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             }
         })?;
         result?;
-        self.text.collect(&keys)
+        self.text.collect(keys.as_slice())
     }
 }

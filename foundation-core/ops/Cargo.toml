@@ -10,6 +10,7 @@ workspace = true
 
 [features]
 diagnostic-general = [
+    "ruvex-sequence/diagnostic-general",
     "ruvex-memory/diagnostic-general",
     "ruvex-magnitude/diagnostic-general",
     "ruvex-collection/diagnostic-general",
@@ -21,6 +22,7 @@ diagnostic-general = [
 ]
 
 [dependencies]
+ruvex-sequence.workspace = true
 ruvex-memory.workspace = true
 ruvex-collection.workspace = true
 ruvex-identity.workspace = true

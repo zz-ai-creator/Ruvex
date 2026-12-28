@@ -1,5 +1,6 @@
 use super::Error;
-use alloc::{boxed::Box, vec::Vec};
+use crate::StdVec;
+use alloc::boxed::Box;
 
 /// Owned capacities only. Excludes the header on the stack and allocator bookkeeping.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub fn grow_to<T>(current: usize, need: usize, limit: usize) -> Result<usize, Er
 }
 
 /// Reserve an absolute element count. No mutation of the live prefix.
-pub fn reserve_to<T>(v: &mut Vec<T>, target: usize, limit: usize) -> Result<(), Error> {
+pub fn reserve_to<T>(v: &mut StdVec<T>, target: usize, limit: usize) -> Result<(), Error> {
     if target > limit || target > isize::MAX as usize / size_of::<T>().max(1) {
         return Err(Error::Limit);
     }
@@ -41,11 +42,11 @@ pub fn reserve_to<T>(v: &mut Vec<T>, target: usize, limit: usize) -> Result<(), 
 /// The returned allocation never needs to shrink. Return the original
 /// value on failure so the owner can cancel or restore a pending transfer.
 pub fn try_box<T>(value: T) -> Result<Box<[T; 1]>, T> {
-    let mut one = Vec::new();
+    let mut one = StdVec::new();
     if one.try_reserve_exact(1).is_err() || (size_of::<T>() != 0 && one.capacity() != 1) {
         return Err(value);
     }
-    one.push(value);
+    one.push_reserved(value);
     Ok(one
         .into_boxed_slice()
         .try_into()
@@ -56,7 +57,7 @@ pub fn try_box<T>(value: T) -> Result<Box<[T; 1]>, T> {
 pub trait Reserve {
     fn reserve_additional(&mut self, extra: usize) -> Result<(), Error>;
 }
-impl<T> Reserve for Vec<T> {
+impl<T> Reserve for StdVec<T> {
     #[inline]
     fn reserve_additional(&mut self, extra: usize) -> Result<(), Error> {
         self.try_reserve_exact(extra).map_err(|_| Error::Allocation)
@@ -64,17 +65,17 @@ impl<T> Reserve for Vec<T> {
 }
 /// Never shorten a live prefix.
 #[inline]
-pub fn ensure_len<T: Clone>(v: &mut Vec<T>, n: usize, empty: T) -> Result<(), Error> {
+pub fn ensure_len<T: Clone>(v: &mut StdVec<T>, n: usize, empty: T) -> Result<(), Error> {
     if n > v.len() {
         reserve_to(v, n, usize::MAX)?;
-        v.resize(n, empty);
+        v.resize_reserved(n, empty);
     }
     Ok(())
 }
 /// Reserve parallel columns before either live length changes.
 pub fn reserve_pair<K, V>(
-    keys: &mut Vec<K>,
-    values: &mut Vec<V>,
+    keys: &mut StdVec<K>,
+    values: &mut StdVec<V>,
     count: usize,
     limit: usize,
 ) -> Result<(), Error> {
@@ -90,7 +91,7 @@ pub fn reserve_pair<K, V>(
     Ok(())
 }
 #[inline]
-pub fn reserve_one<T>(v: &mut Vec<T>, limit: u32) -> Result<(), Error> {
+pub fn reserve_one<T>(v: &mut StdVec<T>, limit: u32) -> Result<(), Error> {
     let n = v.len();
     if n >= limit as usize {
         return Err(Error::Limit);
@@ -101,8 +102,8 @@ pub fn reserve_one<T>(v: &mut Vec<T>, limit: u32) -> Result<(), Error> {
     Ok(())
 }
 /// Exact capacity for exports that cannot afford a second allocation on boxing.
-pub fn exact<T>(len: usize, budget: usize) -> Result<Vec<T>, Error> {
-    let mut data = Vec::new();
+pub fn exact<T>(len: usize, budget: usize) -> Result<StdVec<T>, Error> {
+    let mut data = StdVec::new();
     reserve_to(&mut data, len, budget / size_of::<T>().max(1))?;
     if data.capacity() != len {
         return Err(Error::Allocation);
@@ -133,7 +134,7 @@ pub fn row_growth<T>(
 }
 
 #[inline]
-pub fn bytes<T>(v: &Vec<T>) -> usize {
+pub fn bytes<T>(v: &StdVec<T>) -> usize {
     v.capacity() * size_of::<T>()
 }
 

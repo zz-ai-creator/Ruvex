@@ -1,11 +1,11 @@
 use super::Error;
-use alloc::vec::Vec;
+use crate::StdVec;
 
 /// Complete, initialized result of a bounded sequential write.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OutputData<T, const N: usize> {
     Tiny([T; N]),
-    Payload(Vec<T>),
+    Payload(StdVec<T>),
 }
 
 /// The payload budget covers heap data. A tiny output consumes no budget.
@@ -35,7 +35,7 @@ impl<T: Copy + Default, const N: usize> Output<T, N> {
         self.write(
             source.len(),
             |dst| dst.copy_from_slice(source),
-            |dst| dst.extend_from_slice(source),
+            |dst| dst.copy_reserved(source),
         )
     }
 
@@ -49,7 +49,7 @@ impl<T: Copy + Default, const N: usize> Output<T, N> {
                     *dst = unit;
                 }
             },
-            |dst| dst.extend(units()),
+            |dst| dst.extend_reserved(units()),
         )
     }
 
@@ -58,7 +58,7 @@ impl<T: Copy + Default, const N: usize> Output<T, N> {
         &mut self,
         count: usize,
         tiny: impl FnOnce(&mut [T]),
-        append: impl FnOnce(&mut Vec<T>),
+        append: impl FnOnce(&mut StdVec<T>),
     ) -> Result<(), Error> {
         if count > self.len - self.written {
             return Err(Error::Invalid);
@@ -88,13 +88,13 @@ impl<T: Copy + Default, const N: usize> Output<T, N> {
 /// leaves the previous allocation intact. No hidden global retention.
 #[derive(Debug)]
 pub struct Snapshot {
-    bytes: Vec<u8>,
+    bytes: StdVec<u8>,
     limit: usize,
 }
 impl Snapshot {
     pub const fn new(limit: usize) -> Self {
         Self {
-            bytes: Vec::new(),
+            bytes: StdVec::new(),
             limit,
         }
     }
@@ -102,14 +102,14 @@ impl Snapshot {
         self.bytes.capacity()
     }
     pub fn trim(&mut self) {
-        self.bytes = Vec::new()
+        self.bytes = StdVec::new()
     }
     pub fn capture(&mut self, src: &[u8]) -> Result<&[u8], Error> {
         if src.len() > self.bytes.capacity() {
             self.bytes = super::exact(src.len(), self.limit)?;
         }
         self.bytes.clear();
-        self.bytes.extend_from_slice(src);
+        self.bytes.copy_reserved(src);
         Ok(&self.bytes)
     }
 }

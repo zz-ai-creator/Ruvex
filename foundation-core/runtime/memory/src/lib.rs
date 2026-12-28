@@ -2,7 +2,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+
+mod capabilities;
+mod standard;
+pub use capabilities::{
+    BulkWrite, Contiguous, Freezable, Growable, Reservable, Reusable, Segmented, Sequence,
+    Transferable,
+};
+pub use standard::StdVec;
 mod adaptive;
 mod allocation;
 mod output;
@@ -89,9 +97,9 @@ impl<T: Copy + Default> Block<T> {
         if size_of::<T>() == 0 {
             return Err(Error::Invalid);
         }
-        let mut data = Vec::new();
+        let mut data = StdVec::new();
         data.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
-        data.resize(n, T::default());
+        data.resize_reserved(n, T::default());
         if data.capacity() != n {
             return Err(Error::Allocation);
         }
@@ -138,14 +146,14 @@ impl<T, const W: usize, const N: usize> Bin<T, W, N> {
 /// One optional spare per capacity class. The byte limit covers the
 /// dynamically allocated directory and the retained capacities.
 pub struct Buffers<T> {
-    bins: Vec<Option<Vec<T>>>,
+    bins: StdVec<Option<StdVec<T>>>,
     occupied: usize,
     budget: Budget,
 }
 impl<T> Buffers<T> {
     pub const fn new(max_bytes: usize) -> Self {
         Self {
-            bins: Vec::new(),
+            bins: StdVec::new(),
             occupied: 0,
             budget: Budget::new(max_bytes),
         }
@@ -156,12 +164,12 @@ impl<T> Buffers<T> {
     pub fn clear(&mut self) {
         *self = Self::new(self.budget.limit);
     }
-    pub fn take(&mut self, len: usize) -> Result<Vec<T>, Error> {
+    pub fn take(&mut self, len: usize) -> Result<StdVec<T>, Error> {
         if size_of::<T>() == 0 {
             return Err(Error::Invalid);
         }
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(StdVec::new());
         }
         let n = class(len)?;
         // A growing builder may have returned a larger class than its hint.
@@ -173,7 +181,7 @@ impl<T> Buffers<T> {
             self.budget.release(v.capacity() * size_of::<T>());
             return Ok(v);
         }
-        let mut v = Vec::new();
+        let mut v = StdVec::new();
         v.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
         if self.bins.is_empty() {
             self.prepare();
@@ -187,19 +195,19 @@ impl<T> Buffers<T> {
             return;
         }
         let n = max.ilog2() as usize + 1;
-        let mut bins = Vec::new();
-        if n * size_of::<Option<Vec<T>>>() <= self.budget.remaining()
+        let mut bins = StdVec::new();
+        if n * size_of::<Option<StdVec<T>>>() <= self.budget.remaining()
             && bins.try_reserve_exact(n).is_ok()
             && self
                 .budget
-                .charge(bins.capacity() * size_of::<Option<Vec<T>>>())
+                .charge(bins.capacity() * size_of::<Option<StdVec<T>>>())
                 .is_ok()
         {
-            bins.resize_with(n, || None);
+            bins.resize_with_reserved(n, || None);
             self.bins = bins;
         }
     }
-    pub fn recycle(&mut self, mut buffer: Vec<T>) {
+    pub fn recycle(&mut self, mut buffer: StdVec<T>) {
         let n = buffer.capacity();
         if n == 0 || size_of::<T>() == 0 {
             return;

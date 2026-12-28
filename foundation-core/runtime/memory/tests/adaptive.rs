@@ -3,9 +3,9 @@ use ruvex_memory::{AdaptivePool, Block, Error, Scratch, grow_to, reserve_to, try
 fn absolute_limits() {
     assert_eq!(grow_to::<u64>(8, 9, 10), Ok(10));
     assert_eq!(grow_to::<u32>(1, usize::MAX, usize::MAX), Err(Error::Limit));
-    let mut v = vec![5];
+    let mut v = ruvex_memory::StdVec::from_vec(vec![5]);
     assert_eq!(reserve_to(&mut v, 4, 3), Err(Error::Limit));
-    assert_eq!(v, [5]);
+    assert_eq!(v.as_slice(), [5]);
     assert_eq!(*try_box(()).unwrap(), [()]);
 }
 #[test]

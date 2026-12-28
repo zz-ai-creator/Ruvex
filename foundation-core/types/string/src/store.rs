@@ -1,9 +1,9 @@
 //! An explicit root set owns the reachable text graph. Only flat text
 //! can be interned. Atom chains are weak and rebuilt during a sweep.
 use crate::{Error, Flat, Limits, TINY_LATIN1, View};
-use alloc::vec::Vec;
 use core::{cell::Cell, num::NonZeroU64, ops::Range};
 use ruvex_identity::{Domain, Heap, Local};
+use ruvex_memory::StdVec;
 
 const DEPTH: usize = 24;
 
@@ -52,7 +52,7 @@ impl<'d> Node<'d> {
 
 pub struct Store<'d> {
     nodes: Heap<'d, Node<'d>>,
-    buckets: Vec<Option<Local<'d>>>,
+    buckets: StdVec<Option<Local<'d>>>,
     budget: Budget,
     payload: usize,
     atoms: u32,
@@ -104,7 +104,7 @@ impl<'d> Store<'d> {
         }
         Ok(Self {
             nodes: domain.heap(budget.nodes)?,
-            buckets: Vec::new(),
+            buckets: StdVec::new(),
             budget,
             payload: 0,
             atoms: 0,

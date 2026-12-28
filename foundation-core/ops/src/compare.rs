@@ -1,11 +1,10 @@
 //! Exact mixed comparisons, always ordered with the BigInt on the left.
 //! An unordered result is distinct from running out of storage or work.
 use crate::parse::whitespace;
-use alloc::vec::Vec;
 use core::cmp::Ordering;
 use ruvex_identity::Error;
 use ruvex_magnitude::{BigInt, Limits};
-use ruvex_memory::Reserve;
+use ruvex_sequence::{Growable, InlineVec};
 
 // The right magnitude is the integer part plus a remainder in [0, 1).
 // A nonzero remainder affects the comparison only at an integer tie.
@@ -64,8 +63,7 @@ pub fn number(integer: &BigInt, x: f64) -> Option<Ordering> {
 }
 
 struct Magnitude {
-    words: Vec<u32>,
-    limit: usize,
+    words: InlineVec<u32, 4>,
     remaining: u64,
 }
 
@@ -80,8 +78,7 @@ impl Magnitude {
             .checked_sub(input as u64 + 1)
             .ok_or(Error::Limit)?;
         Ok(Self {
-            words: Vec::new(),
-            limit: limits.words.min(isize::MAX as usize / size_of::<u32>()),
+            words: InlineVec::new(limits.words.min(isize::MAX as usize / size_of::<u32>())),
             remaining,
         })
     }
@@ -98,18 +95,7 @@ impl Magnitude {
             carry = value >> 32;
         }
         if carry != 0 {
-            let n = self.words.len();
-            if n >= self.limit {
-                return Err(Error::Limit);
-            }
-            if n == self.words.capacity() {
-                let target = ruvex_memory::next_capacity(n, 1, self.limit);
-                self.words.reserve_additional(target - n)?;
-                if self.words.capacity() > self.limit {
-                    return Err(Error::Limit);
-                }
-            }
-            self.words.push(carry as u32);
+            self.words.try_push(carry as u32)?;
         }
         Ok(())
     }

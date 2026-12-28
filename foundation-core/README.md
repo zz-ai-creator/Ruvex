@@ -10,6 +10,8 @@ Start with the [module guide](docs/MODULES.md) for independent builds and
 replacement checks. The [build and execution comparison](docs/MODULES.md#split-workspace-measurements)
 covers warm and clean builds, throughput and peak memory. See [runtime storage](docs/RUNTIME.md) and
 [component measurements](docs/REUSE.md) for ownership, budgets and timing.
+[Sequence contracts and comparisons](docs/SEQUENCES.md) covers owner selection and migration.
+[Runtime collections](docs/COLLECTIONS.md) describes bounded vectors, scratch storage and measured replacement choices.
 [Runtime consumer migration](docs/CONSUMERS.md) covers the shared implementations,
 measurements and remaining regressions.
 
@@ -25,7 +27,7 @@ implementation.
 | [ruvex-memory](runtime/memory/src/lib.rs) | Charged pages, independent blocks and bounded spare capacity |
 | [ruvex-identity](runtime/identity/src/lib.rs) | Domain-scoped handles and paged storage |
 | [ruvex-table](runtime/table/src/lib.rs) | Prehashed ordered index over owner-provided data |
-| [ruvex-sequence](runtime/sequence/src/lib.rs) | Bounded spill and reuse policy, exact joins, unhinted builders, direct and compact overflow |
+| [ruvex-sequence](runtime/sequence/src/lib.rs) | Bounded vectors, reusable scratch, paged storage, exact joins, direct and compact overflow |
 | [ruvex-storage](runtime/storage/src/lib.rs) | Inline cells and reusable projections |
 | [ruvex-value](types/value/src/lib.rs) | Value layouts, columns and tagged storage |
 | [ruvex-number](types/number/src/lib.rs) | Numeric operations and primitive conversions |

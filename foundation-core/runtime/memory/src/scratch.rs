@@ -23,9 +23,9 @@ impl<T: Copy + Default, const N: usize> Scratch<T, N> {
         if len <= N {
             run(&mut [T::default(); N][..len])
         } else {
-            let mut v = alloc::vec::Vec::new();
+            let mut v = crate::StdVec::new();
             super::Reserve::reserve_additional(&mut v, len)?;
-            v.resize(len, T::default());
+            v.resize_reserved(len, T::default());
             run(&mut v)
         }
     }

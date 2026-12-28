@@ -1,8 +1,8 @@
 use super::Error;
-use alloc::vec::Vec;
+use crate::StdVec;
 /// Bounded LIFO of released vectors. Active results remain independently owned.
 pub struct BufferStack<T, const N: usize> {
-    free: [Vec<T>; N],
+    free: [StdVec<T>; N],
     len: usize,
     words: usize,
     budget: usize,
@@ -12,7 +12,7 @@ impl<T, const N: usize> BufferStack<T, N> {
     /// elements. This excludes owned results and the fixed array of headers.
     pub fn new(budget: usize) -> Self {
         Self {
-            free: core::array::from_fn(|_| Vec::new()),
+            free: core::array::from_fn(|_| StdVec::new()),
             len: 0,
             words: 0,
             budget,
@@ -25,7 +25,7 @@ impl<T, const N: usize> BufferStack<T, N> {
     pub fn last_mut(&mut self) -> Option<&mut [T]> {
         self.free
             .get_mut(self.len.checked_sub(1)?)
-            .map(Vec::as_mut_slice)
+            .map(StdVec::as_mut_slice)
     }
     /// Release spare allocations without invalidating live results.
     pub fn clear(&mut self) {
@@ -38,7 +38,7 @@ impl<T, const N: usize> BufferStack<T, N> {
         self.words
     }
     #[inline]
-    pub fn put_buffer(&mut self, v: Vec<T>) {
+    pub fn put_buffer(&mut self, v: StdVec<T>) {
         if self.len < N && v.capacity() <= self.budget - self.words {
             self.words += v.capacity();
             self.free[self.len] = v;
@@ -77,16 +77,16 @@ impl<T, const N: usize> BufferStack<T, N> {
         }
     }
     #[inline]
-    pub fn take(&mut self) -> Vec<T> {
+    pub fn take(&mut self) -> StdVec<T> {
         let mut buf = self.take_initialized();
         buf.clear();
         buf
     }
     #[inline]
     // Retain the previous length only for callers that overwrite the entire slice.
-    pub fn take_initialized(&mut self) -> Vec<T> {
+    pub fn take_initialized(&mut self) -> StdVec<T> {
         if self.len == 0 {
-            return Vec::new();
+            return StdVec::new();
         }
         self.len -= 1;
         let buf = core::mem::take(&mut self.free[self.len]);
@@ -99,13 +99,13 @@ impl<T, const N: usize> BufferStack<T, N> {
 /// borrowed from a bounded stack. Writers initialize all observable elements.
 pub struct Workspace<T, const LOCAL: usize> {
     pub local: [T; LOCAL],
-    pub heap: Vec<T>,
+    pub heap: StdVec<T>,
 }
 impl<T: Default + Copy, const LOCAL: usize> Default for Workspace<T, LOCAL> {
     fn default() -> Self {
         Self {
             local: [T::default(); LOCAL],
-            heap: Vec::new(),
+            heap: StdVec::new(),
         }
     }
 }
@@ -127,7 +127,7 @@ impl<T: Default + Copy, const LOCAL: usize> Workspace<T, LOCAL> {
             self.heap = pool.take_initialized();
         }
         super::reserve_to(&mut self.heap, len, usize::MAX)?;
-        self.heap.resize(len, T::default());
+        self.heap.resize_reserved(len, T::default());
         Ok(&mut self.heap)
     }
     pub fn words(&self, len: usize) -> &[T] {

@@ -1,11 +1,11 @@
-use alloc::vec::Vec;
 use ruvex_identity::Error;
+use ruvex_memory::StdVec;
 
 /// The owner supplies the live length. It fits the inline array or equals
 /// the heap vector's length. Only the live prefix owns value resources.
 pub enum Cells<C: Copy, const N: usize> {
     Inline([C; N]),
-    Heap(Vec<C>),
+    Heap(StdVec<C>),
 }
 
 impl<C: Copy, const N: usize> Cells<C, N> {
@@ -17,7 +17,7 @@ impl<C: Copy, const N: usize> Cells<C, N> {
         if n <= N {
             return Ok(Self::new(empty));
         }
-        let mut cells = Vec::new();
+        let mut cells = StdVec::new();
         ruvex_memory::reserve_to(&mut cells, n, usize::MAX).map_err(|e| match e {
             ruvex_memory::Error::Limit => Error::Limit,
             _ => Error::Allocation,
@@ -35,7 +35,7 @@ impl<C: Copy, const N: usize> Cells<C, N> {
         let mut next = Self::with_capacity(n, empty)?;
         match &mut next {
             Self::Inline(cells) => cells[..n].copy_from_slice(&values[..n]),
-            Self::Heap(cells) => cells.extend_from_slice(&values[..n]),
+            Self::Heap(cells) => cells.copy_reserved(&values[..n]),
         }
         Ok(Some(next))
     }
@@ -67,10 +67,10 @@ impl<C: Copy, const N: usize> Cells<C, N> {
         let target = ruvex_memory::grow_to::<C>(len, len + 1, limit).map_err(|_| Error::Limit)?;
         match self {
             Self::Inline(cells) => {
-                let mut next = Vec::new();
+                let mut next = StdVec::new();
                 next.try_reserve_exact(target)
                     .map_err(|_| Error::Allocation)?;
-                next.extend_from_slice(cells);
+                next.copy_reserved(cells);
                 *self = Self::Heap(next);
                 Ok(())
             }
@@ -84,7 +84,7 @@ impl<C: Copy, const N: usize> Cells<C, N> {
     pub fn push(&mut self, len: usize, cell: C) {
         match self {
             Self::Inline(cells) => cells[len] = cell,
-            Self::Heap(cells) => cells.push(cell),
+            Self::Heap(cells) => cells.push_reserved(cell),
         }
     }
 

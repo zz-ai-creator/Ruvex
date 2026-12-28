@@ -15,6 +15,9 @@ MIXED = (5, 17, 8, 13, 32, 63, 96, 128)
 COUNTS = (1, 8, 64, 128)
 WIDTHS = (8, 16, 32, 64, 96, 128, 0)
 OPS = 65536
+SEQUENCES = ("frozen_inline", "inline_vec", "frozen_wrapped", "wrapped",
+             "frozen_reusable", "reusable", "growing", "reused_std",
+             "small_stream", "thin_stream", "ng_stream")
 
 
 def decode(text):
@@ -39,6 +42,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--push", action="store_true")
     mode.add_argument("--consumers", action="store_true")
+    mode.add_argument("--collections", action="store_true")
+    mode.add_argument("--sequences", action="store_true")
+    mode.add_argument("--refill", action="store_true")
+    mode.add_argument("--owners", action="store_true")
     parser.add_argument("--rounds", type=int, default=12)
     args = parser.parse_args()
     if args.rounds < 2 or args.rounds % 2:
@@ -46,6 +53,15 @@ def main():
     order = list(PUSH if args.push else COPY)
     if args.consumers:
         order = ["previous", "direct", "owned", "standard", "small", "thin", "reference"]
+    if args.collections:
+        order = ["frozen_inline", "inline_vec", "wrapped", "reusable", "growing",
+                 "reused_std", "padded", "transferred", "small_stream", "thin_stream", "ng_stream"]
+    if args.sequences:
+        order = list(SEQUENCES)
+    if args.refill:
+        order = ["reusable", "reused_std", "refill", "refill_std"]
+    if args.owners:
+        order = ["fixed_vec", "inline_vec", "paged_vec", "handoff", "growing"]
     rng = random.Random(14397)
     suffix = ".exe" if os.name == "nt" else ""
     programs = {a: (args.directory / (a + suffix)).resolve() for a in order}

@@ -8,7 +8,7 @@ impl NumberOp for Add {
         x + y
     }
 }
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 
 /// Storage and register widths are selected by the embedding code. They stay
 /// fixed across mutation, independent of the types and order of inputs.
@@ -43,13 +43,13 @@ impl<'d> Layout<'d> for Mixed {
 /// [`Self::get`] or [`Self::register`] returns a decoded copy with no dependence
 /// on the lifetime of the original numeric payload.
 pub struct Column<'d, L: Layout<'d>> {
-    cells: Vec<L::Cell>,
-    registers: Vec<L::Register>,
+    cells: StdVec<L::Cell>,
+    registers: StdVec<L::Register>,
     escapes: Escapes<'d>,
 }
 
-fn allocate<'d, T: Slot<'d>>(len: usize) -> Result<Vec<T>, Error> {
-    let mut values = Vec::new();
+fn allocate<'d, T: Slot<'d>>(len: usize) -> Result<StdVec<T>, Error> {
+    let mut values = StdVec::new();
     ruvex_memory::ensure_len(&mut values, len, T::EMPTY)?;
     Ok(values)
 }
@@ -110,7 +110,7 @@ impl<'d, L: Layout<'d>> Column<'d, L> {
         }
         let mut word = L::Cell::EMPTY;
         word.put(value, &mut self.escapes)?;
-        self.cells.push(word);
+        self.cells.push_reserved(word);
         Ok(())
     }
 
@@ -164,9 +164,9 @@ impl<'d, L: Layout<'d>> Column<'d, L> {
                 return Err(Error::Invalid);
             }
         }
-        let mut cells = Vec::new();
+        let mut cells = StdVec::new();
         ruvex_memory::reserve_to(&mut cells, len, len)?;
-        cells.extend_from_slice(&self.cells[..len]);
+        cells.copy_reserved(&self.cells[..len]);
         self.cells = cells;
         Ok(())
     }

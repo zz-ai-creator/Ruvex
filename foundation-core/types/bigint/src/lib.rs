@@ -4,8 +4,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
-use alloc::vec::Vec;
 use ruvex_memory::Reserve;
+use ruvex_memory::StdVec;
 
 mod magnitude;
 #[cfg(not(feature = "limb64"))]
@@ -213,8 +213,8 @@ impl BigInt {
         if negative(x) { low.wrapping_neg() } else { low }
     }
 
-    pub fn magnitude_words(&self) -> Result<Vec<u32>, Error> {
-        let mut result = Vec::new();
+    pub fn magnitude_words(&self) -> Result<StdVec<u32>, Error> {
+        let mut result = StdVec::new();
         result.reserve_additional(self.width as usize)?;
         let neg = self.is_negative();
         let mut carry = neg;
@@ -228,7 +228,7 @@ impl BigInt {
             };
             for i in 0..UNITS {
                 if result.len() < self.width as usize {
-                    result.push(low32(v >> (32 * i)));
+                    result.push_reserved(low32(v >> (32 * i)));
                 }
             }
         }

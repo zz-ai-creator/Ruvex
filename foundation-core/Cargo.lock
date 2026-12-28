@@ -116,6 +116,7 @@ dependencies = [
  "ruvex-memory",
  "ruvex-number",
  "ruvex-object",
+ "ruvex-sequence",
  "ruvex-text",
  "ruvex-value",
  "ryu-js",

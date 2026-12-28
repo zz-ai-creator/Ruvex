@@ -59,7 +59,7 @@ fn magnitude_stages() {
             let mut buf = scratch.0.take();
             let words = black_box(source);
             buf.try_reserve_exact(words.len()).unwrap();
-            buf.extend_from_slice(words);
+            buf.copy_reserved(words);
             let low = black_box(&buf)[0];
             scratch.0.put_buffer(buf);
             low
@@ -70,7 +70,7 @@ fn magnitude_stages() {
             let a = black_box(source);
             let b = black_box(y.words());
             buf.try_reserve_exact(a.len()).unwrap();
-            buf.extend(a.iter().zip(b).map(|(x, y)| x & y));
+            buf.extend_reserved(a.iter().zip(b).map(|(x, y)| x & y));
             let low = black_box(&buf)[0];
             scratch.0.put_buffer(buf);
             low
@@ -115,20 +115,20 @@ fn magnitude_ownership_stages() {
     for width in [3, 4, 7, 8, 13, 16, 24, 32, 64, 128] {
         let a = black_box([0xace13579u32; 128]);
         let b = black_box([0xbdf24683u32; 128]);
-        let mut batch: [Vec<u32>; LIVE] = core::array::from_fn(|_| Vec::new());
+        let mut batch: [StdVec<u32>; LIVE] = core::array::from_fn(|_| StdVec::new());
         for pooled in [false, true] {
             let mut pool = Buffers::<LIVE>::new(width * LIVE);
             let mut ns = [0u128; 3];
             for pass in 0..=RUNS / LIVE {
                 let start = Instant::now();
                 for slot in &mut batch {
-                    let mut v = if pooled { pool.0.take() } else { Vec::new() };
+                    let mut v = if pooled { pool.0.take() } else { StdVec::new() };
                     v.try_reserve_exact(width).unwrap();
                     *slot = v;
                 }
                 let acquired = Instant::now();
                 for v in black_box(&mut batch) {
-                    v.extend(a[..width].iter().zip(&b[..width]).map(|(x, y)| x & y));
+                    v.extend_reserved(a[..width].iter().zip(&b[..width]).map(|(x, y)| x & y));
                 }
                 let filled = Instant::now();
                 for v in black_box(&batch) {

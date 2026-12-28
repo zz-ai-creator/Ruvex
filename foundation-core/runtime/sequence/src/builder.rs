@@ -1,8 +1,9 @@
 //! Unknown-length construction. One exclusive lease covers all writes.
 //! A pooled block holds initialized slots. Only its written prefix is visible.
 use super::{Direct, Error, Inline, Pool, Repr, ReusePolicy, Storage};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use core::{marker::PhantomData, mem};
+use ruvex_memory::StdVec;
 
 impl<T: Copy + Default, B: Storage<T>> Pool<'_, T, B> {
     #[inline(always)]
@@ -200,7 +201,7 @@ impl<'p, 'id, T: Copy + Default, const N: usize, B: Storage<T>> Builder<'p, 'id,
             }
             debug_assert_eq!(p.stage.len(), n);
             debug_assert!(p.idle >= charge);
-            let mut next = Vec::new();
+            let mut next = StdVec::new();
             next.try_reserve_exact(goal)
                 .map_err(|_| Error::Allocation)?;
             #[cfg(feature = "telemetry")]
@@ -209,8 +210,8 @@ impl<'p, 'id, T: Copy + Default, const N: usize, B: Storage<T>> Builder<'p, 'id,
             if next.capacity() > limit {
                 return Err(Error::Limit);
             }
-            next.extend_from_slice(&p.stage);
-            next.resize_with(next.capacity(), || v);
+            next.copy_reserved(&p.stage);
+            next.resize_with_reserved(next.capacity(), || v);
             #[cfg(feature = "telemetry")]
             {
                 p.stats.descriptor(B::HEADER, true);

@@ -1,17 +1,17 @@
 use super::{Error, Pooled, View};
-use alloc::vec::Vec;
+use ruvex_memory::StdVec;
 
 /// A read-only index for repeated positional scans. Borrows payloads in
 /// place. Dropping the index releases its descriptors and permits recycling.
 pub struct ReadBatch<'a>(Rows<'a>);
 
 enum Rows<'a> {
-    Bytes(Vec<&'a [u8]>),
-    Words(Vec<&'a [u16]>),
-    Mixed(Vec<View<'a>>),
+    Bytes(StdVec<&'a [u8]>),
+    Words(StdVec<&'a [u16]>),
+    Mixed(StdVec<View<'a>>),
 }
 
-fn collect<T>(items: impl ExactSizeIterator<Item = T>, budget: usize) -> Result<Vec<T>, Error> {
+fn collect<T>(items: impl ExactSizeIterator<Item = T>, budget: usize) -> Result<StdVec<T>, Error> {
     let bytes = items
         .len()
         .checked_mul(size_of::<T>())
@@ -20,7 +20,7 @@ fn collect<T>(items: impl ExactSizeIterator<Item = T>, budget: usize) -> Result<
         return Err(Error::Limit);
     }
     let mut rows = ruvex_memory::exact(items.len(), budget)?;
-    rows.extend(items);
+    rows.extend_reserved(items);
     Ok(rows)
 }
 

@@ -10,9 +10,9 @@
 extern crate alloc;
 use crate::identity::Error;
 use crate::primitive::{Binary, to_uint32};
-use alloc::vec::Vec;
 use core::ops::Range;
 use ruvex_identity as identity;
+use ruvex_memory::StdVec;
 use ruvex_number::primitive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,12 +246,12 @@ pub use ruvex_memory::Snapshot;
 
 /// Fixed-length, zero-initialized backing store. Only slices can be borrowed.
 #[derive(Debug)]
-pub struct Buffer(Vec<u8>);
+pub struct Buffer(StdVec<u8>);
 
 impl Buffer {
     pub fn new(byte_len: usize, byte_limit: usize) -> Result<Self, Error> {
         let mut bytes = ruvex_memory::exact(byte_len, byte_limit)?;
-        bytes.resize(byte_len, 0);
+        bytes.resize_reserved(byte_len, 0);
         Ok(Self(bytes))
     }
 

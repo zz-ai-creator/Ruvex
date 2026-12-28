@@ -3,12 +3,12 @@
 use alloc::rc::Rc as Shared;
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc as Shared;
-use alloc::vec::Vec;
 use core::{
     marker::PhantomData,
     num::{NonZeroU16, NonZeroU64},
 };
 pub use ruvex_memory::Error;
+use ruvex_memory::StdVec;
 const BITS: u32 = 20;
 pub const SLOTS: u32 = 1 << BITS;
 pub const OWNERS: u16 = 4095;
@@ -62,7 +62,7 @@ impl<T> Row<T> {
     }
 }
 struct Arena<T> {
-    entries: Vec<Row<T>>,
+    entries: StdVec<Row<T>>,
     owner: u32,
     limit: u32,
     free: Option<Key>,
@@ -75,7 +75,7 @@ impl<T> Arena<T> {
             return Err(Error::Limit);
         }
         Ok(Self {
-            entries: Vec::new(),
+            entries: StdVec::new(),
             owner: u32::from(owner.get()) << 16,
             limit,
             free: None,
@@ -117,7 +117,7 @@ impl<T> Arena<T> {
             }
             let stamp = self.owner | 1;
             let key = Key::make(n as u32, stamp);
-            self.entries.push(Row::Live { key, data: value });
+            self.entries.push_reserved(Row::Live { key, data: value });
             key
         };
         self.live += 1;
@@ -459,7 +459,7 @@ pub use pages::Pages;
 pub struct Table<'d, T> {
     first: u64,
     limit: u32,
-    items: Vec<T>,
+    items: StdVec<T>,
     brand: Brand<'d>,
 }
 
@@ -472,7 +472,7 @@ impl<'d> Domain<'d> {
         Ok(Table {
             first: Key::make(0, stamp).bits(),
             limit,
-            items: Vec::new(),
+            items: StdVec::new(),
             brand: PhantomData,
         })
     }
@@ -490,7 +490,7 @@ impl<'d, T> Table<'d, T> {
                 .try_reserve_exact(target - index)
                 .map_err(|_| Error::Allocation)?;
         }
-        self.items.push(value);
+        self.items.push_reserved(value);
         Ok(Local(
             Key(NonZeroU64::new(self.first + index as u64).unwrap()),
             PhantomData,
@@ -521,6 +521,7 @@ impl<'d, T> Table<'d, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     #[test]
     fn no_cross_domain_or_cross_heap() {
         let ticket = with_domain(NonZeroU64::MIN, |d| {

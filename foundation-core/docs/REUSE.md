@@ -1,5 +1,7 @@
 # Reusable storage
 
+See [runtime collections](COLLECTIONS.md) for the vector interfaces and retained-access results.
+
 ## Evaluation contract
 
 Freeze the independent workspace at `948b3ea`. Test the hypothesis that
@@ -36,7 +38,7 @@ Share capacity arithmetic, not the rules that make an object visible.
 | [Column](../types/value/src/column.rs) | Checked bulk read into a caller-owned slice for all three layouts | Raw NaN payloads survive decoding. Escape ownership, tags and liveness stay in the value layer. |
 
 Use the smallest contract a caller needs. An append-only consumer can take
-`&mut impl Sequence<T>`. An algorithm requiring adjacent data takes a slice.
+`&mut impl Growable<T>`. An algorithm requiring adjacent data takes a slice.
 A long-lived result owns its allocation. Temporary work may borrow a scratch
 slice. The [combined test](../benchmarks/src/runtime_storage.rs) drops and reuses
 construction buffers before checking UTF-16 units, array elements, object

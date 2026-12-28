@@ -18,8 +18,8 @@ use crate::{
     identity::{Domain, Error, Heap, Local, SLOTS},
     value::{Column, Layout, Scalar},
 };
-use alloc::vec::Vec;
 use core::{marker::PhantomData, num::NonZeroU16};
+use ruvex_memory::StdVec;
 
 /// A canonical name and its family in one word. A local handle uses
 /// exactly 48 bits. Bit 48 distinguishes a symbol from an atom without
@@ -147,7 +147,7 @@ impl ruvex_table::positions::Identity for Key<'_> {
 
 #[derive(Default)]
 struct Descriptor<'d> {
-    keys: Vec<Key<'d>>,
+    keys: StdVec<Key<'d>>,
     by_key: Index,
 }
 
@@ -203,7 +203,7 @@ enum Edges<'d> {
         // MAX means that following the edge appends the absent key.
         removed: u32,
     },
-    Sorted(Vec<(Key<'d>, u32)>),
+    Sorted(StdVec<(Key<'d>, u32)>),
 }
 
 impl Default for Edges<'_> {
@@ -262,12 +262,12 @@ impl<'d> Edges<'d> {
                 if count > limit as usize {
                     return Err(Error::Limit);
                 }
-                let mut v = Vec::new();
+                let mut v = StdVec::new();
                 reserve(&mut v, count)?;
-                v.push((*name, *next));
+                v.push_reserved((*name, *next));
                 if *parent != u32::MAX {
                     let tail = last.expect("nonempty layout");
-                    v.push((tail, *parent));
+                    v.push_reserved((tail, *parent));
                     if name.order() > tail.order() {
                         v.swap(0, 1);
                     }
@@ -289,7 +289,7 @@ impl<'d> Edges<'d> {
                 *key = Some(name);
                 *next = id;
             }
-            Self::Sorted(v) => v.insert(pos, (name, id)),
+            Self::Sorted(v) => v.insert_reserved(pos, (name, id)),
         }
     }
 
@@ -330,7 +330,7 @@ impl<'d> Descriptor<'d> {
 }
 
 use ruvex_memory::bytes;
-fn reserve<T>(v: &mut Vec<T>, target: usize) -> Result<(), Error> {
+fn reserve<T>(v: &mut StdVec<T>, target: usize) -> Result<(), Error> {
     ruvex_memory::reserve_to(v, target, usize::MAX)
 }
 use ruvex_memory::reserve_one;
@@ -385,23 +385,23 @@ pub struct Objects<'d, L: Layout<'d>> {
     owner: NonZeroU16,
     objects: Heap<'d, Record>,
     values: Column<'d, L>,
-    free: Vec<u32>,
+    free: StdVec<u32>,
 }
 
 // Keep layout interning independent of the receiver arena. The checked
 // receiver can stay borrowed through transition preparation and publication.
 struct Layouts<'d> {
     limits: Limits,
-    shapes: Vec<Prefix<'d>>,
-    paths: Vec<Descriptor<'d>>,
+    shapes: StdVec<Prefix<'d>>,
+    paths: StdVec<Descriptor<'d>>,
     // Length and order digest can only reject unequal layouts. Resolve
     // every tie from the latest key toward the root, including family
     // and generation.
     // There is a first layout at every width up to the maximum.
     // Only alternate orders need a hash table. Zero is the empty shape
     // and can never be an alternate, so it also marks a vacant bucket.
-    by_layout: Vec<u32>,
-    alternates: Vec<u32>,
+    by_layout: StdVec<u32>,
+    alternates: StdVec<u32>,
     shape_keys: usize,
 }
 
@@ -410,21 +410,21 @@ impl<'d> Layouts<'d> {
         if limits.shapes == 0 {
             return Err(Error::Limit);
         }
-        let mut shapes = Vec::new();
-        let mut by_layout = Vec::new();
+        let mut shapes = StdVec::new();
+        let mut by_layout = StdVec::new();
         reserve(&mut shapes, 1)?;
         reserve(&mut by_layout, 1)?;
-        let mut paths = Vec::new();
+        let mut paths = StdVec::new();
         reserve(&mut paths, 1)?;
-        paths.push(Descriptor::default());
-        shapes.push(Prefix::default());
-        by_layout.push(0);
+        paths.push_reserved(Descriptor::default());
+        shapes.push_reserved(Prefix::default());
+        by_layout.push_reserved(0);
         Ok(Self {
             limits,
             shapes,
             paths,
             by_layout,
-            alternates: Vec::new(),
+            alternates: StdVec::new(),
             shape_keys: 0,
         })
     }
@@ -468,9 +468,9 @@ impl<'d> Layouts<'d> {
         let mut capacity = self.alternates.len();
         if used >= capacity - capacity.div_ceil(3) {
             capacity = capacity.checked_mul(2).ok_or(Error::Limit)?.max(4);
-            let mut table = Vec::new();
+            let mut table = StdVec::new();
             reserve(&mut table, capacity)?;
-            table.resize(capacity, 0);
+            table.resize_reserved(capacity, 0);
             for &id in &self.alternates {
                 if id != 0 {
                     let layout = &self.shapes[id as usize];
@@ -564,7 +564,7 @@ impl<'d> Layouts<'d> {
                     } else {
                         // Temporarily include the pending key only during index
                         // construction. Restore the path even on allocation failure.
-                        tip.keys.push(key);
+                        tip.keys.push_reserved(key);
                         let result = Index::new(&tip.keys);
                         tip.keys.pop();
                         Some(result?)
@@ -578,11 +578,11 @@ impl<'d> Layouts<'d> {
                     // The lookup index and key quota cover only live keys.
                     reserve(&mut next.keys, keys.len().max(len))?;
                     if let Some(pos) = remove {
-                        next.keys.extend_from_slice(&keys[..pos]);
-                        next.keys.extend_from_slice(&keys[pos + 1..]);
+                        next.keys.copy_reserved(&keys[..pos]);
+                        next.keys.copy_reserved(&keys[pos + 1..]);
                     } else {
-                        next.keys.extend_from_slice(keys);
-                        next.keys.push(key);
+                        next.keys.copy_reserved(keys);
+                        next.keys.push_reserved(key);
                     }
                     let parent = &self.paths[path];
                     next.by_key = match remove {
@@ -626,7 +626,7 @@ impl<'d> Layouts<'d> {
                 PathUpdate::Extend(rebuilt) => {
                     let path = self.shapes[from as usize].path;
                     let tip = &mut self.paths[path as usize];
-                    tip.keys.push(key);
+                    tip.keys.push_reserved(key);
                     if let Some(index) = rebuilt {
                         tip.by_key = index
                     } else {
@@ -636,13 +636,13 @@ impl<'d> Layouts<'d> {
                 }
                 PathUpdate::Fork(descriptor) => {
                     let path = self.paths.len() as u32;
-                    self.paths.push(descriptor);
+                    self.paths.push_reserved(descriptor);
                     path
                 }
             };
             let len = self.paths[path as usize].keys.len();
             self.shape_keys += len;
-            self.shapes.push(Prefix {
+            self.shapes.push_reserved(Prefix {
                 path,
                 len: len as u32,
                 order,
@@ -656,7 +656,7 @@ impl<'d> Layouts<'d> {
                 self.alternates[bucket] = next.id;
             } else {
                 debug_assert_eq!(len, self.by_layout.len());
-                self.by_layout.push(next.id);
+                self.by_layout.push_reserved(next.id);
             }
         }
         if let Some(i) = next.edge {
@@ -686,7 +686,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
             objects: domain.heap(limits.objects)?,
             layouts,
             values: Column::new(domain, 0, 0, limits.escapes)?,
-            free: Vec::new(),
+            free: StdVec::new(),
         })
     }
 
@@ -779,7 +779,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
     #[inline]
     fn acquire(
         values: &mut Column<'d, L>,
-        free: &mut Vec<u32>,
+        free: &mut StdVec<u32>,
         limit: u32,
         value: Scalar<'d>,
     ) -> Result<u32, Error> {
@@ -897,7 +897,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
             self.values.set(slot as usize, Scalar::Undefined)?;
             self.layouts.publish(from, key, next, Some(pos))
         };
-        self.free.push(slot);
+        self.free.push_reserved(slot);
         if let Some(slots) = compact {
             row.slots = slots;
         } else {
@@ -911,7 +911,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
         let row = self.objects.get(object).ok_or(Error::Invalid)?;
         for &slot in &row.slots[..self.layouts.shapes[row.shape as usize].len as usize] {
             self.values.set(slot as usize, Scalar::Undefined)?;
-            self.free.push(slot);
+            self.free.push_reserved(slot);
         }
         self.objects.remove(object);
         Ok(())
@@ -981,6 +981,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
 mod index_tests {
     use super::*;
     use crate::identity::with_domain;
+    use alloc::vec::Vec;
     use core::num::NonZeroU64;
 
     #[test]
@@ -1458,7 +1459,7 @@ mod index_tests {
                 remaining.remove(i);
                 let idx = parent.without(&remaining, removed, i).unwrap();
                 let d = Descriptor {
-                    keys: remaining,
+                    keys: StdVec::from_vec(remaining),
                     by_key: idx,
                 };
                 for n in 0..=d.keys.len() {
@@ -1498,7 +1499,7 @@ mod index_tests {
                     Index::new(&remaining).unwrap().retained_bytes()
                 );
                 let d = Descriptor {
-                    keys: remaining,
+                    keys: StdVec::from_vec(remaining),
                     by_key,
                 };
                 assert_eq!(d.find(removed), None);
@@ -1523,7 +1524,7 @@ mod index_tests {
             for (len, width) in [(0, 1), (1, 1), (255, 1), (256, 2), (65_535, 2), (65_536, 4)] {
                 let shape = Descriptor {
                     by_key: Index::new(&keys[..len]).unwrap(),
-                    keys: keys[..len].to_vec(),
+                    keys: StdVec::from_vec(keys[..len].to_vec()),
                 };
                 let buckets = if len == 0 {
                     0
@@ -1552,7 +1553,7 @@ mod index_tests {
             let miss = keys.pop().unwrap();
             let shape = Descriptor {
                 by_key: Index::new(&keys).unwrap(),
-                keys,
+                keys: StdVec::from_vec(keys),
             };
             for (i, &key) in shape.keys.iter().enumerate() {
                 assert_eq!(shape.find(key), Some(i));

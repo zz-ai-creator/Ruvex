@@ -9,8 +9,8 @@ use crate::{
     identity::{Domain, Error, Local, SLOTS},
     value::{Escapes, Layout, Scalar, Slot},
 };
-use alloc::vec::Vec;
 use ruvex_identity as identity;
+use ruvex_memory::StdVec;
 use ruvex_value as value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,14 +107,14 @@ use ruvex_table::{OrderedIndex, ROW_BYTES};
 // A collection has no scratch registers. Keep only its cells and
 // the numeric payloads they own.
 struct Cells<'d, C> {
-    words: Vec<C>,
+    words: StdVec<C>,
     escapes: Escapes<'d>,
 }
 
 impl<'d, C: Slot<'d>> Cells<'d, C> {
     fn new(domain: &mut Domain<'d>, limit: u32, packed: bool) -> Result<Self, Error> {
         Ok(Self {
-            words: Vec::new(),
+            words: StdVec::new(),
             escapes: Escapes::new(domain, limit, packed)?,
         })
     }

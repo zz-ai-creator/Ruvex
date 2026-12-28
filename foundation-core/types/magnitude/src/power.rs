@@ -1,7 +1,7 @@
 use super::blocks::{self, Cached, Plain, Policy};
 use super::{BigInt, Buffers, Digits, Error, Limits, inline_magnitude, multiply_words};
-use alloc::vec::Vec;
 use ruvex_memory::Reserve;
+use ruvex_memory::StdVec;
 
 // One read-only row per position within a word. All powers with the
 // same high word share suffixes. 16 KiB cover bit indices 64..=4095
@@ -46,8 +46,8 @@ fn single_bit<const N: usize>(
     } else {
         let len = (bit >> 5) as usize + 1;
         let mut words = power_buffer(len, pool)?;
-        words.resize(len - 1, 0);
-        words.push(1 << (bit & 31));
+        words.resize_reserved(len - 1, 0);
+        words.push_reserved(1 << (bit & 31));
         Ok(Digits::Large(words))
     }
 }
@@ -76,7 +76,7 @@ impl BigInt {
                     }
                     (Digits::Large(src), Digits::Large(out)) if src.len() <= out.capacity() => {
                         out.clear();
-                        out.extend_from_slice(src);
+                        out.copy_reserved(src);
                         dst.negative = self.negative;
                         return Ok(());
                     }
@@ -93,7 +93,7 @@ impl BigInt {
                 match &mut dst.digits {
                     Digits::Large(out) if len > 2 && len <= out.capacity() => {
                         out.clear();
-                        out.resize(len, 0);
+                        out.resize_reserved(len, 0);
                         out[len - 1] = 1 << (bit & 31);
                     }
                     Digits::Shared(out) if (3..=ROW).contains(&len) => {
@@ -177,7 +177,7 @@ impl BigInt {
                         });
                     }
                     let mut words = power_buffer(src.len(), pool)?;
-                    words.extend_from_slice(src);
+                    words.copy_reserved(src);
                     Digits::Large(words)
                 }
             };
@@ -230,7 +230,7 @@ impl BigInt {
                             negative,
                             pool,
                             dst,
-                            &mut Vec::new(),
+                            &mut StdVec::new(),
                             |out| {
                                 out.copy_from_slice(&limbs[..len]);
                                 len
@@ -287,7 +287,7 @@ impl BigInt {
         let base = self.words();
         if n == 2 {
             limits.spend(base.len(), base.len(), 1)?;
-            return last_square::<N, A>(base, limits, pool, dst, &mut Vec::new());
+            return last_square::<N, A>(base, limits, pool, dst, &mut StdVec::new());
         }
         let mut banks = [Scratch::default(), Scratch::default()];
         let result = (|| {
@@ -411,7 +411,7 @@ fn last_square<const N: usize, A: Policy>(
     limits: Limits,
     pool: &mut Buffers<N>,
     dst: Option<&mut BigInt>,
-    spare: &mut Vec<u32>,
+    spare: &mut StdVec<u32>,
 ) -> Result<BigInt, Error> {
     let size = square_len(input, limits)?;
     finish_words::<N, A>(size, false, pool, dst, spare, |out| {
@@ -446,7 +446,7 @@ fn last_product<const N: usize, A: Policy>(
             if size > max {
                 return Err(Error::Limit);
             }
-            return finish_words::<N, A>(size, negative, pool, dst, &mut Vec::new(), |v| {
+            return finish_words::<N, A>(size, negative, pool, dst, &mut StdVec::new(), |v| {
                 v[..low].copy_from_slice(out);
                 v[low] = carry;
                 size
@@ -460,7 +460,7 @@ fn last_product<const N: usize, A: Policy>(
                 digits: Digits::Large(words),
             });
         }
-        return finish_words::<N, A>(low, negative, pool, dst, &mut Vec::new(), |v| {
+        return finish_words::<N, A>(low, negative, pool, dst, &mut StdVec::new(), |v| {
             v.copy_from_slice(out);
             low
         });
@@ -483,7 +483,7 @@ fn finish_words<const N: usize, A: Policy>(
     negative: bool,
     pool: &mut Buffers<N>,
     dst: Option<&mut BigInt>,
-    spare: &mut Vec<u32>,
+    spare: &mut StdVec<u32>,
     write: impl FnOnce(&mut [u32]) -> usize,
 ) -> Result<BigInt, Error> {
     if size <= 2 {
@@ -523,16 +523,16 @@ fn finish_words<const N: usize, A: Policy>(
 }
 
 #[inline]
-fn grow(words: &mut Vec<u32>, size: usize) -> Result<(), Error> {
+fn grow(words: &mut StdVec<u32>, size: usize) -> Result<(), Error> {
     if size > words.capacity() {
         words.reserve_additional(size - words.len())?;
     }
-    words.resize(size, 0);
+    words.resize_reserved(size, 0);
     Ok(())
 }
 
 #[inline(always)]
-fn power_buffer<const N: usize>(len: usize, pool: &mut Buffers<N>) -> Result<Vec<u32>, Error> {
+fn power_buffer<const N: usize>(len: usize, pool: &mut Buffers<N>) -> Result<StdVec<u32>, Error> {
     if len > isize::MAX as usize / size_of::<u32>() {
         return Err(Error::Limit);
     }

@@ -17,7 +17,7 @@ It excludes JavaScript execution, powers, VM integration and Test262.
   both shift directions. Addition, subtraction and binary logic split the
   common range from one sign-extended tail. Negation stops propagating
   carry at the first nonzero word. [Count decoding](src/lib.rs) reads
-  the sign and direction once. [Storage](src/storage.rs) allows the
+  the sign and direction once. [Storage](../../runtime/memory/src/owned.rs) allows the
   compiler to inline destruction across crate boundaries. Allocation
   stays outside the arithmetic kernels.
 * **P2**. The paired median fell 4.89% for elapsed time and 4.88% for

@@ -6,6 +6,8 @@ extern crate alloc;
 mod bitmap;
 mod cache;
 pub mod compact;
+pub mod edits;
+pub mod positions;
 use alloc::vec::Vec;
 pub use bitmap::Bitmap;
 pub use cache::Cache;

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use ruvex_collection::{Content, Context};
 use ruvex_identity::{Domain, Error, Heap, Local, SLOTS};
 use ruvex_magnitude::{self as bigint, BigInt};
+use ruvex_memory::Reserve;
 use ruvex_number::primitive::{self as primitive, Binary, Equality, Relation, Unary};
 use ruvex_object::{self as object, Objects};
 use ruvex_text::{
@@ -533,9 +534,7 @@ fn decimal_bytes(b: &BigInt, work: u64, room: usize) -> Result<Vec<u8>, Error> {
         return Err(Error::Limit);
     }
     let mut parts = Vec::<u32>::new();
-    parts
-        .try_reserve_exact(capacity)
-        .map_err(|_| Error::Allocation)?;
+    parts.reserve_additional(capacity)?;
     parts.push(0);
     for &w in b.words().iter().rev() {
         let mut carry = u64::from(w);
@@ -550,8 +549,7 @@ fn decimal_bytes(b: &BigInt, work: u64, room: usize) -> Result<Vec<u8>, Error> {
         }
     }
     let mut out = Vec::<u8>::new();
-    out.try_reserve_exact(max_digits)
-        .map_err(|_| Error::Allocation)?;
+    out.reserve_additional(max_digits)?;
     if b.is_negative() {
         out.push(b'-');
     }

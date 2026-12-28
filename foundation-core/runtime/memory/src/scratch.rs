@@ -14,6 +14,21 @@ impl<T> Drop for Loan<'_, T> {
     }
 }
 impl<T: Copy + Default, const N: usize> Scratch<T, N> {
+    /// No idle retention. Overflow is allocated at the exact requested size.
+    #[inline]
+    pub fn exact<R, E: From<Error>>(
+        len: usize,
+        run: impl FnOnce(&mut [T]) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if len <= N {
+            run(&mut [T::default(); N][..len])
+        } else {
+            let mut v = alloc::vec::Vec::new();
+            super::Reserve::reserve_additional(&mut v, len)?;
+            v.resize(len, T::default());
+            run(&mut v)
+        }
+    }
     pub const fn new(max_len: usize, idle_bytes: usize) -> Self {
         Self {
             pool: AdaptivePool::new(idle_bytes),

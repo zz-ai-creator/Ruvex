@@ -17,7 +17,7 @@ type Blocks = owner::AdaptiveBlocks;
     feature = "batch-cache",
     not(any(feature = "adaptive-cache", feature = "baseline"))
 ))]
-type Blocks = owner::BlockCache<64, 64, 64, 64>;
+type Blocks = owner::Window<64>;
 #[cfg(any(
     not(any(feature = "adaptive-cache", feature = "batch-cache")),
     feature = "baseline"

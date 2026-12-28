@@ -8,12 +8,7 @@ use core::{
     marker::PhantomData,
     num::{NonZeroU16, NonZeroU64},
 };
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    Invalid,
-    Limit,
-    Allocation,
-}
+pub use ruvex_memory::Error;
 const BITS: u32 = 20;
 pub const SLOTS: u32 = 1 << BITS;
 pub const OWNERS: u16 = 4095;

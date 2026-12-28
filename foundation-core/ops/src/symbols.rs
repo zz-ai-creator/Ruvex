@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use ruvex_collection::Context;
 use ruvex_identity::{Domain, Error, Local};
+use ruvex_memory::Reserve;
 use ruvex_object::{Key, Root};
 use ruvex_text::View;
 use ruvex_value::{Layout, Scalar};
@@ -109,10 +110,8 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
         }
         let n = self.registry.len();
         if n == self.registry.capacity() {
-            let target = n.saturating_mul(2).max(1).min(self.symbols.limit());
-            self.registry
-                .try_reserve_exact(target - n)
-                .map_err(|_| Error::Allocation)?;
+            let target = ruvex_memory::next_capacity(n, 1, self.symbols.limit());
+            self.registry.reserve_additional(target - n)?;
         }
         // Reserve the sorted position before publishing a new identity.
         let id = self.symbols.insert(Entry {
@@ -219,7 +218,7 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     pub fn collect_text(&mut self, roots: &[Scalar<'d>]) -> Result<usize, Error> {
         let mut keys = Vec::new();
         let mut add = |id: Local<'d>| -> Result<(), Error> {
-            keys.try_reserve(1).map_err(|_| Error::Allocation)?;
+            ruvex_memory::reserve_one(&mut keys, u32::MAX)?;
             keys.push(id);
             Ok(())
         };

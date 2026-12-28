@@ -242,19 +242,7 @@ impl Region {
     }
 }
 
-fn reserve(len: usize, limit: usize) -> Result<Vec<u8>, Error> {
-    if len > limit || len > isize::MAX as usize {
-        return Err(Error::Limit);
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| Error::Allocation)?;
-    if bytes.capacity() > limit {
-        return Err(Error::Limit);
-    }
-    Ok(bytes)
-}
+pub use ruvex_memory::Snapshot;
 
 /// Fixed-length, zero-initialized backing store. Only slices can be borrowed.
 #[derive(Debug)]
@@ -262,7 +250,7 @@ pub struct Buffer(Vec<u8>);
 
 impl Buffer {
     pub fn new(byte_len: usize, byte_limit: usize) -> Result<Self, Error> {
-        let mut bytes = reserve(byte_len, byte_limit)?;
+        let mut bytes = ruvex_memory::exact(byte_len, byte_limit)?;
         bytes.resize(byte_len, 0);
         Ok(Self(bytes))
     }
@@ -303,6 +291,16 @@ impl Buffer {
     /// of kind across overlapping byte ranges requires a bounded snapshot.
     /// Same-kind copies preserve every bit, including NaN payloads.
     pub fn copy(&mut self, dst: Region, src: Region, scratch_limit: usize) -> Result<(), Error> {
+        self.copy_with_snapshot(dst, src, &mut Snapshot::new(scratch_limit))
+    }
+
+    /// Reuse caller-owned space for overlapping conversions only.
+    pub fn copy_with_snapshot(
+        &mut self,
+        dst: Region,
+        src: Region,
+        scratch: &mut Snapshot,
+    ) -> Result<(), Error> {
         let to = dst.span(self.0.len())?;
         let from = src.span(self.0.len())?;
         if dst.len != src.len || dst.kind.is_bigint() != src.kind.is_bigint() {
@@ -313,7 +311,6 @@ impl Buffer {
             reorder(&mut self.0[to], dst.kind, dst.endian, src.endian);
             return Ok(());
         }
-        let mut snapshot;
         let (target, source) = if to.end <= from.start {
             let (left, right) = self.0.split_at_mut(from.start);
             (&mut left[to], &right[..from.len()])
@@ -321,9 +318,8 @@ impl Buffer {
             let (left, right) = self.0.split_at_mut(to.start);
             (&mut right[..to.len()], &left[from])
         } else {
-            snapshot = reserve(from.len(), scratch_limit)?;
-            snapshot.extend_from_slice(&self.0[from]);
-            (&mut self.0[to], &snapshot[..])
+            let source = scratch.capture(&self.0[from])?;
+            (&mut self.0[to], source)
         };
         convert(target, dst.kind, dst.endian, source, src.kind, src.endian)
     }

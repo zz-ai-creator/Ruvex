@@ -23,7 +23,7 @@ Input and result limits always count **32-bit magnitude words**, including on C.
 
 ## Boundaries
 
-* [Storage](src/storage.rs) owns inline words, boxed slices, bounded idle bins and
+* [Storage](../../runtime/memory/src/owned.rs) owns inline words, boxed slices, bounded idle bins and
   temporary division space. Only a released block enters a bin. A result may outlive
   the allocating thread. Each acquisition checks capacity and binds the new callback.
   The default `Blocks` alias retains at most 24, 12, 8 and 3 free blocks of

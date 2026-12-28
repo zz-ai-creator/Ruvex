@@ -5,438 +5,33 @@
 //! private index entries, and their values reuse free slots. Shape identity
 //! is deliberately private here. Use the parent store for historical IDs.
 
-use super::{Edges, Index, Key, Layouts, Limits, Root, bytes, cells::Cells, reserve, reserve_one};
+use super::{Edges, Index, Key, Layouts, Limits, Root, cells::Cells};
 use crate::{
     identity::{Domain, Error, Heap, Local, SLOTS},
     value::{Escapes, Layout, Scalar, Slot},
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+#[cfg(test)]
+use alloc::vec::Vec;
 
-#[derive(Clone, Copy, Default)]
-struct Entry<'d> {
-    name: Option<Key<'d>>,
-    slot: u32,
-}
+use ruvex_table::edits::{Entry, Tail};
 
-// Table entries hold one-based indices into the ordered suffix. A deletion
-// closes the probe cluster immediately but leaves a gap in insertion order.
-// Repack the suffix at capacity when at least half of it is dead.
-#[derive(Default)]
-struct Table<'d> {
-    entries: Vec<Entry<'d>>,
-    buckets: Vec<u32>,
-    live: usize,
-}
-
-impl<'d> Table<'d> {
-    // Return both the insertion bucket and the resolved value slot.
-    #[inline(always)]
-    fn probe(&self, key: Key<'d>) -> (usize, Option<u32>) {
-        let mask = self.buckets.len() - 1;
-        let mut p = key.bucket(mask);
-        loop {
-            let id = self.buckets[p];
-            if id == 0 {
-                return (p, None);
-            }
-            let entry = &self.entries[id as usize - 1];
-            if entry.name == Some(key) {
-                return (p, Some(entry.slot));
-            }
-            p = (p + 1) & mask;
-        }
-    }
-
-    fn remove(&mut self, mut hole: usize) {
-        let i = self.buckets[hole] as usize - 1;
-        self.entries[i].name = None;
-        self.live -= 1;
-        let mask = self.buckets.len() - 1;
-        let mut next = (hole + 1) & mask;
-        while self.buckets[next] != 0 {
-            let id = self.buckets[next];
-            let home = self.entries[id as usize - 1]
-                .name
-                .expect("live entry")
-                .bucket(mask);
-            if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
-                self.buckets[hole] = id;
-                hole = next;
-            }
-            next = (next + 1) & mask;
-        }
-        self.buckets[hole] = 0;
-    }
-
-    #[inline]
-    fn prepare(&mut self, key: Key<'d>, pos: usize) -> Result<usize, Error> {
-        let width = self.live + 1;
-        if self.entries.len() < self.entries.capacity()
-            && self.entries.len() < u32::MAX as usize
-            && width.div_ceil(2) <= self.buckets.len().saturating_sub(width)
-        {
-            return Ok(pos);
-        }
-        self.make_room(key, pos)
-    }
-
-    #[inline(never)]
-    fn make_room(&mut self, key: Key<'d>, pos: usize) -> Result<usize, Error> {
-        let capacity = Index::capacity_for(self.live + 1)?;
-        let grow = self.buckets.len() < capacity;
-        let len = self.entries.len();
-        let pack = self.live < len && (self.live <= len / 2 || len == u32::MAX as usize);
-        if grow {
-            reserve(&mut self.buckets, capacity)?;
-        }
-        if !pack {
-            reserve_one(&mut self.entries, u32::MAX)?;
-            // Buckets contain one-based ordinal numbers, never pointers.
-            // Moving the Vec preserves both the ordinals and the vacant bucket.
-            if !grow {
-                return Ok(pos);
-            }
-        } else {
-            self.entries.retain(|e| e.name.is_some());
-        }
-        self.buckets.clear();
-        self.buckets.resize(capacity, 0);
-        let mask = capacity - 1;
-        for (i, entry) in self.entries.iter().enumerate() {
-            if let Some(name) = entry.name {
-                let mut p = name.bucket(mask);
-                while self.buckets[p] != 0 {
-                    p = (p + 1) & mask;
-                }
-                self.buckets[p] = i as u32 + 1;
-            }
-        }
-        Ok(self.probe(key).0)
-    }
-
-    fn publish(&mut self, key: Key<'d>, pos: usize, slot: u32) {
-        self.entries.push(Entry {
-            name: Some(key),
-            slot,
-        });
-        self.buckets[pos] = self.entries.len() as u32;
-        self.live += 1;
-    }
-}
-
-// Keep a short list of moved slots followed by absent slots. This pays
-// only for edits, independently of the number of shared keys. If the list
-// spills, use the first width words as inverse ranks, followed by an order
-// log. Deleted log entries are gaps, distinct from a live undefined value.
-const GAP: u32 = u32::MAX;
-const LOCAL_EDITS: usize = 4;
-
-enum Sequence {
-    Recent { slots: [u32; LOCAL_EDITS], used: u8 },
-    Indexed(Vec<u32>),
-}
-
-struct Order {
-    sequence: Sequence,
-    gaps: u32,
-}
-
-impl Default for Order {
-    fn default() -> Self {
-        Self {
-            sequence: Sequence::Recent {
-                slots: [0; LOCAL_EDITS],
-                used: 0,
-            },
-            gaps: 0,
-        }
-    }
-}
-
-impl Order {
-    #[inline]
-    fn original(&self) -> bool {
-        matches!(&self.sequence, Sequence::Recent { used: 0, .. })
-    }
-
-    fn retained_bytes(&self) -> usize {
-        match &self.sequence {
-            Sequence::Indexed(words) => bytes(words),
-            _ => 0,
-        }
-    }
-
-    #[inline]
-    fn visible(&self, slot: usize) -> bool {
-        if self.gaps == 0 {
-            return true;
-        }
-        match &self.sequence {
-            Sequence::Recent { slots, used } => {
-                !slots[*used as usize - self.gaps as usize..*used as usize].contains(&(slot as u32))
-            }
-            Sequence::Indexed(words) => words[slot] != GAP,
-        }
-    }
-
-    #[inline(never)]
-    fn promote(&mut self, width: usize) -> Result<(), Error> {
-        let Sequence::Recent { slots, used } = self.sequence else {
-            unreachable!()
-        };
-        let mut words = Vec::new();
-        let slack = width.div_ceil(4).max(LOCAL_EDITS);
-        reserve(
-            &mut words,
-            width
-                .checked_mul(2)
-                .and_then(|w| w.checked_add(slack))
-                .ok_or(Error::Limit)?,
-        )?;
-        words.extend(0..width as u32);
-        words.extend(0..width as u32);
-        for &i in &slots[..used as usize] {
-            words[i as usize] = GAP;
-            words[width + i as usize] = GAP;
-        }
-        // The first half is also the reverse map for restored slots.
-        for &i in &slots[..used as usize - self.gaps as usize] {
-            words[i as usize] = (words.len() - width) as u32;
-            words.push(i);
-        }
-        self.sequence = Sequence::Indexed(words);
-        Ok(())
-    }
-
-    #[inline]
-    fn prepare_hide(&mut self, width: usize, slot: usize) -> Result<(), Error> {
-        if let Sequence::Recent { slots, used } = &self.sequence
-            && *used as usize == LOCAL_EDITS
-            && !slots.contains(&(slot as u32))
-        {
-            self.promote(width)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn hide(&mut self, width: usize, slot: usize) {
-        if let Sequence::Recent { slots, used } = &mut self.sequence {
-            let n = *used as usize;
-            let moved = n - self.gaps as usize;
-            if let Some(i) = slots[..moved].iter().position(|&s| s as usize == slot) {
-                slots.copy_within(i + 1..moved, i);
-                slots[moved - 1] = slot as u32;
-                self.gaps += 1;
-                return;
-            }
-            if n < LOCAL_EDITS {
-                slots[n] = slot as u32;
-                *used += 1;
-                self.gaps += 1;
-                return;
-            }
-        }
-        let Sequence::Indexed(indices) = &mut self.sequence else {
-            unreachable!()
-        };
-        let i = core::mem::replace(&mut indices[slot], GAP);
-        indices[width + i as usize] = GAP;
-        self.gaps += 1;
-    }
-
-    #[inline]
-    fn restore(&mut self, width: usize, slot: usize) {
-        match &mut self.sequence {
-            Sequence::Recent { slots, used } => {
-                let i = *used as usize - self.gaps as usize;
-                if slots[i] != slot as u32 {
-                    let j = slots[i..*used as usize]
-                        .iter()
-                        .position(|&s| s as usize == slot)
-                        .expect("absent key");
-                    slots.swap(i, i + j);
-                }
-            }
-            Sequence::Indexed(indices) => {
-                if indices.len() == indices.capacity() || indices.len() - width >= GAP as usize {
-                    Self::pack(indices, width);
-                }
-                indices[slot] = (indices.len() - width) as u32;
-                indices.push(slot as u32);
-            }
-        }
-        self.gaps -= 1;
-    }
-
-    #[inline(never)]
-    fn pack(indices: &mut Vec<u32>, width: usize) {
-        let (ranks, log) = indices.split_at_mut(width);
-        let mut used = 0;
-        for i in 0..log.len() {
-            let slot = log[i];
-            if slot != GAP {
-                ranks[slot as usize] = used as u32;
-                log[used] = slot;
-                used += 1;
-            }
-        }
-        indices.truncate(width + used);
-    }
-}
-
-// Linear search is bounded by the space already needed by an external
-// table. Spill only on the next distinct insertion, preserving live order.
-const LOCAL_NAMES: usize = 2;
-enum Tail<'d> {
-    Small {
-        entries: [Entry<'d>; LOCAL_NAMES],
-        len: u8,
-    },
-    Table(Table<'d>),
-}
-impl<'d> Tail<'d> {
-    fn new() -> Self {
-        Self::Small {
-            entries: [Entry::default(); LOCAL_NAMES],
-            len: 0,
-        }
-    }
-    #[inline]
-    fn entries(&self) -> &[Entry<'d>] {
-        match self {
-            Self::Small { entries, len } => &entries[..*len as usize],
-            Self::Table(t) => &t.entries,
-        }
-    }
-    #[inline(always)]
-    fn probe(&self, key: Key<'d>) -> (usize, Option<u32>) {
-        match self {
-            Self::Table(t) => t.probe(key),
-            Self::Small { entries, len } => {
-                for (index, entry) in entries[..*len as usize].iter().enumerate() {
-                    if entry.name == Some(key) {
-                        return (index, Some(entry.slot));
-                    }
-                }
-                (*len as usize, None)
-            }
-        }
-    }
-    fn remove(&mut self, pos: usize) {
-        match self {
-            Self::Table(t) => t.remove(pos),
-            Self::Small { entries, len } => {
-                entries.copy_within(pos + 1..*len as usize, pos);
-                *len -= 1;
-                entries[*len as usize] = Entry::default();
-            }
-        }
-    }
-    #[inline(never)]
-    fn reserve_initial(&mut self, n: usize) -> Result<(), Error> {
-        debug_assert!(matches!(self, Self::Small { .. }));
-        if n <= LOCAL_NAMES {
-            return Ok(());
-        }
-        let mut t = Table::default();
-        reserve(
-            &mut t.entries,
-            n.checked_next_power_of_two().ok_or(Error::Limit)?,
-        )?;
-        let size = Index::capacity_for(n)?;
-        reserve(&mut t.buckets, size)?;
-        t.buckets.resize(size, 0);
-        for entry in self.entries() {
-            let key = entry.name.expect("dense local names");
-            let pos = t.probe(key).0;
-            t.publish(key, pos, entry.slot);
-        }
-        *self = Self::Table(t);
-        Ok(())
-    }
-    #[inline]
-    fn prepare(&mut self, key: Key<'d>, pos: usize) -> Result<usize, Error> {
-        match self {
-            Self::Small { len, .. } if (*len as usize) < LOCAL_NAMES => Ok(pos),
-            Self::Table(t) => t.prepare(key, pos),
-            _ => {
-                self.reserve_initial(LOCAL_NAMES + 1)?;
-                Ok(self.probe(key).0)
-            }
-        }
-    }
-    #[inline]
-    fn publish(&mut self, key: Key<'d>, pos: usize, slot: u32) {
-        match self {
-            Self::Small { entries, len } => {
-                entries[*len as usize] = Entry {
-                    name: Some(key),
-                    slot,
-                };
-                *len += 1;
-            }
-            Self::Table(t) => t.publish(key, pos, slot),
-        }
-    }
-}
-
-// Keep the most recently freed slot directly available. Replacing a
-// name with a different one no longer allocates a one-element vector.
-struct Vacancies {
-    spare: u32,
-    rest: Vec<u32>,
-}
-
-impl Vacancies {
-    #[inline]
-    fn len(&self) -> usize {
-        self.rest.len() + usize::from(self.spare != GAP)
-    }
-    #[inline]
-    fn last(&self) -> Option<&u32> {
-        (self.spare != GAP).then_some(&self.spare)
-    }
-    #[inline]
-    fn pop(&mut self) -> Option<u32> {
-        let value = *self.last()?;
-        self.spare = self.rest.pop().unwrap_or(GAP);
-        Some(value)
-    }
-    #[inline]
-    fn push(&mut self, value: u32) {
-        if self.spare != GAP {
-            self.rest.push(self.spare);
-        }
-        self.spare = value;
-    }
-    #[inline]
-    fn prepare(&mut self, limit: u32) -> Result<(), Error> {
-        if self.spare == GAP {
-            return Ok(());
-        }
-        reserve_one(&mut self.rest, limit)
-    }
-}
-
+#[cfg(test)]
+use ruvex_storage::order::LOCAL_EDITS;
+use ruvex_storage::order::{GAP, Order, Sequence};
+use ruvex_storage::slots::Vacancies;
 struct Changes<'d> {
     free: Vacancies,
-    tail: Tail<'d>,
+    tail: Tail<Key<'d>>,
 }
 
 impl<'d> Changes<'d> {
     fn new(order: &Order, width: usize) -> Result<Box<[Self; 1]>, Error> {
-        let mut free = Vacancies {
-            spare: GAP,
-            rest: Vec::new(),
-        };
-        if order.gaps != 0 {
-            if order.gaps > 1 {
-                reserve(&mut free.rest, order.gaps as usize - 1)?;
-            }
-            match &order.sequence {
+        let mut free = Vacancies::new(order.gaps() as usize)?;
+        if order.gaps() != 0 {
+            match order.sequence() {
                 Sequence::Recent { slots, used } => {
-                    for &slot in &slots[*used as usize - order.gaps as usize..*used as usize] {
+                    for &slot in &slots[*used as usize - order.gaps() as usize..*used as usize] {
                         free.push(slot);
                     }
                 }
@@ -449,25 +44,15 @@ impl<'d> Changes<'d> {
                 }
             }
         }
-        let mut one = Vec::new();
-        reserve(&mut one, 1)?;
-        one.push(Self {
+        ruvex_memory::try_box(Self {
             free,
             tail: Tail::new(),
-        });
-        let Ok(block) = one.into_boxed_slice().try_into() else {
-            unreachable!()
-        };
-        Ok(block)
+        })
+        .map_err(|_| Error::Allocation)
     }
 
     fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            + bytes(&self.free.rest)
-            + match &self.tail {
-                Tail::Small { .. } => 0,
-                Tail::Table(t) => bytes(&t.entries) + bytes(&t.buckets),
-            }
+        size_of::<Self>() + self.free.retained_bytes() + self.tail.retained_bytes()
     }
 }
 
@@ -495,7 +80,7 @@ impl<'d, C: Slot<'d>, const N: usize> Row<'d, C, N> {
             - self
                 .changes
                 .as_ref()
-                .map_or(self.order.gaps as usize, |c| c[0].free.len())
+                .map_or(self.order.gaps() as usize, |c| c[0].free.count())
     }
 
     #[inline]
@@ -590,7 +175,7 @@ struct Positions<'s, 'd> {
     end: usize,
     exclude: &'s [u32],
     log: core::slice::Iter<'s, u32>,
-    tail: core::slice::Iter<'s, Entry<'d>>,
+    tail: core::slice::Iter<'s, Entry<Key<'d>>>,
 }
 
 impl<'d> Iterator for Positions<'_, 'd> {
@@ -651,7 +236,7 @@ pub struct Fields<'s, 'd, L: Layout<'d>> {
     names: &'s [Key<'d>],
     index: &'s Index,
     // Resolve the suffix representation once for a batch of reads.
-    private: &'s [Entry<'d>],
+    private: &'s [Entry<Key<'d>>],
     buckets: &'s [u32],
     live: usize,
     cells: &'s [L::Cell],
@@ -705,7 +290,7 @@ impl<'s, 'd, L: Layout<'d>> Fields<'s, 'd, L> {
             tail: self.private.iter(),
         };
         if !names.is_empty() {
-            match &self.order.sequence {
+            match self.order.sequence() {
                 Sequence::Recent { slots, used } => {
                     out.end = if *used as usize == names.len() {
                         0
@@ -713,7 +298,7 @@ impl<'s, 'd, L: Layout<'d>> Fields<'s, 'd, L> {
                         names.len()
                     };
                     out.exclude = &slots[..*used as usize];
-                    out.log = slots[..*used as usize - self.order.gaps as usize].iter();
+                    out.log = slots[..*used as usize - self.order.gaps() as usize].iter();
                 }
                 Sequence::Indexed(words) => out.log = words[names.len()..].iter(),
             }
@@ -814,15 +399,12 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
         let layout = &self.layouts.shapes[row.shape as usize];
         let index = &self.layouts.paths[layout.path as usize];
         let (private, buckets) = match row.changes.as_deref() {
-            Some([c]) => match &c.tail {
-                Tail::Small { entries, len } => (&entries[..*len as usize], &[][..]),
-                Tail::Table(table) => (&table.entries[..], &table.buckets[..]),
-            },
+            Some([c]) => c.tail.parts(),
             None => (&[][..], &[][..]),
         };
         // A reused cell can hold a different private name. Gaps count
         // hidden prefix names independently of the cell free list.
-        let width = if row.order.gaps == layout.len {
+        let width = if row.order.gaps() == layout.len {
             0
         } else {
             layout.len as usize
@@ -866,7 +448,7 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
             if let Some(slot) = found {
                 return row.write(slot as usize, value, &mut self.escapes);
             }
-            if row.order.gaps != layout.len
+            if row.order.gaps() != layout.len
                 && let Some(i) = self.layouts.paths[layout.path as usize].find_prefix(key, width)
                 && row.order.visible(i)
             {
@@ -971,7 +553,7 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
         let slot = if let Some(slot) = private {
             slot as usize
         } else {
-            if row.order.gaps == layout.len {
+            if row.order.gaps() == layout.len {
                 return Ok(false);
             }
             let Some(i) = self.layouts.paths[layout.path as usize].find_prefix(key, width) else {
@@ -1028,12 +610,8 @@ impl<'d, L: Layout<'d>, const N: usize> Objects<'d, L, N> {
     /// or reference is copied. The read borrow prevents edits during the scan.
     pub fn linearize(&mut self) -> LinearScan<'_, 'd, L, N> {
         self.rows.retain_mut(|_, row| {
-            if let Sequence::Indexed(words) = &mut row.order.sequence {
-                let width = self.layouts.shapes[row.shape as usize].len as usize;
-                if words.len() != width * 2 - row.order.gaps as usize {
-                    Order::pack(words, width);
-                }
-            }
+            row.order
+                .linearize(self.layouts.shapes[row.shape as usize].len as usize);
             true
         });
         LinearScan(self)
@@ -1093,7 +671,7 @@ impl<'d, L: Layout<'d>, const N: usize> LinearScan<'_, 'd, L, N> {
         let prefix = &store.layouts.shapes[row.shape as usize];
         let names = &store.layouts.paths[prefix.path as usize].keys[..prefix.len as usize];
         let cells = row.cells.slice(row.len as usize);
-        let slots = match &row.order.sequence {
+        let slots = match row.order.sequence() {
             Sequence::Indexed(words) => &words[names.len()..],
             Sequence::Recent { slots, used } => {
                 let moved = &slots[..*used as usize];
@@ -1104,7 +682,7 @@ impl<'d, L: Layout<'d>, const N: usize> LinearScan<'_, 'd, L, N> {
                         }
                     }
                 }
-                &moved[..moved.len() - row.order.gaps as usize]
+                &moved[..moved.len() - row.order.gaps() as usize]
             }
         };
         // Use a common bound for the key and its cell. Load two independent
@@ -1221,8 +799,8 @@ mod tests {
                 store.set(row, keys[4 + i], Scalar::Bool(true)).unwrap();
                 let record = store.rows.get(row).unwrap();
                 let edits = &record.changes.as_ref().unwrap()[0];
-                assert_eq!(edits.free.len(), 0);
-                assert_eq!(edits.free.rest.capacity(), 0);
+                assert_eq!(edits.free.count(), 0);
+                assert_eq!(edits.free.retained_bytes(), 0);
                 assert!(matches!(edits.tail, Tail::Small { .. }));
                 assert_eq!(edits.tail.entries()[i].slot as usize, i);
                 assert_eq!(store.retained_bytes(), before + size_of::<Changes<'_>>());
@@ -1241,10 +819,9 @@ mod tests {
     fn order_log_growth_preserves_the_vacant_bucket_and_live_slots() {
         with_domain(NonZeroU64::MIN, |d| {
             let mut names = d.heap(6).unwrap();
-            let mut table = Table::default();
+            let mut table = Tail::new();
             let mut keys = Vec::new();
-            table.entries.try_reserve_exact(4).unwrap();
-            table.buckets.resize(8, 0);
+            table.reserve_initial(4).unwrap();
             for slot in 0..4 {
                 let name = Key::atom(names.insert(()).unwrap());
                 keys.push(name);
@@ -1252,9 +829,9 @@ mod tests {
             }
             let extra = Key::atom(names.insert(()).unwrap());
             let pos = table.probe(extra).0;
-            let buckets = table.buckets.clone();
+            let buckets = table.parts().1.to_vec();
             assert_eq!(table.prepare(extra, pos), Ok(pos));
-            assert_eq!(table.buckets, buckets);
+            assert_eq!(table.parts().1, buckets);
             table.publish(extra, pos, 4);
             for (slot, key) in keys.into_iter().chain([extra]).enumerate() {
                 assert_eq!(table.probe(key).1, Some(slot as u32));

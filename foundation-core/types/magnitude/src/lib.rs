@@ -6,6 +6,7 @@
 extern crate alloc;
 use crate::primitive::{Binary, Unary};
 use alloc::vec::Vec;
+use ruvex_memory::Reserve;
 use ruvex_number::primitive;
 mod blocks;
 pub use blocks::{Block, BlockCache, BlockStorage, Blocks};
@@ -79,96 +80,35 @@ impl Limits {
     }
 }
 
-/// Bounded LIFO of released magnitudes. Active results remain independently owned.
-pub struct Buffers<const N: usize> {
-    free: [Vec<u32>; N],
-    len: usize,
-    words: usize,
-    budget: usize,
+impl From<ruvex_memory::Error> for Error {
+    fn from(e: ruvex_memory::Error) -> Self {
+        match e {
+            ruvex_memory::Error::Allocation => Self::Allocation,
+            _ => Self::Limit,
+        }
+    }
 }
+/// Result adapter. Only heap-backed digits are eligible for capacity reuse.
+pub struct Buffers<const N: usize>(ruvex_memory::BufferStack<u32, N>);
 impl<const N: usize> Buffers<N> {
-    /// Limit spare storage to N buffers and a total capacity of budget
-    /// 32-bit words. This excludes owned results and the fixed array of headers.
     pub fn new(budget: usize) -> Self {
-        Self {
-            free: core::array::from_fn(|_| Vec::new()),
-            len: 0,
-            words: 0,
-            budget,
-        }
+        Self(ruvex_memory::BufferStack::new(budget))
     }
-    /// Release all spare allocations. Live results remain valid.
     pub fn clear(&mut self) {
-        while self.len != 0 {
-            drop(self.take());
-        }
+        self.0.clear()
     }
-    /// Current capacity of idle allocations in 32-bit words.
     pub fn retained_words(&self) -> usize {
-        self.words
+        self.0.retained_words()
+    }
+    pub fn prefer_capacity(&mut self, n: usize) -> bool {
+        n > 2 && self.0.prefer_capacity(n)
     }
     #[inline]
     /// Consume an owned result. If it cannot fit, release its storage.
     pub fn recycle(&mut self, value: BigInt) {
         if let Digits::Large(v) = value.digits {
-            self.put_buffer(v);
+            self.0.put_buffer(v);
         }
-    }
-    #[inline]
-    fn put_buffer(&mut self, v: Vec<u32>) {
-        if self.len < N && v.capacity() <= self.budget - self.words {
-            self.words += v.capacity();
-            self.free[self.len] = v;
-            self.len += 1;
-        }
-    }
-    /// Move the smallest fitting spare to the top for the next allocation.
-    /// A miss leaves the stack unchanged. This optional hint is useful
-    /// when different result widths share a tight budget. It scans at most
-    /// N buffers, allocates nothing, and does not reserve the selected slot.
-    pub fn prefer_capacity(&mut self, words: usize) -> bool {
-        if self.len == 0 || words <= 2 {
-            return false;
-        }
-        let last = self.len - 1;
-        if self.free[last].capacity() == words {
-            return true;
-        }
-        let mut best = None;
-        let mut limit = usize::MAX;
-        for (i, v) in self.free[..self.len].iter().enumerate().rev() {
-            let cap = v.capacity();
-            if cap >= words && cap < limit {
-                best = Some(i);
-                if cap == words {
-                    break;
-                }
-                limit = cap;
-            }
-        }
-        if let Some(index) = best {
-            self.free.swap(last, index);
-            true
-        } else {
-            false
-        }
-    }
-    #[inline]
-    fn take(&mut self) -> Vec<u32> {
-        let mut buf = self.take_initialized();
-        buf.clear();
-        buf
-    }
-    #[inline]
-    // Retain the previous length only for callers that overwrite the entire slice.
-    fn take_initialized(&mut self) -> Vec<u32> {
-        if self.len == 0 {
-            return Vec::new();
-        }
-        self.len -= 1;
-        let buf = core::mem::take(&mut self.free[self.len]);
-        self.words -= buf.capacity();
-        buf
     }
 }
 #[derive(Debug)]
@@ -223,10 +163,8 @@ impl Digits {
             dst[end..].copy_from_slice(tail);
             return Ok(Self::Block(block));
         }
-        let mut result = pool.take();
-        result
-            .try_reserve_exact(len)
-            .map_err(|_| Error::Allocation)?;
+        let mut result = pool.0.take();
+        result.reserve_additional(len)?;
         result.resize(zeros, 0);
         result.extend(words);
         result.extend_from_slice(tail);
@@ -252,10 +190,8 @@ impl Digits {
             block.buffer().fill(0);
             return Ok(Self::Block(block));
         }
-        let mut words = pool.take();
-        words
-            .try_reserve_exact(len)
-            .map_err(|_| Error::Allocation)?;
+        let mut words = pool.0.take();
+        words.reserve_additional(len)?;
         words.resize(len, 0);
         Ok(Self::Large(words))
     }
@@ -367,7 +303,7 @@ impl Digits {
                     self = next;
                 }
                 Self::Large(a) => {
-                    a.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
+                    a.reserve_additional(1)?;
                     a.push(carry);
                 }
             }
@@ -381,7 +317,7 @@ impl Digits {
                 small[..a.len()].copy_from_slice(a);
                 // The normalized value owns no heap words. Return its scratch
                 // allocation only after copying both surviving limbs.
-                pool.put_buffer(core::mem::take(a));
+                pool.0.put_buffer(core::mem::take(a));
                 self = Self::Small(small);
             }
         }
@@ -629,7 +565,7 @@ impl BigInt {
             &[lo, hi] => Digits::Small([lo, hi]),
             _ => {
                 let mut copy = Vec::new();
-                copy.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
+                copy.reserve_additional(len)?;
                 copy.extend_from_slice(words);
                 Digits::Large(copy)
             }
@@ -767,9 +703,8 @@ impl BigInt {
                                 a.len()
                             });
                         }
-                        let mut copy = pool.take();
-                        copy.try_reserve_exact(a.len())
-                            .map_err(|_| Error::Allocation)?;
+                        let mut copy = pool.0.take();
+                        copy.reserve_additional(a.len())?;
                         copy.extend_from_slice(a);
                         Digits::Large(copy)
                     }
@@ -823,10 +758,8 @@ impl BigInt {
                             dst.len()
                         });
                     }
-                    let mut result = pool.take();
-                    result
-                        .try_reserve_exact(words.len())
-                        .map_err(|_| Error::Allocation)?;
+                    let mut result = pool.0.take();
+                    result.reserve_additional(words.len())?;
                     result.extend_from_slice(words);
                     result[0] = first;
                     return Ok(Self {
@@ -1032,14 +965,13 @@ impl BigInt {
         let v = match &mut dst.digits {
             Digits::Large(v) => {
                 if v.capacity() < cap {
-                    v.try_reserve_exact(cap - v.len())
-                        .map_err(|_| Error::Allocation)?;
+                    v.reserve_additional(cap - v.len())?;
                 }
                 v
             }
             Digits::Small(_) | Digits::Shared(_) | Digits::Block(_) => {
-                let mut buf = spare.take();
-                buf.try_reserve_exact(cap).map_err(|_| Error::Allocation)?;
+                let mut buf = spare.0.take();
+                buf.reserve_additional(cap)?;
                 dst.digits = Digits::Large(buf);
                 let Digits::Large(v) = &mut dst.digits else {
                     unreachable!()
@@ -1180,14 +1112,14 @@ impl BigInt {
         };
         // Reuse an initialized result of the required width. Write every
         // limb before transferring ownership, including on a long borrow.
-        if N > 0 && a.len() > 2 && pool.len > 0 && pool.free[pool.len - 1].len() == a.len() {
-            let dst = &mut pool.free[pool.len - 1];
+        if N > 0 && a.len() > 2 && pool.0.last_mut().is_some_and(|v| v.len() == a.len()) {
+            let dst = pool.0.last_mut().unwrap();
             let extra = fill(dst, false);
             if extra && a.len() == limits.words {
                 return Err(Error::Limit);
             }
             let full = !extra && dst[a.len() - 1] != 0;
-            let digits = Digits::Large(pool.take_initialized());
+            let digits = Digits::Large(pool.0.take_initialized());
             if full {
                 return Ok(Self { negative, digits });
             }
@@ -1283,8 +1215,8 @@ impl BigInt {
                 negative: self.negative ^ rhs.negative,
             });
         }
-        let mut v = pool.take();
-        v.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
+        let mut v = pool.0.take();
+        v.reserve_additional(len)?;
         let carry = if a.len() == 1 || b.len() < 4 {
             let mut carry = 0;
             v.extend(first_row(a[0], b, &mut carry));
@@ -1303,7 +1235,7 @@ impl BigInt {
             if n >= limits.words {
                 return Err(Error::Limit);
             }
-            v.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
+            v.reserve_additional(1)?;
             v.push(carry);
         }
         Ok(Self {
@@ -1343,12 +1275,11 @@ impl BigInt {
                 return Ok(None);
             }
             if let Digits::Large(v) = &mut value.digits {
-                v.try_reserve_exact(n.saturating_sub(v.len()))
-                    .map_err(|_| Error::Allocation)?;
+                v.reserve_additional(n.saturating_sub(v.len()))?;
                 Ok(None)
             } else {
                 let mut v = Vec::new();
-                v.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
+                v.reserve_additional(n)?;
                 Ok(Some(v))
             }
         }
@@ -1510,7 +1441,7 @@ impl BigInt {
             remainder.finish::<N, A>(pool, b.len(), 0, self.negative, limits)?
         } else {
             if let Digits::Large(v) = remainder {
-                pool.put_buffer(v);
+                pool.0.put_buffer(v);
             }
             Self::from_i64(0)
         };
@@ -1535,7 +1466,7 @@ impl BigInt {
         if aa.len() == bb.len()
             && aa.len() > 2
             && (blocks::fits::<A>(aa.len())
-                || (N > 0 && pool.len != 0 && pool.free[pool.len - 1].len() == aa.len()))
+                || (N > 0 && pool.0.last_mut().is_some_and(|v| v.len() == aa.len())))
         {
             let mx = 0u32.wrapping_sub(self.negative as u32);
             let my = 0u32.wrapping_sub(rhs.negative as u32);
@@ -1572,8 +1503,8 @@ impl BigInt {
                 }
                 return Digits::write_block::<N, A>(pool, n, sign != 0, limits, write);
             }
-            let carry = write(&mut pool.free[pool.len - 1]);
-            let v = pool.take_initialized();
+            let carry = write(pool.0.last_mut().unwrap());
+            let v = pool.0.take_initialized();
             if carry == 0 && v.last().is_some_and(|&x| x != 0) {
                 return Ok(Self {
                     negative: sign != 0,
@@ -1643,7 +1574,7 @@ impl BigInt {
             tail.copy_from_slice(&b[a.len()..n]);
             out
         } else {
-            heap = pool.take_initialized();
+            heap = pool.0.take_initialized();
             if heap.len() == n {
                 let (prefix, tail) = heap.split_at_mut(a.len());
                 for (out, w) in prefix.iter_mut().zip(overlap) {
@@ -1656,7 +1587,7 @@ impl BigInt {
                     if n == a.len() && !(left || right) && op(a[n - 1], b[n - 1]) == 0 {
                         return Self::trim_logic::<N, A>(pool, heap, a, &b[..n], op);
                     }
-                    heap.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
+                    heap.reserve_additional(n)?;
                 }
                 heap.extend(overlap);
                 heap.extend_from_slice(&b[a.len()..n]);
@@ -1789,7 +1720,7 @@ impl BigInt {
             .map_or(2, |i| i + 3);
         let digits = if len <= 2 {
             if v.capacity() != 0 {
-                pool.put_buffer(v);
+                pool.0.put_buffer(v);
             }
             Digits::Small([op(a[0], b[0]), op(a[1], b[1])])
         } else if blocks::fits::<A>(len) {
@@ -1800,7 +1731,7 @@ impl BigInt {
                 len
             });
         } else {
-            v.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
+            v.reserve_additional(len)?;
             v.extend(a[..len].iter().zip(&b[..len]).map(|(&x, &y)| op(x, y)));
             Digits::Large(v)
         };
@@ -1912,15 +1843,13 @@ impl BigInt {
         let v = match &mut result.digits {
             Digits::Large(v) => {
                 if v.capacity() < capacity {
-                    v.try_reserve_exact(capacity - v.len())
-                        .map_err(|_| Error::Allocation)?;
+                    v.reserve_additional(capacity - v.len())?;
                 }
                 v
             }
             Digits::Small(_) | Digits::Shared(_) | Digits::Block(_) => {
-                let mut buf = spare.take();
-                buf.try_reserve_exact(capacity)
-                    .map_err(|_| Error::Allocation)?;
+                let mut buf = spare.0.take();
+                buf.reserve_additional(capacity)?;
                 result.digits = Digits::Large(buf);
                 let Digits::Large(v) = &mut result.digits else {
                     unreachable!()
@@ -2030,8 +1959,7 @@ impl BigInt {
                 v[1..].copy_from_slice(&a[1..]);
                 more && propagate(&mut v[1..], !self.negative)
             } else {
-                v.try_reserve_exact(len.saturating_sub(v.len()))
-                    .map_err(|_| Error::Allocation)?;
+                v.reserve_additional(len.saturating_sub(v.len()))?;
                 v.clear();
                 v.extend_from_slice(a);
                 propagate(v, !self.negative)
@@ -2130,8 +2058,7 @@ impl BigInt {
             if n > isize::MAX as usize / size_of::<u32>() {
                 return Err(Error::Limit);
             }
-            v.try_reserve_exact(n.saturating_sub(v.len()))
-                .map_err(|_| Error::Allocation)?;
+            v.reserve_additional(n.saturating_sub(v.len()))?;
             v.clear();
             v.resize(skip, 0);
             v.extend_from_slice(a);
@@ -2144,8 +2071,7 @@ impl BigInt {
             // Rounding up cannot extend the source width.
             let len = src.len();
             if v.len() != len {
-                v.try_reserve_exact(len.saturating_sub(v.len()))
-                    .map_err(|_| Error::Allocation)?;
+                v.reserve_additional(len.saturating_sub(v.len()))?;
                 v.resize(len, 0);
             }
             let carry = Self::write_right(v, a, skip, bits, self.negative);
@@ -2166,8 +2092,7 @@ impl BigInt {
                 return Err(Error::Limit);
             }
             if v.len() != len {
-                v.try_reserve_exact(len.saturating_sub(v.len()))
-                    .map_err(|_| Error::Allocation)?;
+                v.reserve_additional(len.saturating_sub(v.len()))?;
                 v.resize(len, 0);
             }
             Self::write_left(v, src, skip, bits, high);
@@ -2177,8 +2102,7 @@ impl BigInt {
             let round = self.negative && a[..skip].iter().any(|&x| x != 0);
             let carry = round && src.iter().all(|&x| x == u32::MAX);
             let len = src.len() + usize::from(carry);
-            v.try_reserve_exact(len.saturating_sub(v.len()))
-                .map_err(|_| Error::Allocation)?;
+            v.reserve_additional(len.saturating_sub(v.len()))?;
             v.clear();
             v.extend_from_slice(src);
             if round && propagate(v, true) {
@@ -2311,8 +2235,8 @@ impl BigInt {
                     len
                 });
             }
-            if N > 0 && pool.len > 0 && pool.free[pool.len - 1].len() == len {
-                let v = &mut pool.free[pool.len - 1];
+            if N > 0 && pool.0.last_mut().is_some_and(|v| v.len() == len) {
+                let v = pool.0.last_mut().unwrap();
                 if bits == 0 {
                     // Clear one fixed-size prefix when it covers the padding.
                     // The suffix copy overwrites any overlap with live limbs.
@@ -2335,11 +2259,11 @@ impl BigInt {
                 }
                 return Ok(Self {
                     negative: self.negative,
-                    digits: Digits::Large(pool.take_initialized()),
+                    digits: Digits::Large(pool.0.take_initialized()),
                 });
             }
-            let mut out = pool.take();
-            out.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
+            let mut out = pool.0.take();
+            out.reserve_additional(len)?;
             if bits == 0 {
                 out.resize(skip, 0);
                 out.extend_from_slice(a);
@@ -2375,11 +2299,11 @@ impl BigInt {
                 u32::from(Self::write_right(out, a, skip, bits, self.negative))
             });
         }
-        if N > 0 && pool.len > 0 && pool.free[pool.len - 1].len() == n {
-            let v = &mut pool.free[pool.len - 1];
+        if N > 0 && pool.0.last_mut().is_some_and(|v| v.len() == n) {
+            let v = pool.0.last_mut().unwrap();
             let carry = Self::write_right(v, a, skip, bits, self.negative);
             let normalized = !carry && v[n - 1] != 0;
-            let digits = Digits::Large(pool.take_initialized());
+            let digits = Digits::Large(pool.0.take_initialized());
             if normalized {
                 return Ok(Self {
                     negative: self.negative,

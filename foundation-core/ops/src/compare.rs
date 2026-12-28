@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use ruvex_identity::Error;
 use ruvex_magnitude::{BigInt, Limits};
+use ruvex_memory::Reserve;
 
 // The right magnitude is the integer part plus a remainder in [0, 1).
 // A nonzero remainder affects the comparison only at an integer tie.
@@ -102,10 +103,8 @@ impl Magnitude {
                 return Err(Error::Limit);
             }
             if n == self.words.capacity() {
-                let target = n.saturating_mul(2).max(1).min(self.limit);
-                self.words
-                    .try_reserve_exact(target - n)
-                    .map_err(|_| Error::Allocation)?;
+                let target = ruvex_memory::next_capacity(n, 1, self.limit);
+                self.words.reserve_additional(target - n)?;
                 if self.words.capacity() > self.limit {
                     return Err(Error::Limit);
                 }

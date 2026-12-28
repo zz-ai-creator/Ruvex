@@ -36,12 +36,16 @@ def decode(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--push", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--push", action="store_true")
+    mode.add_argument("--consumers", action="store_true")
     parser.add_argument("--rounds", type=int, default=12)
     args = parser.parse_args()
     if args.rounds < 2 or args.rounds % 2:
         parser.error("use an even number of rounds")
     order = list(PUSH if args.push else COPY)
+    if args.consumers:
+        order = ["previous", "direct", "owned", "standard", "small", "thin", "reference"]
     rng = random.Random(14397)
     suffix = ".exe" if os.name == "nt" else ""
     programs = {a: (args.directory / (a + suffix)).resolve() for a in order}

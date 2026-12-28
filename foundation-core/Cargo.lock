@@ -48,6 +48,7 @@ name = "ruvex-collection"
 version = "0.1.0"
 dependencies = [
  "ruvex-identity",
+ "ruvex-memory",
  "ruvex-table",
  "ruvex-value",
 ]
@@ -55,6 +56,9 @@ dependencies = [
 [[package]]
 name = "ruvex-identity"
 version = "0.1.0"
+dependencies = [
+ "ruvex-memory",
+]
 
 [[package]]
 name = "ruvex-kernel"
@@ -74,6 +78,7 @@ dependencies = [
 name = "ruvex-magnitude"
 version = "0.1.0"
 dependencies = [
+ "ruvex-memory",
  "ruvex-number",
 ]
 
@@ -108,6 +113,7 @@ dependencies = [
  "ruvex-collection",
  "ruvex-identity",
  "ruvex-magnitude",
+ "ruvex-memory",
  "ruvex-number",
  "ruvex-object",
  "ruvex-text",
@@ -133,12 +139,16 @@ dependencies = [
 [[package]]
 name = "ruvex-table"
 version = "0.1.0"
+dependencies = [
+ "ruvex-memory",
+]
 
 [[package]]
 name = "ruvex-text"
 version = "0.1.0"
 dependencies = [
  "ruvex-identity",
+ "ruvex-memory",
  "ruvex-sequence",
 ]
 
@@ -147,6 +157,7 @@ name = "ruvex-typed"
 version = "0.1.0"
 dependencies = [
  "ruvex-identity",
+ "ruvex-memory",
  "ruvex-number",
  "ruvex-value",
 ]

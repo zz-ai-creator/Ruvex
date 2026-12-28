@@ -19,9 +19,7 @@ fn collect<T>(items: impl ExactSizeIterator<Item = T>, budget: usize) -> Result<
     if bytes > budget {
         return Err(Error::Limit);
     }
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(items.len())
-        .map_err(|_| Error::Allocation)?;
+    let mut rows = ruvex_memory::exact(items.len(), budget)?;
     rows.extend(items);
     Ok(rows)
 }

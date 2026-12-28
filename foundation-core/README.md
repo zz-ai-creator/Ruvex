@@ -10,6 +10,8 @@ Start with the [module guide](docs/MODULES.md) for independent builds and
 replacement checks. The [build and execution comparison](docs/MODULES.md#split-workspace-measurements)
 covers warm and clean builds, throughput and peak memory. See [runtime storage](docs/RUNTIME.md) and
 [component measurements](docs/REUSE.md) for ownership, budgets and timing.
+[Runtime consumer migration](docs/CONSUMERS.md) covers the shared implementations,
+measurements and remaining regressions.
 
 The [signed integer library](types/bigint/README.md) compares
 [u64 and u32 words](types/bigint/WORD-OPERATIONS.md) using the same
@@ -85,7 +87,7 @@ replacing the destination. Ordinary multiplication and powering use the
 same slice arithmetic for multiword products.
 
 For independently owned powers, `BigInt::power_with::<Host>(&exponent, limits)`
-returns an ordinary `BigInt`. A host implements [`BlockStorage`](types/magnitude/src/blocks.rs)
+returns an ordinary `BigInt`. A host implements [`BlockStorage`](runtime/memory/src/compact.rs)
 and can use [the thread-local example](benchmarks/types/powers.rs) with `Blocks`.
 A live integer owns its allocation. Dropping it offers the block to the
 host on the dropping thread. A result can outlive the creating thread.

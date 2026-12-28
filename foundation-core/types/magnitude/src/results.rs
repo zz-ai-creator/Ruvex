@@ -102,7 +102,7 @@ impl<const N: usize> Destination<N> {
         } else {
             let mut scratch = BigInt::from_i64(0);
             if self.spare.retained_words() != 0 && x.words().len().min(y.words().len()) > 2 {
-                let mut words = self.spare.take();
+                let mut words = self.spare.0.take();
                 // Keep the temporary normalized even if validation fails.
                 if words.capacity() >= 3 {
                     words.extend_from_slice(&[0, 0, 1]);

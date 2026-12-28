@@ -5,13 +5,25 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 use alloc::vec::Vec;
+use ruvex_memory::Reserve;
 
 mod magnitude;
-mod storage;
+#[cfg(not(feature = "limb64"))]
+use ruvex_memory::words32 as storage;
+#[cfg(feature = "limb64")]
+use ruvex_memory::words64 as storage;
+impl From<ruvex_memory::Error> for Error {
+    fn from(e: ruvex_memory::Error) -> Self {
+        match e {
+            ruvex_memory::Error::Allocation => Self::Allocation,
+            _ => Self::Limit,
+        }
+    }
+}
 mod words;
 #[cfg(feature = "adaptive-cache")]
 pub type AdaptiveBlocks = ruvex_memory::AdaptivePool<Word>;
-pub use storage::{Block, BlockCache, BlockStorage, Blocks};
+pub use storage::{Block, BlockCache, BlockStorage, Blocks, Window};
 use storage::{Storage, Uncached, temporary};
 
 #[cfg(not(feature = "limb64"))]
@@ -203,9 +215,7 @@ impl BigInt {
 
     pub fn magnitude_words(&self) -> Result<Vec<u32>, Error> {
         let mut result = Vec::new();
-        result
-            .try_reserve_exact(self.width as usize)
-            .map_err(|_| Error::Allocation)?;
+        result.reserve_additional(self.width as usize)?;
         let neg = self.is_negative();
         let mut carry = neg;
         for &word in self.signed() {

@@ -17,6 +17,31 @@ def cargo(*args, **kwargs):
                           cwd=ROOT, check=True, **kwargs)
 
 
+# Check production sources, including ops. Test fixtures may implement host
+# callbacks but the library must never allocate a private cache or allocator.
+RUNTIME_ONLY = re.compile(
+    r"\b(?:struct|enum|trait)\s+(?:BlockCache|BlockStorage|StoragePolicy|"
+    r"BufferStack|Scratch|Workspace|Snapshot|Slots|Vacancies|Bitmap|Cache|"
+    r"AdaptivePool|PagedVec|OrderedIndex|Index|Bin|Lease|PagePool)\b"
+    r"|\.\s*(?:try_)?reserve(?:_exact)?\s*\("
+    r"|\b(?:Vec\s*::\s*with_capacity|Box\s*::\s*new)\s*\("
+    r"|\b(?:impl\s+(?:\w+::)*BlockStorage\s+for|thread_local|global_allocator)\b"
+)
+
+
+def check_ownership(path, text):
+    relative = path.relative_to(ROOT)
+    if relative.parts[0] not in ("types", "ops") or "src" not in relative.parts:
+        return
+    if relative.as_posix() == "types/magnitude/src/stages.rs":
+        return  # Test-only timing diagnostics.
+    source = re.split(r"(?m)^#\[cfg\(test\)\]\s*mod tests\s*\{", text, maxsplit=1)[0]
+    source = re.sub(r"//[^\n]*", "", source)
+    match = RUNTIME_ONLY.search(source)
+    if match:
+        raise ValueError(f"Runtime ownership in {relative}: {match.group()}")
+
+
 def graph():
     result = cargo("metadata", "--format-version=1", "--all-features",
                    stdout=subprocess.PIPE)
@@ -43,6 +68,7 @@ def graph():
                 raise ValueError(f"External source for {name}: {target['name']}")
         for source in dirs[name].rglob("*.rs"):
             text = source.read_text(encoding="utf8")
+            check_ownership(source, text)
             for path in re.findall(r'(?:#\[\s*path\s*=|include!\s*\()\s*"([^"]+)"', text):
                 if not (source.parent / path).resolve().is_relative_to(dirs[name]):
                     raise ValueError(f"External source included by {source.name}: {path}")

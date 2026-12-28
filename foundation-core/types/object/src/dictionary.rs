@@ -54,48 +54,7 @@ impl Cursor {
     }
 }
 
-// A small index fits in the space of a Vec. Slot numbers are one-based.
-// Compaction only moves slots downward. Growth must widen the index before
-// publishing a slot that cannot fit, even when the row has few names.
-const LOCAL_SLOTS: usize = if usize::BITS >= 64 { 8 } else { 4 };
-enum Slots {
-    Small([u16; LOCAL_SLOTS]),
-    Spilled(Vec<u32>),
-}
-impl Default for Slots {
-    fn default() -> Self {
-        Self::Small([0; LOCAL_SLOTS])
-    }
-}
-impl Slots {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Small(_) => LOCAL_SLOTS,
-            Self::Spilled(v) => v.len(),
-        }
-    }
-    #[inline]
-    fn at(&self, i: usize) -> u32 {
-        match self {
-            Self::Small(a) => u32::from(a[i]),
-            Self::Spilled(v) => v[i],
-        }
-    }
-    #[inline]
-    fn put(&mut self, i: usize, slot: u32) {
-        match self {
-            Self::Small(a) => a[i] = u16::try_from(slot).expect("narrow slot"),
-            Self::Spilled(v) => v[i] = slot,
-        }
-    }
-    fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Small(_) => 0,
-            Self::Spilled(v) => bytes(v),
-        }
-    }
-}
+use ruvex_storage::slots::{Buckets as Slots, NARROW as LOCAL_SLOTS};
 struct Row {
     buckets: Slots,
     start: Cursor,
@@ -131,7 +90,7 @@ fn index(slot: u32) -> usize {
 
 fn vacant(buckets: &Slots, mut pos: usize) -> usize {
     while buckets.at(pos) != 0 {
-        pos = (pos + 1) & (buckets.len() - 1);
+        pos = (pos + 1) & (buckets.width() - 1);
     }
     pos
 }
@@ -226,7 +185,7 @@ impl Row {
                 space.resize(capacity, 0);
                 Slots::Spilled(space)
             };
-        let capacity = buckets.len();
+        let capacity = buckets.width();
         let shift = ((capacity - 1) as u64).leading_zeros() as u8;
         for (i, key) in self.order(links) {
             buckets.put(vacant(&buckets, key.start(shift)), i as u32 + 1);
@@ -240,7 +199,7 @@ impl Row {
     // Move a slot precisely when the hole is on its path from home.
     fn erase(&mut self, links: &[Link<'_>], mut hole: usize) {
         let buckets = &mut self.buckets;
-        let mask = buckets.len() - 1;
+        let mask = buckets.width() - 1;
         let mut pos = (hole + 1) & mask;
         while buckets.at(pos) != 0 {
             let slot = buckets.at(pos);
@@ -275,7 +234,7 @@ impl<'d> Probe<'_, 'd> {
             if slot == 0 || self.links[index(slot)].key == Some(key) {
                 return (pos, slot);
             }
-            pos = (pos + 1) & (buckets.len() - 1);
+            pos = (pos + 1) & (buckets.width() - 1);
         }
     }
     #[inline]
@@ -801,7 +760,7 @@ impl<'d, L: Layout<'d>> Dictionary<'d, L> {
                 link.prev = target;
                 cursor.advance(link);
             }
-            for pos in 0..row.buckets.len() {
+            for pos in 0..row.buckets.width() {
                 let slot = row.buckets.at(pos);
                 if slot != 0 {
                     row.buckets.put(pos, space.links[index(slot)].prev + 1);
@@ -847,7 +806,7 @@ impl<'d, L: Layout<'d>> Dictionary<'d, L> {
             // touch every historical hole before reaching a usable one.
             let mut vacancy = 0;
             self.rows.retain_mut(|_, row| {
-                for pos in 0..row.buckets.len() {
+                for pos in 0..row.buckets.width() {
                     let slot = row.buckets.at(pos);
                     if slot <= end {
                         continue;
@@ -939,7 +898,7 @@ impl<'d, L: Layout<'d>> Edit<'_, 'd, L> {
             return Err(Error::Limit);
         }
         let capacity = Index::capacity_for(total)?;
-        if capacity > self.row.buckets.len() {
+        if capacity > self.row.buckets.width() {
             self.row.resize(&self.space.links, capacity)?;
         }
         Ok(())
@@ -998,7 +957,7 @@ impl<'d, L: Layout<'d>> Edit<'_, 'd, L> {
         }
         // Hysteresis bounds spare buckets when a fixed property budget
         // migrates across receivers. Shrink before changing visible state.
-        if row.buckets.len() > LOCAL_SLOTS && row.len as usize <= row.buckets.len() >> 3 {
+        if row.buckets.width() > LOCAL_SLOTS && row.len as usize <= row.buckets.width() >> 3 {
             row.resize(&self.space.links, Index::capacity_for(row.len as usize)?)?;
             pos = row.locate(&self.space.links, key).0;
         }
@@ -1023,17 +982,13 @@ impl<'d, L: Layout<'d>> Space<'d, L> {
     fn grow(&mut self) -> Result<(), Error> {
         let n = self.links.len();
         let limit = self.limit as usize;
-        let end = n.saturating_mul(2).max(4).min(limit);
+        let end = ruvex_memory::next_capacity(n, 4, limit);
         let pair = size_of::<Link<'d>>() + size_of::<L::Cell>();
-        if self.extra_slots != 0 && n >= (16 * 1024usize).div_ceil(pair) {
-            let ahead = end.saturating_mul(2).min(limit);
-            if ahead > end
-                && ahead - end <= self.extra_slots as usize
-                && reserve(&mut self.links, ahead).is_ok()
-                && self.values.reserve_cells(ahead).is_ok()
-            {
-                return Ok(());
-            }
+        if let Some(ahead) = ruvex_memory::lookahead(end, n, pair, self.extra_slots as usize, limit)
+            && reserve(&mut self.links, ahead).is_ok()
+            && self.values.reserve_cells(ahead).is_ok()
+        {
+            return Ok(());
         }
         reserve(&mut self.links, end)?;
         self.values.reserve_cells(end)
@@ -1053,7 +1008,7 @@ impl<'d, L: Layout<'d>> Space<'d, L> {
             return Err(Error::Limit);
         }
         let width = row.len as usize + 1;
-        if width + width.div_ceil(2) > row.buckets.len() {
+        if width + width.div_ceil(2) > row.buckets.width() {
             row.resize(&self.links, Index::capacity_for(width)?)?;
             // Resizing preserves membership. The original miss is still
             // valid, so probing a second time needs only bucket occupancy.

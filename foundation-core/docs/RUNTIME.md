@@ -42,16 +42,14 @@ with a shared idle budget, and pooled construction with standalone containers.
   padding the unused suffix privately. Otherwise copy just the written prefix
   under the destination limits. A compact descriptor can still allocate.
   Both overflow types use the same commit path and charging rules.
-* The [signed integer owner](../types/bigint/src/storage.rs) selects the bin counts
+* The [Runtime word store](../runtime/memory/src/owned.rs) supplies the bin counts
   and release policy. Independent results have no borrow of a page owner.
   The default bins retain at most 3,328 payload bytes in total (24, 12, 8 and
   3 blocks of 32, 64, 128 and 256 bytes). The optional batch policy retains
   up to 30,720 bytes. Both exclude fixed headers and live allocations.
-* The standalone identity facade and the [kernel codec](../runtime/identity/src/identity.rs)
-  compile the same source with distinct nominal types. This keeps payload
-  recovery private. Do not mix handles from these two boundaries. The paged
-  identity directory checks liveness. A scratch slot instead enforces unique
-  ownership by construction.
+* The [identity codec](../runtime/identity/src/identity.rs) provides a single
+  nominal type for consumers in a domain. The paged directory checks
+  liveness. Scratch slots enforce unique ownership by construction.
 * The ordered index uses multiply-high reduction on the low 32 hash bits and
   checks the full hash before owner equality. Insertion and removal are
   expected constant time, linear under collisions. Growth requires a full

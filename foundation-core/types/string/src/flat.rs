@@ -1,5 +1,5 @@
 use crate::{Error, View};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use core::{
     cmp::Ordering,
     hash::{Hash, Hasher},
@@ -47,70 +47,7 @@ enum Repr {
 pub struct Flat(Repr);
 const _: () = assert!(size_of::<Flat>() == 24);
 
-// Only slice iterators reach the output. Their exact element counts are
-// checked against the remaining reservation before either kind of write.
-enum Output<T, const N: usize> {
-    Tiny([T; N]),
-    Payload(Vec<T>),
-}
-
-impl<T: Copy + Default, const N: usize> Output<T, N> {
-    fn new(len: usize, limits: Limits) -> Result<Self, Error> {
-        if len <= N {
-            return Ok(Self::Tiny([T::default(); N]));
-        }
-        limits.check_payload::<T>(len)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
-        // Exact capacity avoids a shrink allocation in into_boxed_slice.
-        if data.capacity() != len {
-            return Err(Error::Allocation);
-        }
-        Ok(Self::Payload(data))
-    }
-
-    #[inline]
-    fn copy(&mut self, start: usize, source: &[T]) {
-        match self {
-            Self::Tiny(data) => data[start..start + source.len()].copy_from_slice(source),
-            Self::Payload(data) => data.extend_from_slice(source),
-        }
-    }
-
-    #[inline]
-    fn convert<S: Copy>(&mut self, start: usize, source: &[S], map: impl Fn(S) -> T) {
-        let units = source.iter().copied().map(map);
-        match self {
-            Self::Tiny(data) => {
-                for (dst, unit) in data[start..start + source.len()].iter_mut().zip(units) {
-                    *dst = unit;
-                }
-            }
-            Self::Payload(data) => data.extend(units),
-        }
-    }
-}
-
-/// A cloned iterator can share state. Check the second traversal at each
-/// chunk boundary and publish only after the reserved length is filled.
-fn write_chunks<'a>(
-    len: usize,
-    chunks: impl Iterator<Item = View<'a>>,
-    mut write: impl FnMut(usize, View<'a>) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mut offset = 0;
-    for chunk in chunks {
-        if chunk.len() > len - offset {
-            return Err(Error::Invalid);
-        }
-        write(offset, chunk)?;
-        offset += chunk.len();
-    }
-    if offset != len {
-        return Err(Error::Invalid);
-    }
-    Ok(())
-}
+use ruvex_memory::{Output, OutputData};
 
 impl Flat {
     /// Choose the narrowest representation that preserves every unit.
@@ -153,37 +90,35 @@ impl Flat {
             latin1 = latin1 && part.fits_latin1();
         }
         let repr = if latin1 {
-            let mut output = Output::new(len, limits)?;
-            write_chunks(len, chunks, |offset, chunk| {
+            let mut output = Output::new(len, limits.payload_bytes)?;
+            for chunk in chunks {
                 match chunk {
-                    View::Latin1(bytes) => output.copy(offset, bytes),
+                    View::Latin1(bytes) => output.copy(bytes),
                     View::Utf16(words) => {
                         // A changed iterator can introduce a wide unit after
                         // the first traversal. Never silently truncate it.
                         if !chunk.fits_latin1() {
                             return Err(Error::Invalid);
                         }
-                        output.convert(offset, words, |unit| unit as u8);
+                        output.convert(words, |unit| unit as u8)
                     }
-                }
-                Ok(())
-            })?;
-            match output {
-                Output::Tiny(data) => Repr::TinyLatin1(len as u8, data),
-                Output::Payload(data) => Repr::Latin1(data.into_boxed_slice()),
+                }?
+            }
+            match output.finish()? {
+                OutputData::Tiny(data) => Repr::TinyLatin1(len as u8, data),
+                OutputData::Payload(data) => Repr::Latin1(data.into_boxed_slice()),
             }
         } else {
-            let mut output = Output::new(len, limits)?;
-            write_chunks(len, chunks, |offset, chunk| {
+            let mut output = Output::new(len, limits.payload_bytes)?;
+            for chunk in chunks {
                 match chunk {
-                    View::Latin1(bytes) => output.convert(offset, bytes, u16::from),
-                    View::Utf16(words) => output.copy(offset, words),
-                }
-                Ok(())
-            })?;
-            match output {
-                Output::Tiny(data) => Repr::TinyUtf16(len as u8, data),
-                Output::Payload(data) => Repr::Utf16(data.into_boxed_slice()),
+                    View::Latin1(bytes) => output.convert(bytes, u16::from),
+                    View::Utf16(words) => output.copy(words),
+                }?
+            }
+            match output.finish()? {
+                OutputData::Tiny(data) => Repr::TinyUtf16(len as u8, data),
+                OutputData::Payload(data) => Repr::Utf16(data.into_boxed_slice()),
             }
         };
         Ok(Self(repr))

@@ -8,6 +8,16 @@ import modules
 
 
 class ModuleTests(unittest.TestCase):
+    def test_consumer_storage_policy(self):
+        for folder in ("types/example", "ops"):
+            path = modules.ROOT / folder / "src/lib.rs"
+            for source in ("pub struct BlockCache<T> {}", "enum Slots {}", "v.try_reserve_exact(3)",
+                           "v.reserve(9)", "Vec::with_capacity(8)", "Box::new(data)"):
+                with self.assertRaisesRegex(ValueError, "Runtime ownership"):
+                    modules.check_ownership(path, source)
+            modules.check_ownership(path, "use ruvex_memory::BufferStack;")
+        modules.check_ownership(modules.ROOT / "runtime/memory/src/lib.rs", "struct Scratch;")
+
     def test_prerequisites_first(self):
         self.assertEqual(list(modules.order({"upper": {"lower"}, "lower": set()})),
                          ["lower", "upper"])

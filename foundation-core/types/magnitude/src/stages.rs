@@ -48,31 +48,31 @@ fn magnitude_stages() {
         scratch.recycle(held);
         let capacity = scratch.retained_words();
         let pooled = measure(|| {
-            let buf = black_box(&mut scratch).take();
+            let buf = black_box(&mut scratch.0).take();
             let cap = black_box(buf.capacity());
             // Return an empty allocation directly, without forming a noncanonical integer.
-            scratch.put_buffer(buf);
+            scratch.0.put_buffer(buf);
             cap as u32
         });
         assert_eq!(pooled.1, (capacity as u32).wrapping_mul(RUNS as u32));
         let raw_copy = measure(|| {
-            let mut buf = scratch.take();
+            let mut buf = scratch.0.take();
             let words = black_box(source);
             buf.try_reserve_exact(words.len()).unwrap();
             buf.extend_from_slice(words);
             let low = black_box(&buf)[0];
-            scratch.put_buffer(buf);
+            scratch.0.put_buffer(buf);
             low
         });
         assert_eq!(raw_copy.1, direct.1);
         let raw_and = measure(|| {
-            let mut buf = scratch.take();
+            let mut buf = scratch.0.take();
             let a = black_box(source);
             let b = black_box(y.words());
             buf.try_reserve_exact(a.len()).unwrap();
             buf.extend(a.iter().zip(b).map(|(x, y)| x & y));
             let low = black_box(&buf)[0];
-            scratch.put_buffer(buf);
+            scratch.0.put_buffer(buf);
             low
         });
         let copy = measure(|| {
@@ -122,7 +122,7 @@ fn magnitude_ownership_stages() {
             for pass in 0..=RUNS / LIVE {
                 let start = Instant::now();
                 for slot in &mut batch {
-                    let mut v = if pooled { pool.take() } else { Vec::new() };
+                    let mut v = if pooled { pool.0.take() } else { Vec::new() };
                     v.try_reserve_exact(width).unwrap();
                     *slot = v;
                 }
@@ -139,11 +139,11 @@ fn magnitude_ownership_stages() {
                 for slot in &mut batch {
                     let v = core::mem::take(slot);
                     if pooled {
-                        pool.put_buffer(v);
+                        pool.0.put_buffer(v);
                     }
                 }
                 let end = Instant::now();
-                assert_eq!(pool.len, if pooled { LIVE } else { 0 });
+                assert_eq!(pool.0.count(), if pooled { LIVE } else { 0 });
                 if pass != 0 {
                     ns[0] += (acquired - start).as_nanos();
                     ns[1] += (filled - acquired).as_nanos();

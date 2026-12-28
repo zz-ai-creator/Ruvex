@@ -375,13 +375,12 @@ impl<'d> Store<'d> {
             return Err(Error::Limit);
         }
         if self.atoms as usize >= self.buckets.len() {
-            let wanted = (self.buckets.len() * 2)
-                .max(4)
-                .min((self.budget.atoms as usize).next_power_of_two());
-            self.buckets
-                .try_reserve_exact(wanted - self.buckets.len())
-                .map_err(|_| Error::Allocation)?;
-            self.buckets.resize(wanted, None);
+            let wanted = ruvex_memory::next_capacity(
+                self.buckets.len(),
+                4,
+                (self.budget.atoms as usize).next_power_of_two(),
+            );
+            ruvex_memory::ensure_len(&mut self.buckets, wanted, None)?;
             self.rebuild(false);
         }
         Ok(())

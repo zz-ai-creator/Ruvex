@@ -9,7 +9,8 @@ license-file.workspace = true
 workspace = true
 
 [features]
-diagnostic-general = ["ruvex-number/diagnostic-general"]
+diagnostic-general = ["ruvex-memory/diagnostic-general", "ruvex-number/diagnostic-general"]
 
 [dependencies]
+ruvex-memory.workspace = true
 ruvex-number.workspace = true

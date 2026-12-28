@@ -1,14 +1,11 @@
-//! Ownership and bounded idle storage. No arithmetic or operand inspection.
-use crate::{Error, Word};
-use alloc::vec::Vec;
-use ruvex_memory::Bin;
+use crate::{Bin, Error, Scratch};
 
 const UNIT: usize = size_of::<Word>();
 const SMALL: usize = 16 / UNIT;
 const MIN: usize = 32 / UNIT;
 const MAX: usize = 256 / UNIT;
 
-pub type Block = ruvex_memory::Block<Word>;
+pub type Block = crate::Block<Word>;
 
 /// Hosts may discard an idle block, including during teardown or reentry.
 /// The returning thread can differ from the allocating thread. Requests
@@ -18,8 +15,10 @@ pub trait BlockStorage {
     fn recycle(block: Block);
 }
 
-/// Same four payload capacities and retention counts for either word width.
+/// Compact default for short overlapping lifetimes, independent of element width.
 pub type Blocks = BlockCache<24, 12, 8, 3>;
+/// Explicit host-selected live window. Each class can retain up to N returns.
+pub type Window<const N: usize> = BlockCache<N, N, N, N>;
 
 /// Host-selected limits on idle slots in the 32, 64, 128 and 256 byte bins.
 /// Each slot costs one pointer. Active results never consume the idle budget.
@@ -77,7 +76,7 @@ impl<const A: usize, const B: usize, const C: usize, const D: usize> BlockCache<
     }
 }
 
-pub(super) struct Uncached;
+pub struct Uncached;
 impl BlockStorage for Uncached {
     fn take(_: usize) -> Option<Block> {
         None
@@ -87,22 +86,24 @@ impl BlockStorage for Uncached {
 
 // The callback is bound by the new owner on every acquisition. An operand
 // has no reference to the host. Spare words are private even after reuse.
-pub(super) enum Storage {
+enum Payload {
     Inline([Word; SMALL]),
     Heap(Block, fn(Block)),
 }
 
+/// Unpublished storage. Only the initialized logical prefix belongs to the caller.
+pub struct Storage(Payload);
 impl Storage {
     #[inline]
-    pub(super) fn acquire<H: BlockStorage>(size: usize) -> Result<Self, Error> {
+    pub fn acquire<H: BlockStorage>(size: usize) -> Result<Self, Error> {
         if size <= SMALL {
-            return Ok(Self::Inline([0; SMALL]));
+            return Ok(Self(Payload::Inline([0; SMALL])));
         }
         if size <= MAX
             && let Some(block) = H::take(size)
             && block.as_slice().len() >= size
         {
-            return Ok(Self::Heap(block, H::recycle));
+            return Ok(Self(Payload::Heap(block, H::recycle)));
         }
         Self::allocate(size, H::recycle)
     }
@@ -115,14 +116,14 @@ impl Storage {
             (size, drop::<Block> as fn(Block))
         };
         let block = Block::try_new(capacity).map_err(|_| Error::Allocation)?;
-        Ok(Self::Heap(block, release))
+        Ok(Self(Payload::Heap(block, release)))
     }
 
     /// The writer has already initialized the whole requested slice.
     /// For a cancellation that fits inline, simply move the first full
     /// inline block. Only the canonical prefix can ever be read.
     #[inline]
-    pub(super) fn compact(&mut self, requested: usize, used: usize) {
+    pub fn compact(&mut self, requested: usize, used: usize) {
         if requested > SMALL && used <= SMALL {
             self.move_inline();
         }
@@ -130,29 +131,31 @@ impl Storage {
 
     #[inline(never)]
     fn move_inline(&mut self) {
-        *self = Self::Inline(*self.read().first_chunk::<SMALL>().unwrap());
+        *self = Self(Payload::Inline(
+            *self.read().first_chunk::<SMALL>().unwrap(),
+        ));
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Inline(_) => 0,
-            Self::Heap(block, _) => block.as_slice().len() * UNIT,
+    pub fn retained_bytes(&self) -> usize {
+        match &self.0 {
+            Payload::Inline(_) => 0,
+            Payload::Heap(block, _) => block.as_slice().len() * UNIT,
         }
     }
 
     #[inline]
-    pub(super) fn read(&self) -> &[Word] {
-        match self {
-            Self::Inline(data) => data,
-            Self::Heap(block, _) => block.as_slice(),
+    pub fn read(&self) -> &[Word] {
+        match &self.0 {
+            Payload::Inline(data) => data,
+            Payload::Heap(block, _) => block.as_slice(),
         }
     }
 
     #[inline]
-    pub(super) fn write(&mut self, size: usize) -> &mut [Word] {
-        match self {
-            Self::Inline(data) => &mut data[..size],
-            Self::Heap(block, _) => &mut block.as_mut_slice()[..size],
+    pub fn write(&mut self, size: usize) -> &mut [Word] {
+        match &mut self.0 {
+            Payload::Inline(data) => &mut data[..size],
+            Payload::Heap(block, _) => &mut block.as_mut_slice()[..size],
         }
     }
 }
@@ -160,25 +163,17 @@ impl Storage {
 impl Drop for Storage {
     #[inline]
     fn drop(&mut self) {
-        if let Self::Heap(block, release) = self {
+        if let Payload::Heap(block, release) = &mut self.0 {
             release(block.take());
         }
     }
 }
 
-/// Small division temporaries are stack-local. The uncommon overflow case
-/// uses exactly the requested capacity and does not evict live result blocks.
-pub(super) fn temporary<T>(
+/// Temporary storage does not evict independently owned results.
+#[inline]
+pub fn temporary<R, E: From<Error>>(
     n: usize,
-    use_words: impl FnOnce(&mut [Word]) -> Result<T, Error>,
-) -> Result<T, Error> {
-    const LOCAL: usize = 256 / UNIT;
-    if n <= LOCAL {
-        use_words(&mut [0; LOCAL][..n])
-    } else {
-        let mut v = Vec::new();
-        v.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
-        v.resize(n, 0);
-        use_words(&mut v)
-    }
+    run: impl FnOnce(&mut [Word]) -> Result<R, E>,
+) -> Result<R, E> {
+    Scratch::<Word, MAX>::exact(n, run)
 }

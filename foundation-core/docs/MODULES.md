@@ -2,6 +2,10 @@
 
 [Component index](../README.md) · [Storage measurements](REUSE.md) · [Signed words](../types/bigint/README.md)
 
+[Consumer contracts](CONSUMERS.md) track which Runtime library owns each
+storage policy. The module check also rejects direct fallible reservations,
+private pools and host recycling callbacks in type and operator code.
+
 ## Dependency direction
 
 The directory table is relative to the Foundations workspace. Its lockfile and

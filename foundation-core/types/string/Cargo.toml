@@ -9,8 +9,9 @@ license-file.workspace = true
 workspace = true
 
 [features]
-diagnostic-general = ["ruvex-identity/diagnostic-general", "ruvex-sequence/diagnostic-general"]
+diagnostic-general = ["ruvex-memory/diagnostic-general", "ruvex-identity/diagnostic-general", "ruvex-sequence/diagnostic-general"]
 
 [dependencies]
+ruvex-memory.workspace = true
 ruvex-identity.workspace = true
 ruvex-sequence.workspace = true

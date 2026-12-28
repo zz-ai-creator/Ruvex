@@ -127,103 +127,9 @@ pub struct Shape<'d> {
     domain: PhantomData<Local<'d>>,
 }
 
-// The immutable prefix owns the length. Only the prefix's slots are live.
-// Slot identifiers use the existing small vector footprint. The actual
-// values remain in the shared column that owns all numeric escape rows.
-#[cfg(target_pointer_width = "64")]
-const LOCAL_SLOTS: usize = 4;
-#[cfg(not(target_pointer_width = "64"))]
-const LOCAL_SLOTS: usize = 2;
-enum Slots {
-    Inline { ids: [u32; LOCAL_SLOTS] },
-    Spilled(Vec<u32>),
-}
-impl Default for Slots {
-    fn default() -> Self {
-        Self::Inline {
-            ids: [0; LOCAL_SLOTS],
-        }
-    }
-}
-impl core::ops::Deref for Slots {
-    type Target = [u32];
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Inline { ids } => ids,
-            Self::Spilled(ids) => ids,
-        }
-    }
-}
-impl core::ops::DerefMut for Slots {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Inline { ids } => ids,
-            Self::Spilled(ids) => ids,
-        }
-    }
-}
-impl Slots {
-    #[inline]
-    fn ensure_one(&mut self, len: usize, limit: u32) -> Result<(), Error> {
-        match self {
-            Self::Inline { .. } if len < LOCAL_SLOTS => Ok(()),
-            Self::Inline { ids, .. } => {
-                let mut next = Vec::new();
-                reserve(&mut next, (LOCAL_SLOTS * 2).min(limit as usize))?;
-                next.extend_from_slice(ids);
-                *self = Self::Spilled(next);
-                Ok(())
-            }
-            Self::Spilled(ids) => reserve_one(ids, limit),
-        }
-    }
-    #[inline]
-    fn push(&mut self, len: usize, slot: u32) {
-        match self {
-            Self::Inline { ids } => ids[len] = slot,
-            Self::Spilled(ids) => ids.push(slot),
-        }
-    }
-    fn compact_after(&self, pos: usize) -> Result<Option<Self>, Error> {
-        let Self::Spilled(ids) = self else {
-            return Ok(None);
-        };
-        let n = ids.len() - 1;
-        // Shrink well below the overflow boundary, so a repeated insertion
-        // and deletion at that boundary never keeps reallocating.
-        if n.saturating_mul(4) >= ids.capacity() {
-            return Ok(None);
-        }
-        if n <= LOCAL_SLOTS {
-            let mut local = [0; LOCAL_SLOTS];
-            local[..pos].copy_from_slice(&ids[..pos]);
-            local[pos..n].copy_from_slice(&ids[pos + 1..]);
-            return Ok(Some(Self::Inline { ids: local }));
-        }
-        let mut next = Vec::new();
-        reserve(&mut next, n)?;
-        next.extend_from_slice(&ids[..pos]);
-        next.extend_from_slice(&ids[pos + 1..]);
-        Ok(Some(Self::Spilled(next)))
-    }
-    fn remove(&mut self, len: usize, pos: usize) {
-        match self {
-            Self::Inline { ids } => ids.copy_within(pos + 1..len, pos),
-            Self::Spilled(ids) => {
-                ids.remove(pos);
-            }
-        }
-    }
-    fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Inline { .. } => 0,
-            Self::Spilled(ids) => bytes(ids),
-        }
-    }
-}
-
+#[cfg(test)]
+use ruvex_storage::slots::LOCAL_SLOTS;
+use ruvex_storage::slots::Slots;
 #[derive(Default)]
 struct Record {
     shape: u32,
@@ -231,172 +137,11 @@ struct Record {
     slots: Slots,
 }
 
-// Store one-based insertion positions. Zero terminates every probe since
-// immutable shapes have no tombstones and every table has a vacant bucket.
-// Width depends solely on the number of distinct positions to represent.
-// Cache the high-bit shift beside the width tag. It is invariant while
-// the bucket count stays fixed, including during appends and deletion repair.
-enum Index {
-    Byte(Vec<u8>, u8),
-    Short(Vec<u16>, u8),
-    Word(Vec<u32>, u8),
-}
-
-impl Default for Index {
-    fn default() -> Self {
-        Self::Byte(Vec::new(), 0)
-    }
-}
-
-impl Index {
-    #[inline(always)]
-    fn find<'d>(&self, keys: &[Key<'d>], key: Key<'d>) -> Option<usize> {
-        if keys.is_empty() {
-            return None;
-        }
-        match self {
-            Index::Byte(v, shift) => Index::probe(v, keys, key, *shift),
-            Index::Short(v, shift) => Index::probe(v, keys, key, *shift),
-            Index::Word(v, shift) => Index::probe(v, keys, key, *shift),
-        }
-    }
-
-    fn capacity_for(len: usize) -> Result<usize, Error> {
-        ruvex_table::compact::capacity(len).ok_or(Error::Limit)
-    }
-
-    fn new(keys: &[Key<'_>]) -> Result<Self, Error> {
-        if keys.is_empty() {
-            return Ok(Self::default());
-        }
-        let capacity = Self::capacity_for(keys.len())?;
-        let shift = ((capacity - 1) as u64).leading_zeros() as u8;
-        if keys.len() <= u8::MAX as usize {
-            Self::build(keys, capacity).map(|v| Self::Byte(v, shift))
-        } else if keys.len() <= u16::MAX as usize {
-            Self::build(keys, capacity).map(|v| Self::Short(v, shift))
-        } else {
-            Self::build(keys, capacity).map(|v| Self::Word(v, shift))
-        }
-    }
-
-    // Deleting at the tip preserves the hash mask unless the table shrinks.
-    // Copy the dense position vector once and repair only the affected
-    // cluster. Rebuild on a width or capacity change. The parent table is
-    // immutable, including when allocating the child fails.
-    fn without(&self, keys: &[Key<'_>], removed: Key<'_>, pos: usize) -> Result<Self, Error> {
-        let capacity = Self::capacity_for(keys.len())?;
-        match self {
-            Self::Byte(v, shift) if v.len() == capacity => {
-                Self::erase(v, keys, removed, pos).map(|v| Self::Byte(v, *shift))
-            }
-            Self::Short(v, shift) if v.len() == capacity && keys.len() > u8::MAX as usize => {
-                Self::erase(v, keys, removed, pos).map(|v| Self::Short(v, *shift))
-            }
-            Self::Word(v, shift) if v.len() == capacity && keys.len() > u16::MAX as usize => {
-                Self::erase(v, keys, removed, pos).map(|v| Self::Word(v, *shift))
-            }
-            _ => Self::new(keys),
-        }
-    }
-
-    fn erase<T>(
-        parent: &[T],
-        keys: &[Key<'_>],
-        removed: Key<'_>,
-        pos: usize,
-    ) -> Result<Vec<T>, Error>
-    where
-        T: Copy + Ord + From<u8> + Into<u32> + TryFrom<usize> + core::ops::Sub<Output = T>,
-    {
-        let old = T::try_from(pos + 1).map_err(|_| Error::Limit)?;
-        let mask = parent.len() - 1;
-        let mut hole = removed.bucket(mask);
-        while parent[hole] != old {
-            if parent[hole] == T::from(0) {
-                return Err(Error::Invalid);
-            }
-            hole = (hole + 1) & mask;
-        }
-        let mut table = Vec::new();
-        reserve(&mut table, parent.len())?;
-        table.extend(parent.iter().map(|&v| v - T::from(u8::from(v > old))));
-        // Backward shift in cyclic probe order. A key moves only across
-        // buckets it passed during insertion. Any later key needing the
-        // vacated bucket must also have passed the moved key. Thus a lookup
-        // in an older prefix can still stop at the first newer position.
-        let mut scan = (hole + 1) & mask;
-        while table[scan] != T::from(0) {
-            let key = keys[table[scan].into() as usize - 1];
-            let home = key.bucket(mask);
-            if (hole.wrapping_sub(home) & mask) < (scan.wrapping_sub(home) & mask) {
-                table[hole] = table[scan];
-                hole = scan;
-            }
-            scan = (scan + 1) & mask;
-        }
-        table[hole] = T::from(0);
-        Ok(table)
-    }
-
-    fn build<T: Copy + Default + Into<u32> + TryFrom<usize>>(
-        keys: &[Key<'_>],
-        capacity: usize,
-    ) -> Result<Vec<T>, Error> {
-        ruvex_table::compact::build(keys.len(), capacity, |i| keys[i].bucket(capacity - 1)).map_err(
-            |e| match e {
-                ruvex_table::GrowError::Invalid => Error::Limit,
-                ruvex_table::GrowError::Allocation => Error::Allocation,
-            },
-        )
-    }
-
-    #[inline(always)]
-    fn probe<'d, T: Copy + Into<u32>>(
-        buckets: &[T],
-        keys: &[Key<'d>],
-        key: Key<'d>,
-        shift: u8,
-    ) -> Option<usize> {
-        let mask = buckets.len() - 1;
-        debug_assert_eq!(shift as u32, (mask as u64).leading_zeros());
-        ruvex_table::compact::find(buckets, keys, &key, key.start(shift))
-    }
-
-    // Append only at a path tip. Rebuild when crossing a load or
-    // position-width boundary, never on a read from an earlier prefix.
-    fn accepts(&self, len: usize) -> bool {
-        let capacity = match self {
-            Self::Byte(v, _) if len <= u8::MAX as usize => v.len(),
-            Self::Short(v, _) if len <= u16::MAX as usize => v.len(),
-            Self::Word(v, _) => v.len(),
-            _ => return false,
-        };
-        len <= capacity && len.div_ceil(2) <= capacity - len
-    }
-    fn append(&mut self, key: Key<'_>, len: usize) {
-        fn add<T: Copy + Into<u32>>(v: &mut [T], k: Key<'_>, pos: T, shift: u8) {
-            let mask = v.len() - 1;
-            let mut i = k.start(shift);
-            while v[i].into() != 0 {
-                i = (i + 1) & mask;
-            }
-            v[i] = pos;
-        }
-        debug_assert!(self.accepts(len));
-        match self {
-            Self::Byte(v, shift) => add(v, key, len as u8, *shift),
-            Self::Short(v, shift) => add(v, key, len as u16, *shift),
-            Self::Word(v, shift) => add(v, key, len as u32, *shift),
-        }
-    }
-
-    fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Byte(v, _) => bytes(v),
-            Self::Short(v, _) => bytes(v),
-            Self::Word(v, _) => bytes(v),
-        }
+use ruvex_table::positions::Index;
+impl ruvex_table::positions::Identity for Key<'_> {
+    #[inline]
+    fn identity(self) -> u64 {
+        self.order()
     }
 }
 
@@ -584,27 +329,11 @@ impl<'d> Descriptor<'d> {
     }
 }
 
-fn bytes<T>(v: &Vec<T>) -> usize {
-    v.capacity() * size_of::<T>()
-}
-
+use ruvex_memory::bytes;
 fn reserve<T>(v: &mut Vec<T>, target: usize) -> Result<(), Error> {
-    ruvex_memory::reserve_to(v, target, usize::MAX).map_err(|e| match e {
-        ruvex_memory::Error::Limit => Error::Limit,
-        _ => Error::Allocation,
-    })
+    ruvex_memory::reserve_to(v, target, usize::MAX)
 }
-
-fn reserve_one<T>(v: &mut Vec<T>, limit: u32) -> Result<(), Error> {
-    let n = v.len();
-    if n >= limit as usize {
-        return Err(Error::Limit);
-    }
-    if n == v.capacity() {
-        reserve(v, n.saturating_mul(2).max(1).min(limit as usize))?;
-    }
-    Ok(())
-}
+use ruvex_memory::reserve_one;
 
 // A failed value write must not consume a shape or publish an edge.
 enum PathUpdate<'d> {
@@ -1064,7 +793,7 @@ impl<'d, L: Layout<'d>> Objects<'d, L> {
             return Err(Error::Limit);
         }
         if values.full() || start == free.capacity() {
-            let end = start.saturating_mul(2).max(4).min(limit as usize);
+            let end = ruvex_memory::next_capacity(start, 4, limit as usize);
             reserve(free, end)?;
             values.reserve_cells(end)?;
         }

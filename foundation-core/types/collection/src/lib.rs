@@ -124,13 +124,7 @@ impl<'d, C: Slot<'d>> Cells<'d, C> {
     }
 
     fn grow(&mut self, count: usize) -> Result<(), Error> {
-        if count > self.words.len() {
-            self.words
-                .try_reserve_exact(count - self.words.len())
-                .map_err(|_| Error::Allocation)?;
-            self.words.resize(count, C::EMPTY);
-        }
-        Ok(())
+        ruvex_memory::ensure_len(&mut self.words, count, C::EMPTY)
     }
 
     #[inline]
@@ -236,15 +230,7 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
     // budget still permits small tables. The final growth may be less than
     // a doubling when any one allocation reaches the platform byte limit.
     fn growth(rows: usize, limit: usize, max_bytes: usize) -> Result<(usize, usize), Error> {
-        let ceiling = limit
-            .min(max_bytes / ROW_BYTES)
-            .min(max_bytes / size_of::<L::Cell>() / Self::STRIDE);
-        if rows >= ceiling {
-            return Err(Error::Limit);
-        }
-        let target = rows.saturating_mul(2).max(1).min(ceiling);
-        let cells = target.checked_mul(Self::STRIDE).ok_or(Error::Limit)?;
-        Ok((target, cells))
+        ruvex_memory::row_growth::<L::Cell>(rows, limit, max_bytes, ROW_BYTES, Self::STRIDE)
     }
 
     fn matches(
@@ -284,6 +270,19 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
         Ok(self.find(ctx, key, hash(ctx, key)?)?.is_some())
     }
 
+    // Keep allocation, rehash and payload growth outside ordinary updates.
+    #[inline(never)]
+    fn grow_rows(&mut self) -> Result<(), Error> {
+        let (target, cells) = Self::growth(self.index.len(), self.limit, isize::MAX as usize)?;
+        self.cells.grow(
+            cells.max((32 / size_of::<L::Cell>()).min(self.limit.saturating_mul(Self::STRIDE))),
+        )?;
+        self.index
+            .grow(target as u32)
+            .map_err(|_| Error::Allocation)?;
+        Ok(())
+    }
+
     fn insert(
         &mut self,
         ctx: &impl Context<'d>,
@@ -303,13 +302,7 @@ impl<'d, L: Layout<'d>, const PAIRS: bool> Ordered<'d, L, PAIRS> {
         }
 
         if self.index.is_full() {
-            let (target, cells) = Self::growth(self.index.len(), self.limit, isize::MAX as usize)?;
-            self.cells.grow(
-                cells.max((32 / size_of::<L::Cell>()).min(self.limit.saturating_mul(Self::STRIDE))),
-            )?;
-            self.index
-                .grow(target as u32)
-                .map_err(|_| Error::Allocation)?;
+            self.grow_rows()?;
         }
         self.index
             .append(hash, |slot| {

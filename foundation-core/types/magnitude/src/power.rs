@@ -1,6 +1,7 @@
 use super::blocks::{self, Cached, Plain, Policy};
 use super::{BigInt, Buffers, Digits, Error, Limits, inline_magnitude, multiply_words};
 use alloc::vec::Vec;
+use ruvex_memory::Reserve;
 
 // One read-only row per position within a word. All powers with the
 // same high word share suffixes. 16 KiB cover bit indices 64..=4095
@@ -121,7 +122,7 @@ impl BigInt {
             (Digits::Small(out), Digits::Small(pair)) => *out = pair,
             (slot, digits) => {
                 if let Digits::Large(words) = core::mem::replace(slot, digits) {
-                    pool.put_buffer(words);
+                    pool.0.put_buffer(words);
                 }
             }
         }
@@ -299,7 +300,7 @@ impl BigInt {
             for bit in (u32::from(!odd)..n.ilog2()).rev() {
                 limits.spend(input.len(), input.len(), 1)?;
                 let size = square_len(input, limits)?;
-                square_words(input, idle.space(size, pool)?);
+                square_words(input, idle.space(size, &mut pool.0)?);
                 (active, idle) = (idle, active);
                 input = active.words(size);
                 if bit != 0 && n >> bit & 1 != 0 {
@@ -320,7 +321,7 @@ impl BigInt {
             }
         })();
         for bank in &mut banks {
-            bank.recycle(pool);
+            bank.recycle(&mut pool.0);
         }
         result
     }
@@ -329,32 +330,25 @@ impl BigInt {
 // Cap inline scratch at 128 bytes per bank. Grow only after
 // charging the actual intermediate product, never from an exponent estimate.
 const LOCAL: usize = 32;
-#[derive(Default)]
-struct Scratch {
-    local: [u32; LOCAL],
-    heap: Vec<u32>,
-}
-impl Scratch {
-    fn recycle<const N: usize>(&mut self, pool: &mut Buffers<N>) {
-        if self.heap.capacity() != 0 {
-            pool.put_buffer(core::mem::take(&mut self.heap));
-        }
-    }
-
-    fn space<const N: usize>(
+type Scratch = ruvex_memory::Workspace<u32, LOCAL>;
+trait Product {
+    fn wide_product<const N: usize>(
         &mut self,
-        len: usize,
+        base: &[u32],
+        input: &[u32],
+        width: usize,
+        max: usize,
         pool: &mut Buffers<N>,
-    ) -> Result<&mut [u32], Error> {
-        if len <= LOCAL {
-            return Ok(&mut self.local[..len]);
-        }
-        if self.heap.capacity() == 0 {
-            self.heap = pool.take_initialized();
-        }
-        grow(&mut self.heap, len)?;
-        Ok(&mut self.heap)
-    }
+    ) -> Result<usize, Error>;
+    fn product<const N: usize>(
+        &mut self,
+        base: &[u32],
+        input: &[u32],
+        max: usize,
+        pool: &mut Buffers<N>,
+    ) -> Result<usize, Error>;
+}
+impl Product for Scratch {
     #[inline(always)]
     fn product<const N: usize>(
         &mut self,
@@ -393,7 +387,7 @@ impl Scratch {
         } else {
             (width + 1).min(max)
         };
-        let out = self.space(reserved, pool)?;
+        let out = self.space(reserved, &mut pool.0)?;
         let carry = multiply_words(base, input, &mut out[..width]);
         if carry == 0 {
             return Ok(width);
@@ -402,22 +396,13 @@ impl Scratch {
             return Err(Error::Limit);
         }
         if width == LOCAL {
-            self.space(width + 1, pool)?;
+            self.space(width + 1, &mut pool.0)?;
             self.heap[..width].copy_from_slice(&self.local);
         }
         self.heap[width] = carry;
         Ok(width + 1)
     }
-
-    fn words(&self, len: usize) -> &[u32] {
-        if len <= LOCAL {
-            &self.local[..len]
-        } else {
-            &self.heap[..len]
-        }
-    }
 }
-
 const MAX_WORDS: usize = isize::MAX as usize / size_of::<u32>();
 
 #[inline(always)]
@@ -455,7 +440,7 @@ fn last_product<const N: usize, A: Policy>(
     if size > max || (low == 2 && extra) {
         // Resolve an uncertain carry before crossing the inline storage
         // boundary or the word limit. The destination remains unchanged.
-        let out = idle.space(low, pool)?;
+        let out = idle.space(low, &mut pool.0)?;
         let carry = multiply_words(base, input, out);
         if carry != 0 {
             if size > max {
@@ -523,7 +508,7 @@ fn finish_words<const N: usize, A: Policy>(
         let mut words = if spare.capacity() != 0 {
             core::mem::take(spare)
         } else {
-            pool.take_initialized()
+            pool.0.take_initialized()
         };
         grow(&mut words, size)?;
         words
@@ -540,9 +525,7 @@ fn finish_words<const N: usize, A: Policy>(
 #[inline]
 fn grow(words: &mut Vec<u32>, size: usize) -> Result<(), Error> {
     if size > words.capacity() {
-        words
-            .try_reserve_exact(size - words.len())
-            .map_err(|_| Error::Allocation)?;
+        words.reserve_additional(size - words.len())?;
     }
     words.resize(size, 0);
     Ok(())
@@ -553,10 +536,8 @@ fn power_buffer<const N: usize>(len: usize, pool: &mut Buffers<N>) -> Result<Vec
     if len > isize::MAX as usize / size_of::<u32>() {
         return Err(Error::Limit);
     }
-    let mut words = pool.take();
-    words
-        .try_reserve_exact(len)
-        .map_err(|_| Error::Allocation)?;
+    let mut words = pool.0.take();
+    words.reserve_additional(len)?;
     Ok(words)
 }
 

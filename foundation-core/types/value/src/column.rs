@@ -50,10 +50,7 @@ pub struct Column<'d, L: Layout<'d>> {
 
 fn allocate<'d, T: Slot<'d>>(len: usize) -> Result<Vec<T>, Error> {
     let mut values = Vec::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|_| Error::Allocation)?;
-    values.resize(len, T::EMPTY);
+    ruvex_memory::ensure_len(&mut values, len, T::EMPTY)?;
     Ok(values)
 }
 
@@ -120,18 +117,7 @@ impl<'d, L: Layout<'d>> Column<'d, L> {
     /// Ensure at least this many slots. Existing words stay in their column,
     /// including packed roots whose address may change on reallocation.
     pub fn grow(&mut self, slots: usize) -> Result<(), Error> {
-        let extra = slots.saturating_sub(self.cells.len());
-        if extra == 0 {
-            return Ok(());
-        }
-        if slots > isize::MAX as usize / size_of::<L::Cell>() {
-            return Err(Error::Limit);
-        }
-        self.cells
-            .try_reserve_exact(extra)
-            .map_err(|_| Error::Allocation)?;
-        self.cells.resize(slots, L::Cell::EMPTY);
-        Ok(())
+        ruvex_memory::ensure_len(&mut self.cells, slots, L::Cell::EMPTY)
     }
 
     /// Move two roots together, preserving reference counts.
@@ -179,9 +165,7 @@ impl<'d, L: Layout<'d>> Column<'d, L> {
             }
         }
         let mut cells = Vec::new();
-        cells
-            .try_reserve_exact(len)
-            .map_err(|_| Error::Allocation)?;
+        ruvex_memory::reserve_to(&mut cells, len, len)?;
         cells.extend_from_slice(&self.cells[..len]);
         self.cells = cells;
         Ok(())

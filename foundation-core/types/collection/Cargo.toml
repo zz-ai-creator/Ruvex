@@ -10,12 +10,14 @@ workspace = true
 
 [features]
 diagnostic-general = [
+    "ruvex-memory/diagnostic-general",
     "ruvex-identity/diagnostic-general",
     "ruvex-table/diagnostic-general",
     "ruvex-value/diagnostic-general",
 ]
 
 [dependencies]
+ruvex-memory.workspace = true
 ruvex-identity.workspace = true
 ruvex-table.workspace = true
 ruvex-value.workspace = true

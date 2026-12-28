@@ -5,12 +5,27 @@ extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
 mod adaptive;
 mod allocation;
+mod output;
+pub use output::{Output, OutputData, Snapshot};
 mod pages;
 mod scratch;
+/// Fixed byte classes with 32-bit elements.
+pub mod words32 {
+    type Word = u32;
+    include!("owned.rs");
+}
+/// Fixed byte classes with 64-bit elements.
+pub mod words64 {
+    type Word = u64;
+    include!("owned.rs");
+}
+pub mod compact;
+mod stack;
 pub use adaptive::AdaptivePool;
-pub use allocation::{Footprint, grow_to, reserve_to, try_box};
+pub use allocation::*;
 pub use pages::{PagePool, Slot, with_pages};
 pub use scratch::Scratch;
+pub use stack::{BufferStack, Workspace};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

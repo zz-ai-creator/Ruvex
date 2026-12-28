@@ -66,6 +66,39 @@ fn main() {
     for rolling in [false, true] {
         for n in [8, 16, 32, 64, 96, 128, 0] {
             for live in [1, 8, 64, 128] {
+                #[cfg(owned)]
+                {
+                    use ruvex_memory::words32::{Block, BlockStorage, Storage, Window};
+                    use std::cell::RefCell;
+                    thread_local! { static IDLE:RefCell<Window<64>>=const{RefCell::new(Window::new())}; }
+                    struct Host;
+                    impl BlockStorage for Host {
+                        fn take(n: usize) -> Option<Block> {
+                            IDLE.with_borrow_mut(|v| v.take(n))
+                        }
+                        fn recycle(b: Block) {
+                            let _ = IDLE.try_with(|p| {
+                                if let Ok(mut pool) = p.try_borrow_mut() {
+                                    pool.recycle(b)
+                                }
+                            });
+                        }
+                    }
+                    IDLE.with_borrow_mut(Window::clear);
+                    run(
+                        &mut (),
+                        n,
+                        live,
+                        rolling,
+                        |_, words| {
+                            let mut v = Storage::acquire::<Host>(words.len()).unwrap();
+                            v.write(words.len()).copy_from_slice(words);
+                            (v, words.len())
+                        },
+                        |_, (v, n)| v.read()[*n - 1],
+                        |_, v| drop(v),
+                    );
+                }
                 #[cfg(adaptive)]
                 run(
                     &mut ruvex_memory::AdaptivePool::<u32>::new(1 << 20),

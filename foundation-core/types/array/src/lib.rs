@@ -264,7 +264,11 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
     // empty. Keep the ordinary doubling policy, including extent and limits.
     #[inline]
     fn adjacent(&mut self, index: u32, value: Scalar<'d>) -> Result<(), Error> {
-        let target = index.saturating_mul(2).max(index + 1).min(self.dense_limit) as usize;
+        let target = ruvex_memory::next_capacity(
+            index as usize,
+            (index + 1) as usize,
+            self.dense_limit as usize,
+        );
         if self.cells.capacity() < target {
             // Reserve at least four cells and 48 bytes when the budget permits.
             // Keep the logical growth schedule independent of cell size. Sparse admissions
@@ -292,10 +296,11 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
         if lowest >= self.dense_limit {
             return dense;
         }
-        dense
-            .saturating_mul(2)
-            .max(lowest + 1)
-            .min(self.dense_limit)
+        ruvex_memory::next_capacity(
+            dense as usize,
+            (lowest + 1) as usize,
+            self.dense_limit as usize,
+        ) as u32
     }
 
     // Capacity may change, but neither the visible elements nor their
@@ -315,20 +320,7 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
         }
         if count > 0 {
             let side = self.ensure_side()?;
-            let capacity = side.keys.capacity().min(side.sparse.capacity());
-            if count > capacity {
-                let target = capacity.saturating_mul(2).max(count).min(limit);
-                if target > isize::MAX as usize / size_of::<L::Cell>() {
-                    return Err(Error::Limit);
-                }
-                let extra = target - side.keys.len();
-                side.keys
-                    .try_reserve_exact(extra)
-                    .map_err(|_| Error::Allocation)?;
-                side.sparse
-                    .try_reserve_exact(extra)
-                    .map_err(|_| Error::Allocation)?;
-            }
+            ruvex_memory::reserve_pair(&mut side.keys, &mut side.sparse, count, limit)?;
         }
         let dense = dense as usize;
         self.reserve_dense(dense)?;
@@ -337,13 +329,7 @@ impl<'d, L: Layout<'d>> Array<'d, L> {
 
     #[inline(never)]
     fn reserve_dense(&mut self, dense: usize) -> Result<(), Error> {
-        if dense > isize::MAX as usize / size_of::<Option<L::Cell>>() {
-            return Err(Error::Limit);
-        }
-        self.cells
-            .try_reserve_exact(dense - self.cells.len())
-            .map_err(|_| Error::Allocation)?;
-        Ok(())
+        ruvex_memory::reserve_to(&mut self.cells, dense, self.dense_limit as usize)
     }
 
     #[inline(always)]

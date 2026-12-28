@@ -2,6 +2,7 @@
 //! produce NaN. Resource failures remain visible to the caller.
 use alloc::vec::Vec;
 use ruvex_identity::Error;
+use ruvex_memory::Reserve;
 
 // ECMAScript WhiteSpace and LineTerminator include the byte order mark.
 // Unicode's broader whitespace predicate would also consume U+0085.
@@ -176,13 +177,11 @@ pub fn number(units: impl Iterator<Item = u16> + Clone, max_units: usize) -> Res
             continue;
         }
         if bytes.len() == bytes.capacity() {
-            let target = bytes.len().saturating_mul(2).max(8).min(max_units);
+            let target = ruvex_memory::next_capacity(bytes.len(), 8, max_units);
             if target > isize::MAX as usize {
                 return Err(Error::Limit);
             }
-            bytes
-                .try_reserve_exact(target - bytes.len())
-                .map_err(|_| Error::Allocation)?;
+            bytes.reserve_additional(target - bytes.len())?;
             if bytes.capacity() > max_units {
                 return Err(Error::Limit);
             }

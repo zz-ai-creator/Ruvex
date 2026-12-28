@@ -227,6 +227,22 @@ impl<'d> Store<'d> {
     pub fn insert(&mut self, text: View<'_>) -> Result<Local<'d>, Error> {
         self.adopt(Flat::new(text, self.limits())?)
     }
+    /// Give a new flat identity to another owner. If publication fails,
+    /// release the text and invalidate the provisional identity.
+    pub fn insert_with<T>(
+        &mut self,
+        text: View<'_>,
+        publish: impl FnOnce(Local<'d>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let previous = self.payload;
+        let key = self.insert(text)?;
+        let result = publish(key);
+        if result.is_err() {
+            self.nodes.remove(key);
+            self.payload = previous;
+        }
+        result
+    }
     pub fn adopt(&mut self, f: Flat) -> Result<Local<'d>, Error> {
         let len = f.len();
         let bytes = f.retained_bytes();
@@ -316,9 +332,22 @@ impl<'d> Store<'d> {
         if let Some(hash) = n.hash.get() {
             return Ok(hash);
         }
-        let h = digest(self.chunks(id)?.flat_map(View::units), self.seed);
+        let h = match n.body {
+            Body::Pair(..) => digest(self.chunks(id)?.flat_map(View::units), self.seed),
+            _ => digest(self.contiguous(n).units(), self.seed),
+        };
         n.hash.set(Some(h));
         Ok(h)
+    }
+    /// Compare unsigned code units without flattening either input.
+    pub fn compare(&self, a: Local<'d>, b: Local<'d>) -> Result<core::cmp::Ordering, Error> {
+        match (self.view(a)?, self.view(b)?) {
+            (Some(left), Some(right)) => Ok(left.cmp(&right)),
+            _ => Ok(self
+                .chunks(a)?
+                .flat_map(View::units)
+                .cmp(self.chunks(b)?.flat_map(View::units))),
+        }
     }
     pub fn equal(&self, a: Local<'d>, b: Local<'d>) -> Result<bool, Error> {
         let l = self.node(a)?;
@@ -334,8 +363,8 @@ impl<'d> Store<'d> {
         {
             return Ok(false);
         }
-        if let (Some(x), Some(y)) = (self.view(a)?, self.view(b)?) {
-            return Ok(x == y);
+        if !matches!(l.body, Body::Pair(..)) && !matches!(r.body, Body::Pair(..)) {
+            return Ok(self.contiguous(l) == self.contiguous(r));
         }
         Ok(self
             .chunks(a)?

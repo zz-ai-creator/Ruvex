@@ -279,3 +279,63 @@ fn bounded_root_scratch_failure_does_not_sweep() {
         assert!(v.text.length(id).is_err());
     });
 }
+
+#[test]
+fn borrowed_registry_keys_survive_capacity_and_match_rope_descriptions() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut v = Values::<Wide>::new(d, limits(2), 31).unwrap();
+        let latin = v.text.insert(Latin1(b"key")).unwrap();
+        let symbol = v.symbol_for(latin).unwrap();
+        let prefix = v.text.insert(Latin1(&[97; 36])).unwrap();
+        let end = v.text.insert(Utf16(&[0xd800])).unwrap();
+        let pair = v.text.join(prefix, end).unwrap();
+        let second = v.symbol_for(pair).unwrap();
+        let depth = v.text.depth(pair).unwrap();
+        let mut units = [97u16; 37];
+        units[36] = 0xd800;
+        let bytes = v.retained_bytes();
+        assert_eq!(v.symbol_for_view(Utf16(&[107, 101, 121])), Ok(symbol));
+        assert_eq!(v.symbol_for_view(Utf16(&units)), Ok(second));
+        units[36] = 0xdc00;
+        assert_eq!(v.symbol_for_view(Utf16(&units)), Err(Error::Limit));
+        assert_eq!(v.text.depth(pair).unwrap(), depth);
+        assert_eq!(v.retained_bytes(), bytes);
+        assert_eq!(v.symbol_count(), 2);
+        v.text.collect(&[]).unwrap();
+        assert_eq!(v.symbol_for_view(Latin1(b"key")), Err(Error::Invalid));
+    });
+}
+
+#[test]
+fn borrowed_miss_publishes_one_description_and_recovers_from_text_limits() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut bounds = limits(2);
+        bounds.strings.units_per_string = 2;
+        let mut v = Values::<Wide>::new(d, bounds, 31).unwrap();
+        assert_eq!(v.symbol_for_view(Latin1(b"long")), Err(Error::Limit));
+        assert_eq!(v.symbol_count(), 0);
+        assert_eq!(v.registered_symbols().len(), 0);
+        let symbol = v.symbol_for_view(Utf16(&[0xd800])).unwrap();
+        let key = v.symbol_key_for(symbol).unwrap().unwrap();
+        assert_eq!(v.symbol_for(key), Ok(symbol));
+        assert_eq!(v.symbol_count(), 1);
+        assert_eq!(v.text.get(key, 0), Ok(Some(0xd800)));
+    });
+}
+
+#[test]
+fn failed_text_publication_restores_the_payload_and_invalidates_the_key() {
+    with_domain(NonZeroU64::MIN, |d| {
+        let mut v = Values::<Wide>::new(d, limits(2), 31).unwrap();
+        let mut key = None;
+        let result: Result<(), Error> = v.text.insert_with(Latin1(&[97; 40]), |id| {
+            key = Some(id);
+            Err(Error::Allocation)
+        });
+        assert_eq!(result, Err(Error::Allocation));
+        assert_eq!(v.text.payload_bytes(), 0);
+        assert_eq!(v.text.node_count(), 0);
+        let _replacement = v.text.insert(Latin1(&[97; 40])).unwrap();
+        assert_eq!(v.text.length(key.unwrap()), Err(Error::Invalid));
+    });
+}

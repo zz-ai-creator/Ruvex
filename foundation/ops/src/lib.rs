@@ -100,7 +100,7 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             .saturating_add(integer_bytes)
             .saturating_add(self.objects.retained_bytes())
             .saturating_add(self.symbols.retained_bytes())
-            .saturating_add(self.registry.capacity() * size_of::<Local>())
+            .saturating_add(self.registry.retained_bytes())
     }
     pub fn symbol(&mut self) -> Result<Scalar<'d>, Error> {
         self.fresh_symbol(None)
@@ -185,10 +185,13 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             Scalar::Undefined => f64::NAN,
             Scalar::Null => 0.0,
             Scalar::Bool(v) => f64::from(v),
-            Scalar::String(id) => parse::number(
-                self.text.chunks(id)?.flat_map(View::units),
-                self.limits.strings.units_per_string,
-            )?,
+            Scalar::String(id) => {
+                let limit = self.limits.strings.units_per_string;
+                match self.text.view(id)? {
+                    Some(input) => parse::number_view(input, limit)?,
+                    None => parse::number(self.text.chunks(id)?.flat_map(View::units), limit)?,
+                }
+            }
             Scalar::Object(_) => return Err(Fault::ConversionRequired),
             _ => return Err(Fault::Type),
         })
@@ -435,11 +438,7 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     fn compare_validated(&self, op: Relation, x: Scalar<'d>, y: Scalar<'d>) -> Result<bool, Fault> {
         use Scalar::*;
         let ordering = match (x, y) {
-            (String(a), String(b)) => self
-                .text
-                .chunks(a)?
-                .flat_map(View::units)
-                .cmp(self.text.chunks(b)?.flat_map(View::units)),
+            (String(a), String(b)) => self.text.compare(a, b)?,
             (BigInt { .. }, BigInt { .. }) => self.resolve(x)?.cmp(self.resolve(y)?),
             (Object(_), _) | (_, Object(_)) => return Err(Fault::ConversionRequired),
             (Symbol(_), _) | (_, Symbol(_)) => return Err(Fault::Type),

@@ -596,8 +596,15 @@ impl BigInt {
         }
         let len = (exponent >> 5) + 1;
         limits.check(len, 0, 0)?;
-        let mut digits = Digits::zeroed(len, limits)?;
         let shift = exponent.saturating_sub(52);
+        if len <= 2 {
+            let magnitude = (sig >> lost) << shift;
+            return Ok(Self {
+                negative: bits >> 63 != 0,
+                digits: Digits::Small([magnitude as u32, (magnitude >> 32) as u32]),
+            });
+        }
+        let mut digits = Digits::zeroed(len, limits)?;
         let mut aligned = u128::from(sig >> lost) << (shift & 31);
         for slot in &mut digits.buffer()[shift >> 5..len] {
             *slot = aligned as u32;

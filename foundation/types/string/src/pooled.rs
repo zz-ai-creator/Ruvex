@@ -126,14 +126,17 @@ impl<'latin, 'wide> Pool<'_, 'latin, 'wide> {
             return Err(Error::Limit);
         }
         let repr = match input {
-            View::Utf16(words) if KEEP && words.len() > TINY_UTF16 => {
-                Repr::Utf16(self.wide.copy_block(words).map_err(error)?)
+            View::Latin1(bytes) if bytes.len() > TINY_LATIN1 => {
+                Repr::Latin1(self.latin.copy_block(bytes).map_err(error)?)
             }
             View::Latin1(bytes) => {
                 Repr::latin(Inline::join(bytes, &[], self.latin).map_err(error)?)
             }
             View::Utf16(words) if !KEEP && input.fits_latin1() => {
                 Repr::latin(Inline::map_slice(words, |v| v as u8, self.latin).map_err(error)?)
+            }
+            View::Utf16(words) if words.len() > TINY_UTF16 => {
+                Repr::Utf16(self.wide.copy_block(words).map_err(error)?)
             }
             View::Utf16(words) => Repr::wide(Inline::join(words, &[], self.wide).map_err(error)?),
         };

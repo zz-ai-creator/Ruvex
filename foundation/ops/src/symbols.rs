@@ -12,6 +12,11 @@ use ruvex_sequence::{BoundedVec, Contiguous};
 use ruvex_text::View;
 use ruvex_value::{Layout, Scalar};
 
+enum Source<'a, 'd> {
+    Stored(Local<'d>),
+    Borrowed(View<'a>),
+}
+
 pub(super) struct Entry<'d> {
     description: Option<Local<'d>>,
     registered: bool,
@@ -80,7 +85,23 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     /// A registry hit works at capacity and does not intern or flatten either
     /// input. The first registered text identity remains the stored key.
     pub fn symbol_for(&mut self, key: Local<'d>) -> Result<Scalar<'d>, Error> {
-        let input = self.text.view(key)?;
+        self.register(Source::Stored(key))
+    }
+
+    /// Register a borrowed key with a single search. A hit allocates no text.
+    /// A miss stores an independent copy in this owner's text budget.
+    pub fn symbol_for_view(&mut self, key: View<'_>) -> Result<Scalar<'d>, Error> {
+        self.register(Source::Borrowed(key))
+    }
+
+    fn register(&mut self, source: Source<'_, 'd>) -> Result<Scalar<'d>, Error> {
+        let input = match source {
+            Source::Stored(key) => self
+                .text
+                .view(key)?
+                .map_or(Source::Stored(key), Source::Borrowed),
+            Source::Borrowed(view) => Source::Borrowed(view),
+        };
         let mut low = 0;
         let mut high = self.registry.len();
         while low < high {
@@ -91,13 +112,16 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
                 .get(id)
                 .and_then(|s| s.description)
                 .ok_or(Error::Invalid)?;
-            let cmp = match (self.text.view(known)?, input) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => self
-                    .text
-                    .chunks(known)?
-                    .flat_map(View::units)
-                    .cmp(self.text.chunks(key)?.flat_map(View::units)),
+            let cmp = match input {
+                Source::Borrowed(view) => match self.text.view(known)? {
+                    Some(a) => a.cmp(&view),
+                    None => self
+                        .text
+                        .chunks(known)?
+                        .flat_map(View::units)
+                        .cmp(view.units()),
+                },
+                Source::Stored(key) => self.text.compare(known, key)?,
             };
             match cmp {
                 Ordering::Less => low = mid + 1,
@@ -113,12 +137,18 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
             let target = ruvex_memory::next_capacity(n, 1, self.symbols.limit());
             self.registry.reserve_additional(target - n)?;
         }
-        // Reserve the sorted position before publishing a new identity.
-        let id = self.symbols.insert(Entry {
-            description: Some(key),
-            registered: true,
-            marked: false,
-        })?;
+        // The sorted position is reserved before publishing either identity.
+        let mut publish = |key| {
+            self.symbols.insert(Entry {
+                description: Some(key),
+                registered: true,
+                marked: false,
+            })
+        };
+        let id = match source {
+            Source::Stored(key) => publish(key)?,
+            Source::Borrowed(view) => self.text.insert_with(view, publish)?,
+        };
         self.registry.insert_reserved(low, id);
         Ok(Scalar::Symbol(id))
     }
@@ -216,7 +246,14 @@ impl<'d, L: Layout<'d>> Values<'d, L> {
     /// values, and all live symbol descriptions. Sweep fresh symbols first
     /// when both categories are to be reclaimed in the same cycle.
     pub fn collect_text(&mut self, roots: &[Scalar<'d>]) -> Result<usize, Error> {
-        self.collect_text_with(roots, &mut BoundedVec::new(u32::MAX as usize))
+        let mut keys = BoundedVec::new(u32::MAX as usize);
+        // Count only the external text roots. A long numeric input needs no scratch.
+        let count = roots
+            .iter()
+            .filter(|v| matches!(v, Scalar::String(_)))
+            .count();
+        ruvex_sequence::Reservable::try_reserve(&mut keys, count)?;
+        self.collect_text_with(roots, &mut keys)
     }
 
     /// Reuse a caller-owned root list. No heap sweep begins until every

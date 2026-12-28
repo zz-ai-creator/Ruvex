@@ -259,3 +259,48 @@ fn long_decimal_admission_counts_units_even_after_rejection() {
         assert_eq!(number(source, 129).unwrap().is_nan(), invalid);
     }
 }
+
+#[test]
+fn contiguous_numbers_preserve_stream_rules_and_budget() {
+    use ruvex_ops::parse::number_view;
+    for bytes in [
+        b"".as_slice(),
+        b"\xa0 -0\t",
+        b"+Infinity",
+        b"+0x1",
+        b"0o",
+        b"1e-",
+        b"0x00aF",
+        b"0b102",
+        b".25E+1",
+        b"1\x002",
+        b"1\xa02",
+        b"\x85",
+        b"0.1e-323",
+    ] {
+        let view = View::Latin1(bytes);
+        let expected = number(view.units(), bytes.len()).unwrap();
+        let actual = number_view(view, bytes.len()).unwrap();
+        assert!(expected.to_bits() == actual.to_bits() || expected.is_nan() && actual.is_nan());
+        if !bytes.is_empty() {
+            assert_eq!(number_view(view, bytes.len() - 1), Err(Error::Limit));
+        }
+    }
+    for bit in 53..128 {
+        let midpoint = (1u128 << bit) + (1u128 << (bit - 53));
+        for n in [
+            midpoint - 1,
+            midpoint,
+            midpoint + 1,
+            midpoint + (2u128 << (bit - 53)),
+        ] {
+            for s in [format!("0x00{n:x}"), format!("0o{n:o}"), format!("0b{n:b}")] {
+                assert_eq!(
+                    number_view(View::Latin1(s.as_bytes()), s.len()).unwrap(),
+                    n as f64
+                );
+                assert_eq!(parse(&s), n as f64);
+            }
+        }
+    }
+}

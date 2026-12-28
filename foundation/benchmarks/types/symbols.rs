@@ -7,7 +7,8 @@
 //! Owner setup and teardown, input generation and verification are untimed.
 //! Reads include checked Rust symbol and text handles. QuickJS-NG reads a
 //! borrowed atom pointer. Creation takes a fresh UTF-16 input even on registry
-//! hits. Temporary Rust strings remain until the sweep. Release clears roots
+//! hits, except in --borrow mode which copies only on a registry miss.
+//! Temporary Rust strings remain until the sweep. Release clears roots
 //! and collects fresh symbols and text, whereas C releases each value by
 //! reference count. Registry entries live until owner teardown. Stream memory
 //! is dynamic owner storage above the empty baseline before release, excluding
@@ -96,12 +97,20 @@ fn owner<'d>(domain: &mut Domain<'d>, seed: u32) -> Values<'d, Wide> {
     Values::new(domain, limits, u64::from(seed)).expect("symbol owner")
 }
 
-fn create<'d>(v: &mut Values<'d, Wide>, input: &[Input], out: &mut [Scalar<'d>]) {
+fn create<'d, const BORROW: bool>(
+    v: &mut Values<'d, Wide>,
+    input: &[Input],
+    out: &mut [Scalar<'d>],
+) {
     for (item, slot) in input.iter().zip(out) {
         *slot = if item.kind == 0 {
             v.symbol()
         } else {
             let text = Utf16(&item.units[..item.length as usize]);
+            if BORROW && item.kind == 2 {
+                *slot = v.symbol_for_view(text).expect("bounded registry input");
+                continue;
+            }
             let key = v.text.insert(text).expect("bounded UTF-16 input");
             if item.kind == 2 {
                 v.symbol_for(key)
@@ -185,7 +194,7 @@ fn advance(state: &mut u32) -> u32 {
     *state
 }
 
-fn measure(
+fn measure<const BORROW: bool>(
     domain: &mut Domain<'_>,
     seed: u32,
     repeat: bool,
@@ -219,7 +228,7 @@ fn measure(
     for round in 0..=ROUNDS {
         let mut v = owner(domain, seed);
         let start = Instant::now();
-        create(&mut v, &input, &mut out);
+        create::<BORROW>(&mut v, &input, &mut out);
         let created = Instant::now();
         let mut sum = 0u64;
         for _ in 0..passes {
@@ -241,7 +250,13 @@ fn measure(
             releases += elapsed;
         }
     }
-    let mode = if repeat { "repeat" } else { "direct" };
+    let mode = if BORROW {
+        "borrow"
+    } else if repeat {
+        "repeat"
+    } else {
+        "direct"
+    };
     println!("{mode} {layout} {count} {samples} {creation} {reads} {releases} {checksum}");
     Ok(())
 }
@@ -303,7 +318,7 @@ fn stream(domain: &mut Domain<'_>, seed: u32, mode: &str, n: usize) -> Result<()
             }
         }
         let start = Instant::now();
-        create(&mut v, &input, &mut out);
+        create::<false>(&mut v, &input, &mut out);
         ticks.push(start.elapsed().as_nanos());
         let sum = verify(&v, &input, &out)?;
         let bytes = v.retained_bytes() - empty;
@@ -346,7 +361,10 @@ fn main() -> Result<(), &'static str> {
     with_domain(NonZeroU64::MIN, |d| {
         match (mode.as_str(), access.as_str()) {
             ("--direct" | "--repeat", "--once" | "--full" | "--many") if index < 12 => {
-                measure(d, seed, mode == "--repeat", access, index)
+                measure::<false>(d, seed, mode == "--repeat", access, index)
+            }
+            ("--borrow", "--once" | "--full" | "--many") if index < 12 => {
+                measure::<true>(d, seed, false, access, index)
             }
             ("--stream" | "--ticks" | "--phased", "--once") => stream(d, seed, mode, index),
             _ => Err("invalid mode, access or index"),

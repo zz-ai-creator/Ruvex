@@ -60,20 +60,17 @@ impl Integer {
             return false;
         }
         self.has_digits = true;
-        for shift in (0..self.digit_bits).rev() {
-            let bit = (digit >> shift) & 1;
-            if self.width == 0 && bit == 0 {
-                continue;
-            }
-            if self.width < 54 {
-                self.prefix = (self.prefix << 1) | u64::from(bit);
-            } else {
-                self.sticky |= bit != 0;
-            }
-            // Every integer of 1025 bits or more overflows binary64.
-            // Continue checking the remaining digits for syntax errors.
-            self.width = (self.width + 1).min(1025);
-        }
+        // Append one radix digit, splitting only the digit crossing the guard bit.
+        let width = if self.width == 0 {
+            u8::BITS - digit.leading_zeros()
+        } else {
+            self.digit_bits
+        };
+        let keep = width.min(54u32.saturating_sub(self.width));
+        let lost = width - keep;
+        self.prefix = (self.prefix << keep) | u64::from(digit >> lost);
+        self.sticky |= digit & ((1 << lost) - 1) != 0;
+        self.width = (self.width + width).min(1025);
         true
     }
 
@@ -139,6 +136,43 @@ fn decimal(bytes: &[u8]) -> f64 {
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(f64::NAN)
+}
+
+/// Parse a contiguous view. Latin-1 already has the byte representation
+/// needed by the decimal parser. Only the two ends may contain whitespace.
+pub fn number_view(view: ruvex_text::View<'_>, max_units: usize) -> Result<f64, Error> {
+    if view.len() > max_units {
+        return Err(Error::Limit);
+    }
+    let ruvex_text::View::Latin1(mut bytes) = view else {
+        return number(view.units(), max_units);
+    };
+    while let [first, rest @ ..] = bytes {
+        if !whitespace(u16::from(*first)) {
+            break;
+        }
+        bytes = rest;
+    }
+    while let [rest @ .., last] = bytes {
+        if !whitespace(u16::from(*last)) {
+            break;
+        }
+        bytes = rest;
+    }
+    if let [b'0', prefix, digits @ ..] = bytes
+        && let Some(mut integer) = Integer::after_zero(*prefix)
+    {
+        return Ok(if digits.iter().all(|&byte| integer.push(byte)) {
+            integer.finish()
+        } else {
+            f64::NAN
+        });
+    }
+    Ok(if bytes.is_empty() {
+        0.0
+    } else {
+        decimal(bytes)
+    })
 }
 
 /// Parse the entire input. The bound includes whitespace and any invalid

@@ -1,9 +1,9 @@
 name: Foundation sequences
 on:
   pull_request:
-    paths: ['foundation-core/**', '.github/workflows/sequences.yml']
+    paths: ['foundation/**', '.github/workflows/sequences.yml']
   push:
-    paths: ['foundation-core/**', '.github/workflows/sequences.yml']
+    paths: ['foundation/**', '.github/workflows/sequences.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: foundation-core
+        working-directory: foundation
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,13 +31,19 @@ jobs:
         run: |
           cargo build --locked --offline -p ruvex-memory -p ruvex-sequence --features diagnostic-general
           out="$(cargo metadata --locked --offline --format-version 1 --no-deps | python -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug"
-          for arm in wrapped transferred reusable reused_std refill refill_std builder handoff direct fixed_vec inline_vec paged_vec buffers pages retained owned adaptive standard growing padded; do
+          for arm in wrapped transferred fallible checked checked_batch written shared_batch shared_std reusable reused_std refill refill_std builder handoff direct fixed_vec inline_vec paged_vec buffers pages retained owned adaptive standard growing padded; do
             rustc --edition=2024 --emit metadata -Dwarnings --cfg "$arm" -L "$out/deps" \
               --extern "ruvex_sequence=$out/libruvex_sequence.rlib" \
               --extern "ruvex_memory=$out/libruvex_memory.rlib" \
               benchmarks/runtime/retention.rs -o "$out/probe-$arm.rmeta"
           done
+          for mode in baseline current; do
+            rustc --edition=2024 --emit metadata -Dwarnings --cfg "$mode" -L "$out/deps" \
+              --extern "ruvex_sequence=$out/libruvex_sequence.rlib" \
+              benchmarks/runtime/writers.rs -o "$out/writers-$mode.rmeta"
+          done
       - run: python -B -m unittest discover -s tools
+      - run: python -B tools/runtime_snapshot.py
       - run: python -B tools/modules.py
       - run: cargo test --locked --offline --workspace --features diagnostic-general
       - run: cargo test --locked --offline --workspace --release --features diagnostic-general

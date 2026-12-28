@@ -48,7 +48,7 @@ class Graph(unittest.TestCase):
 
     def test_documented_package_scope(self):
         root = documented_packages(ws.ROOT / "docs/build.md")
-        foundation = documented_packages(ws.ROOT / "foundation-core/README.md")
+        foundation = documented_packages(ws.ROOT / "foundation/README.md")
         self.assertIn("ruvex-cli", root)
         self.assertNotIn("ruvex-cli", foundation)
         self.assertIn("ruvex-kernel", foundation)

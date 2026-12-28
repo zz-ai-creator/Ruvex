@@ -118,5 +118,5 @@ For end-to-end measurements freeze the input order, warmup length and measuremen
 - Select storage by measured lifetime, size distribution, access pattern,
   live owner count and retained bytes. Extend the relevant general container
   when a capability is missing. Keep controls, holdouts and regressions visible.
-- Run the [sequence checks](../foundation-core/docs/SEQUENCES.md) for changes to
+- Run the [sequence checks](../foundation/docs/SEQUENCES.md) for changes to
   storage owners, interfaces and consumer paths. Do not add VM dependencies.

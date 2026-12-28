@@ -6,5 +6,20 @@ version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+disable-index-cursor = []
+disable-index-append = []
+disable-small-scan = []
+disable-name-directory = []
+disable-name-filter = []
+disable-symbol-tail = []
+disable-index-spelling = []
+disable-index-probes = []
+disable-short-compare = []
+disable-dense-truncate = []
+disable-name-pairs = []
+disable-layout-identity = []
+disable-slot-hints = []
+
 [lints]
 workspace = true

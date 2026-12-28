@@ -77,9 +77,10 @@ impl<V> Properties<V> {
 /// Bounded, reusable construction metadata. No guest references or values.
 #[derive(Default)]
 pub struct LiteralLayout {
-    keys: [([u16; 7], u8); 12],
+    keys: [[u16; 7]; 12],
+    lengths: [u8; 12],
     count: u8,
-    bytes: usize,
+    bytes: u8,
 }
 
 impl LiteralLayout {
@@ -90,13 +91,15 @@ impl LiteralLayout {
             || matches!(name.first(), Some(48..=57))
             || self.keys[..n]
                 .iter()
+                .zip(&self.lengths)
                 .any(|(k, l)| &k[..usize::from(*l)] == name)
         {
             return false;
         }
-        self.keys[n].0[..name.len()].copy_from_slice(name);
-        self.keys[n].1 = name.len() as u8;
-        self.bytes += size_of_val(name);
+        self.keys[n][..name.len()].copy_from_slice(name);
+        self.lengths[n] = name.len() as u8;
+        // Twelve keys of at most seven UTF-16 units fit in one byte of accounting.
+        self.bytes += size_of_val(name) as u8;
         self.count += 1;
         true
     }
@@ -108,7 +111,7 @@ impl LiteralLayout {
         self.count == 0
     }
     pub fn cost<V>(&self) -> usize {
-        self.bytes + self.len() * size_of::<Field<V>>()
+        usize::from(self.bytes) + self.len() * size_of::<Field<V>>()
     }
 }
 
@@ -143,15 +146,14 @@ impl SharedLayout {
         if slot >= self.len() {
             return None;
         }
-        let (units, n) = &self.0.keys[slot];
-        Some(&units[..usize::from(*n)])
+        Some(&self.0.keys[slot][..usize::from(self.0.lengths[slot])])
     }
     #[inline]
     pub(super) fn slot(&self, removed: u16, i: usize) -> Option<usize> {
         if i >= self.len() {
             return None;
         }
-        if removed == 0 {
+        if !cfg!(feature = "disable-layout-identity") && removed == 0 {
             return Some(i);
         }
         let mut active = (!removed) & ((1u16 << self.len()) - 1);
@@ -163,6 +165,7 @@ impl SharedLayout {
     pub(super) fn position(&self, removed: u16, name: &[u16]) -> Option<usize> {
         let slot = self.0.keys[..self.len()]
             .iter()
+            .zip(&self.0.lengths)
             .position(|(units, len)| &units[..usize::from(*len)] == name)?;
         let bit = 1u16 << slot;
         if removed & bit != 0 {
@@ -253,7 +256,7 @@ impl<V> Properties<V> {
             data.push(Some(Data::ordinary(field)));
         }
         self.entries = super::Entries::Shared(data.into_boxed_slice(), layout.clone(), 0, flags);
-        self.key_bytes = layout.0.bytes;
+        self.key_bytes = usize::from(layout.0.bytes);
         Ok(true)
     }
 }
@@ -264,6 +267,20 @@ mod tests {
     use alloc::vec;
     const LAYOUT: StaticLayout<u32> = StaticLayout::checked(&[(&[97], 1), (&[98], 2)]).unwrap();
 
+    #[test]
+    fn full_layout_retains_each_length_and_charge() {
+        let mut keys = LiteralLayout::default();
+        for i in 0..12 {
+            assert!(keys.push(&[97 + i; 7]));
+        }
+        assert!(!keys.push(&[]));
+        let cost = keys.cost::<u64>();
+        let layout = keys.seal();
+        assert_eq!(layout.cost::<u64>(), cost);
+        for i in 0..12 {
+            assert_eq!(layout.key(i), Some(&[97 + i as u16; 7][..]));
+        }
+    }
     #[test]
     fn matching_records_reuse_only_complete_ordered_keys() {
         let names: &[&[u16]] = &[&[97], &[98], &[99], &[100]];

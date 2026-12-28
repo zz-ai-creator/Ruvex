@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Interrupted {
     pub(super) effects: objects::PropertyState,
+    snapshot: Option<ruvex_heap::CallSnapshot>,
     service: bool,
     reply: bool,
     construct: bool,
@@ -41,15 +42,26 @@ impl Calls {
         }
     }
 
+    /// A native result cannot retain the private argument container. Guest
+    /// calls can transfer it to a frame, so they use finish_route directly.
+    pub(crate) fn finish_native_route(&mut self, heap: &mut Heap) -> Option<(bool, bool)> {
+        if self.in_callback()
+            && let Some(snapshot) = self.interrupted.last_mut().and_then(|r| r.snapshot.take())
+        {
+            snapshot.finish(heap);
+        }
+        self.finish_route()
+    }
+
     pub(crate) fn finish_route(&mut self) -> Option<(bool, bool)> {
         self.clear_route();
-        self.active.effects = Default::default();
         if self.in_callback() {
             self.active.pending_callbacks -= 1;
             let saved = self.interrupted.pop().expect("active callback");
             self.active.effects = saved.effects;
             return Some((saved.service, saved.reply));
         }
+        self.active.effects = Default::default();
         None
     }
 
@@ -63,29 +75,22 @@ impl Calls {
     }
 }
 
-fn append(heap: &mut Heap, list: Handle, i: u32, value: Slot) -> Result<(), StorageError> {
-    heap.define_initial(list, argument_key(i)?, Data::ordinary(value))
-}
-
 impl Task<'_> {
     /// The original instruction may itself be a native call collecting
     /// values through getters. Preserve all of its roots and its route.
-    #[cold]
     pub(super) fn route_callback(
         &mut self,
         ins: Decoded,
-        request: objects::Invoke,
+        request: &objects::Invoke,
     ) -> Result<(), Failure> {
         if self.calls.interrupted.len() >= MAX_CALLERS {
             return Err(StorageError::Limit.into());
         }
         let values = request.argument.values();
-        let list = if !values.is_empty() {
-            let list = self.strings.array()?;
-            for (i, &value) in values.iter().enumerate() {
-                append(&mut self.strings, list, i as u32, value)?;
-            }
-            Some(list)
+        let snapshot = if !values.is_empty() {
+            // Only the route observes this buffer. Its root survives suspension
+            // and transfers to the caller when the guest needs arguments.
+            Some(self.strings.call_snapshot(values)?)
         } else {
             None
         };
@@ -94,7 +99,9 @@ impl Task<'_> {
             new_target: None,
             receiver: request.argument.receiver(),
             args: Arguments {
-                list,
+                list: snapshot
+                    .as_ref()
+                    .map(|s| ArgumentList::Snapshot(s.handle())),
                 first: 0,
                 count: values.len() as u32,
             },
@@ -123,6 +130,7 @@ impl Task<'_> {
         self.calls.interrupted.push(Interrupted {
             effects: core::mem::take(&mut self.calls.active.effects),
             service,
+            snapshot,
             async_body: false,
             construct: matches!(request.argument, objects::Argument::Construct(..)),
             reply: request.argument.returns_value()
@@ -159,6 +167,7 @@ impl Task<'_> {
         let depth = self.calls.depth();
         self.calls.interrupted.push(Interrupted {
             effects: core::mem::take(&mut self.calls.active.effects),
+            snapshot: None,
             service: true,
             reply: true,
             construct: false,
@@ -184,11 +193,12 @@ impl Task<'_> {
         let receiver = item(&self.strings, record, 1)?;
         let (_, len) = list(&self.strings, Value::Object(record))?;
         let prefix = len.checked_sub(2).ok_or(StorageError::Kind)?;
-        let args = if prefix == 0 {
+        let borrow = !cfg!(feature = "disable-bound-borrow");
+        let args = if borrow && prefix == 0 {
             actual
-        } else if actual.count == 0 {
+        } else if borrow && actual.count == 0 {
             Arguments {
-                list: Some(record),
+                list: Some(ArgumentList::Array(record)),
                 first: 2,
                 count: prefix,
             }
@@ -198,7 +208,11 @@ impl Task<'_> {
                 .ok_or(StorageError::Limit)?;
             let state = self.calls.effects();
             let Some(output) = state.keys else {
-                state.keys = Some(self.strings.array()?);
+                // The partial merge stays rooted in effects until redirect.
+                // Precharge a bounded prefix. Larger lists grow on subsequent
+                // paid steps, and every copied value is still validated.
+                let slots = u8::try_from(count).unwrap_or(u8::MAX);
+                state.keys = Some(self.strings.dense_with_slots(slots)?);
                 self.pc -= 1;
                 return Ok(());
             };
@@ -209,13 +223,13 @@ impl Task<'_> {
                 } else {
                     actual.get(&self.strings, self.frame.slots(), i - prefix)?
                 };
-                append(&mut self.strings, output, i, value)?;
+                self.strings.dense_store(output, i as usize, value)?;
                 state.cursor += 1;
                 self.pc -= 1;
                 return Ok(());
             }
             Arguments {
-                list: Some(output),
+                list: Some(ArgumentList::Snapshot(output)),
                 first: 0,
                 count,
             }

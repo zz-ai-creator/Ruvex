@@ -10,9 +10,31 @@ pub struct Window {
 
 /// One full and one small empty allocation per task, never live slots.
 #[derive(Default)]
-pub(super) struct Spare(Vec<Slot>, Vec<Slot>);
+pub(super) struct Spare(Vec<Slot>, Vec<Slot>, Vec<Vec<Slot>>, usize, usize);
 
 impl Spare {
+    pub(super) fn bounded(limit: usize) -> Result<Self, StorageError> {
+        let mut extra = Vec::new();
+        extra.try_reserve_exact((limit >> 8).min(32))?;
+        let metadata = extra.capacity() * size_of::<Vec<Slot>>();
+        if metadata > limit {
+            return Err(StorageError::Limit);
+        }
+        Ok(Self(Vec::new(), Vec::new(), extra, limit, metadata))
+    }
+    pub(super) fn flush(&mut self) {
+        self.0 = Vec::new();
+        self.1 = Vec::new();
+        self.2.clear();
+        self.4 = self.2.capacity() * size_of::<Vec<Slot>>();
+    }
+    fn retain(&mut self, old: &mut Window) {
+        let n = old.registers.capacity() * size_of::<Slot>();
+        if n > 0 && n <= self.3 - self.4 && self.2.len() < self.2.capacity() {
+            self.4 += n;
+            self.2.push(core::mem::take(&mut old.registers));
+        }
+    }
     #[inline]
     pub fn take(&mut self, count: usize, limit: usize) -> Result<Window, StorageError> {
         self.take_with_inputs(count, limit, &[])
@@ -37,7 +59,21 @@ impl Spare {
             return Err(StorageError::Limit);
         }
         // Keep the wider allocation available for the next nested call.
-        let mut registers = if count <= self.1.capacity() {
+        let mut registers = if self.3 != 0 {
+            // Inspect at most two retained windows. Avoid growing a narrow
+            // window while a suitable allocation is next in the return stack.
+            let n = self.2.len();
+            let v = if n >= 2
+                && self.2[n - 1].capacity() < count
+                && self.2[n - 2].capacity() >= count
+            {
+                self.2.swap_remove(n - 2)
+            } else {
+                self.2.pop().unwrap_or_default()
+            };
+            self.4 -= v.capacity() * size_of::<Slot>();
+            v
+        } else if !cfg!(feature = "disable-small-window-pool") && count <= self.1.capacity() {
             core::mem::take(&mut self.1)
         } else {
             core::mem::take(&mut self.0)
@@ -53,12 +89,24 @@ impl Spare {
     #[inline]
     pub fn replace(&mut self, current: &mut Window, next: Window) {
         let mut old = core::mem::replace(current, next);
+        self.recycle(&mut old);
+    }
+
+    #[inline]
+    pub(super) fn recycle(&mut self, old: &mut Window) {
         old.registers.clear();
+        if self.3 != 0 {
+            self.retain(old);
+            return;
+        }
         if old.registers.capacity() > self.0.capacity() {
             core::mem::swap(&mut self.0, &mut old.registers);
         }
-        if old.registers.capacity() <= 32 && old.registers.capacity() > self.1.capacity() {
-            self.1 = old.registers;
+        if !cfg!(feature = "disable-small-window-pool")
+            && old.registers.capacity() <= 32
+            && old.registers.capacity() > self.1.capacity()
+        {
+            self.1 = core::mem::take(&mut old.registers);
         }
     }
 }
@@ -108,6 +156,20 @@ mod window_tests {
         assert_eq!(next.payload_bytes(), limit);
     }
     #[test]
+    fn bounded_reuse_keeps_both_shapes() {
+        let mut spare = Spare::bounded(8192).unwrap();
+        let mut wide = Window::allocate(48, 1024).unwrap();
+        let mut narrow = Window::allocate(4, 1024).unwrap();
+        let a = wide.slots().as_ptr();
+        let b = narrow.slots().as_ptr();
+        let initial = spare.4;
+        spare.recycle(&mut wide);
+        spare.recycle(&mut narrow);
+        assert_eq!(spare.take(32, 1024).unwrap().slots().as_ptr(), a);
+        assert_eq!(spare.take(4, 1024).unwrap().slots().as_ptr(), b);
+        assert_eq!(spare.4, initial);
+    }
+    #[test]
     fn guard_allocation() {
         let bytes = size_of::<Slot>();
         assert_eq!(
@@ -152,10 +214,30 @@ mod window_tests {
         assert_eq!(spare.take(4, 3 * bytes).unwrap_err(), StorageError::Limit);
         let mut a = spare.take(4, 4 * bytes).unwrap();
         let mut b = spare.take(8, 8 * bytes).unwrap();
-        assert_eq!(a.slots().as_ptr(), small);
-        assert_eq!(b.slots().as_ptr(), wide);
+        if cfg!(feature = "disable-small-window-pool") {
+            assert_eq!(a.slots().as_ptr(), wide);
+            assert_eq!(spare.1.capacity(), 0);
+        } else {
+            assert_eq!(a.slots().as_ptr(), small);
+            assert_eq!(b.slots().as_ptr(), wide);
+        }
         assert_eq!(a.slots(), [Value::Undefined; 4]);
         assert_eq!(b.slots(), [Value::Undefined; 8]);
+    }
+
+    #[test]
+    fn second_spare_obeys_the_capacity_boundary() {
+        for width in [31, 32, 33] {
+            let mut spare = Spare::default();
+            let mut large = Window::allocate(64, 4096).unwrap();
+            let mut small = Window::allocate(width, 4096).unwrap();
+            let capacity = small.registers.capacity();
+            spare.recycle(&mut large);
+            spare.recycle(&mut small);
+            let retained = !cfg!(feature = "disable-small-window-pool") && capacity <= 32;
+            assert_eq!(spare.1.capacity(), if retained { capacity } else { 0 });
+            assert!(spare.1.is_empty());
+        }
     }
 
     #[test]

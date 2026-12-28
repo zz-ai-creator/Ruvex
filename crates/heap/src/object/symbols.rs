@@ -3,6 +3,13 @@
 use super::*;
 use crate::{Attributes, Symbol};
 
+/// The first visible symbol descriptor or the boundary of ordinary lookup.
+pub enum SymbolLookup {
+    Own(Handle, Data<Member>),
+    Absent,
+    Proxy,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PropertyKey {
     Text(Vec<u16>),
@@ -56,10 +63,11 @@ impl Heap {
             _ => Ok(None),
         }
     }
-    fn argument_iterator(&self, h: Handle) -> Result<Option<(Symbol, Data<Member>)>, StorageError> {
-        if !self.header(h)?.has(super::Header::IMPLICIT_ITERATOR)
-            || self.symbol_constructor.is_none()
-        {
+    fn argument_iterator(
+        &self,
+        head: &super::Header,
+    ) -> Result<Option<(Symbol, Data<Member>)>, StorageError> {
+        if !head.has(super::Header::IMPLICIT_ITERATOR) || self.symbol_constructor.is_none() {
             return Ok(None);
         }
         let Some(r) = self.realm() else {
@@ -88,7 +96,8 @@ impl Heap {
         )))
     }
     pub(super) fn prepare_arguments(&mut self, h: Handle) -> Result<(), StorageError> {
-        if let Some((id, d)) = self.argument_iterator(h)? {
+        if let Some((id, d)) = self.argument_iterator(self.header(h)?)? {
+            self.symbol_description(id)?;
             self.header_mut(h)?.flags &= !super::Header::IMPLICIT_ITERATOR;
             match self.install_symbol(h, id, d, false) {
                 Ok(true) => {}
@@ -106,25 +115,55 @@ impl Heap {
         id: Symbol,
     ) -> Result<Option<Data<Member>>, StorageError> {
         self.symbol_description(id)?;
-        if let Some((k, d)) = self.argument_iterator(h)?
+        self.symbol_on(self.header(h)?, id)
+    }
+
+    // No guest callback or mutation occurs while walking the borrowed heap.
+    // The symbol stays valid and each link needs only one header lookup.
+    #[inline]
+    pub fn resolve_symbol(
+        &self,
+        mut h: Handle,
+        id: Symbol,
+        intercept: bool,
+    ) -> Result<SymbolLookup, StorageError> {
+        self.symbol_description(id)?;
+        loop {
+            let head = self.header(h)?;
+            if intercept && self.check_proxies() && head.is_proxy() {
+                return Ok(SymbolLookup::Proxy);
+            }
+            if let Some(data) = self.symbol_on(head, id)? {
+                return Ok(SymbolLookup::Own(h, data));
+            }
+            match self.resolve_parent(head) {
+                Prototype::Link(parent) => h = parent,
+                _ => return Ok(SymbolLookup::Absent),
+            }
+        }
+    }
+
+    #[inline]
+    fn symbol_on(&self, head: &Header, id: Symbol) -> Result<Option<Data<Member>>, StorageError> {
+        if let Some((k, d)) = self.argument_iterator(head)?
             && k == id
         {
             return Ok(Some(d));
         }
-        Ok(self.header(h)?.fields.symbol(id.0).copied())
+        Ok(head.fields.symbol(id.0).copied())
     }
     pub fn symbol_field(
         &self,
         h: Handle,
         i: usize,
     ) -> Result<Option<(Symbol, Data<Member>)>, StorageError> {
+        let head = self.header(h)?;
         if i == 0
-            && let Some(d) = self.argument_iterator(h)?
+            && let Some(d) = self.argument_iterator(head)?
         {
             return Ok(Some(d));
         }
-        Ok(self
-            .header(h)?
+        Ok(head
             .fields
             .symbol_at(i)
             .map(|(id, data)| (Symbol(id), *data)))
@@ -207,6 +246,8 @@ impl Heap {
         self.prepare_arguments(h)?;
         self.install_symbol(h, id, d, same)
     }
+    // Both callers validate the symbol before modifying the receiver.
+    // Argument preparation cannot collect or replace the symbol.
     fn install_symbol(
         &mut self,
         h: Handle,
@@ -214,7 +255,6 @@ impl Heap {
         d: Data<Member>,
         same: bool,
     ) -> Result<bool, StorageError> {
-        self.symbol_description(id)?;
         let getter = match d.value {
             Member::Value(v) => {
                 self.validate_member(v)?;
@@ -231,24 +271,21 @@ impl Heap {
             }
             _ => return Err(StorageError::Kind),
         };
-        let prev = self.header(h)?.fields.symbol(id.0);
-        if let Some(old) = prev.filter(|p| !p.attributes.configurable) {
-            match (old.value, d.value) {
-                (Member::Accessor(_), _) => return Ok(*old == d),
-                (_, Member::Accessor(_)) => return Ok(false),
-                _ => {}
-            }
-        }
-        let (entry, reserve) = self.entry_with_budget(h.index as usize);
+        let index = self.check(h)?;
+        let (entry, reserve) = self.entry_with_budget(index);
         let Some(Payload::Object(object)) = entry.payload.as_mut() else {
             return Err(StorageError::Kind);
         };
         let mut cost = 0;
         let head = &mut object.0[0];
-        let done = head.fields.define_symbol(
+        let done = head.fields.define_symbol_checked(
             id.0,
             d,
-            |_, _| same,
+            |old, new| matches!(old, Member::Accessor(_)) == matches!(new, Member::Accessor(_)),
+            |old, new| match old {
+                Member::Accessor(_) => old == new,
+                _ => same,
+            },
             |n| {
                 cost = n;
                 reserve(n)
@@ -293,6 +330,73 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_lookup_preserves_owner_interception_and_validation() {
+        let mut heap = Heap::new(8192);
+        let base = heap.object().unwrap();
+        let middle = heap.object().unwrap();
+        let target = heap.object().unwrap();
+        let handler = heap.object().unwrap();
+        let proxy = heap.proxy(target, handler, None).unwrap();
+        assert!(heap.set_prototype(base, Prototype::Link(middle)).unwrap());
+        assert!(heap.set_prototype(middle, Prototype::Link(proxy)).unwrap());
+        let key = heap.new_symbol(None).unwrap();
+        let other = Heap::new(8192).new_symbol(None).unwrap();
+        let data = Data::ordinary(Member::Value(Value::Number(42.0)));
+        let before = heap.used();
+        assert_eq!(
+            heap.define_symbol(base, other, data, false),
+            Err(StorageError::InvalidHandle)
+        );
+        assert!(matches!(
+            heap.resolve_symbol(base, other, true),
+            Err(StorageError::InvalidHandle)
+        ));
+        assert!(matches!(
+            heap.resolve_symbol(base, key, true),
+            Ok(SymbolLookup::Proxy)
+        ));
+        assert!(matches!(
+            heap.resolve_symbol(base, key, false),
+            Ok(SymbolLookup::Absent)
+        ));
+        assert_eq!(heap.used(), before);
+        assert!(heap.define_symbol(middle, key, data, false).unwrap());
+        assert!(matches!(heap.resolve_symbol(base, key, true),
+            Ok(SymbolLookup::Own(owner, d)) if owner == middle && d == data));
+        assert!(heap.delete_symbol(middle, key).unwrap());
+        assert!(matches!(
+            heap.resolve_symbol(base, key, true),
+            Ok(SymbolLookup::Proxy)
+        ));
+    }
+
+    #[test]
+    fn fixed_symbol_kinds_survive_redefinition_at_the_heap_limit() {
+        let mut h = Heap::new(8192);
+        let o = h.object().unwrap();
+        let k = h.new_symbol(None).unwrap();
+        let writable = h.new_symbol(None).unwrap();
+        let mut accessor = Data::ordinary(Member::accessor(None, None).unwrap());
+        accessor.attributes.configurable = false;
+        accessor.attributes.writable = false;
+        let mut data = Data::ordinary(Member::Value(Value::Symbol(k)));
+        data.attributes.configurable = false;
+        assert!(h.define_symbol(o, k, accessor, false).unwrap());
+        assert!(h.define_symbol(o, writable, data, false).unwrap());
+        h.limit = h.used();
+        assert!(h.define_symbol(o, k, accessor, false).unwrap());
+        assert!(!h.define_symbol(o, writable, accessor, true).unwrap());
+        data.attributes.writable = false;
+        assert!(!h.define_symbol(o, k, data, true).unwrap());
+        assert!(h.define_symbol(o, writable, data, false).unwrap());
+        assert!(!h.define_symbol(o, writable, data, false).unwrap());
+        assert!(h.define_symbol(o, writable, data, true).unwrap());
+        assert_eq!(h.symbol_member(o, k).unwrap(), Some(accessor));
+        assert_eq!(h.symbol_member(o, writable).unwrap(), Some(data));
+        assert_eq!(h.limit, h.used());
+    }
 
     #[test]
     fn keys_keep_descriptions_and_values_alive_until_deletion() {

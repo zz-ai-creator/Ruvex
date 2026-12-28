@@ -6,6 +6,31 @@ version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+disable-sequence-adoption = []
+disable-index-cursor = ["ruvex-object/disable-index-cursor"]
+disable-index-append = ["ruvex-object/disable-index-append"]
+disable-literal-storage = []
+disable-proxy-skip = []
+disable-small-scan = ["ruvex-object/disable-small-scan"]
+disable-iterator-result = []
+disable-name-directory = ["ruvex-object/disable-name-directory"]
+disable-name-filter = ["ruvex-object/disable-name-filter"]
+disable-symbol-tail = ["ruvex-object/disable-symbol-tail"]
+disable-index-spelling = ["ruvex-object/disable-index-spelling"]
+disable-index-probes = ["ruvex-object/disable-index-probes"]
+disable-short-compare = ["ruvex-object/disable-short-compare"]
+disable-dense-truncate = ["ruvex-object/disable-dense-truncate"]
+disable-name-pairs = ["ruvex-object/disable-name-pairs"]
+disable-layout-identity = ["ruvex-object/disable-layout-identity"]
+disable-inline-text = []
+snapshot-profile = []
+disable-object-pool = []
+disable-scope-header = []
+disable-scope-reuse = []
+disable-binding-read = []
+disable-slot-hints = ["ruvex-object/disable-slot-hints"]
+
 [lints]
 workspace = true
 

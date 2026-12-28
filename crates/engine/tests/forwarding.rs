@@ -32,6 +32,23 @@ fn check(src: &str) {
 }
 
 #[test]
+fn assignment_preserves_descriptors_and_reentry_at_each_boundary() {
+    for source in [
+        "let o={a:1,set x(v){delete this.a;delete this.x;this.b=v}};o.x=41;o.x=1;o.b+o.x",
+        "let p={set x(v){this.y=v}};let o=Object.create(p);o.x=42;o.y",
+        "let a={x:0};Object.seal(a);a.x=42;Object.getOwnPropertyDescriptor(a,'x').configurable?0:a.x",
+        "let o={};Object.defineProperty(o,'x',{value:42});o.x=0;o.x",
+        "let o=Object.create(Object.freeze({x:42}));o.x=1;Object.hasOwn(o,'x')?0:o.x",
+        "function f(x){arguments[0]=41;delete arguments[0];arguments[0]=1;return x+arguments[0]}f(0)",
+        "let a=[1,,3];Object.preventExtensions(a);a[0]=42;a[1]=2;1 in a?0:a[0]",
+        "let a={x:0};let b=Object.create(a);b.x=42;b.x-a.x",
+        "let o={};Object.defineProperty(o,'x',{get(){return 42}});o.x=0;o.x",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
 fn numeric_forwarding_preserves_every_budget_boundary() {
     for source in [
         "Math.max.apply(null,[1,2,3,4,5,6,7,42])",
@@ -423,5 +440,145 @@ fn binding_callable_proxies_observes_prototype_then_own_length_then_name() {
         "let p=new Proxy(function(){},{getOwnPropertyDescriptor(){throw 42},get(){throw 1}});try{Function.prototype.bind.call(p);throw 1}catch(e){e}",
     ] {
         check(source);
+    }
+}
+
+#[test]
+fn nested_snapshot_inputs_survive_callbacks_tail_replacement_and_unwind() {
+    for src in [
+        "function outer(){let n=[{x:2}].map(function(){return arguments[0].x})[0];return arguments[1].x+n}outer.call(null,0,{x:40})",
+        "function fail(){throw arguments[1]}function outer(){try{fail.call(null,1,{x:2})}catch(e){return arguments[0].x+e.x}}outer.call(null,{x:40})",
+        "'use strict';function last(){return arguments[0].x}function middle(){return last.call(null,arguments[2])}function first(){return middle(1,2,arguments[0])}first.call(null,{x:42})",
+        "'use strict';function g(){return arguments[1].x}function f(){return g(...[0,arguments[0]])}f.call(null,{x:42})",
+        "function pick(){return arguments[0].x+arguments[1]}function outer(){return [3].reduce(function(){return pick.call(null,arguments[0],arguments[1])},{x:39})}outer()",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn shifted_snapshot_preserves_arguments_and_rest() {
+    check(
+        "let a=[9];function f(){return arguments[0]===0&&arguments[1]===a&&arguments.length===2?42:0}a.map(Function.prototype.call,f)[0]",
+    );
+    check(
+        "let a=[9];function f(i,...r){return i===0&&r[0]===a&&r.length===1?42:0}a.map(Function.prototype.call,f)[0]",
+    );
+    check(
+        "function f(){return arguments.length===2&&arguments[0]===20&&arguments[1]===22?42:0}Function.prototype.call.bind(f,9,20)(22)",
+    );
+}
+
+#[test]
+fn callback_snapshots_end_after_the_last_reader() {
+    check("let a=[41];let b=a.map(Function.prototype.call,Number);a[0]+b[0]+1");
+    check("let o={valueOf(){return [42].map(Number)[0]}};[o].map(Number)[0]");
+    check(
+        "let a=[42];let v=a.map(Function.prototype.call,function(){return arguments})[0];v[1][v[0]]",
+    );
+    check(
+        "let a=[42];try{[Symbol()].map(Number)}catch(e){if(!(e instanceof TypeError))throw e}a.map(Number)[0]",
+    );
+}
+
+#[test]
+fn completed_native_visits_do_not_retain_input_buffers() {
+    let p = compile_script("new Array(256).fill(1).forEach(Boolean);42").unwrap();
+    let mut task = Task::start(&p, 1 << 18).unwrap();
+    let mut fuel = 100_000;
+    assert_eq!(task.resume(&mut fuel), Progress::Done(Value::Number(42.)));
+    let end = task.heap_stats();
+    let retained = task.collect().unwrap();
+    assert!(end.live_entries - retained.live_entries < 16);
+}
+
+#[test]
+fn callback_frames_preserve_receivers_and_argument_widths() {
+    check(
+        "let a=[40];a.map(function(x,i,src,extra){return this.n+x+(i===0&&a===src&&extra===undefined&&arguments.length===3?1:0)},{n:1})[0]",
+    );
+    check("let a=[42];a.map(function(){return arguments[2][arguments[1]]})[0]");
+    check(
+        "let a=[40];a.reduce(function(sum,v,i,src,extra){return extra===undefined&&src===a&&arguments.length===4?sum+v+i:0},2)",
+    );
+    check("let a=[41];a.map(function(x){return [1].map(function(y){return x+y})[0]})[0]");
+    check("let a=[42];a.map(function(x,i,src){return src[i]===x?x:0},null)[0]");
+}
+
+#[test]
+fn temporary_name_storage_survives_reentry_and_throw() {
+    check(
+        "let n=0,o={get first(){n++;return this.second},second:41};let k={toString(){return 'first'}};o[k]+n",
+    );
+    check("let o={get x(){throw 1},y:41};let n=0;try{o['x']}catch(e){n=e}o['y']+n");
+    check(
+        "let a='a'.repeat(80),b='b'.repeat(80),o={[a]:40,[b]:2};let x=o[a];delete o[a];!(a in o)&&b in o?x+o[b]:0",
+    );
+    check("let k='k'.repeat(80),obj={[k]:42};let p=new Proxy(obj,{get(t,n){return t[n]}});p[k]");
+}
+
+#[test]
+fn string_wrapper_survives_alias_changes_and_collection() {
+    for src in [
+        r"let s='a'+'\uD800';let w=Object(s);s+='b';let d=Object.getOwnPropertyDescriptor(w,'1');!d.writable&&!d.configurable&&d.enumerable&&d.value.charCodeAt(0)===55296&&w.length===2&&42",
+        "let s='ab'+'cd';let a=Object(s),b=Object(s);s='';a!==b&&a.valueOf()===b.valueOf()&&b[3]==='d'&&42",
+        "let s='abcd'.slice(1,1);let w=Object(s);w.length===0&&!(0 in w)&&42",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn wrapper_backing_charge_tracks_retained_copies() {
+    fn used(name: &str) -> usize {
+        // Keep both inputs live in both trials so only the wrapper changes.
+        let src = format!(
+            "let x='{}'+'b',y='{}'+'b';let w=Object({name});w.length===({name}).length&&x.length+y.length===1538&&42",
+            "a".repeat(512),
+            "a".repeat(1024)
+        );
+        let program = compile_script(&src).unwrap();
+        let mut task = Task::start(&program, 1 << 18).unwrap();
+        task.set_collection_interval(None);
+        assert_eq!(
+            task.resume(&mut 100_000),
+            Progress::Done(Value::Number(42.))
+        );
+        task.dynamic_text_bytes()
+    }
+    let copies = usize::from(cfg!(feature = "disable-wrapper-sharing"));
+    assert_eq!(used("y") - used("x"), copies * 512 * size_of::<u16>());
+}
+
+#[test]
+fn wrapper_exhaustion_is_terminal_and_does_not_double_charge() {
+    let src = format!(
+        "let s='{}'+'b';let w=Object(s);w.length===s.length&&42",
+        "a".repeat(65536)
+    );
+    let program = compile_script(&src).unwrap();
+    let mut full = Task::start(&program, 1 << 18).unwrap();
+    assert_eq!(
+        full.resume(&mut 100_000),
+        Progress::Done(Value::Number(42.))
+    );
+    let peak = full.heap_stats().peak_bytes;
+    let mut small = Task::with_limits(&program, 1 << 18, peak - 65536).unwrap();
+    let mut fuel = 100_000;
+    let failure = Progress::Failed(ruvex_heap::StorageError::Limit);
+    assert_eq!(small.resume(&mut fuel), failure);
+    let checkpoint = (fuel, small.dynamic_text_bytes());
+    assert_eq!(small.resume(&mut fuel), failure);
+    assert_eq!((fuel, small.dynamic_text_bytes()), checkpoint);
+}
+
+#[test]
+fn inherited_global_bindings_survive_collection_and_shadowing() {
+    for src in [
+        "var shared=42;let o=Object.create(globalThis);o.shared",
+        "var shared=42;let o=Object.create(globalThis);o.shared=7;delete o.shared;o.shared",
+        "let o=Object.create(globalThis);o.Object===Object&&('Number' in o)&&42",
+    ] {
+        check(src);
     }
 }

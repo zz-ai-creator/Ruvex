@@ -192,9 +192,9 @@ pub(super) fn define(c: &mut Invocation<'_>, target: Slot) -> Step {
         return Ok(None);
     }
     validate(c, desc)?;
-    let key = match c.saved {
+    let key = match c.saved.map(ruvex_heap::payloads) {
         Some(Value::Symbol(id)) => PropertyKey::Symbol(id),
-        Some(Value::String(ruvex_heap::PayloadKey::Dynamic(id))) => {
+        Some(Value::String(ruvex_heap::PayloadKind::Dynamic(id))) => {
             let units = c.heap.get(id).ok_or(StorageError::InvalidHandle)?;
             let mut key = alloc::vec::Vec::new();
             key.try_reserve_exact(units.len())

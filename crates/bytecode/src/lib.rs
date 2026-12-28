@@ -1,6 +1,7 @@
 //! Checked wordcode. The initial narrow format refuses all extensions.
 #![no_std]
 extern crate alloc;
+pub mod linked;
 mod liveness;
 use alloc::vec::Vec;
 pub use liveness::LiveIn;
@@ -25,9 +26,14 @@ macro_rules! instructions{
         #[repr(u8)]
         pub enum Op{$($op),+}
         impl Op{
+            /// Complete instruction inventory in wire order.
+            pub const ALL: &'static [Self] = &[$(Self::$op),+];
             #[inline]
             fn parse(id:u8)->Option<Self>{
-                [$(Self::$op),+].get(id as usize).copied()
+                // Match wire discriminants directly without loading a second opcode.
+                #[allow(non_upper_case_globals)]
+                mod wire { $(pub const $op:u8=super::Op::$op as u8;)+ }
+                match id { $(wire::$op=>Some(Self::$op),)+ _=>None }
             }
         }
     };
@@ -1388,6 +1394,22 @@ mod guard_tests {
                 Program::verify(1, words, vec![]).unwrap_err().fault,
                 Fault::Target
             )
+        }
+    }
+    #[test]
+    fn all_wire_tags_preserve_operands_and_reject_unknown_opcodes() {
+        for tag in 0..=u8::MAX {
+            let word = u32::from_le_bytes([tag, 0xff, 0x80, 0x01]);
+            let decoded = super::Decoded::decode(word);
+            assert_eq!(
+                decoded.map(|d| d.op),
+                super::Op::ALL.get(tag as usize).copied()
+            );
+            if let Some(d) = decoded {
+                assert_eq!(d.op as u8, tag);
+                assert_eq!([d.a, d.b, d.c], [255, 128, 1]);
+                assert_eq!(d.bc(), 384);
+            }
         }
     }
 }

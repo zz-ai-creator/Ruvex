@@ -3,6 +3,19 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn array_continuations_trace_temporaries_through_nested_callbacks() {
+    for src in [
+        "let a=[1,2];let x=0;Object.defineProperty(a,1,{get(){return {v:40}},set(o){x=o.v}});a[0]={v:2};a.reverse();a[0].v+x",
+        "let a=[1,2];let b=a.filter(x=>[x].map(y=>y+40)[0]===42);b[0]+40",
+        "let a=[[[{v:40}]],[[{v:2}]]];let b=a.flat(2);b[0].v+b[1].v",
+        "let a=[40,2];a.constructor={get [Symbol.species](){return class extends Array{}}};let b=a.slice();b[0]+b[1]",
+        "let a=[1,2,3];let b=a.splice(1,1,{v:40});a[1].v+b[0]",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
 fn snapshot_and_publication_stop_at_observable_elements() {
     for src in [
         "let a=[7,6,5,4,3,2,1];let n=0;Object.defineProperty(a,3,{get(){n++;a[6]=0;return 4},set(x){n+=x}});a.sort((x,y)=>x-y);a[0]===0&&n===5&&42",
@@ -180,6 +193,17 @@ fn concat_observes_spreadability_on_each_input() {
         "let p=Object.create(Array.prototype);p[0]=42;let a=[,];Object.setPrototypeOf(a,p);[].concat(a)[0]",
     ] {
         check(src);
+    }
+}
+
+#[test]
+fn decimal_property_reads_cross_the_array_index_boundary() {
+    for source in [
+        "let a={4294967294:10,4294967295:12,4294967296:20,length:4294967297};let b=Array.prototype.slice.call(a,-3);b[0]+b[1]+b[2]",
+        "let n=0;let p={get 4294967295(){n++;return 41}};let a=Object.create(p);a.length=4294967296;Array.prototype.slice.call(a,-1)[0]+n",
+        "let a={length:4294967296};let k='';let p=new Proxy(a,{get(t,i){if(i==='length')return t.length;k=i;return 42},has(){return true}});let x=Array.prototype.slice.call(p,-1)[0];k==='4294967295'?x:0",
+    ] {
+        check(source);
     }
 }
 

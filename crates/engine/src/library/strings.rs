@@ -95,7 +95,8 @@ fn dense_codes(c: &Invocation<'_>, points: bool) -> Result<Option<Vec<u16>>, Fai
 }
 
 fn from_codes(c: &mut Invocation<'_>, points: bool) -> Step {
-    if c.output.is_none()
+    if !cfg!(feature = "disable-dense-codes")
+        && c.output.is_none()
         && c.count >= 8
         && let Some(units) = dense_codes(c, points)?
     {
@@ -115,6 +116,11 @@ fn from_codes(c: &mut Invocation<'_>, points: bool) -> Step {
                     break;
                 }
                 Value::Number(n) => {
+                    // Validate an all-numeric prefix before reserving space.
+                    // An earlier coercion must retain exception priority.
+                    if points && numeric {
+                        code(n, true)?;
+                    }
                     if points && (65536.0..=1114111.0).contains(&n) {
                         units = units.checked_add(1).ok_or(StorageError::Limit)?;
                     }

@@ -442,7 +442,7 @@ fn indexed_access_and_late_mutation() {
 }
 
 #[test]
-fn dense_binding_loop_does_not_materialize_iteration_objects() {
+fn dense_binding_allocations_match_iterator_lowering() {
     use ruvex_engine::{Progress, Task, Value, compile_script};
     fn allocations(count: u32, setup: &str) -> u64 {
         let src = format!(
@@ -463,7 +463,17 @@ fn dense_binding_loop_does_not_materialize_iteration_objects() {
         "[].values().next();",
         "Iterator.prototype;",
     ] {
-        assert_eq!(allocations(1, setup), allocations(64, setup), "{setup}");
+        // Ordinary iteration allocates an iterator and two step results per call.
+        let extra = if cfg!(feature = "disable-array-prefix") {
+            63 * 3
+        } else {
+            0
+        };
+        assert_eq!(
+            allocations(1, setup) + extra,
+            allocations(64, setup),
+            "{setup}"
+        );
     }
 }
 
@@ -496,7 +506,10 @@ fn prefix_and_numeric_read_instruction_boundaries() {
         "function f([x,y]){return x+y}f([40,2])",
         "let [,,,,,,,,,,,,,,,x]=[1];x",
     ] {
-        assert!(contains(src, Op::ArrayPrefix));
+        assert_eq!(
+            contains(src, Op::ArrayPrefix),
+            !cfg!(feature = "disable-array-prefix")
+        );
         assert!(contains(src, Op::IteratorKey));
     }
     for src in [

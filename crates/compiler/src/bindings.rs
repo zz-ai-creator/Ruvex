@@ -151,9 +151,31 @@ pub fn realm_global(name: &str) -> bool {
 }
 
 // Keep reflection and the compiler's fast spelling test in sync.
+const fn ascii_units<const N: usize>(name: &str) -> [u16; N] {
+    assert!(name.is_ascii() && name.len() == N);
+    let mut result = [0; N];
+    let mut i = 0;
+    while i < N {
+        result[i] = name.as_bytes()[i] as u16;
+        i += 1;
+    }
+    result
+}
+
+macro_rules! is_name {
+    ($key:expr, $name:literal) => {
+        $key == const { ascii_units::<{ $name.len() }>($name) }
+    };
+}
+
 macro_rules! realm_names {
     ($($name:literal),+ $(,)?) => {
         pub const REALM_NAMES: &[&str] = &["NaN", "Infinity", "undefined", $($name),+];
+        /// Compare VM text directly with the same vocabulary as the parser.
+        pub fn realm_global_utf16(key: &[u16]) -> bool {
+            is_name!(key, "NaN") || is_name!(key, "Infinity") || is_name!(key, "undefined")
+                $(|| is_name!(key, $name))+
+        }
         fn requires_realm(name: &str) -> bool {
             matches!(name, $($name)|+)
         }

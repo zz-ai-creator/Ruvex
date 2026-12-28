@@ -17,6 +17,191 @@ fn environment_hints_fit_the_existing_binding_and_entry_budget() {
 }
 
 #[test]
+fn assignment_target_preserves_integer_indexed_conversion() {
+    use AssignmentTarget::*;
+    let mut heap = new_heap();
+    let plain = heap.object().unwrap();
+    let array = heap.array().unwrap();
+    let buffer = heap.byte_buffer(plain, 4, None).unwrap();
+    let typed = heap.indexed_bytes(plain, buffer, 0, None).unwrap();
+    let view = heap.data_view(plain, buffer, 0, None).unwrap();
+    let check = |heap: &Heap| {
+        for (name, expected) in [
+            ("0", Indexed(Some(0))),
+            ("4", Indexed(Some(4))),
+            ("-0", Indexed(None)),
+            ("NaN", Indexed(None)),
+            ("1.5", Indexed(None)),
+            ("4294967295", Indexed(None)),
+            ("01", Ordinary),
+            ("length", Ordinary),
+        ] {
+            let key: vec::Vec<u16> = name.encode_utf16().collect();
+            assert_eq!(heap.assignment_target(typed, &key).unwrap(), expected);
+            for h in [plain, buffer, view] {
+                assert_eq!(heap.assignment_target(h, &key).unwrap(), Ordinary);
+            }
+            let kind = if name == "length" {
+                ArrayLength
+            } else {
+                Ordinary
+            };
+            assert_eq!(heap.assignment_target(array, &key).unwrap(), kind);
+        }
+    };
+    check(&heap);
+    heap.detach_buffer(buffer).unwrap();
+    check(&heap);
+}
+
+#[test]
+fn receiver_assignment_preserves_conversion_boundaries() {
+    let mut heap = new_heap();
+    let parent = heap.object().unwrap();
+    let array = heap.array().unwrap();
+    let buffer = heap.byte_buffer(parent, 4, None).unwrap();
+    let typed = heap.indexed_bytes(parent, buffer, 0, None).unwrap();
+    let input = PropertyValue::Object(parent);
+    for detached in [false, true] {
+        if detached {
+            heap.detach_buffer(buffer).unwrap();
+        }
+        for (name, expected) in [("0", Some(0)), ("4", Some(4)), ("-0", None), ("NaN", None)] {
+            let key: vec::Vec<_> = name.encode_utf16().collect();
+            assert!(matches!(
+                heap.assign_receiver(typed, &key, input).unwrap(),
+                OwnAssignment::Indexed(i) if i == expected
+            ));
+        }
+        let key: vec::Vec<_> = "01".encode_utf16().collect();
+        assert!(matches!(
+            heap.assign_receiver(typed, &key, input).unwrap(),
+            OwnAssignment::Inherited(_)
+        ));
+    }
+    assert!(matches!(
+        heap.assign_receiver(array, LENGTH, input).unwrap(),
+        OwnAssignment::ArrayLength
+    ));
+}
+
+#[test]
+fn binding_reads_match_own_after_reordering_and_deletion() {
+    let mut heap = new_heap();
+    let table = heap.object().unwrap();
+    let mut hint = 0;
+    for k in [97, 98] {
+        heap.define_initial(
+            table,
+            vec![k],
+            Data::ordinary(PropertyValue::Number(f64::from(k))),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        heap.own_hint(table, &[98], &mut hint),
+        heap.own(table, &[98])
+    );
+    assert_eq!(
+        hint,
+        if cfg!(feature = "disable-binding-read") {
+            0
+        } else {
+            1
+        }
+    );
+    assert!(heap.delete(table, &[97]).unwrap());
+    assert_eq!(
+        heap.own_hint(table, &[98], &mut hint),
+        heap.own(table, &[98])
+    );
+    assert_eq!(heap.own_hint(table, &[97], &mut hint).unwrap(), None);
+    heap.collect(&[]).unwrap();
+    assert_eq!(
+        heap.own_hint(table, &[98], &mut hint),
+        Err(StorageError::InvalidHandle)
+    );
+}
+
+#[test]
+fn observation_distinguishes_absence_from_terminal_indices_and_undefined() {
+    let mut heap = new_heap();
+    let parent = heap.object().unwrap();
+    let buffer = heap.byte_buffer(parent, 2, None).unwrap();
+    let typed = heap.indexed_bytes(parent, buffer, 0, None).unwrap();
+    let key = &[48];
+    let name = &[120];
+    assert_eq!(
+        heap.observed_step(typed, key).unwrap(),
+        MemberStep::Own(Data::ordinary(Member::Value(PropertyValue::Number(0.0))))
+    );
+    let own = Data::ordinary(PropertyValue::Undefined);
+    heap.define_initial(typed, name.to_vec(), own).unwrap();
+    assert_eq!(
+        heap.observed_step(typed, name).unwrap(),
+        MemberStep::Own(Data::ordinary(Member::Value(PropertyValue::Undefined)))
+    );
+    assert!(heap.delete(typed, name).unwrap());
+    assert_eq!(
+        heap.observed_step(typed, name).unwrap(),
+        MemberStep::Inherited(Prototype::Link(parent))
+    );
+    heap.detach_buffer(buffer).unwrap();
+    assert_eq!(
+        heap.observed_step(typed, key).unwrap(),
+        MemberStep::InvalidIndex
+    );
+    assert_eq!(heap.observed_member(typed, key).unwrap(), None);
+    heap.collect(&[]).unwrap();
+    assert_eq!(
+        heap.observed_step(typed, name),
+        Err(StorageError::InvalidHandle)
+    );
+}
+
+#[test]
+fn property_misses_follow_only_permitted_prototypes() {
+    let mut heap = new_heap();
+    let parent = heap.object().unwrap();
+    let buffer = heap.byte_buffer(parent, 4, None).unwrap();
+    let view = heap.data_view(parent, buffer, 0, None).unwrap();
+    let typed = heap.indexed_bytes(parent, buffer, 0, None).unwrap();
+    let plain = heap.object().unwrap();
+    let check = |heap: &mut Heap| {
+        for spelling in [
+            "4",
+            "-0",
+            "-1",
+            "1.5",
+            "4294967295",
+            "NaN",
+            "Infinity",
+            "04",
+            "x",
+            "",
+        ] {
+            let key: vec::Vec<u16> = spelling.encode_utf16().collect();
+            for object in [plain, buffer, view, typed] {
+                let expected = if object == typed && !matches!(spelling, "04" | "x" | "") {
+                    MemberStep::InvalidIndex
+                } else {
+                    MemberStep::Inherited(heap.prototype(object).unwrap())
+                };
+                assert_eq!(
+                    heap.observed_step(object, &key).unwrap(),
+                    expected,
+                    "{spelling}"
+                );
+            }
+        }
+    };
+    check(&mut heap);
+    heap.detach_buffer(buffer).unwrap();
+    assert!(heap.set_prototype(plain, Prototype::Null).unwrap());
+    check(&mut heap);
+}
+
+#[test]
 fn arena_and_generation_both_matter() {
     let mut first = new_heap();
     let mut second = new_heap();
@@ -290,6 +475,42 @@ fn initial_fields_are_checked_and_cannot_overwrite_an_existing_value() {
     assert_eq!(heap.own(a, &[97]), Ok(Some(d)));
     assert_eq!(heap.own(a, &[98]), Ok(None));
     assert_eq!(heap.used(), charged);
+}
+
+#[test]
+fn initial_admission_preserves_array_length_and_budget_on_failure() {
+    use alloc::borrow::Cow;
+    let mut heap = new_heap();
+    let array = heap.array().unwrap();
+    let item = Data::ordinary(PropertyValue::Number(7.0));
+    let key = |n| Cow::Owned(vec![n]);
+    let empty = heap.stats();
+    heap.define_initial_key(array, key(49), item).unwrap();
+    let mut expected = heap.stats();
+    heap.fail_at = Some(0);
+    assert_eq!(heap.define_initial_key(array, key(49), item), Err(Kind));
+    assert_eq!(
+        heap.define_initial_key(array, Cow::Borrowed(LENGTH), item),
+        Err(Kind)
+    );
+    assert_eq!(heap.stats(), expected);
+    assert_eq!(
+        heap.define_initial_key(array, key(53), item),
+        Err(Allocation)
+    );
+    // A rejected reservation counts the request, but publishes no live bytes.
+    expected.requested_bytes += (expected.live_bytes - empty.live_bytes) as u64;
+    heap.fail_at = None;
+    assert_eq!(heap.own(array, &[49]).unwrap(), Some(item));
+    assert_eq!(heap.own(array, &[53]).unwrap(), None);
+    assert_eq!(
+        heap.own(array, LENGTH).unwrap().unwrap().value,
+        PropertyValue::Number(2.0)
+    );
+    assert_eq!(heap.stats(), expected);
+    heap.prevent_extensions(array).unwrap();
+    assert_eq!(heap.define_initial_key(array, key(48), item), Err(Kind));
+    assert_eq!(heap.stats(), expected);
 }
 
 #[test]

@@ -336,3 +336,124 @@ fn width_conversion_checks_every_sign_boundary() {
         Err(Error::Work)
     );
 }
+
+#[test]
+fn separate_division_results_match_signed_reference() {
+    for a in [
+        0i128,
+        1,
+        7,
+        1 << 31,
+        (1 << 32) - 1,
+        1 << 32,
+        (1 << 96) + 17,
+        i128::MAX,
+    ] {
+        for b in [
+            1i128,
+            2,
+            3,
+            5,
+            1 << 31,
+            (1 << 32) - 1,
+            1 << 32,
+            (1 << 64) + 1,
+            i128::MAX,
+        ] {
+            for (x, y) in [(a, b), (-a, b), (a, -b), (-a, -b)] {
+                let (left, right) = (small(x), small(y));
+                let (u, v) = (left.borrow(), right.borrow());
+                let mut work = DEFAULT_WORK;
+                let mut budget = Budget::new(&mut work, 1024);
+                let q = u.quotient(v, &mut budget).unwrap();
+                let r = u.remainder(v, &mut budget).unwrap();
+                assert_eq!(q, small(x / y));
+                assert_eq!(r, small(x % y));
+                assert_eq!((q, r), u.div_rem(v, &mut budget).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn remainder_scratch_excludes_quotient_but_keeps_work_limits() {
+    let a = Ref::new(true, &[3, 0, 0, 1]);
+    let mut work = 4;
+    assert_eq!(
+        a.remainder(Ref::new(false, &[2]), &mut Budget::new(&mut work, 4)),
+        Ok(small(-1))
+    );
+    assert_eq!(work, 0);
+    assert_eq!(
+        a.remainder(Ref::new(false, &[2]), &mut Budget::new(&mut work, 4)),
+        Err(Error::Work)
+    );
+    assert_eq!(
+        a.remainder(Ref::new(false, &[]), &mut Budget::new(&mut work, 0)),
+        Err(Error::DivisionByZero)
+    );
+    let mut work = DEFAULT_WORK;
+    assert_eq!(
+        a.remainder(Ref::new(false, &[2]), &mut Budget::new(&mut work, 3)),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        a.remainder(Ref::new(false, &[1]), &mut Budget::new(&mut work, 0)),
+        Ok(small(0))
+    );
+    assert_eq!(
+        a.remainder(Ref::new(false, &[0, 1]), &mut Budget::new(&mut work, 12)),
+        Ok(small(-3))
+    );
+}
+
+#[test]
+fn binary64_window_rounds_like_decimal_reference() {
+    let mut seed = 0x5a35_3921u32;
+    for len in 1..=33 {
+        for bit in 0..32 {
+            let mut words = vec![0; len];
+            for limb in &mut words {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *limb = seed;
+            }
+            words[len - 1] = 1 << bit;
+            let n = Ref::new(false, &words);
+            let mut work = DEFAULT_WORK;
+            let decimal = n.decimal(&mut Budget::new(&mut work, 1 << 20)).unwrap();
+            let expected = decimal.parse::<f64>().unwrap();
+            assert_eq!(n.as_number().to_bits(), expected.to_bits());
+            assert_eq!(
+                Ref::new(true, &words).as_number().to_bits(),
+                (-expected).to_bits()
+            );
+        }
+    }
+    // 2^128 + 2^75 is exactly halfway, and a low sticky bit must round up.
+    let base = f64::from_bits((1023 + 128) << 52);
+    for (low, step) in [(0, 0), (1, 1)] {
+        let limbs = [low, 0, 1 << 11, 0, 1];
+        let x = Ref::new(false, &limbs);
+        assert_eq!(x.as_number().to_bits(), base.to_bits() + step);
+    }
+    assert!(Ref::new(false, &[u32::MAX; 32]).as_number().is_infinite());
+}
+
+#[test]
+fn binary64_integrality_checks_do_not_consume_budget_on_rejection() {
+    for exponent in 0..=2047u64 {
+        for fraction in [0, 1, 1 << 51, (1 << 52) - 1] {
+            let n = f64::from_bits((exponent << 52) | fraction);
+            let mut work = 64;
+            let value = Integer::from_number(n, &mut Budget::new(&mut work, 128)).unwrap();
+            if n.is_finite() && n % 1.0 == 0.0 {
+                let value = value.unwrap();
+                assert_eq!(value.borrow().as_number().to_bits(), n.to_bits());
+                assert_eq!(work, 64 - value.words.len() as u64);
+            } else {
+                assert!(value.is_none());
+                assert_eq!(work, 64);
+            }
+        }
+    }
+}

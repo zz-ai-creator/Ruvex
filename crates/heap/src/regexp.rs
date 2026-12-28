@@ -23,10 +23,7 @@ impl Default for RegExpStatics {
 }
 impl RegExpStatics {
     pub(crate) fn roots(&self) -> [Option<Handle>; 2] {
-        [self.input, self.subject].map(|k| match k {
-            PayloadKey::Dynamic(h) | PayloadKey::Unit(h, _) => Some(h),
-            _ => None,
-        })
+        [self.input, self.subject].map(PayloadKey::dynamic)
     }
 }
 impl Heap {

@@ -12,7 +12,7 @@ mod heritage;
 use heritage::Construction;
 pub(crate) use heritage::is_constructor;
 mod forward;
-pub(crate) use forward::{Arguments, Forward};
+pub(crate) use forward::{ArgumentList, Arguments, Forward};
 mod tail;
 use tail::Inputs;
 const MAX_CALLERS: usize = 1024;
@@ -40,6 +40,15 @@ struct Caller {
     resume_value: bool,
     service: bool,
 }
+struct Continuation {
+    call_pc: usize,
+    constructed: Construction,
+    destination: u8,
+    operation: Op,
+    resume_value: bool,
+    service: bool,
+}
+
 impl Caller {
     fn bytes(&self) -> usize {
         self.window.payload_bytes() + self.transferred.as_ref().map_or(0, Inputs::bytes)
@@ -47,6 +56,7 @@ impl Caller {
 }
 pub(super) struct Calls {
     parents: Vec<Caller>,
+    actuals: tail::Actuals,
     spare: window::Spare,
     routes: Vec<(usize, Forward)>,
     interrupted: Vec<bound::Interrupted>,
@@ -57,9 +67,32 @@ pub(super) struct Calls {
     limit: usize,
     saved: usize,
     roots: Vec<Handle>,
+    scratch_cap: Option<usize>,
     generators: Vec<generator::Running>,
 }
 impl Calls {
+    pub(super) fn set_spares(&mut self, bytes: usize) -> Result<(), StorageError> {
+        self.spare = window::Spare::bounded(bytes >> 1)?;
+        self.scratch_cap = (bytes != 0).then_some(bytes >> 2);
+        self.trim_scratch(bytes >> 2);
+        Ok(())
+    }
+    fn trim_scratch(&mut self, cap: usize) {
+        self.roots.clear();
+        if self.roots.capacity() * size_of::<Handle>() > cap {
+            self.roots = Vec::new();
+        }
+        self.actuals.trim_idle(cap);
+    }
+    pub(super) fn flush_spares(&mut self) {
+        self.spare.flush();
+        self.trim_scratch(0);
+    }
+    pub(super) fn release_temporaries(&mut self) {
+        if let Some(cap) = self.scratch_cap {
+            self.trim_scratch(cap);
+        }
+    }
     /// Find an effect-free callback candidate. Every executed word is
     /// checked again by scalar_body before its result can be committed.
     pub(super) fn scalar_callback_body(
@@ -69,7 +102,8 @@ impl Calls {
         method: Handle,
         frame: usize,
     ) -> Option<(usize, usize, Option<Handle>)> {
-        if self.in_callback()
+        if cfg!(feature = "disable-callback-body")
+            || self.in_callback()
             || self.forwarded().is_some()
             || self.depth() >= MAX_CALLERS
             || heap.collection_due()
@@ -126,6 +160,7 @@ impl Calls {
         };
         Ok(Self {
             parents: Vec::new(),
+            actuals: tail::Actuals::default(),
             spare: window::Spare::default(),
             routes: Vec::new(),
             interrupted: Vec::new(),
@@ -145,11 +180,13 @@ impl Calls {
             limit,
             saved: 0,
             roots: Vec::new(),
+            scratch_cap: None,
             generators: Vec::new(),
         })
     }
     pub(super) fn restart(&mut self, cells: u16, heap: &mut Heap) -> Result<(), StorageError> {
         if !self.parents.is_empty()
+            || !self.actuals.is_empty()
             || !self.routes.is_empty()
             || !self.interrupted.is_empty()
             || !self.generators.is_empty()
@@ -218,10 +255,17 @@ impl Calls {
         pc: usize,
         slots: &mut [Slot],
         heap: &mut Heap,
-        invoke: Option<objects::Invoke>,
+        invoke: Option<&objects::Invoke>,
     ) -> Result<HeapStats, StorageError> {
-        if invoke.is_none()
+        // The stack-only collector can see registers but no other roots.
+        // Keep its eligibility in sync with the full trace below.
+        if !cfg!(feature = "disable-frame-collection")
+            && invoke.is_none()
             && self.parents.is_empty()
+            && self.generators.is_empty()
+            && self.interrupted.is_empty()
+            && self.active.new_target.is_none()
+            && managed_root(&self.active.receiver).is_none()
             && self.routes.is_empty()
             && self.global.is_none()
             && self.names.is_none()
@@ -264,6 +308,7 @@ impl Calls {
         self.roots.extend(self.names);
         self.roots
             .extend(self.thrown.as_ref().and_then(managed_root));
+        self.actuals.trace(&mut self.roots);
         for parent in &self.parents {
             self.roots.extend(parent.constructed.root());
             if let Some(input) = &parent.transferred {
@@ -294,7 +339,9 @@ impl Calls {
             trace(parent.context, parent.call_pc, parent.window.slots());
         }
         trace(self.active, pc, slots);
-        heap.collect(&self.roots)
+        let result = heap.collect(&self.roots);
+        self.release_temporaries();
+        result
     }
 }
 impl Task<'_> {
@@ -426,7 +473,13 @@ impl Task<'_> {
     /// The call itself is already charged. Commit only at Return so partial
     /// fuel or an effect resumes through the usual visible activation.
     #[inline(never)]
+    // REVIEW: short calls can regress without a scalar commit. Separate failed
+    // probes from code layout before changing the direct or recursive paths.
     pub(super) fn scalar_call(&mut self, ins: Decoded, budget: &mut u64) -> Option<()> {
+        #[cfg(feature = "dispatch-profile")]
+        if self.script >= self.profile_from {
+            self.call_counts[0] = self.call_counts[0].saturating_add(1);
+        }
         const WIDTH: usize = 16;
         if *budget == 0
             || self.strings.collection_due()
@@ -468,7 +521,7 @@ impl Task<'_> {
         // A direct return or a single pure operation can read the caller's
         // argument window in place. Exclude extra arguments and never read
         // a missing parameter from a neighboring live register.
-        if self.program.direct_result(function.index) {
+        if !cfg!(feature = "disable-direct-results") && self.program.direct_result(function.index) {
             let first = self.program.at(start)?;
             let direct = if first.op == Op::Return {
                 Some((
@@ -487,8 +540,16 @@ impl Task<'_> {
                 self.frame.slots()[usize::from(ins.a)] = value;
                 self.previous = None;
                 *budget -= spent;
+                #[cfg(feature = "dispatch-profile")]
+                if self.script >= self.profile_from {
+                    self.call_counts[2] = self.call_counts[2].saturating_add(1);
+                }
                 return Some(());
             }
+        }
+        #[cfg(feature = "dispatch-profile")]
+        if self.script >= self.profile_from {
+            self.call_counts[1] = self.call_counts[1].saturating_add(1);
         }
         let mut registers = [Value::Undefined; WIDTH];
         registers.get_mut(..count)?.copy_from_slice(inputs);
@@ -502,7 +563,17 @@ impl Task<'_> {
             *budget,
             Some(&mut pending),
         )
-        .or_else(|| self.nested_scalar(ins, handle, environment, function.index, *budget))?;
+        .or_else(|| {
+            if cfg!(feature = "disable-nested-calls") {
+                None
+            } else {
+                #[cfg(feature = "dispatch-profile")]
+                if self.script >= self.profile_from {
+                    self.call_counts[4] = self.call_counts[4].saturating_add(1);
+                }
+                self.nested_scalar(ins, handle, environment, function.index, *budget)
+            }
+        })?;
         // All guards must precede the only guest mutation. On rejection
         // ordinary entry still sees the original caller and bindings.
         if let Some(store) = pending {
@@ -518,6 +589,10 @@ impl Task<'_> {
         self.frame.slots()[usize::from(ins.a)] = value;
         self.previous = None;
         *budget -= spent;
+        #[cfg(feature = "dispatch-profile")]
+        if self.script >= self.profile_from {
+            self.call_counts[3] = self.call_counts[3].saturating_add(1);
+        }
         Some(())
     }
 
@@ -606,11 +681,16 @@ impl Task<'_> {
         )?;
         // No continuation can fail after this single observable store.
         if let Some(store) = pending {
-            let (Value::Object(h), Value::String(Key::Literal(k)), Value::Number(n)) = (
+            let (
+                Value::Object(h),
+                Value::String(ruvex_heap::PayloadKind::Literal(k)),
+                Value::Number(n),
+            ) = (
                 registers[usize::from(store.a)],
-                registers[usize::from(store.b)],
+                ruvex_heap::payloads(registers[usize::from(store.b)]),
                 registers[usize::from(store.c)],
-            ) else {
+            )
+            else {
                 return None;
             };
             if h != receiver {
@@ -716,7 +796,9 @@ impl Task<'_> {
                 let id = if word.op == Op::GetLiteral {
                     program.literal(pc - 1, word.c)
                 } else {
-                    let Value::String(Key::Literal(id)) = registers[usize::from(word.c)] else {
+                    let Value::String(ruvex_heap::PayloadKind::Literal(id)) =
+                        ruvex_heap::payloads(registers[usize::from(word.c)])
+                    else {
                         return None;
                     };
                     id
@@ -732,7 +814,7 @@ impl Task<'_> {
         None
     }
 
-    fn enter(&mut self, ins: Decoded, callback: Option<objects::Invoke>) -> Result<(), Failure> {
+    fn enter(&mut self, ins: Decoded, callback: Option<&objects::Invoke>) -> Result<(), Failure> {
         if let Some(request) = callback
             && matches!(request.argument, objects::Argument::Construct(..))
         {
@@ -774,7 +856,8 @@ impl Task<'_> {
                 let Some(request) = callback else {
                     // A first direct call can borrow its numeric operand without
                     // constructing a resumable Invocation or entering another realm.
-                    if ins.op == Op::Call
+                    if !cfg!(feature = "disable-unary-dispatch")
+                        && ins.op == Op::Call
                         && ins.c == 1
                         && self.calls.forwarded().is_none()
                         && !self.calls.in_callback()
@@ -803,7 +886,8 @@ impl Task<'_> {
                 let library = self
                     .library
                     .ok_or(Failure::Unsupported(Feature::ObjectPrototype))?;
-                if !(library.synchronous)(code)
+                if cfg!(feature = "disable-immediate-callback")
+                    || !(library.synchronous)(code)
                     || matches!(request.argument.receiver(),Value::Object(h) if self.strings.is_proxy(h)?)
                 {
                     return self.route_callback(ins, request);
@@ -854,7 +938,8 @@ impl Task<'_> {
         // An implicit constructor with a direct base can share the caller's
         // actuals. Keep the original handle for new.target and allocation.
         let mut callee = handle;
-        if body.derived
+        if !cfg!(feature = "disable-base-forwarding")
+            && body.derived
             && body.parameters == 0
             && let Some((parent, base)) = self.direct_base(handle, &body)?
         {
@@ -868,7 +953,7 @@ impl Task<'_> {
         // A direct call takes a contiguous register slice and has no
         // construction state or pending service result. Specialize the
         // shared frame setup only after all target and tail checks.
-        if ins.op == Op::Call && callback.is_none() {
+        if !cfg!(feature = "disable-call-frame") && ins.op == Op::Call && callback.is_none() {
             return self.push_guest::<true>(ins, None, handle, callee, function, &body);
         }
         self.push_guest::<false>(ins, callback, handle, callee, function, &body)
@@ -877,7 +962,7 @@ impl Task<'_> {
     fn push_guest<const DIRECT: bool>(
         &mut self,
         ins: Decoded,
-        callback: Option<objects::Invoke>,
+        callback: Option<&objects::Invoke>,
         handle: Handle,
         callee: Handle,
         function: Callable,
@@ -906,19 +991,19 @@ impl Task<'_> {
                         | Op::SuperList
                 ));
         let mut actuals = None;
-        if let Some(request) = &callback {
+        if let Some(request) = callback {
             let values = request.argument.values();
-            if !values.is_empty() && self.program.observes_arguments(function.index) {
+            if !values.is_empty()
+                && (cfg!(feature = "disable-callback-argument-elision")
+                    || self.program.observes_arguments(function.index))
+            {
                 bytes = bytes
                     .checked_add(size_of_val(values))
                     .filter(|n| *n <= self.calls.limit)
                     .ok_or(StorageError::Limit)?;
-                let mut input = Vec::new();
-                input
-                    .try_reserve_exact(values.len())
-                    .map_err(|_| StorageError::Allocation)?;
-                input.extend_from_slice(values);
-                actuals = Some(Inputs::Direct(input));
+                self.calls.actuals.check(values)?;
+                self.calls.actuals.reserve(None, values.len())?;
+                actuals = Some(Inputs::Direct(values.len() as u32));
             }
         }
         let inputs = if DIRECT
@@ -982,6 +1067,11 @@ impl Task<'_> {
         let receiver = next.slots()[1];
         let window = core::mem::replace(&mut self.frame, next);
         self.calls.saved = bytes;
+        if actuals.is_some() {
+            self.calls
+                .actuals
+                .append(callback.expect("callback inputs").argument.values());
+        }
         self.calls.parents.push(Caller {
             window,
             transferred: actuals,
@@ -1015,18 +1105,36 @@ impl Task<'_> {
         self.previous = None;
         Ok(())
     }
+    // Move the suspended window back into the active frame. Only continuation metadata has to
+    // survive removal of the suspended frame, including on a throw.
+    #[inline]
+    fn restore_caller(&mut self) -> Continuation {
+        let stack = &mut self.calls.parents;
+        let parent = stack.pop().expect("pending caller");
+        self.calls.saved -= parent.bytes();
+        self.calls.actuals.pop(parent.transferred.as_ref());
+        self.calls.active = parent.context;
+        let continuation = Continuation {
+            call_pc: parent.call_pc,
+            constructed: parent.constructed,
+            destination: parent.destination,
+            operation: parent.operation,
+            resume_value: parent.resume_value,
+            service: parent.service,
+        };
+        let mut finished = core::mem::replace(&mut self.frame, parent.window);
+        self.calls.spare.recycle(&mut finished);
+        continuation
+    }
+
     /// Discard a failed operation rather than committing its normal result.
     /// A suspended getter, setter or library call shares the caller's site.
     pub(super) fn unwind_caller(&mut self) -> Result<(), Failure> {
         if self.calls.running_generator().is_some() {
             self.close_active_generator();
         }
-        let parent = self.calls.parents.pop().expect("pending caller");
-        self.calls.saved -= parent.bytes();
-        self.calls.spare.replace(&mut self.frame, parent.window);
-        self.calls.active = parent.context;
-        self.pc = parent.call_pc;
-        self.activate_guest(parent.context.realm)
+        self.pc = self.restore_caller().call_pc;
+        self.activate_guest(self.calls.active.realm)
     }
     /// Unwind native forwarding routes before the enclosing guest handler.
     /// The outer invocation resumes at its original, still payable call site.
@@ -1060,12 +1168,8 @@ impl Task<'_> {
     }
 
     pub(super) fn leave(&mut self, result: Slot) -> Result<(), Failure> {
-        let parent = self.calls.parents.pop().expect("pending caller");
-        self.calls.saved -= parent.bytes();
-        self.calls.spare.replace(&mut self.frame, parent.window);
-
-        self.calls.active = parent.context;
-        self.activate_guest(parent.context.realm)?;
+        let parent = self.restore_caller();
+        self.activate_guest(self.calls.active.realm)?;
         self.pc = parent.call_pc + 1;
         // A failed derived return belongs to the caller's construction site.
         let result = parent.constructed.finish(&self.strings, result)?;
@@ -1135,7 +1239,7 @@ impl Task<'_> {
         ins: Decoded,
         invoke: objects::Invoke,
     ) -> Result<(), Failure> {
-        let entered = self.enter(ins, Some(invoke));
+        let entered = self.enter(ins, Some(&invoke));
         if matches!(entered, Err(Failure::Storage(StorageError::Limit))) {
             // A getter, dynamic key or trap argument may be the only
             // remaining owner. Keep the entire request alive during retry.
@@ -1144,9 +1248,9 @@ impl Task<'_> {
                 self.pc - 1,
                 self.frame.slots(),
                 &mut self.strings,
-                Some(invoke),
+                Some(&invoke),
             )?;
-            return self.enter(ins, Some(invoke));
+            return self.enter(ins, Some(&invoke));
         }
         entered
     }
@@ -1162,7 +1266,7 @@ impl Task<'_> {
             .is_some_and(|f| f.strict)
     }
     fn receiver(&mut self) -> Result<Slot, Failure> {
-        let ctx = self.calls.active;
+        let ctx = &self.calls.active;
         if ctx.function != 0 {
             if self.program.functions()[usize::from(ctx.function)].strict
                 || matches!(ctx.receiver, Value::Object(_))
@@ -1204,7 +1308,8 @@ impl Task<'_> {
         let parent = self.calls.parents.last_mut().ok_or(StorageError::Kind)?;
         let call = self.program.at(parent.call_pc).ok_or(StorageError::Kind)?;
         let (base, count, input) = match &parent.transferred {
-            Some(Inputs::Direct(values)) => (0, values.len() as u32, None),
+            Some(Inputs::Direct(count)) => (0, *count, None),
+            Some(Inputs::Snapshot(_, first, count)) => (*first as usize, *count, None),
             Some(Inputs::List(h, first)) => {
                 let (_, len) = list(&self.strings, Value::Object(*h))?;
                 (
@@ -1251,15 +1356,19 @@ impl Task<'_> {
             }
             let value = if let Some(input) = input {
                 item(&self.strings, input, i + base as u32)?
-            } else if let Some(Inputs::Direct(values)) = &parent.transferred {
-                values[i as usize]
+            } else if let Some(Inputs::Snapshot(h, ..)) = &parent.transferred {
+                self.strings.dense_get(*h, base + i as usize)?
+            } else if let Some(Inputs::Direct(count)) = &parent.transferred {
+                self.calls.actuals.current(*count, i as usize)
             } else {
                 parent.window.slots()[base + i as usize]
             };
-            self.strings
-                .define(h, argument_key(i - from)?, Data::ordinary(value), |_, _| {
-                    false
-                })?;
+            self.strings.define_text_key(
+                h,
+                alloc::borrow::Cow::Borrowed(&ruvex_heap::FieldName::index(i - from)),
+                Data::ordinary(value),
+                |_, _| false,
+            )?;
             ctx.building = Some((h, i + 1));
         } else if rest.is_some() {
             ctx.building = Some((self.strings.array()?, from));
@@ -1449,7 +1558,7 @@ impl Task<'_> {
                     let cursor = self.frame.slots()[usize::from(ins.b)];
                     return self.route_callback(
                         ins,
-                        objects::Invoke {
+                        &objects::Invoke {
                             method,
                             argument: objects::Argument::Pass(Value::Undefined, cursor),
                         },
@@ -1614,7 +1723,7 @@ impl Task<'_> {
                 };
                 self.strings.map_argument(
                     h,
-                    argument_key(ins.b.into())?,
+                    &*ruvex_heap::FieldName::index(ins.b.into()),
                     env.ok_or(StorageError::Kind)?,
                     ins.c,
                 )?;
@@ -1774,22 +1883,6 @@ pub(super) fn item(heap: &Heap, h: Handle, i: u32) -> Result<Slot, StorageError>
     heap.direct_index(h, i)?.ok_or(StorageError::Kind)
 }
 
-pub(super) fn argument_key(mut i: u32) -> Result<Vec<u16>, StorageError> {
-    let mut digits = Vec::new();
-    digits
-        .try_reserve_exact(10)
-        .map_err(|_| StorageError::Allocation)?;
-    loop {
-        digits.push(u16::from(b'0' + (i % 10) as u8));
-        i /= 10;
-        if i == 0 {
-            break;
-        }
-    }
-    digits.reverse();
-    Ok(digits)
-}
-
 pub(super) fn word(s: &str) -> Result<Vec<u16>, StorageError> {
     let mut key = Vec::new();
     key.try_reserve_exact(s.len())
@@ -1815,4 +1908,42 @@ pub(super) fn function_target(heap: &Heap, mut h: Handle) -> Result<Handle, Fail
         }
     }
     Err(StorageError::Work.into())
+}
+
+#[cfg(test)]
+mod collection_tests {
+    use super::*;
+    use alloc::vec;
+    use ruvex_bytecode::{Op, Program};
+
+    #[test]
+    fn frame_collection_keeps_context_roots() {
+        let code = Program::verify_literals(
+            1,
+            vec![Op::Constant.indexed(0, 0), Op::Return.abc(0, 0, 0)],
+            vec![0.0],
+            vec![],
+        )
+        .unwrap();
+        let mut empty = Task::start(&code, 4096).unwrap();
+        assert_eq!(empty.collect().unwrap().live_entries, 0);
+        assert_eq!(
+            empty.calls.roots.capacity() != 0,
+            cfg!(feature = "disable-frame-collection")
+        );
+        for receiver in [false, true] {
+            let mut task = Task::start(&code, 4096).unwrap();
+            let h = task.strings.object().unwrap();
+            if receiver {
+                task.calls.active.receiver = Value::Object(h);
+            } else {
+                task.calls.active.new_target = Some(h);
+            }
+            assert_eq!(task.collect().unwrap().live_entries, 1);
+            assert_eq!(task.strings.extensible(h), Ok(true));
+            task.calls.active.receiver = Value::Undefined;
+            task.calls.active.new_target = None;
+            assert_eq!(task.collect().unwrap().live_entries, 0);
+        }
+    }
 }

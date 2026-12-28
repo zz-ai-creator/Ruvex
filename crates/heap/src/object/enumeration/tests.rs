@@ -17,7 +17,9 @@ fn next(h: &mut Heap, cursor: Handle) -> Option<Vec<u16>> {
             Pending => continue,
             Done => return None,
             Key(PayloadKey::Empty) => return Some(Vec::new()),
-            Key(PayloadKey::Dynamic(id)) => return Some(h.get(id).unwrap().to_vec()),
+            Key(key) if key.dynamic().is_some() => {
+                return Some(h.get(key.dynamic().unwrap()).unwrap().to_vec());
+            }
             Key(_) | ProxyNames(_) | ProxyParent(_) | ProxyField(..) => unreachable!(),
         }
     }

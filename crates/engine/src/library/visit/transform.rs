@@ -3,7 +3,7 @@
 //! Keep the result and the filtered value alive across guest activations.
 use super::*;
 use ruvex_heap::Handle;
-use scratch::{save, slot};
+use scratch::frame::{save, slot};
 
 const CONVERT: u8 = 13;
 
@@ -16,7 +16,7 @@ fn size(c: &Invocation<'_>, op: Method) -> u64 {
 }
 
 pub(super) fn start(c: &mut Invocation<'_>, base: Handle, op: Method) -> Step {
-    scratch::begin(c, base)?;
+    scratch::frame::begin(c, base, ITEM + 1)?;
     c.phase = array_result::CONSTRUCTOR;
     progress(c, base, op)
 }

@@ -209,6 +209,7 @@ fn capability(c: &mut Invocation<'_>, op: Method, first: Slot) -> Step {
             {
                 let receiver = Value::Undefined;
                 match c.count {
+                    _ if cfg!(feature = "disable-promise-arguments") => c.call_rest(f, receiver),
                     1 => c.call_zero(f, receiver),
                     2 => c.call_one(f, receiver, c.argument(1)?),
                     3 => c.call_two(f, receiver, [c.argument(1)?, c.argument(2)?]),

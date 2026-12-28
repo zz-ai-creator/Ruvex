@@ -77,7 +77,7 @@ impl Heap {
     }
 
     /// Create a fresh, ordinary iterator result with the specified key order.
-    /// Reserve both short fields together and never share a mutable result.
+    /// Complete both fields before publication and never share a mutable result.
     pub fn iterator_result(
         &mut self,
         value: PropertyValue,
@@ -95,8 +95,21 @@ impl Heap {
         let fields = &mut object.0[0].fields;
         self.reservation()?;
         self.reservation()?;
-        *fields = core::mem::take(fields)
-            .into_iterator_result(Member::Value(value), Member::Value(Value::Boolean(done)))?;
+        if cfg!(feature = "disable-iterator-result") {
+            for (key, item) in keys.into_iter().zip([value, Value::Boolean(done)]) {
+                if !fields.define_checked(
+                    key,
+                    Data::ordinary(Member::Value(item)),
+                    |_, _| false,
+                    |_| Ok::<_, StorageError>(()),
+                )? {
+                    return Err(StorageError::Kind);
+                }
+            }
+        } else {
+            *fields = core::mem::take(fields)
+                .into_iterator_result(Member::Value(value), Member::Value(Value::Boolean(done)))?;
+        }
         self.publish(Payload::Object(object), false)
     }
 

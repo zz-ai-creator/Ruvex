@@ -90,7 +90,10 @@ impl Link {
 
 impl Heap {
     pub fn capture_record(&mut self, h: Handle, record: Handle) -> Result<(), StorageError> {
-        if !matches!(self.lookup(record), Some(Payload::Environment(..))) {
+        if !matches!(
+            self.lookup(record),
+            Some(Payload::Environment(..) | Payload::ScopeHeader(_))
+        ) {
             return Err(StorageError::Kind);
         }
         let Identity::Function(CallTarget::Native(code)) = self.header(h)?.identity else {

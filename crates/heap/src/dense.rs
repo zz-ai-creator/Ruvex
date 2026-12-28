@@ -32,7 +32,53 @@ impl DenseSlots<'_> {
     }
 }
 
+/// A weak retirement token for a private call input. The route traces the
+/// handle. Dropping the token leaves the snapshot to ordinary collection.
+pub struct CallSnapshot(Handle);
+
+impl CallSnapshot {
+    pub fn handle(&self) -> Handle {
+        self.0
+    }
+
+    /// Consume only after the final reader returns. A redirected route may
+    /// have let the collector reclaim and reuse the original slot already.
+    pub fn finish(self, heap: &mut Heap) {
+        if let Ok(i) = heap.check(self.0)
+            && heap.entries[i].roots == 0
+            && matches!(heap.entries[i].payload, Some(Payload::Dense(_)))
+            && let Some(Payload::Dense(mut storage)) = heap.reclaim(i)
+        {
+            // Never retain a caller-extended buffer beyond the snapshot limit.
+            storage.clear();
+            if storage.capacity() <= usize::from(u8::MAX) {
+                if let Some(p) = heap.pool.first_mut() {
+                    p.debit(heap.call_storage.capacity() * size_of::<PropertyValue>());
+                    let prior = core::mem::take(&mut heap.call_storage);
+                    // The displaced snapshot has no readers after retirement.
+                    p.return_dense(prior);
+                    if !p.retain(
+                        crate::reuse::Kind::Snapshot,
+                        storage.capacity() * size_of::<PropertyValue>(),
+                        true,
+                    ) {
+                        return;
+                    }
+                }
+                heap.call_storage = storage;
+            }
+        }
+    }
+}
+
 impl Heap {
+    pub fn call_snapshot(
+        &mut self,
+        values: &[PropertyValue],
+    ) -> Result<CallSnapshot, StorageError> {
+        self.dense_snapshot(values).map(CallSnapshot)
+    }
+
     pub fn dense_buffer(&mut self) -> Result<Handle, StorageError> {
         self.dense_with_slots(0)
     }
@@ -43,9 +89,50 @@ impl Heap {
         if count * size_of::<PropertyValue>() > self.available() {
             return Err(StorageError::Limit);
         }
-        let mut values = Vec::new();
+        let mut values = self.take_dense(count);
         values.try_reserve_exact(count)?;
         values.resize(count, ruvex_value::Value::Undefined);
+        self.publish(Payload::Dense(values), false)
+    }
+
+    /// Validate a complete input slice before publishing a traced snapshot.
+    /// The same slot bound and byte charge apply as for a private frame.
+    pub fn dense_snapshot(&mut self, input: &[PropertyValue]) -> Result<Handle, StorageError> {
+        if input.len() > usize::from(u8::MAX) || size_of_val(input) > self.available() {
+            return Err(StorageError::Limit);
+        }
+        // An active route owns its vector exclusively until retirement.
+        let mut values = core::mem::take(&mut self.call_storage);
+        if let Some(p) = self.pool.first_mut() {
+            p.debit(values.capacity() * size_of::<PropertyValue>());
+            p.request(
+                crate::reuse::Kind::Snapshot,
+                size_of_val(input),
+                if values.capacity() >= input.len() {
+                    size_of_val(input)
+                } else {
+                    0
+                },
+            );
+        }
+        if values.capacity() < input.len()
+            && let Some(pool) = self.pool.first_mut()
+            && let Some(next) = pool.dense_buffer(input.len())
+        {
+            pool.return_dense(values);
+            values = next;
+        }
+        #[cfg(feature = "snapshot-profile")]
+        let growing = values.capacity() < input.len();
+        values.try_reserve_exact(input.len())?;
+        #[cfg(feature = "snapshot-profile")]
+        if growing {
+            self.stats.snapshot_growths = self.stats.snapshot_growths.saturating_add(1);
+        }
+        for &value in input {
+            self.validate_member(value)?;
+            values.push(value);
+        }
         self.publish(Payload::Dense(values), false)
     }
 
@@ -150,7 +237,8 @@ impl Heap {
         self.validate_member(value)?;
         let i = self.check(key)?;
         let available = self.available();
-        let (entry, admit) = self.entry_with_budget(i);
+        let (entries, pool, admit) = self.entries_with_reuse();
+        let entry = &mut entries[i];
         if let Some(Payload::NumericTail(prefix, numbers)) = entry.payload.as_mut() {
             if let Some(slot) = prefix.get_mut(index) {
                 *slot = value;
@@ -170,7 +258,12 @@ impl Heap {
             if let ruvex_value::Value::Number(n) = value {
                 if append {
                     if numbers.len() == numbers.capacity() {
-                        numbers.try_reserve_exact(numbers.len().max(1).min(available / bytes))?;
+                        let extra = numbers.len().max(1).min(available / bytes);
+                        if let Some(p) = pool {
+                            p.grow_numeric(numbers, extra)?;
+                        } else {
+                            numbers.try_reserve_exact(extra)?;
+                        }
                     }
                     numbers.push(n);
                 } else {
@@ -178,8 +271,9 @@ impl Heap {
                 }
             } else {
                 // Allocate before committing: failed promotion leaves both runs intact.
-                let mut values = Vec::new();
-                values.try_reserve_exact(prefix.len() + numbers.len() + usize::from(append))?;
+                let count = prefix.len() + numbers.len() + usize::from(append);
+                let mut values = pool.and_then(|p| p.dense_buffer(count)).unwrap_or_default();
+                values.try_reserve_exact(count)?;
                 values.extend_from_slice(prefix.as_slice());
                 values.extend(numbers.iter().copied().map(ruvex_value::Value::Number));
                 if append {
@@ -208,7 +302,11 @@ impl Heap {
         admit(bytes)?;
         if index == values.capacity() {
             let extra = index.max(1).min(available / bytes);
-            values.try_reserve_exact(extra)?;
+            if let Some(p) = pool {
+                p.grow_dense(values, extra)?;
+            } else {
+                values.try_reserve_exact(extra)?;
+            }
         }
         values.push(value);
         self.charge(bytes);
@@ -221,6 +319,97 @@ mod tests {
     use super::*;
     use crate::PayloadKey;
     use ruvex_value::Value;
+
+    #[test]
+    fn retired_storage_is_empty_and_exclusive_across_nested_calls() {
+        let mut heap = Heap::new(65536);
+        let child = heap.object().unwrap();
+        let outer = heap.call_snapshot(&[Value::Number(7.)]).unwrap();
+        let inner = heap.call_snapshot(&[Value::Object(child); 4]).unwrap();
+        inner.finish(&mut heap);
+        assert!(heap.call_storage.is_empty());
+        let storage = heap.call_storage.as_ptr();
+        heap.collect(&[outer.handle()]).unwrap();
+        assert!(heap.lookup(child).is_none());
+        let next = heap.call_snapshot(&[Value::Null; 2]).unwrap();
+        let slice = heap.dense_prefix(next.handle()).unwrap();
+        assert_eq!(slice, &[Value::Null; 2]);
+        assert_eq!(slice.as_ptr(), storage);
+        assert_eq!(heap.dense_get(outer.handle(), 0), Ok(Value::Number(7.)));
+        next.finish(&mut heap);
+        outer.finish(&mut heap);
+        assert_eq!(heap.used(), 0);
+    }
+
+    #[test]
+    fn snapshot_retirement_respects_generation_and_live_children() {
+        let mut heap = Heap::new(65536);
+        let stale = heap.call_snapshot(&[Value::Null]).unwrap();
+        heap.collect(&[]).unwrap();
+        let replacement = heap.call_snapshot(&[Value::Null]).unwrap();
+        stale.finish(&mut heap);
+        assert_eq!(heap.dense_get(replacement.handle(), 0), Ok(Value::Null));
+        let child = heap.object().unwrap();
+        let keep = heap.call_snapshot(&[Value::Object(child)]).unwrap();
+        replacement.finish(&mut heap);
+        let h = keep.handle();
+        heap.collect(&[h]).unwrap();
+        assert_eq!(heap.dense_get(h, 0), Ok(Value::Object(child)));
+        keep.finish(&mut heap);
+        assert_eq!(heap.dense_get(h, 0), Err(StorageError::InvalidHandle));
+        heap.collect(&[child]).unwrap();
+        assert_eq!(heap.stats().live_entries, 1);
+    }
+
+    #[test]
+    fn snapshots_validate_and_trace_the_entire_input() {
+        let mut heap = Heap::new(65536);
+        let child = heap.object().unwrap();
+        let values = [Value::Number(42.), Value::Object(child)];
+        let before = heap.used();
+        let snapshot = heap.dense_snapshot(&values).unwrap();
+        let charge = heap.used() - before;
+        let mut probe = Heap::new(65536);
+        probe.dense_with_slots(2).unwrap();
+        assert_eq!(probe.used(), charge);
+        heap.collect(&[snapshot]).unwrap();
+        assert_eq!(heap.dense_get(snapshot, 1), Ok(values[1]));
+        heap.collect(&[]).unwrap();
+        let before = heap.used();
+        assert!(heap.dense_snapshot(&values).is_err());
+        assert_eq!(heap.used(), before);
+        assert_eq!(
+            heap.dense_snapshot(&[Value::Null; 256]),
+            Err(StorageError::Limit)
+        );
+        let mut tight = Heap::new(charge - 1);
+        assert_eq!(
+            tight.dense_snapshot(&[Value::Null; 2]),
+            Err(StorageError::Limit)
+        );
+        assert_eq!(tight.used(), 0);
+    }
+
+    #[test]
+    fn bounded_prefix_charges_once_and_rejects_unfunded_growth() {
+        let mut probe = Heap::new(65536);
+        probe.dense_with_slots(u8::MAX).unwrap();
+        let budget = probe.used();
+        let mut heap = Heap::new(budget - 1);
+        let before = heap.used();
+        assert_eq!(heap.dense_with_slots(u8::MAX), Err(StorageError::Limit));
+        assert_eq!(heap.used(), before);
+
+        let mut heap = Heap::new(budget);
+        let key = heap.dense_with_slots(u8::MAX).unwrap();
+        heap.dense_store(key, 254, Value::Number(42.)).unwrap();
+        assert_eq!(
+            heap.dense_store(key, 255, Value::Null),
+            Err(StorageError::Limit)
+        );
+        assert_eq!(heap.used(), budget);
+        assert_eq!(heap.dense_get(key, 254), Ok(Value::Number(42.)));
+    }
 
     #[test]
     fn copying_tagged_runs_keeps_traced_edges_and_distinct_header() {
@@ -332,18 +521,18 @@ mod tests {
         let buffer = heap.dense_buffer().unwrap();
         let child = heap.object().unwrap();
         let text = heap.insert(alloc::vec![65, 66]).unwrap();
-        let unit = Value::String(PayloadKey::Unit(text, 1));
+        let unit = Value::String(PayloadKey::Unit(heap.get(text).unwrap()[1]));
         for (i, v) in [Value::Null, Value::Object(child), Value::Undefined, unit]
             .into_iter()
             .enumerate()
         {
             heap.dense_store(buffer, i, v).unwrap();
         }
-        assert_eq!(heap.collect(&[buffer]).unwrap().live_entries, 3);
-        assert_eq!(heap.dense_get(buffer, 3).unwrap(), unit);
-        assert_eq!(heap.get(text).unwrap(), &[65, 66]);
-        heap.dense_store(buffer, 1, Value::Null).unwrap();
         assert_eq!(heap.collect(&[buffer]).unwrap().live_entries, 2);
+        assert_eq!(heap.dense_get(buffer, 3).unwrap(), unit);
+        assert!(heap.get(text).is_none());
+        heap.dense_store(buffer, 1, Value::Null).unwrap();
+        assert_eq!(heap.collect(&[buffer]).unwrap().live_entries, 1);
         assert_eq!(
             heap.dense_store(buffer, 2, Value::Object(child)),
             Err(StorageError::InvalidHandle)

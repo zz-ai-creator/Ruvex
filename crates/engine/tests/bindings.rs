@@ -255,3 +255,56 @@ fn sloppy_call_places_throw_after_call_before_rhs() {
         Ok(Number(42.0))
     );
 }
+
+#[test]
+fn property_misses_recheck_receiver_and_prototypes() {
+    for source in [
+        "let o={};function f(){return o.x} let a=f(); o.x=42; a===undefined && f()",
+        "let o={};function f(){return o.x} f(); Object.prototype.x=42; f()",
+        "let a=[];function f(n){return a[n]} f(3);Array.prototype[3]=42; f(3)",
+        "let a=[,];function f(n){return a[n]} f(0);Object.prototype[0]=42;f(0)",
+        "let o={get x(){return 42}}; o.x",
+        "let o={get 0(){return 42}}; let i=0;o[i]",
+        "let a=[];Object.defineProperty(a,'2',{get(){return 42}}); let i=2;a[i]",
+        "let p=new Proxy({}, {get(){return 42}});let o={__proto__:p};o.x",
+        "let p=new Proxy([], {get(){return 42}});let i=3;p[i]",
+        "let o={}; typeof o.toString==='function' && o.constructor===Object && 42",
+        "let o={__proto__:null}; o.x===undefined && o.constructor===undefined && 42",
+        "let a=[1,2]; let i=-0; a[i]===1 && a[8]===undefined && 42",
+    ] {
+        assert_eq!(result(source), Ok(Number(42.0)), "{source}");
+    }
+}
+
+#[test]
+fn direct_numeric_calls_preserve_observable_conversions() {
+    for source in [
+        "let n=Number,b=BigInt;Number=()=>1;BigInt=()=>2;n(b(42))===42&&Number(7)===1&&BigInt(3)===2&&42",
+        "let calls=0; let x={valueOf(){calls++;return 42n}}; Number(x)===42&&calls===1&&42",
+        "let calls=0;let x={valueOf(){calls++;return 42}}; BigInt(x)===42n&&calls===1&&42",
+        "let x={valueOf(){throw 42}};let y;try{Number(x)}catch(e){y=e}y",
+        "let y;try{BigInt(2.5)}catch(e){y=e instanceof RangeError} y&&42",
+        "let y;try{new BigInt(1)}catch(e){y=e instanceof TypeError} y&&42",
+        "let n=new Number(42n); typeof n==='object'&&n.valueOf()",
+        "let b=BigInt(-42);BigInt(b)===b&&Object.is(Number(-0),-0)&&Number(-b)",
+        "BigInt(true)===1n&&BigInt(false)===0n&&Number(BigInt('42'))",
+        "Number.call(null,42n)===42&&Number(...[42n])",
+        "let b=BigInt.bind(null); Number(b(42))",
+        "let x=0;for(let i=0;i<42;i++){x=Number(BigInt(x)+1n)}x",
+    ] {
+        assert_eq!(result(source), Ok(Number(42.0)), "{source}");
+    }
+}
+
+#[test]
+fn array_result_index_definitions_observe_existing_descriptors() {
+    for source in [
+        "let a=[1,,3].map(x=>x*2);a.length===3&&!(1 in a)&&a[2]===6&&42",
+        "let out=[];Object.defineProperty(out,0,{value:1,configurable:true});function C(){return out}Array.from.call(C,[42]);let d=Object.getOwnPropertyDescriptor(out,0);d.enumerable&&d.writable&&d.configurable&&out[0]",
+        "let out=[];Object.defineProperty(out,0,{value:1});function C(){return out}let ok;try{Array.of.call(C,9)}catch(e){ok=e instanceof TypeError}ok&&out[0]===1&&42",
+        "let a=[3,7];let out=[];a.constructor={[Symbol.species]:function(){return out}};a.filter(x=>x>5)===out&&out[0]===7&&42",
+        "let a=[42];let n=0;a.constructor={[Symbol.species]:function(){return new Proxy([], {defineProperty(o,k,d){n++;return Reflect.defineProperty(o,k,d)}})}};let r=a.map(x=>x);n===1&&r[0]",
+    ] {
+        assert_eq!(result(source), Ok(Number(42.0)), "{source}");
+    }
+}

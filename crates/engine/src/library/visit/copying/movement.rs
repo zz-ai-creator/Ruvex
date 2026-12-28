@@ -37,7 +37,7 @@ pub(in crate::library) fn mutate(c: &mut Invocation<'_>, op: Method) -> Step {
                 return Ok(None);
             };
             c.length = (n as u64).min(MAX);
-            scratch::begin(c, owner)?;
+            scratch::frame::begin(c, owner, HIGH_VALUE + 1)?;
             put(c, POSITION, 0)?;
             c.phase = match op {
                 ArrayUnshift => {

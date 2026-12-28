@@ -67,7 +67,7 @@ fn prototype_changes_persist_only_in_the_restarted_task() {
 }
 
 #[test]
-fn private_records_do_not_pressure_the_object_pool() {
+fn private_record_collection_matches_materialization() {
     let program = compile_script(
         "(function(){let n=0;for(let i=0;i<256;i++){let o={x:i,y:1};n+=o.x+o.y;}return n})()",
     )
@@ -81,7 +81,12 @@ fn private_records_do_not_pressure_the_object_pool() {
         );
         task.restart().unwrap();
     }
-    assert_eq!(task.heap_stats().collections, 0);
+    let expected = if cfg!(feature = "disable-record-replacement") {
+        3 * (256 / 16)
+    } else {
+        0
+    };
+    assert_eq!(task.heap_stats().collections, expected);
 }
 
 // Publish each record through an array so field updates alone cannot eliminate it.

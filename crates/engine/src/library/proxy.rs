@@ -233,7 +233,7 @@ fn own(
         return Err(UNKNOWN);
     }
     let input = c.saved.ok_or(StorageError::Kind)?;
-    if let Value::String(PayloadKey::Literal(id)) = input
+    if let Value::String(ruvex_heap::PayloadKind::Literal(id)) = ruvex_heap::payloads(input)
         && !c.protected_global(target)
     {
         return c.observed_literal(target, id);

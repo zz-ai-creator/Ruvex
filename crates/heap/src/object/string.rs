@@ -2,9 +2,9 @@
 //! descriptors are virtual, and never allocate a table of character objects.
 use super::*;
 use crate::Attributes;
-pub(super) fn character(id: Handle, i: u32) -> Data<Member> {
+pub(super) fn character(unit: u16) -> Data<Member> {
     Data {
-        value: Member::Value(Value::String(PayloadKey::Unit(id, i))),
+        value: Member::Value(Value::String(PayloadKey::Unit(unit))),
         attributes: Attributes {
             writable: false,
             enumerable: true,
@@ -68,7 +68,7 @@ impl Heap {
     #[inline(never)]
     fn text_index(&self, id: Handle, key: &[u16]) -> Option<Data<Member>> {
         let i = ruvex_object::array_index(key)?;
-        (self.get(id)?.len() > i as usize).then(|| character(id, i))
+        self.get(id)?.get(i as usize).copied().map(character)
     }
 }
 
@@ -77,7 +77,7 @@ mod tests {
     use super::*;
     #[test]
     fn index_views_do_not_grow_the_register_or_expand_the_text() {
-        assert!(size_of::<PropertyValue>() <= 24);
+        assert!(size_of::<PropertyValue>() == 16);
         let mut heap = Heap::new(1 << 18);
         let parent = heap.object().unwrap();
         let text = heap.insert(alloc::vec![0xd800;64000]).unwrap();
@@ -86,21 +86,18 @@ mod tests {
         assert!(heap.used() - before < 1024);
         let (name, unit) = heap.field(h, 63999).unwrap().unwrap();
         assert_eq!(&*name, &[54, 51, 57, 57, 57]);
-        assert_eq!(unit, character(text, 63999));
+        assert_eq!(unit, character(0xd800));
         assert_eq!(heap.keys(h).unwrap().count(), 64001);
         let key = &[48];
         assert!(!heap.delete(h, key).unwrap());
         assert!(heap.member(h, &[48, 48]).unwrap().is_none());
         assert_eq!(heap.collect(&[h]).unwrap().live_entries, 3);
-        let first = Value::String(PayloadKey::Unit(text, 0));
+        let first = Value::String(PayloadKey::Unit(0xd800));
         heap.define_initial(parent, alloc::vec![49], Data::ordinary(first))
             .unwrap();
-        assert_eq!(heap.collect(&[parent]).unwrap().live_entries, 2);
-        assert_eq!(heap.get(text).unwrap()[0], 0xd800);
-        assert!(
-            heap.validate_member(Value::String(PayloadKey::Unit(text, 64000)))
-                .is_err()
-        );
+        assert_eq!(heap.collect(&[parent]).unwrap().live_entries, 1);
+        assert!(heap.get(text).is_none());
+        assert!(heap.validate_member(first).is_ok());
         assert_eq!(heap.collect(&[]).unwrap().live_entries, 0);
     }
 }

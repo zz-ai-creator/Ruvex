@@ -27,13 +27,16 @@ impl Heap {
     pub fn has_proxies(&self) -> bool {
         self.proxy_allocated
     }
-    pub fn is_proxy(&self, h: Handle) -> Result<bool, StorageError> {
-        Ok(self.proxy_allocated
-            && matches!(
-                self.header(h)?.identity,
-                Identity::Proxy(..) | Identity::RevokedProxy(_)
-            ))
+    #[inline]
+    pub(super) fn check_proxies(&self) -> bool {
+        cfg!(feature = "disable-proxy-skip") || self.proxy_allocated
     }
+
+    #[inline]
+    pub fn is_proxy(&self, h: Handle) -> Result<bool, StorageError> {
+        Ok(self.check_proxies() && self.header(h)?.is_proxy())
+    }
+
     pub fn proxy_record(&self, h: Handle) -> Result<Option<Handle>, StorageError> {
         match self.header(h)?.identity {
             Identity::Proxy(record, _) => Ok(Some(record)),
@@ -72,6 +75,16 @@ impl Heap {
         }
         self.header_mut(h)?.identity = Identity::SpentRevoker(code);
         Ok(())
+    }
+}
+
+impl Header {
+    #[inline]
+    pub(super) fn is_proxy(&self) -> bool {
+        matches!(
+            self.identity,
+            Identity::Proxy(..) | Identity::RevokedProxy(_)
+        )
     }
 }
 

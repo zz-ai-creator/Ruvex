@@ -41,6 +41,18 @@ fn html_dda(heap: &Heap, h: Handle) -> bool {
     }
 }
 
+// Compile out multi-word execution without changing host reentry or fuel.
+mod shortcuts {
+    pub const CALL: bool = !cfg!(feature = "disable-call-shortcuts");
+    pub const REGION: bool = !cfg!(feature = "disable-loop-regions");
+    pub const SCALAR: bool = !cfg!(feature = "disable-scalar-fusion");
+    pub const FIELD: bool = !cfg!(feature = "disable-field-fusion");
+    pub const LITERAL: bool = !cfg!(feature = "disable-literal-batching");
+    pub const DIRECT: bool = !cfg!(feature = "disable-direct-properties");
+    pub const HINTED: bool = !cfg!(feature = "disable-hinted-reads");
+    pub const MISS: bool = !cfg!(feature = "disable-miss-shortcuts");
+}
+
 #[inline]
 fn truthy(v: Slot, program: &Code<'_>, heap: &Heap) -> bool {
     match v {
@@ -93,6 +105,12 @@ pub enum Progress<'a> {
 type InstallIntl = fn(&mut ruvex_heap::Heap, ruvex_heap::Handle) -> Result<(), StorageError>;
 
 pub struct Task<'p> {
+    #[cfg(feature = "dispatch-profile")]
+    call_counts: [u64; 5],
+    #[cfg(feature = "dispatch-profile")]
+    dispatch_counts: [u64; Op::ALL.len()],
+    #[cfg(feature = "dispatch-profile")]
+    profile_from: u16,
     program: Code<'p>,
     frame: Window,
     calls: calls::Calls,
@@ -144,7 +162,7 @@ pub struct Task<'p> {
     reentered: bool,
     result: Option<Result<Slot, Failure>>,
     unwinding: Option<Failure>,
-    literal_state: services::LiteralState,
+    service_state: services::ServiceState,
     integer_work: u64,
     native_steps: u16,
     next_service: Option<core::num::NonZeroU16>,
@@ -209,6 +227,12 @@ impl<'p> Task<'p> {
         }
         let calls = calls::Calls::new(entry.cells, &mut strings, frame_limit)?;
         Ok(Self {
+            #[cfg(feature = "dispatch-profile")]
+            call_counts: [0; 5],
+            #[cfg(feature = "dispatch-profile")]
+            dispatch_counts: [0; Op::ALL.len()],
+            #[cfg(feature = "dispatch-profile")]
+            profile_from: 0,
             program: Code::new(program),
             frame,
             strings,
@@ -256,7 +280,7 @@ impl<'p> Task<'p> {
             reentered: false,
             result: None,
             unwinding: None,
-            literal_state: Default::default(),
+            service_state: Default::default(),
             integer_work: ruvex_integer::DEFAULT_WORK,
             native_steps: 0,
             next_service: None,
@@ -411,8 +435,37 @@ impl<'p> Task<'p> {
     pub fn script_index(&self) -> u16 {
         self.script
     }
+    /// Exclude harness scripts from diagnostic dispatch samples.
+    #[cfg(feature = "dispatch-profile")]
+    pub fn profile_from_script(&mut self, index: u16) {
+        self.profile_from = index;
+        self.dispatch_counts.fill(0);
+        self.call_counts.fill(0);
+    }
+
+    /// Scalar call attempts, body probes, direct commits, body commits and nested evaluations.
+    #[cfg(feature = "dispatch-profile")]
+    pub fn scalar_call_counts(&self) -> [u64; 5] {
+        self.call_counts
+    }
+
+    /// Counts dispatcher entries, excluding words consumed inside fast paths.
+    #[cfg(feature = "dispatch-profile")]
+    pub fn dispatch_counts(&self) -> impl Iterator<Item = (Op, u64)> + '_ {
+        Op::ALL
+            .iter()
+            .copied()
+            .zip(self.dispatch_counts.iter().copied())
+    }
+
     pub fn position(&self) -> usize {
         self.pc
+    }
+
+    /// Inspect the word at the current task address, including installed
+    /// evaluation units. This does not dispatch the word or consume fuel.
+    pub fn current_opcode(&self) -> Option<Op> {
+        self.program.at(self.pc).map(|ins| ins.op)
     }
     pub fn frame_bytes(&self) -> usize {
         self.frame.payload_bytes() + self.calls.bytes()
@@ -530,6 +583,28 @@ impl<'p> Task<'p> {
         self.strings.recycled_object_bytes()
     }
 
+    pub fn set_reuse(&mut self, policy: ruvex_heap::ReusePolicy) -> Result<(), StorageError> {
+        self.strings.set_reuse(policy)
+    }
+    pub fn adaptive_growth(&mut self, enabled: bool) {
+        self.strings.adaptive_growth(enabled);
+    }
+    pub fn reuse_stats(&self) -> ruvex_heap::ReuseStats {
+        self.strings.reuse_stats()
+    }
+    /// Optional independent idle budget for register windows, arguments
+    /// and temporary root lists. Does not change active frame admission.
+    pub fn set_vm_reuse(&mut self, bytes: usize) -> Result<(), StorageError> {
+        self.calls.set_spares(bytes)
+    }
+    pub fn release_idle(&mut self) {
+        self.calls.flush_spares();
+        self.strings.release_idle();
+    }
+    pub fn trim_reuse(&mut self) {
+        let _ = self.calls.set_spares(0);
+        self.strings.trim_reuse()
+    }
     pub fn heap_stats(&self) -> HeapStats {
         self.strings.stats()
     }
@@ -568,6 +643,8 @@ impl<'p> Task<'p> {
         }
         let cells = self.program.functions().first().map_or(0, |f| f.cells);
         self.calls.restart(cells, &mut self.strings)?;
+        self.strings.note_restart();
+        self.calls.release_temporaries();
         self.frame.slots().fill(Value::Undefined);
         self.nested_skip = None;
         self.previous = None;
@@ -850,22 +927,114 @@ impl<'p> Task<'p> {
         let mut rejected = usize::MAX;
         while *budget > 0 {
             let ins = self.program.at(self.pc).expect("verified instruction");
+            #[cfg(feature = "dispatch-profile")]
+            if self.script >= self.profile_from
+                || (ins.op == Op::BeginScript && ins.bc() >= self.profile_from)
+            {
+                let count = &mut self.dispatch_counts[ins.op as usize];
+                *count = count.saturating_add(1);
+            }
             let dst = usize::from(ins.a);
             let x = usize::from(ins.b);
             let y = usize::from(ins.c);
             *budget -= 1;
             self.pc += 1;
             use Op::*;
+            let slots = self.frame.slots();
+            if let Some(mut output) = scalar::evaluate(ins, slots, &self.program, &self.strings) {
+                let mut target = ins.a;
+                loop {
+                    let index = usize::from(target);
+                    if self.recycle
+                        && self.calls.depth() == 0
+                        && let Value::String(key) = slots[index]
+                        && let Some(old) = key.dynamic()
+                    {
+                        self.previous = Some(old);
+                    }
+                    slots[index] = output;
+                    // Commit each pure result exactly once. Stop before a
+                    // non-scalar word and keep comparisons for branch fusion.
+                    if !shortcuts::SCALAR || *budget == 0 || !matches!(output, Value::Number(_)) {
+                        break;
+                    }
+                    let next = self.program.at(self.pc).expect("verified instruction");
+                    // Retire an immediate and its numeric consumer together.
+                    // Both destination registers remain live across the pair.
+                    if next.op == Constant
+                        && *budget >= 2
+                        && let Some(op) = self.program.at(self.pc + 1)
+                        && op.c == next.a
+                        && op.b != next.a
+                        && matches!(op.op, Plus | Minus | Times | Quotient | Rem)
+                        && let Value::Number(lhs) = slots[usize::from(op.b)]
+                        && !matches!(slots[usize::from(next.a)], Value::String(key) if key.dynamic().is_some())
+                    {
+                        let rhs = self.program.constant(next.bc()).expect("verified constant");
+                        slots[usize::from(next.a)] = Value::Number(rhs);
+                        output = Value::Number(scalar::arithmetic(op.op, lhs, rhs));
+                        target = op.a;
+                        *budget -= 2;
+                        self.pc += 2;
+                        continue;
+                    }
+                    let Some(value) = scalar::evaluate(next, slots, &self.program, &self.strings)
+                    else {
+                        break;
+                    };
+                    target = next.a;
+                    output = value;
+                    *budget -= 1;
+                    self.pc += 1;
+                }
+                // Consume an adjacent test without another dispatch. The
+                // comparison result remains observable at a fuel boundary.
+                if shortcuts::SCALAR
+                    && let Value::Boolean(flag) = output
+                    && *budget > 0
+                    && let Some(branch) = self.program.at(self.pc)
+                    && branch.a == target
+                    && matches!(branch.op, IfTrue | IfFalse)
+                {
+                    *budget -= 1;
+                    self.pc += 1;
+                    if (branch.op == IfTrue) == flag {
+                        let end = self.pc;
+                        self.pc = (self.pc as i64 + i64::from(branch.displacement())) as usize;
+                        let start = self.pc;
+                        if shortcuts::REGION
+                            && end != rejected
+                            && self.pc < end
+                            && *budget >= 128
+                            && end - start <= runs::REGION_LIMIT
+                            && !self.run_block(end, branch, budget)
+                            && !(end - self.pc <= 32 && self.run_indexed(end, branch, budget)?)
+                            && (self.pc != start || !self.run_numeric_region(end, branch, budget))
+                        {
+                            rejected = end;
+                        }
+                    }
+                }
+                continue;
+            }
             match ins.op {
-                Get if *budget >= 3
-                    && matches!(self.frame.slots()[y], Value::String(Key::Literal(_)))
+                Get if shortcuts::FIELD
+                    && *budget >= 3
+                    && matches!(
+                        ruvex_heap::payloads(self.frame.slots()[y]),
+                        Value::String(ruvex_heap::PayloadKind::Literal(_))
+                    )
                     && self.numeric_update(ins).is_some() =>
                 {
                     self.pc += 3;
                     *budget -= 3;
                     continue;
                 }
-                Call if self.scalar_call(ins, budget).is_some() => continue,
+                Call if !cfg!(feature = "disable-scalar-calls")
+                    && self.scalar_call(ins, budget).is_some() =>
+                {
+                    continue;
+                }
                 Call | CallList => {
                     // Lend only already available steps to a native continuation.
                     // No unused allowance can survive a pause or exception.
@@ -947,7 +1116,8 @@ impl<'p> Task<'p> {
                         // Top-tested loops use an unconditional back edge.
                         // Try a bounded region once, retaining the exact
                         // resume PC on a failed guard or an early return.
-                        if ins.op == Jump
+                        if shortcuts::REGION
+                            && ins.op == Jump
                             && self.pc < end
                             && end != rejected
                             && *budget >= 128
@@ -967,79 +1137,6 @@ impl<'p> Task<'p> {
                 _ => {}
             }
             let slots = self.frame.slots();
-            if let Some(mut output) = scalar::evaluate(ins, slots, &self.program, &self.strings) {
-                let mut target = ins.a;
-                loop {
-                    let index = usize::from(target);
-                    if let Value::String(Key::Dynamic(old)) = slots[index]
-                        && self.recycle
-                        && self.calls.depth() == 0
-                    {
-                        self.previous = Some(old);
-                    }
-                    slots[index] = output;
-                    // Commit each pure result exactly once. Stop before a
-                    // non-scalar word and keep comparisons for branch fusion.
-                    if *budget == 0 || !matches!(output, Value::Number(_)) {
-                        break;
-                    }
-                    let next = self.program.at(self.pc).expect("verified instruction");
-                    // Retire an immediate and its numeric consumer together.
-                    // Both destination registers remain live across the pair.
-                    if next.op == Constant
-                        && *budget >= 2
-                        && let Some(op) = self.program.at(self.pc + 1)
-                        && op.c == next.a
-                        && op.b != next.a
-                        && matches!(op.op, Plus | Minus | Times | Quotient | Rem)
-                        && let Value::Number(lhs) = slots[usize::from(op.b)]
-                        && !matches!(slots[usize::from(next.a)], Value::String(Key::Dynamic(_)))
-                    {
-                        let rhs = self.program.constant(next.bc()).expect("verified constant");
-                        slots[usize::from(next.a)] = Value::Number(rhs);
-                        output = Value::Number(scalar::arithmetic(op.op, lhs, rhs));
-                        target = op.a;
-                        *budget -= 2;
-                        self.pc += 2;
-                        continue;
-                    }
-                    let Some(value) = scalar::evaluate(next, slots, &self.program, &self.strings)
-                    else {
-                        break;
-                    };
-                    target = next.a;
-                    output = value;
-                    *budget -= 1;
-                    self.pc += 1;
-                }
-                // Consume an adjacent test without another dispatch. The
-                // comparison result remains observable at a fuel boundary.
-                if let Value::Boolean(flag) = output
-                    && *budget > 0
-                    && let Some(branch) = self.program.at(self.pc)
-                    && branch.a == target
-                    && matches!(branch.op, IfTrue | IfFalse)
-                {
-                    *budget -= 1;
-                    self.pc += 1;
-                    if (branch.op == IfTrue) == flag {
-                        let end = self.pc;
-                        self.pc = (self.pc as i64 + i64::from(branch.displacement())) as usize;
-                        let start = self.pc;
-                        if end != rejected
-                            && self.pc < end
-                            && *budget >= 128
-                            && end - start <= runs::REGION_LIMIT
-                            && !self.run_block(end, branch, budget)
-                            && !(end - self.pc <= 32 && self.run_indexed(end, branch, budget)?)
-                            && (self.pc != start || !self.run_numeric_region(end, branch, budget))
-                        {
-                            rejected = end;
-                        }
-                    }
-                }
-                continue;
-            }
             // Only a slow operation can be waiting for an accessor or
             // conversion. Its original input registers are still intact.
             if self.calls.in_callback() {
@@ -1049,7 +1146,8 @@ impl<'p> Task<'p> {
             // Borrow one ordinary receiver across data accesses and pure
             // operations. A failed guard leaves its word unpaid, except for
             // the initial read which already belongs to this dispatch.
-            if ins.op == GetLiteral
+            if shortcuts::FIELD
+                && ins.op == GetLiteral
                 && !self.strings.collection_due()
                 && let Value::Object(h) = slots[x]
                 && Some(h) != self.calls.global
@@ -1092,8 +1190,13 @@ impl<'p> Task<'p> {
                         Copy => slots[usize::from(op.b)],
                         Set | StrictSet if matches!(slots[usize::from(op.a)],Value::Object(v) if v==h) =>
                         {
-                            let (Value::String(Key::Literal(k)), Value::Number(n)) =
-                                (slots[usize::from(op.b)], slots[usize::from(op.c)])
+                            let (
+                                Value::String(ruvex_heap::PayloadKind::Literal(k)),
+                                Value::Number(n),
+                            ) = (
+                                ruvex_heap::payloads(slots[usize::from(op.b)]),
+                                slots[usize::from(op.c)],
+                            )
                             else {
                                 break;
                             };
@@ -1122,7 +1225,8 @@ impl<'p> Task<'p> {
                     let target = usize::from(op.a);
                     if self.recycle
                         && self.calls.depth() == 0
-                        && let Value::String(Key::Dynamic(old)) = slots[target]
+                        && let Value::String(key) = slots[target]
+                        && let Some(old) = key.dynamic()
                     {
                         self.previous = Some(old);
                     }
@@ -1168,7 +1272,8 @@ impl<'p> Task<'p> {
                     // overwrite. No pending conversion can have this key.
                     // An adjacent in-place numeric step needs no callback
                     // or allocation. Leave it pending at a fuel or GC cut.
-                    if *budget != 0
+                    if shortcuts::FIELD
+                        && *budget != 0
                         && let Some(step) = self.program.at(self.pc)
                         && matches!(step.op, Increment | Decrement)
                         && step.a == step.b
@@ -1182,7 +1287,7 @@ impl<'p> Task<'p> {
                     }
                     continue;
                 }
-                GetIndex if !self.strings.collection_due() => match slots[x] {
+                GetIndex if shortcuts::DIRECT && !self.strings.collection_due() => match slots[x] {
                     Value::Object(h) if self.calls.global != Some(h) => {
                         self.strings.load_index(h, u32::from(ins.c))?
                     }
@@ -1206,18 +1311,21 @@ impl<'p> Task<'p> {
                 let slots = self.frame.slots();
                 if self.recycle
                     && self.calls.depth() == 0
-                    && let Value::String(Key::Dynamic(old)) = slots[dst]
+                    && let Value::String(key) = slots[dst]
+                    && let Some(old) = key.dynamic()
                 {
                     self.previous = Some(old);
                 }
                 slots[dst] = output;
-                if ins.op == NewObject
+                if shortcuts::LITERAL
+                    && ins.op == NewObject
                     && let Value::Object(h) = output
                     && *budget != 0
                     && self.program.at(self.pc).is_some_and(|d| d.op == Text)
                 {
                     self.literal_fields(ins, h, budget)?;
-                } else if ins.op == NewArray
+                } else if shortcuts::LITERAL
+                    && ins.op == NewArray
                     && *budget >= 4
                     && let Value::Object(h) = output
                 {
@@ -1225,7 +1333,8 @@ impl<'p> Task<'p> {
                 }
                 continue;
             }
-            if ins.op == GetLiteral
+            if shortcuts::CALL
+                && ins.op == GetLiteral
                 && *budget != 0
                 && !self.strings.collection_due()
                 && let Value::Object(receiver) = self.frame.slots()[x]
@@ -1242,13 +1351,8 @@ impl<'p> Task<'p> {
 fn managed_root(slot: &Slot) -> Option<Handle> {
     match slot {
         Value::Symbol(id) => Some(Handle::from(*id)),
-        Value::Object(h)
-        | Value::String(Key::Unit(h, _))
-        | Value::String(Key::Dynamic(h))
-        | Value::BigInt {
-            words: Key::Dynamic(h),
-            ..
-        } => Some(*h),
+        Value::Object(h) => Some(*h),
+        Value::String(k) | Value::BigInt { words: k, .. } => k.dynamic(),
         _ => None,
     }
 }
@@ -1287,6 +1391,43 @@ mod tests {
     extern crate alloc;
     use alloc::vec;
 
+    #[cfg(feature = "dispatch-profile")]
+    #[test]
+    fn profile_counts_only_dispatched_words_and_survives_pauses() {
+        let program = Program::verify_literals(
+            2,
+            vec![
+                Constant.indexed(0, 0),
+                Constant.indexed(1, 1),
+                Plus.abc(0, 0, 1),
+                Return.abc(0, 0, 0),
+            ],
+            vec![6.0, 7.0],
+            vec![],
+        )
+        .unwrap();
+        for (step, expected) in [(1, 4), (4, 2)] {
+            let mut task = Task::start(&program, 4096).unwrap();
+            for _ in 0..(4 / step - 1) {
+                let mut fuel = step;
+                assert_eq!(task.resume(&mut fuel), Progress::Paused);
+                assert_eq!(fuel, 0);
+            }
+            let mut fuel = step;
+            assert_eq!(task.resume(&mut fuel), Progress::Done(Value::Number(13.0)));
+            assert_eq!(fuel, 0);
+            assert_eq!(
+                task.dispatch_counts().map(|(_, n)| n).sum::<u64>(),
+                expected
+            );
+            for (i, (op, _)) in task.dispatch_counts().enumerate() {
+                assert_eq!(op as usize, i);
+            }
+            task.profile_from_script(1);
+            assert!(task.dispatch_counts().all(|(_, n)| n == 0));
+        }
+    }
+
     #[test]
     fn dynamic_closure_name_is_checked_before_publishing_an_object() {
         use ruvex_bytecode::Function;
@@ -1317,6 +1458,65 @@ mod tests {
     }
 
     #[test]
+    fn absent_primitive_indices_need_no_realm_or_heap() {
+        let program = Program::verify_literals(
+            3,
+            vec![
+                Text.indexed(0, 0),
+                Constant.indexed(1, 0),
+                Get.abc(2, 0, 1),
+                Return.abc(2, 0, 0),
+            ],
+            vec![99.],
+            vec![vec![65]],
+        )
+        .unwrap();
+        let mut task = Task::with_limits(&program, 4096, 0).unwrap();
+        assert_eq!(task.resume(&mut 4), Progress::Done(Value::Undefined));
+        assert_eq!(task.heap_stats().allocations, 0);
+        assert!(task.strings.realm().is_none());
+    }
+
+    #[test]
+    fn read_keys_reuse_only_cleared_storage_across_collection() {
+        for len in [40, 2048, 2049] {
+            let p = Program::verify_literals(
+                5,
+                vec![
+                    NewObject.abc(0, 0, 0),
+                    Text.indexed(1, 0),
+                    Text.indexed(2, 2),
+                    Constant.indexed(3, 0),
+                    Plus.abc(1, 1, 2),
+                    Define.abc(0, 1, 3),
+                    Has.abc(4, 1, 0),
+                    Text.indexed(1, 1),
+                    Constant.indexed(3, 1),
+                    Plus.abc(1, 1, 2),
+                    Define.abc(0, 1, 3),
+                    Has.abc(4, 1, 0),
+                    Get.abc(4, 0, 1),
+                    Return.abc(4, 0, 0),
+                ],
+                vec![17., 42.],
+                vec![vec![97; len - 1], vec![98; len - 1], vec![99]],
+            )
+            .unwrap();
+            let mut t = Task::start(&p, 1 << 18).unwrap();
+            assert_eq!(t.resume(&mut 7), Progress::Paused);
+            assert!(matches!(t.frame.slots()[1], Value::String(key) if key.dynamic().is_some()));
+            let buffer = &t.service_state.read_key;
+            assert!(buffer.is_empty());
+            assert_eq!(buffer.capacity(), if len <= 2048 { len } else { 0 });
+            let address = buffer.as_ptr();
+            t.collect().unwrap();
+            assert_eq!(t.resume(&mut 7), Progress::Done(Value::Number(42.)));
+            assert!(t.service_state.read_key.is_empty());
+            assert_eq!(t.service_state.read_key.as_ptr(), address);
+        }
+    }
+
+    #[test]
     fn literal_plan_preserves_registers_fuel_and_heap_charges() {
         for count in [4u8, 8, 12] {
             let mut words = vec![Constant.indexed(3, 0), NewObject.abc(0, 0, 0)];
@@ -1335,7 +1535,8 @@ mod tests {
             let mut fast = Task::start(&p, 65536).unwrap();
             let mut budget = n;
             assert_eq!(fast.resume(&mut budget), Progress::Done(Value::Number(42.)));
-            assert_eq!(fast.hints.plans.len(), 1);
+            assert_eq!(fast.hints.plans.len(), usize::from(shortcuts::LITERAL));
+            assert_eq!(budget, 0);
             let peak = fast.heap_stats().peak_bytes;
             for split in 1..n {
                 let mut task = Task::start(&p, 65536).unwrap();

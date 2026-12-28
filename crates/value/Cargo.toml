@@ -10,4 +10,8 @@ repository.workspace = true
 workspace = true
 
 
+[features]
+disable-decimal-parse = []
+disable-integer-decimal = []
+
 [dependencies]

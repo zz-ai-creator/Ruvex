@@ -23,7 +23,7 @@ impl PreparedText {
         spare: &mut Option<Self>,
         fill: impl FnOnce(&mut [u16]),
     ) -> Option<(Self, bool)> {
-        if len > 10 {
+        if cfg!(feature = "disable-inline-text") || len > 10 {
             return None;
         }
         let (mut units, reused) = match spare.take() {
@@ -231,7 +231,10 @@ mod tests {
             let mut heap = Heap::new(65536);
             let mut units = vec![0xd800; n];
             let text = heap.copied_text(&units).unwrap();
-            assert_eq!(matches!(text.0, Payload::InlineText(..)), n <= 10);
+            assert_eq!(
+                matches!(text.0, Payload::InlineText(..)),
+                n <= 10 && !cfg!(feature = "disable-inline-text")
+            );
             let h = text.publish(&mut heap).unwrap();
             assert_eq!(heap.used(), text_charge(n).unwrap());
             for _ in 0..128 {

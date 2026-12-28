@@ -14,22 +14,29 @@ impl Task<'_> {
         let slots = self.frame.slots();
         let work_before = self.integer_work;
         let mut more = false;
-        let initial = *self.calls.effects();
+        let has_reply = self.calls.effects().value.is_some();
         // A primitive append has no conversion or callback. Leave scheduled
         // tracing, overwrite reuse and quota retries to the general path.
-        if ins.op == Plus
+        if !cfg!(feature = "disable-append-dispatch")
+            && ins.op == Plus
             && self.recycle
-            && initial.value.is_none()
+            && !has_reply
             && self.previous.is_none()
-            && let (Value::String(Key::Dynamic(a)), Value::String(Key::Literal(id))) =
-                (slots[x], slots[y])
+            && let (
+                Value::String(ruvex_heap::PayloadKind::Dynamic(a)),
+                Value::String(ruvex_heap::PayloadKind::Literal(id)),
+            ) = (
+                ruvex_heap::payloads(slots[x]),
+                ruvex_heap::payloads(slots[y]),
+            )
             && !self.strings.collection_due()
         {
             let suffix = self.program.text(id).expect("verified string constant");
             match self.strings.extend_units(a, suffix) {
                 Ok(Some(result)) => {
                     if self.calls.depth() == 0
-                        && let Value::String(Key::Dynamic(old)) = slots[dst]
+                        && let Value::String(key) = slots[dst]
+                        && let Some(old) = key.dynamic()
                     {
                         self.previous = Some(old);
                     }
@@ -40,18 +47,25 @@ impl Task<'_> {
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut effects = initial;
+        let mut effects = *self.calls.effects();
         let mut invoke = None;
         let global = self.calls.global;
         let names = self.calls.names;
-        let mut compute = |strings: &mut Heap,
+        let mut retry = false;
+        let mut compute = |initial: &objects::PropertyState,
+                           strings: &mut Heap,
                            slots: &[Slot],
                            work: &mut u64|
          -> Result<Slot, Failure> {
+            // The caller retains the committed state until success. Reset
+            // only when replaying after a failed attempt.
+            if retry {
+                effects = *initial;
+            }
+            retry = true;
             let registers = slots;
             let convert = match ins.op {
                 TemplateObject => {
-                    effects = initial;
                     if strings.realm().is_none() {
                         let library = self
                             .library
@@ -167,8 +181,9 @@ impl Task<'_> {
                 | Spread | SpreadExcept | ReferenceKey | ToKey | Append | Elide | Extend => {
                     // A failed preflight must not consume a returned value,
                     // key or conversion phase on retry.
-                    effects = initial;
+
                     let mut access = objects::Access {
+                        read_key: &mut self.service_state.read_key,
                         library: self.library,
                         heap: strings,
                         global,
@@ -184,7 +199,7 @@ impl Task<'_> {
                     {
                         return Err(Failure::Thrown(Exception::TypeError));
                     }
-                    const PROXY_REPLY: u8 = u8::MAX;
+                    use objects::PROXY_REPLY;
                     if matches!(
                         ins.op,
                         Has | Delete | StrictDelete | Set | StrictSet | SetSuper | StrictSetSuper
@@ -304,7 +319,13 @@ impl Task<'_> {
                         && matches!(slots[dst + 1], Value::Object(r) if global == Some(r)
                             || access.heap.is_realm_global(r)?
                             || access.heap.is_proxy(r)?);
+                    // Ordinary stores resolve inherited descriptors and proxy
+                    // boundaries together. Other operations keep their receiver rules.
+                    let intercept = matches!(ins.op, Set | StrictSet)
+                        && matches!(original, Value::Object(_))
+                        && matches!(key, Value::String(_) | Value::Number(_));
                     if let Value::Object(h) = base
+                        && !intercept
                         && (super_receiver
                             || access.proxy_path(
                                 h,
@@ -345,12 +366,15 @@ impl Task<'_> {
                             more = effects.resize.is_some();
                             Ok(slots[dst])
                         }
-                        Get | Delete | StrictDelete => match (ins.op, key) {
-                            (Get, Value::String(Key::Literal(id))) => {
+                        Get | Delete | StrictDelete => {
+                            if let (Get, Value::String(name)) = (ins.op, key)
+                                && let Some(id) = name.literal()
+                            {
                                 access.read_hinted(Get, slots[x], key, self.hints.at(id))
+                            } else {
+                                access.read(ins.op, slots[x], key)
                             }
-                            _ => access.read(ins.op, slots[x], key),
-                        },
+                        }
                         GetIndex => access.read(Get, slots[x], Number(f64::from(ins.c))),
                         GetLiteral => {
                             let id = self.program.literal(self.pc - 1, ins.c);
@@ -450,7 +474,7 @@ impl Task<'_> {
                             Ok(slots[dst])
                         }
                         _ => {
-                            let out = access.write(
+                            let out = access.write_operation(
                                 ins.op,
                                 slots[dst],
                                 if ins.op == SetPrototype {
@@ -460,6 +484,7 @@ impl Task<'_> {
                                 },
                                 slots[y],
                                 &mut effects,
+                                intercept,
                             )?;
                             more = effects.resize.is_some();
                             Ok(out)
@@ -503,8 +528,8 @@ impl Task<'_> {
             };
             let pair;
             let (slots, x, y): (&[Slot], usize, usize) = if let Some(binary) = convert {
-                effects = initial;
                 let mut access = objects::Access {
+                    read_key: &mut self.service_state.read_key,
                     library: self.library,
                     heap: strings,
                     global,
@@ -531,7 +556,7 @@ impl Task<'_> {
                     && let Some(library) = self.library
                 {
                     (library.install)(access.heap)?;
-                    effects = initial;
+                    effects = *initial;
                     result = access.operands(slots[x], right, hint, &mut effects);
                 }
                 let Some(values) = result? else {
@@ -580,7 +605,21 @@ impl Task<'_> {
                         Value::Object(h) if strings.is_callable(h)? => "function",
                         Value::Object(_) | Value::Null => "object",
                     };
-                    Value::String(Key::Dynamic(strings.insert(calls::word(word)?)?))
+                    // All typeof labels are ASCII and fit the inline UTF-16 payload.
+                    let fill = |dst: &mut [u16]| {
+                        for (unit, byte) in dst.iter_mut().zip(word.bytes()) {
+                            *unit = u16::from(byte);
+                        }
+                    };
+                    let text = match ruvex_heap::PreparedText::inline(word.len(), &mut None, fill) {
+                        Some((text, _)) => text,
+                        None => {
+                            let mut units = [0; 10];
+                            fill(&mut units[..word.len()]);
+                            strings.copied_text(&units[..word.len()])?
+                        }
+                    };
+                    Value::String(Key::Dynamic(text.publish(strings)?))
                 }
                 PrivateName | PrivateField | PrivateMethod | PrivateGetter | PrivateSetter
                 | PrivateGet | PrivateSet | PrivateHas | HomePrototype | GetSuper | SetSuper
@@ -623,55 +662,63 @@ impl Task<'_> {
                 Plus if matches!(slots[x], Value::String(_))
                     || matches!(slots[y], Value::String(_)) =>
                 {
+                    // Reclaim independently of buffer reuse to preserve heap admission.
                     let spare = self.previous.take().and_then(|key| {
                         (convert.is_none()
                             && !registers.iter().any(|v| managed_root(v) == Some(key)))
                         .then(|| strings.take_overwritten(key))
                         .flatten()
                     });
+                    let spare = spare.filter(|_| !cfg!(feature = "disable-text-buffer-reuse"));
+                    let left = if let Value::String(k) = slots[x] {
+                        k.dynamic()
+                    } else {
+                        None
+                    };
+                    let right = if let Value::String(k) = slots[y] {
+                        k.kind()
+                    } else {
+                        ruvex_heap::PayloadKind::Empty
+                    };
+                    use ruvex_heap::PayloadKind;
                     if self.recycle
-                        && let (Value::String(Key::Dynamic(a)), Value::String(b)) =
-                            (slots[x], slots[y])
-                        && let Some(result) = match b {
-                            Key::Dynamic(h) => strings.extend_prefix(a, h)?,
-                            Key::Literal(id) => strings.extend_units(
+                        && let Some(a) = left
+                        && let Some(result) = match right {
+                            PayloadKind::Dynamic(h) => strings.extend_prefix(a, h)?,
+                            PayloadKind::Literal(id) => strings.extend_units(
                                 a,
                                 self.program.text(id).expect("verified string constant"),
                             )?,
-                            Key::Unit(h, i) => {
-                                let unit = strings.get(h).expect("traced text")[i as usize];
-                                strings.extend_units(a, &[unit])?
-                            }
+                            PayloadKind::Unit(u) => strings.extend_units(a, &[u])?,
                             _ => None,
                         }
                     {
                         return Ok(Value::String(Key::Dynamic(result)));
                     }
-                    let (text, reused) = joined(
-                        view(&slots[x], &self.program, strings),
-                        view(&slots[y], &self.program, strings),
-                        strings,
-                        spare,
-                        work,
-                    )?;
+                    let can_append = self.recycle
+                        && matches!(
+                            right,
+                            PayloadKind::Dynamic(_)
+                                | PayloadKind::Literal(_)
+                                | PayloadKind::Unit(_)
+                        );
+                    let inline_suffix = left.is_some()
+                        && matches!(right, PayloadKind::Literal(_) | PayloadKind::Unit(_));
+                    let prefix = |n: usize| can_append && (n >= 1024 || (n >= 16 && inline_suffix));
+                    let (text, reused) = strings.with_text_spares(|strings, take| {
+                        joined(
+                            view(&slots[x], &self.program, strings),
+                            view(&slots[y], &self.program, strings),
+                            strings,
+                            spare,
+                            take,
+                            prefix,
+                            work,
+                        )
+                    })?;
                     let result = match text {
                         text::Joined::Inline(short) => short.publish(strings)?,
-                        text::Joined::Buffer(text)
-                            if self.recycle
-                                && (text.len() >= 1024
-                                    || (text.len() >= 16
-                                        && matches!(slots[x], Value::String(Key::Dynamic(_)))
-                                        && matches!(
-                                            slots[y],
-                                            Value::String(Key::Literal(_) | Key::Unit(..))
-                                        )))
-                                && matches!(
-                                    slots[y],
-                                    Value::String(
-                                        Key::Dynamic(_) | Key::Literal(_) | Key::Unit(..)
-                                    )
-                                ) =>
-                        {
+                        text::Joined::Buffer(text) if prefix(text.len()) => {
                             strings.start_prefix(text)?
                         }
                         text::Joined::Buffer(text) => strings.insert(text)?,
@@ -823,7 +870,12 @@ impl Task<'_> {
             self.calls
                 .collect(&self.program, self.pc - 1, slots, &mut self.strings)?;
         }
-        let mut value = compute(&mut self.strings, slots, &mut self.integer_work);
+        let mut value = compute(
+            self.calls.effects(),
+            &mut self.strings,
+            slots,
+            &mut self.integer_work,
+        );
         // Materialize the default prototypes only upon the first read
         // of an inherited method. Own properties and primitive scripts
         // keep their existing allocation path.
@@ -836,7 +888,12 @@ impl Task<'_> {
         {
             (library.install)(&mut self.strings)?;
             self.integer_work = work_before;
-            value = compute(&mut self.strings, slots, &mut self.integer_work);
+            value = compute(
+                self.calls.effects(),
+                &mut self.strings,
+                slots,
+                &mut self.integer_work,
+            );
         }
         if !scheduled
             && matches!(value, Err(Failure::Storage(StorageError::Limit)))
@@ -845,12 +902,18 @@ impl Task<'_> {
             self.calls
                 .collect(&self.program, self.pc - 1, slots, &mut self.strings)?;
             self.integer_work = work_before;
-            value = compute(&mut self.strings, slots, &mut self.integer_work);
+            value = compute(
+                self.calls.effects(),
+                &mut self.strings,
+                slots,
+                &mut self.integer_work,
+            );
         }
         let output = value?;
         if let Some(request) = invoke {
             *self.calls.effects() = effects;
-            if ins.op == GetLiteral
+            if super::shortcuts::CALL
+                && ins.op == GetLiteral
                 && !effects.converting_key
                 && let objects::Argument::Get(Value::Object(receiver)) = request.argument
                 && let Some(result) = self.scalar_getter(request.method, receiver, budget)
@@ -865,7 +928,8 @@ impl Task<'_> {
             // A validated length assignment has already removed its first
             // element. Continue only pure deletions and retain the final
             // completion instruction, including strict-mode failure.
-            if let Some(target) = effects.resize
+            if !cfg!(feature = "disable-resize-batch")
+                && let Some(target) = effects.resize
                 && *budget != 0
                 && matches!(ins.op, Set | StrictSet)
                 && let Value::Object(h) = slots[dst]
@@ -878,7 +942,7 @@ impl Task<'_> {
             self.pc -= 1;
             return Ok(());
         }
-        if initial.value.is_some()
+        if has_reply
             || matches!(
                 ins.op,
                 TemplateObject
@@ -896,7 +960,8 @@ impl Task<'_> {
         }
         if self.recycle
             && self.calls.depth() == 0
-            && let Value::String(Key::Dynamic(old)) = slots[dst]
+            && let Value::String(key) = slots[dst]
+            && let Some(old) = key.dynamic()
         {
             self.previous = Some(old);
         }

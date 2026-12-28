@@ -94,7 +94,7 @@ pub(in crate::library) fn sort(c: &mut Invocation<'_>, op: Method, compare: Slot
             }
             if op == ArraySort {
                 // Bound the work needed to promote a late mixed snapshot.
-                if (32..=4096).contains(&c.length) {
+                if !cfg!(feature = "disable-sort-storage") && (32..=4096).contains(&c.length) {
                     c.heap.numeric_tail(buffer(c)?)?;
                 }
                 put(c, RESULT, u64::from(PREFIX))?;
@@ -141,7 +141,8 @@ pub(in crate::library) fn sort(c: &mut Invocation<'_>, op: Method, compare: Slot
                     store(c, RESULT, count, field.unwrap_or(Value::Undefined))?;
                     let mut next = i + 1;
                     let mut stored = count + 1;
-                    if op == ArraySort
+                    if !cfg!(feature = "disable-sort-transfer")
+                        && op == ArraySort
                         && next < c.length
                         && c.private_allowance() != 0
                         && !c.protected_global(owner)
@@ -203,7 +204,8 @@ pub(in crate::library) fn sort(c: &mut Invocation<'_>, op: Method, compare: Slot
             let count = get(c, COUNT)?;
             if i == count {
                 c.phase = DELETE
-            } else if c.receiver == Value::Object(owner)
+            } else if !cfg!(feature = "disable-sort-transfer")
+                && c.receiver == Value::Object(owner)
                 && !c.protected_global(owner)
                 && !c.heap.has_proxies()
                 && let Value::Number(base) = slot(c, RESULT)?
@@ -256,7 +258,8 @@ fn merge(c: &mut Invocation<'_>, compare: Slot) -> Result<(), Failure> {
     let end = n.min(base + 2 * width);
     // Width two materializes the second run. Later passes can borrow
     // both initialized halves without allocating or invoking guest code.
-    if c.phase == MERGE
+    if !cfg!(feature = "disable-sort-merge")
+        && c.phase == MERGE
         && width >= 4
         && c.private_allowance() != 0
         && let Value::Number(source) = header[usize::from(RESULT)]
@@ -285,7 +288,8 @@ fn merge(c: &mut Invocation<'_>, compare: Slot) -> Result<(), Failure> {
                 true
             } else if a == Value::Undefined {
                 false
-            } else if let (Value::Object(f), Value::Number(x), Value::Number(y)) = (compare, a, b)
+            } else if !cfg!(feature = "disable-sort-merge")
+                && let (Value::Object(f), Value::Number(x), Value::Number(y)) = (compare, a, b)
                 && let Some(order) = c.numeric_pairs(f).and_then(|(_, mut apply)| apply(x, y))
             {
                 // A pure comparator can consume its paid callback and reply

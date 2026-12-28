@@ -444,6 +444,19 @@ fn object_environment_patterns() {
 }
 
 #[test]
+fn symbol_reads_respect_shadowing_revocation_and_receiver() {
+    for src in [
+        "let k=Symbol(),n=0,p=new Proxy({},{get(t,x,r){n++;return x===k?r.v:0}});let o=Object.create(Object.create(p));o.v=42;o[k]===42&&n===1&&42",
+        "let k=Symbol(),p=Proxy.revocable({},{}),b=Object.create(p.proxy),o=Object.create(b);Object.defineProperty(b,k,{get(){return this.v}});o.v=42;p.revoke();o[k]",
+        "let k=Symbol(),p=Proxy.revocable({},{}),o=Object.create(Object.create(p.proxy));p.revoke();try{o[k]}catch(e){e instanceof TypeError&&42}",
+        "let k=Symbol(),n=0,p=new Proxy({},{get(){n++;return 42}}),o=Object.create(p);Object.defineProperty(o,k,{value:undefined,configurable:true});o[k]===undefined&&n===0&&delete o[k]&&o[k]===42&&n===1&&42",
+        "let k=Symbol(),p={[k]:1},o=Object.create(p);Object.defineProperty(p,k,{get(){Object.setPrototypeOf(o,{[k]:40});return 2}});o[k]+o[k]",
+    ] {
+        stepped::check(src);
+    }
+}
+
+#[test]
 fn symbol_keys_on_global_receivers() {
     for src in [
         "let s=Symbol();Object.defineProperty(globalThis,s,{value:42});Object.getOwnPropertyDescriptor(globalThis,s).value===42&&!Reflect.deleteProperty(globalThis,s)&&!Reflect.set(globalThis,s,1)&&42",
@@ -590,6 +603,27 @@ fn direct_eval_rebinds_cached_code_on_every_activation() {
         "function f(x){return eval('x')}let x=1;function g(){return eval('x')}f(41)+g()",
     ] {
         stepped::check(source);
+    }
+}
+
+#[test]
+fn transient_eval_does_not_retain_code() {
+    use ruvex_engine::{Progress, Task, Value, compile_script};
+    for source in [
+        "eval(' /* blank */ ')===undefined&&42",
+        r#"eval("'answer'")==='answer'&&42"#,
+        "eval('/a/i').test('A')&&42",
+    ] {
+        let program = compile_script(source).unwrap();
+        let mut task = Task::start(&program, 1 << 18).unwrap();
+        task.restrict_dynamic_code(8192);
+        let grant = task.remaining_dynamic_code();
+        assert_eq!(
+            task.resume(&mut 10000),
+            Progress::Done(Value::Number(42.)),
+            "{source}"
+        );
+        assert_eq!(task.remaining_dynamic_code(), grant, "{source}");
     }
 }
 

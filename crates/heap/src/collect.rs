@@ -10,6 +10,7 @@ struct Trace {
     remaining: usize,
     visits: u64,
     weak_passes: u64,
+    cleanup: core::ops::Range<usize>,
 }
 impl Trace {
     fn spend(&mut self, amount: usize) -> Result<(), StorageError> {
@@ -36,6 +37,7 @@ impl Heap {
             remaining: work,
             visits: 0,
             weak_passes: 0,
+            cleanup: self.entries.len()..0,
         };
         // Reserve the final scans before a mutation. No fallible operation
         // follows the mark commit, and a rejected trace never clears weak edges.
@@ -55,7 +57,7 @@ impl Heap {
             }
             return Err(err);
         }
-        self.clear_dead_weak();
+        self.clear_dead_weak(trace.cleanup);
         for i in 0..self.entries.len() {
             if self.entries[i].marked {
                 match &mut self.entries[i].payload {
@@ -68,14 +70,34 @@ impl Heap {
                     _ => {}
                 }
                 self.entries[i].marked = false;
-            } else if self.entries[i].payload.is_some()
-                && let Some(Payload::Object(object)) = self.reclaim(i)
-            {
-                self.recycle_object(object);
+            } else if self.entries[i].payload.is_some() {
+                match self.reclaim(i) {
+                    Some(Payload::Object(object)) => self.recycle_object(object),
+                    Some(Payload::Text(v) | Payload::TextBuffer(v, _)) => {
+                        if let Some(p) = self.pool.first_mut() {
+                            p.return_text(v)
+                        }
+                    }
+                    Some(Payload::NumericTail(_, v)) => {
+                        if let Some(p) = self.pool.first_mut() {
+                            p.return_numeric(v)
+                        }
+                    }
+                    Some(Payload::Dense(v)) => {
+                        if let Some(p) = self.pool.first_mut() {
+                            p.return_dense(v)
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         self.threshold = self.stats.live_entries.saturating_add(self.interval);
-        self.byte_threshold = self.stats.live_bytes.saturating_add(self.byte_interval);
+        self.byte_threshold = if let Some(p) = self.pool.first_mut() {
+            p.threshold(self.stats.live_bytes, self.byte_interval)
+        } else {
+            self.stats.live_bytes.saturating_add(self.byte_interval)
+        };
         self.stats.collections = self.stats.collections.saturating_add(1);
         self.stats.mark_visits = self.stats.mark_visits.saturating_add(trace.visits);
         self.stats.weak_passes = self.stats.weak_passes.saturating_add(trace.weak_passes);
@@ -106,6 +128,14 @@ impl Heap {
             t.head = self.entries[i].link;
             self.entries[i].link = NONE;
             t.visits += 1;
+            // Only marked weak containers can require post-mark cleanup.
+            if matches!(
+                self.entries[i].payload,
+                Some(Payload::Registry(_) | Payload::Ordered(_) | Payload::Ephemerons(_))
+            ) {
+                t.cleanup.start = t.cleanup.start.min(i);
+                t.cleanup.end = t.cleanup.end.max(i + 1);
+            }
             if let Some(Payload::Prefix(owner, len)) = self.entries[i].payload {
                 let index = self.check(owner)?;
                 let Some(Payload::TextBuffer(_, live)) = &mut self.entries[index].payload else {
@@ -167,6 +197,13 @@ impl Heap {
                             }
                         }
                     }
+                    Some(Payload::ScopeHeader(header)) if cursor == 0 => match header.edge() {
+                        Some(h) => Some(h),
+                        None => {
+                            t.spend(1)?;
+                            break;
+                        }
+                    },
                     Some(Payload::Environment(values, table)) => match values.get(cursor) {
                         None if cursor == values.len() && table.is_some() => *table,
                         None => break,
@@ -315,6 +352,7 @@ impl Heap {
                         | Payload::Object(_)
                         | Payload::Symbol(_)
                         | Payload::Environment(..)
+                        | Payload::ScopeHeader(_)
                 )
             ) {
                 return Err(StorageError::Kind);
@@ -381,9 +419,9 @@ impl Heap {
         Ok(())
     }
 
-    fn clear_dead_weak(&mut self) {
+    fn clear_dead_weak(&mut self, range: core::ops::Range<usize>) {
         self.atoms.retain(|h| self.entries[h.index as usize].marked);
-        for i in 0..self.entries.len() {
+        for i in range {
             if self.entries[i].marked
                 && matches!(self.entries[i].payload, Some(Payload::Registry(_)))
             {

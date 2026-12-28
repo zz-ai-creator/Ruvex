@@ -116,6 +116,9 @@ impl Name {
 
     #[inline]
     fn matches(&self, key: &[u16]) -> bool {
+        if cfg!(feature = "disable-name-pairs") {
+            return self.text() == Some(key);
+        }
         match (self.text(), key) {
             (Some([a]), [b]) => a == b,
             (Some([a, b]), [x, y]) => a == x && b == y,
@@ -149,15 +152,17 @@ pub fn array_index(key: &[u16]) -> Option<u32> {
     if key.is_empty() || key.len() > 10 || (key[0] == b'0' as u16 && key.len() != 1) {
         return None;
     }
-    let mut n = 0u32;
+    // At most ten decimal digits fit in u64. Check the array-index
+    // domain once after parsing, including the reserved length sentinel.
+    let mut n = 0u64;
     for &unit in key {
-        let digit = u32::from(unit.checked_sub(b'0' as u16)?);
+        let digit = unit.wrapping_sub(u16::from(b'0'));
         if digit > 9 {
             return None;
         }
-        n = n.checked_mul(10)?.checked_add(digit)?;
+        n = n * 10 + u64::from(digit);
     }
-    (n != u32::MAX).then_some(n)
+    (n < u64::from(u32::MAX)).then_some(n as u32)
 }
 
 impl<V> Default for Properties<V> {
@@ -165,6 +170,23 @@ impl<V> Default for Properties<V> {
         Self {
             entries: Entries::Full(Vec::new(), 0, Flags::ORDINARY),
             key_bytes: 0,
+        }
+    }
+}
+
+// A vacant position is consumed before the table can change. Numeric
+// keys retain their parsed index for insertion and array length updates.
+#[derive(Clone, Copy)]
+enum Vacancy {
+    Ordered { at: usize, index: Option<u32> },
+    Directory(usize),
+}
+
+impl Vacancy {
+    fn index(self) -> Option<u32> {
+        match self {
+            Self::Ordered { index, .. } => index,
+            Self::Directory(_) => None,
         }
     }
 }
@@ -194,6 +216,10 @@ impl<V> Properties<V> {
     pub fn reset_small(&mut self) {
         let old = core::mem::take(self);
         match old.entries {
+            Entries::Tiny(mut v, ..) if v.capacity() <= 4 => {
+                v.clear();
+                self.entries = Entries::Tiny(v, 0, Flags::ORDINARY);
+            }
             Entries::Short(mut v, ..) if v.capacity() <= 4 => {
                 v.clear();
                 self.entries = Entries::Short(v, 0, Flags::ORDINARY);
@@ -211,10 +237,12 @@ impl<V> Properties<V> {
     pub fn release_empty_storage(&mut self, retain_bytes: usize) {
         if self.entries.len() == 0 && self.entries.capacity_bytes() > retain_bytes {
             match &mut self.entries {
+                Entries::Dense(v, ..) => *v = Vec::new(),
                 Entries::Numeric(v, ..) => *v = Vec::new(),
                 Entries::Shared(_, _, _, f) => self.entries = Entries::Full(Vec::new(), 0, *f),
                 Entries::Indexed(..) => unreachable!("nonempty directory"),
                 Entries::Full(v, ..) => *v = Vec::new(),
+                Entries::Tiny(v, ..) => *v = Vec::new(),
                 Entries::Short(v, ..) => *v = Vec::new(),
             }
         }
@@ -266,6 +294,7 @@ impl<V> Properties<V> {
     #[inline]
     pub fn dense_length(&self) -> Option<usize> {
         match &self.entries {
+            Entries::Dense(v, length, _) if v.len() == *length as usize => Some(v.len()),
             Entries::Numeric(v, length, _) if v.len() == *length as usize => Some(v.len()),
             _ => None,
         }
@@ -275,6 +304,11 @@ impl<V> Properties<V> {
     // Sequential appends and sparse extensions can skip binary search.
     #[inline]
     fn index_bound(&self, n: u32) -> usize {
+        // At most n distinct nonnegative indices can precede n.
+        let end = self.entries.len().min(n as usize);
+        if cfg!(feature = "disable-index-probes") {
+            return self.entries.bound(end, n);
+        }
         if let Some(len) = self.dense_length() {
             return len.min(n as usize);
         }
@@ -287,7 +321,6 @@ impl<V> Properties<V> {
         }
         // The i-th distinct nonnegative index is at least i. A dense
         // predecessor proves the bound even with trailing names or symbols.
-        let end = self.entries.len().min(n as usize);
         if end == 0 || self.entries.index(end - 1) == Some(n - 1) {
             return end;
         }
@@ -310,6 +343,10 @@ impl<V> Properties<V> {
     /// requires no search. A sparse hit still needs a key equality check.
     #[inline]
     fn numeric_position(&self, n: u32) -> Option<usize> {
+        if cfg!(feature = "disable-index-probes") {
+            let at = self.index_bound(n);
+            return (self.entries.index(at) == Some(n)).then_some(at);
+        }
         let i = n as usize;
         if let Some(len) = self.dense_length() {
             return (i < len).then_some(i);
@@ -333,6 +370,19 @@ impl<V> Properties<V> {
     /// Verify the current key before borrowing the current descriptor.
     #[inline]
     pub fn indexed_cursor(&self, n: u32, cursor: &mut u32) -> Option<&Data<V>> {
+        // Disable both dense offsets and speculative cursor neighbours.
+        // The cursor is only a hint. Preserve it on misses.
+        if cfg!(feature = "disable-index-cursor") {
+            let at = self.entries.bound(self.entries.len(), n);
+            if self.entries.index(at) != Some(n) {
+                return None;
+            }
+            *cursor = at as u32;
+            return self.entries.data(at);
+        }
+        if let Entries::Dense(v, ..) = &self.entries {
+            return v.get(n as usize);
+        }
         if let Entries::Numeric(values, length, _) = &self.entries
             && values.len() == *length as usize
         {
@@ -388,8 +438,14 @@ impl<V> Properties<V> {
         if !flags.extensible || flags.lexical() || flags.length_writable.is_some() || !admit()? {
             return Ok(false);
         }
-        self.insert_missing(Cow::Borrowed(key), Data::ordinary(value))
-            .map_err(E::from)
+        let index = array_index(key);
+        let at = index.map_or_else(|| self.string_count(), |n| self.index_bound(n));
+        self.insert_missing(
+            Cow::Borrowed(key),
+            Data::ordinary(value),
+            Vacancy::Ordered { at, index },
+        )
+        .map_err(E::from)
     }
 
     #[inline]
@@ -401,9 +457,19 @@ impl<V> Properties<V> {
     /// replacement. A hint never proves key identity, presence or access rights.
     #[inline]
     pub fn hinted_position(&self, key: &[u16], hint: &mut u16) -> Option<usize> {
+        // Disable speculative offsets while preserving the public hint output.
+        if cfg!(feature = "disable-slot-hints") {
+            let index = self.position(key)?;
+            if let Ok(offset) = u16::try_from(index) {
+                *hint = offset;
+            }
+            return Some(index);
+        }
         // Numeric-only tables cannot shadow a named prototype method.
         // Preserve the hint for the subsequent prototype lookup.
-        if matches!(self.entries, Entries::Numeric(..)) && !matches!(key.first(), Some(48..=57)) {
+        if matches!(self.entries, Entries::Numeric(..) | Entries::Dense(..))
+            && !matches!(key.first(), Some(48..=57))
+        {
             return None;
         }
         let i = usize::from(*hint);
@@ -419,6 +485,13 @@ impl<V> Properties<V> {
         // Scan only the remaining names for small records. Larger tables
         // retain their numeric prefix and namespace search strategies.
         let index = match &self.entries {
+            Entries::Tiny(fields, ..) => {
+                let previous = usize::from(*hint);
+                fields
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, f)| (i != previous && f.matches(key)).then_some(i))?
+            }
             Entries::Short(fields, ..) => {
                 let previous = usize::from(*hint);
                 fields
@@ -444,7 +517,9 @@ impl<V> Properties<V> {
     /// Read only the current descriptor, even when the hint matches.
     #[inline]
     pub fn hinted(&self, key: &[u16], hint: &mut u16) -> Option<&Data<V>> {
-        if let Entries::Shared(data, layout, removed, _) = &self.entries {
+        if !cfg!(feature = "disable-slot-hints")
+            && let Entries::Shared(data, layout, removed, _) = &self.entries
+        {
             // Resolve the logical offset once. No instance mutation can
             // invalidate the immutable spelling during this borrow.
             if let Some(slot) = layout.slot(*removed, usize::from(*hint))
@@ -470,7 +545,7 @@ impl<V> Properties<V> {
     pub fn position(&self, key: &[u16]) -> Option<usize> {
         // Small records can compare canonical names directly, including indices.
         // Larger records keep logarithmic lookup for the numeric prefix.
-        if self.entries.len() <= 4 {
+        if !cfg!(feature = "disable-small-scan") && self.entries.len() <= 4 {
             return (0..self.entries.len()).find(|&i| self.entries.matches(i, key));
         }
         self.search(key)
@@ -482,35 +557,69 @@ impl<V> Properties<V> {
         {
             return self.numeric_position(n);
         }
+        self.named_position(key).ok()
+    }
+
+    #[inline]
+    fn named_position(&self, key: &[u16]) -> Result<usize, Vacancy> {
+        let vacant = |at| Vacancy::Ordered { at, index: None };
         if let Entries::Shared(_, layout, removed, _) = &self.entries {
-            return layout.position(*removed, key);
+            return layout
+                .position(*removed, key)
+                .ok_or_else(|| vacant(self.entries.len()));
         }
         if let Entries::Indexed(v, ..) = &self.entries {
-            return v[0].position(key);
+            return v[0].probe(key).map_err(Vacancy::Directory);
+        }
+        if let Entries::Tiny(fields, ..) = &self.entries {
+            return fields
+                .iter()
+                .position(|field| field.matches(key))
+                .ok_or_else(|| vacant(fields.len()));
         }
         if let Entries::Short(fields, ..) = &self.entries {
-            return fields.iter().position(|field| field.matches(key));
+            return fields
+                .iter()
+                .position(|field| field.matches(key))
+                .ok_or_else(|| vacant(fields.len()));
         }
         let Entries::Full(v, ..) = &self.entries else {
-            return None;
+            return Err(vacant(self.entries.len()));
         };
         if self.entries.flags().lexical() {
             return v[..self.string_count()]
                 .binary_search_by(|f| f.key.text().expect("text prefix").cmp(key))
-                .ok();
+                .map_err(vacant);
         }
-        if let Entries::Full(_, bits, flags) = &self.entries
+        if !cfg!(feature = "disable-name-filter")
+            && let Entries::Full(_, bits, flags) = &self.entries
             && flags.length_writable.is_none()
             && *bits != 0
             && *bits & entries::name_bit(key) == 0
         {
-            return None;
+            return Err(vacant(self.string_count()));
         }
-        let offset = v.partition_point(|e| e.key.index().is_some());
-        v[offset..]
-            .iter()
-            .position(|e| e.key.text() == Some(key))
-            .map(|i| i + offset)
+        // Bracket the numeric prefix by its own size. Unrelated named
+        // properties and symbols do not increase the boundary search.
+        let mut offset = 0;
+        let mut span = 1;
+        while let Some(field) = v.get(offset + span - 1) {
+            if field.key.index().is_none() {
+                break;
+            }
+            offset += span;
+            span *= 2;
+        }
+        let end = v.len().min(offset + span - 1);
+        offset += v[offset..end].partition_point(|e| e.key.index().is_some());
+        // The first symbol is also the insertion point for a missing name.
+        for (i, field) in v[offset..].iter().enumerate() {
+            let name = field.key.text().ok_or_else(|| vacant(offset + i))?;
+            if name == key {
+                return Ok(offset + i);
+            }
+        }
+        Err(vacant(v.len()))
     }
     /// Canonical index at a physical position in the sorted prefix.
     pub fn index_at(&self, i: usize) -> Option<u32> {
@@ -519,6 +628,9 @@ impl<V> Properties<V> {
     pub fn lexical_key(&self, i: usize) -> Option<&[u16]> {
         if let Entries::Shared(_, layout, removed, _) = &self.entries {
             return layout.key(layout.slot(*removed, i)?);
+        }
+        if let Entries::Tiny(v, ..) = &self.entries {
+            return Some(v.get(i)?.name());
         }
         if let Entries::Short(v, ..) = &self.entries {
             return Some(v.get(i)?.name());
@@ -529,7 +641,11 @@ impl<V> Properties<V> {
         Some((self.entries.text(i)?, self.entries.data(i)?))
     }
     pub fn get(&self, key: &[u16]) -> Option<&Data<V>> {
-        self.entries.data(self.position(key)?)
+        match &self.entries {
+            Entries::Tiny(v, ..) => v.iter().find(|f| f.matches(key)).map(|f| &f.data),
+            Entries::Short(v, ..) => v.iter().find(|f| f.matches(key)).map(|f| &f.data),
+            _ => self.entries.data(self.position(key)?),
+        }
     }
     pub fn keys(&self) -> impl Iterator<Item = FieldName<'_>> {
         let split = self.length_position().unwrap_or(self.entries.len());
@@ -597,6 +713,40 @@ impl<V> Properties<V> {
         })
     }
 
+    fn define_inline<const N: usize, E: From<alloc::collections::TryReserveError>>(
+        v: &mut Vec<entries::Short<V, N>>,
+        key_bytes: &mut usize,
+        key: &[u16],
+        value: V,
+        initial: u8,
+        admit: impl FnOnce(&[u16]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if let Some(field) = v.iter_mut().find(|f| f.matches(key)) {
+            if !field.data.attributes.configurable {
+                return Ok(false);
+            }
+            field.data = Data::ordinary(value);
+            return Ok(true);
+        }
+        admit(key)?;
+        if initial == 0 && v.capacity() == 0 && size_of::<entries::Short<V, N>>() >= 32 {
+            // Bound the first unhinted allocation for wide descriptors.
+            v.try_reserve_exact(2)?;
+        } else if (1..=3).contains(&initial) && v.capacity() == 0 {
+            v.try_reserve_exact(usize::from(initial))?;
+        } else {
+            v.try_reserve(1)?;
+        }
+        let mut units = [0; N];
+        units[..key.len()].copy_from_slice(key);
+        v.push(entries::Short {
+            units,
+            len: key.len() as u8,
+            data: Data::ordinary(value),
+        });
+        *key_bytes += size_of_val(key);
+        Ok(true)
+    }
     /// Hints of one to three fields reduce unused capacity in small records.
     /// Later additions use the same geometric growth as ordinary fields.
     pub fn define_literal_with_growth<E: From<alloc::collections::TryReserveError>>(
@@ -619,31 +769,45 @@ impl<V> Properties<V> {
             if let Entries::Full(v, ..) = &self.entries
                 && v.capacity() == 0
             {
-                self.entries = Entries::Short(Vec::new(), 0, Flags::ORDINARY);
-            }
-            if let Entries::Short(v, ..) = &mut self.entries {
-                if let Some(field) = v.iter_mut().find(|f| f.matches(key)) {
-                    if !field.data.attributes.configurable {
-                        return Ok(false);
-                    }
-                    field.data = Data::ordinary(value);
-                    return Ok(true);
-                }
-                admit(key)?;
-                if (1..=3).contains(&initial) && v.capacity() == 0 {
-                    v.try_reserve_exact(usize::from(initial))?;
+                self.entries = if key.len() <= 3 && size_of::<V>() >= 16 {
+                    Entries::Tiny(Vec::new(), 0, Flags::ORDINARY)
                 } else {
-                    v.try_reserve(1)?;
+                    Entries::Short(Vec::new(), 0, Flags::ORDINARY)
+                };
+            }
+            if key.len() <= 3
+                && let Entries::Tiny(v, ..) = &mut self.entries
+            {
+                return Self::define_inline(v, &mut self.key_bytes, key, value, initial, admit);
+            }
+            if let Entries::Tiny(v, length, flags) = &mut self.entries {
+                // A wider name cannot duplicate a tiny field. Admit and reserve
+                // before moving any live descriptor, including frozen fields.
+                admit(key)?;
+                let mut wide = Vec::new();
+                wide.try_reserve_exact(v.capacity().max(v.len() + 1))?;
+                for field in v.drain(..) {
+                    let mut units = [0; 7];
+                    units[..3].copy_from_slice(&field.units);
+                    wide.push(entries::Short {
+                        units,
+                        len: field.len,
+                        data: field.data,
+                    });
                 }
                 let mut units = [0; 7];
                 units[..key.len()].copy_from_slice(key);
-                v.push(entries::Short {
+                wide.push(entries::Short {
                     units,
                     len: key.len() as u8,
                     data: Data::ordinary(value),
                 });
+                self.entries = Entries::Short(wide, *length, *flags);
                 self.key_bytes += size_of_val(key);
                 return Ok(true);
+            }
+            if let Entries::Short(v, ..) = &mut self.entries {
+                return Self::define_inline(v, &mut self.key_bytes, key, value, initial, admit);
             }
         }
         if key.len() <= INLINE_UNITS
@@ -681,6 +845,26 @@ impl<V> Properties<V> {
         self.define_checked(key, Data::ordinary(value), |_, _| false, admit)
     }
 
+    // Definitions need both the occupied and vacant outcomes. Preserve
+    // the lower bound on misses instead of repeating the key search.
+    #[inline(never)]
+    fn entry(&self, key: &[u16]) -> Result<usize, Vacancy> {
+        if self.entries.flags().lexical() {
+            return self.entries.full()[..self.string_count()]
+                .binary_search_by(|f| f.key.text().expect("text prefix").cmp(key))
+                .map_err(|at| Vacancy::Ordered { at, index: None });
+        }
+        if let Some(n) = array_index(key) {
+            let at = self.index_bound(n);
+            return if self.entries.index(at) == Some(n) {
+                Ok(at)
+            } else {
+                Err(Vacancy::Ordered { at, index: Some(n) })
+            };
+        }
+        self.named_position(key)
+    }
+
     /// Install storage for a property already present in a virtual table.
     /// Object extensibility governs creation, not changes of representation.
     pub fn materialize_existing<E: From<alloc::collections::TryReserveError>>(
@@ -689,11 +873,34 @@ impl<V> Properties<V> {
         next: Data<V>,
         admit: impl FnOnce(&[u16]) -> Result<(), E>,
     ) -> Result<bool, E> {
-        if self.position(&key).is_some() {
+        self.insert_absent(Cow::Owned(key), next, admit)
+    }
+
+    /// Create a field only if absent. Reject duplicates before admission,
+    /// including writable and configurable properties.
+    pub fn initialize_checked<E: From<alloc::collections::TryReserveError>>(
+        &mut self,
+        key: Cow<'_, [u16]>,
+        next: Data<V>,
+        admit: impl FnOnce(&[u16]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if !self.entries.flags().extensible {
             return Ok(false);
         }
+        self.insert_absent(key, next, admit)
+    }
+
+    fn insert_absent<E: From<alloc::collections::TryReserveError>>(
+        &mut self,
+        key: Cow<'_, [u16]>,
+        next: Data<V>,
+        admit: impl FnOnce(&[u16]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let Err(vacant) = self.entry(&key) else {
+            return Ok(false);
+        };
         admit(&key)?;
-        self.insert_missing(Cow::Owned(key), next).map_err(E::from)
+        self.insert_missing(key, next, vacant).map_err(E::from)
     }
 
     /// A budget check runs only for a new extensible field. Keep its lookup
@@ -706,26 +913,29 @@ impl<V> Properties<V> {
         admit: impl FnOnce(&[u16]) -> Result<(), E>,
     ) -> Result<bool, E> {
         let key = key.into();
-        if let Some(i) = self.position(&key) {
-            let current = self.entries.data_mut(i).expect("existing field");
-            if !current
-                .attributes
-                .allows(next.attributes, || same(&current.value, &next.value))
-            {
-                return Ok(false);
+        let i = match self.entry(&key) {
+            Ok(i) => i,
+            Err(vacant) => {
+                if !self.entries.flags().extensible {
+                    return Ok(false);
+                }
+                admit(&key)?;
+                return self.insert_missing(key, next, vacant).map_err(E::from);
             }
-            let fixed = !next.attributes.configurable;
-            *current = next;
-            if fixed {
-                self.entries.note_fixed();
-            }
-            return Ok(true);
-        }
-        if !self.entries.flags().extensible {
+        };
+        let current = self.entries.data_mut(i).expect("existing field");
+        if !current
+            .attributes
+            .allows(next.attributes, || same(&current.value, &next.value))
+        {
             return Ok(false);
         }
-        admit(&key)?;
-        self.insert_missing(key, next).map_err(E::from)
+        let fixed = !next.attributes.configurable;
+        *current = next;
+        if fixed {
+            self.entries.note_fixed();
+        }
+        Ok(true)
     }
 
     // The equality predicate and quota callback are no longer needed.
@@ -735,32 +945,84 @@ impl<V> Properties<V> {
         &mut self,
         key: Cow<'_, [u16]>,
         next: Data<V>,
+        vacant: Vacancy,
     ) -> Result<bool, alloc::collections::TryReserveError> {
-        let index = if self.entries.flags().lexical() {
-            None
-        } else {
-            array_index(&key)
-        };
+        let index = vacant.index();
         if let Some(writable) = self.entries.flags().length_writable
             && (key == LENGTH || (!writable && index.is_some_and(|n| n >= self.entries.length())))
         {
             return Ok(false);
         }
-        let at = match index {
-            Some(n) => self.index_bound(n),
-            None if self.entries.flags().lexical() => self.entries.full()[..self.string_count()]
-                .partition_point(|f| f.key.text().expect("text prefix") < key.as_ref()),
-            None => self.string_count(),
-        };
         // Keep the logical UTF-16 charge independent of physical storage.
         let bytes = size_of_val(key.as_ref());
-        let key = Name::from_key(key, index)?;
-        self.entries.insert(at, key, next)?;
+        self.insert_at(vacant, bytes, next, || Name::from_key(key, index))?;
+        Ok(true)
+    }
+
+    // Numeric storage retains only an index. Construct a physical spelling
+    // only for a layout that stores one. Charge the same logical bytes.
+    #[inline]
+    fn insert_at(
+        &mut self,
+        vacant: Vacancy,
+        bytes: usize,
+        next: Data<V>,
+        spelling: impl FnOnce() -> Result<Name, alloc::collections::TryReserveError>,
+    ) -> Result<(), alloc::collections::TryReserveError> {
+        let index = vacant.index();
+        if let Some(n) = index
+            && bytes <= INDEX_UNITS * size_of::<u16>()
+            && let Entries::Dense(v, length, flags) = &mut self.entries
+        {
+            if n as usize == v.len() {
+                if cfg!(feature = "disable-index-spelling") {
+                    spelling()?;
+                }
+                v.try_reserve(1)?;
+                let fixed = !next.attributes.configurable;
+                v.push(next);
+                if flags.length_writable.is_some() {
+                    *length = (*length).max(n + 1);
+                }
+                if fixed {
+                    self.entries.note_fixed();
+                }
+                self.key_bytes += bytes;
+                return Ok(());
+            }
+            self.entries.materialize_indices(1)?;
+        }
+        if let Vacancy::Ordered { at, index: Some(n) } = vacant
+            && bytes <= INDEX_UNITS * size_of::<u16>()
+            && let Entries::Numeric(fields, ..) = &mut self.entries
+        {
+            // Isolate spelling elision without changing the storage layout,
+            // element budget or insertion order.
+            let n = if cfg!(feature = "disable-index-spelling") {
+                spelling()?.index().expect("numeric vacancy")
+            } else {
+                n
+            };
+            entries::Numeric::reserve_one(fields)?;
+            let fixed = !next.attributes.configurable;
+            fields.insert(
+                at,
+                entries::Numeric {
+                    index: n,
+                    data: next,
+                },
+            );
+            if fixed {
+                self.entries.note_fixed();
+            }
+        } else {
+            self.entries.insert(vacant, spelling()?, next)?;
+        }
         if let Some(n) = index.filter(|_| self.entries.flags().length_writable.is_some()) {
             self.entries.set_length(self.entries.length().max(n + 1));
         }
         self.key_bytes += bytes;
-        Ok(true)
+        Ok(())
     }
     /// Symbols form a separate insertion-ordered suffix. This also makes
     /// enumeration of strings independent of the symbol population.
@@ -768,8 +1030,10 @@ impl<V> Properties<V> {
         let Entries::Full(v, ..) = &self.entries else {
             return self.entries.len();
         };
-        if v.last().is_some_and(|f| matches!(f.key, Name::Symbol(_))) {
-            v.partition_point(|f| !matches!(f.key, Name::Symbol(_)))
+        if cfg!(feature = "disable-symbol-tail")
+            || v.last().is_some_and(|f| matches!(f.key, Name::Symbol(_)))
+        {
+            entries::lower_bound(v, |f| !matches!(f.key, Name::Symbol(_)))
         } else {
             v.len()
         }
@@ -808,8 +1072,24 @@ impl<V> Properties<V> {
         same: impl FnOnce(&V, &V) -> bool,
         admit: impl FnOnce(usize) -> Result<(), E>,
     ) -> Result<bool, E> {
+        self.define_symbol_checked(id, data, |_, _| true, same, admit)
+    }
+
+    /// Check descriptor kinds and attributes at the same slot. A fixed
+    /// descriptor may not switch between data and accessor semantics.
+    pub fn define_symbol_checked<E: From<alloc::collections::TryReserveError>>(
+        &mut self,
+        id: Identity,
+        data: Data<V>,
+        same_kind: impl FnOnce(&V, &V) -> bool,
+        same: impl FnOnce(&V, &V) -> bool,
+        admit: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
         if let Some(i) = self.symbol_position(id) {
             let current = self.entries.data_mut(i).expect("existing field");
+            if !current.attributes.configurable && !same_kind(&current.value, &data.value) {
+                return Ok(false);
+            }
             if !current
                 .attributes
                 .allows(data.attributes, || same(&current.value, &data.value))
@@ -846,11 +1126,14 @@ impl<V> Properties<V> {
         true
     }
     pub fn delete(&mut self, key: &[u16]) -> bool {
+        self.try_delete(key).unwrap_or(false)
+    }
+    pub fn try_delete(&mut self, key: &[u16]) -> Result<bool, alloc::collections::TryReserveError> {
         if self.entries.flags().length_writable.is_some() && key == LENGTH {
-            return false;
+            return Ok(false);
         }
         let Some(i) = self.position(key) else {
-            return true;
+            return Ok(true);
         };
         if !self
             .entries
@@ -859,10 +1142,13 @@ impl<V> Properties<V> {
             .attributes
             .configurable
         {
-            return false;
+            return Ok(false);
+        }
+        if i + 1 < self.entries.len() {
+            self.entries.materialize_indices(0)?;
         }
         self.remove(i);
-        true
+        Ok(true)
     }
     fn remove(&mut self, i: usize) {
         self.key_bytes -= self.entries.remove(i);
@@ -878,6 +1164,27 @@ mod tests {
     fn key(k: &str) -> Vec<u16> {
         k.encode_utf16().collect()
     }
+    #[test]
+    fn field_names_compare_exact_utf16_units() {
+        let keys: &[&[u16]] = &[
+            &[],
+            &[0],
+            &[97],
+            &[97, 0],
+            &[0, 97],
+            &[0xd800],
+            &[0xd800, 0xdc00],
+            &[0xd800, 0xdc01],
+            &[97, 0, 0],
+        ];
+        for &units in keys {
+            let name = Name::from_key(Cow::Borrowed(units), None).unwrap();
+            for &probe in keys {
+                assert_eq!(name.matches(probe), units == probe);
+            }
+        }
+    }
+
     #[test]
     fn recycled_iterator_result_has_fresh_ordered_fields() {
         let mut table = Properties::default().into_iterator_result(7, 0).unwrap();
@@ -926,11 +1233,68 @@ mod tests {
                 .define(key("label"), Data::ordinary(0), |_, _| false)
                 .unwrap();
             for n in 0..=9 {
+                let expected = (mask & (1 << n) != 0).then_some(n);
+                for hint in [0, 1, n, u32::MAX] {
+                    let mut cursor = hint;
+                    assert_eq!(
+                        fields.indexed_cursor(n, &mut cursor).map(|d| d.value),
+                        expected
+                    );
+                    if expected.is_none() {
+                        assert_eq!(cursor, hint);
+                    } else if cfg!(feature = "disable-index-cursor") {
+                        assert_eq!(cursor, (mask & ((1 << n) - 1)).count_ones());
+                    }
+                }
                 assert_eq!(fields.next_index(n), (n..8).find(|i| mask & (1 << i) != 0));
                 assert_eq!(
                     fields.previous_index(n),
                     (0..n).rev().find(|i| mask & (1 << i) != 0)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_survives_layout_changes_and_stale_offsets() {
+        use alloc::collections::TryReserveError;
+        let names = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "abcd",
+            "abcde",
+            "abcdef",
+            "abcdefg",
+            "longField",
+            "0",
+            "17",
+            "4294967294",
+            "01",
+            "4294967295",
+        ]
+        .map(key);
+        let mut fields = Properties::default();
+        let mut hint = u16::MAX;
+        for (i, name) in names.iter().enumerate() {
+            assert!(
+                fields
+                    .define_literal_checked::<TryReserveError>(name, i, |_| Ok(()))
+                    .unwrap()
+            );
+            for (j, probe) in names.iter().enumerate().rev() {
+                let expected = (j <= i).then_some(j);
+                assert_eq!(fields.get(probe).map(|d| d.value), expected);
+                assert_eq!(fields.hinted(probe, &mut hint).map(|d| d.value), expected);
+            }
+        }
+        for (i, name) in names.iter().enumerate() {
+            assert!(fields.delete(name));
+            for (j, probe) in names.iter().enumerate() {
+                let expected = (j > i).then_some(j);
+                assert_eq!(fields.get(probe).map(|d| d.value), expected);
+                assert_eq!(fields.hinted(probe, &mut hint).map(|d| d.value), expected);
             }
         }
     }
@@ -1077,6 +1441,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn widening_tiny_fields_is_transactional() {
+        use alloc::collections::TryReserveError;
+        let mut p = Properties::default();
+        let admit = |_: &[u16]| Ok::<_, TryReserveError>(());
+        p.define_literal_checked(&key("x"), [1u64; 3], admit)
+            .unwrap();
+        let bytes = p.bytes();
+        let deny = alloc::vec::Vec::<u8>::new().try_reserve(usize::MAX);
+        assert!(
+            p.define_literal_checked(&key("width"), [2; 3], |_| deny)
+                .is_err()
+        );
+        assert_eq!(bytes, p.bytes());
+        assert!(matches!(p.entries, Entries::Tiny(..)));
+        p.define_literal_checked(&key("width"), [2; 3], admit)
+            .unwrap();
+        assert!(matches!(p.entries, Entries::Short(..)));
+        assert_eq!(p.get(&key("x")).unwrap().value, [1; 3]);
+        assert_eq!(p.get(&key("width")).unwrap().value, [2; 3]);
+    }
+
+    #[test]
     fn short_names_promote_atomically_with_live_descriptors() {
         use alloc::collections::TryReserveError;
         for extra in ["9", "longer than inline", "last"] {
@@ -1100,6 +1487,7 @@ mod tests {
                     .unwrap()
             );
             assert!(table.entries.reserve_full(isize::MAX as usize).is_err());
+            assert!(table.entries.reserve_full(usize::MAX).is_err());
             assert_eq!(table.bytes(), initial);
             assert_eq!(table.lexical_key(2), Some(names[2].as_slice()));
             assert_eq!(table.get(&names[1]), Some(&fixed));
@@ -1375,7 +1763,10 @@ mod tests {
             for i in 0..512u16 {
                 assert!(p.define(name(i), Data::ordinary(i), |_, _| false).unwrap());
             }
-            assert!(matches!(p.entries, Entries::Indexed(..)));
+            assert_eq!(
+                matches!(p.entries, Entries::Indexed(..)),
+                !cfg!(feature = "disable-name-directory")
+            );
             let before = p.bytes();
             for i in (0..512u16).rev() {
                 assert_eq!(p.position(&name(i)), Some(usize::from(i)));
@@ -1414,6 +1805,66 @@ mod tests {
             assert_eq!(p.get(&name(8)).is_some(), change != 0);
             assert_eq!(p.indexed(2).is_some(), change == 1);
             assert_eq!(p.symbol([1, 2, 3]).is_some(), change == 2);
+        }
+    }
+
+    #[test]
+    fn numeric_and_text_insertions_charge_and_order_equally() {
+        use alloc::collections::TryReserveError;
+        let mut numeric = Properties::array();
+        let mut text = Properties::array();
+        for n in [4, 0, 2, 10, 1, 123456789, u32::MAX - 1] {
+            let spelling = key(&alloc::format!("{n}"));
+            let mut cost = 0;
+            assert!(
+                numeric
+                    .insert_index_charged::<TryReserveError>(n, n, |bytes| {
+                        cost = bytes;
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(cost, Properties::<u32>::field_cost(&spelling).unwrap());
+            assert!(
+                text.define(spelling, Data::ordinary(n), |_, _| false)
+                    .unwrap()
+            );
+            assert_eq!(numeric.bytes(), text.bytes());
+            assert_eq!(numeric.length(), text.length());
+            assert_eq!(numeric.physical_count(), text.physical_count());
+            for i in 0..numeric.physical_count() {
+                assert_eq!(numeric.index_at(i), text.index_at(i));
+                assert_eq!(numeric.data_at(i), text.data_at(i));
+            }
+            assert!(
+                !numeric
+                    .insert_index_charged::<TryReserveError>(n, 0, |_| panic!())
+                    .unwrap()
+            );
+        }
+        assert_eq!(numeric.length().unwrap().value, u32::MAX);
+    }
+
+    #[test]
+    fn lexical_vacancies_keep_numeric_spellings_in_text_order() {
+        use alloc::collections::TryReserveError;
+        let mut p = Properties::lexical();
+        for name in ["2", "0", "9", "10", "01", "a"] {
+            assert!(
+                p.materialize_existing::<TryReserveError>(key(name), Data::ordinary(1), |_| Ok(()))
+                    .unwrap()
+            );
+            assert!(
+                !p.materialize_existing::<TryReserveError>(
+                    key(name),
+                    Data::ordinary(2),
+                    |_| panic!()
+                )
+                .unwrap()
+            );
+        }
+        for (i, name) in ["0", "01", "10", "2", "9", "a"].iter().enumerate() {
+            assert_eq!(p.lexical_key(i), Some(key(name).as_slice()));
         }
     }
 
@@ -1457,6 +1908,167 @@ mod tests {
         assert!(p.define_symbol(a, frozen, eq, admit).unwrap());
         assert!(!p.define_symbol([2, 2, 2], frozen, eq, admit).unwrap());
         assert_eq!(p.bytes(), before);
+    }
+
+    #[test]
+    fn lexical_names_keep_their_boundary_as_symbols_are_removed() {
+        let eq = |a: &u32, b: &u32| a == b;
+        let admit = |_| Ok::<_, alloc::collections::TryReserveError>(());
+        for count in 0..=32u32 {
+            let mut fields = Properties::lexical();
+            for i in 0..32u32 {
+                assert!(
+                    fields
+                        .define_symbol([1, i, 1], Data::ordinary(i), eq, admit)
+                        .unwrap()
+                );
+            }
+            for i in (0..count).rev() {
+                assert!(
+                    fields
+                        .define(alloc::vec![i as u16], Data::ordinary(i), eq)
+                        .unwrap()
+                );
+            }
+            for i in 0..32u32 {
+                assert_eq!(fields.string_count(), count as usize);
+                assert_eq!(fields.symbol_at(0).unwrap().0, [1, i, 1]);
+                assert!(fields.delete_symbol([1, i, 1]));
+            }
+            assert_eq!(fields.string_count(), count as usize);
+            assert!(fields.symbol_at(0).is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_keys_keep_offsets_and_order_after_interleaved_edits() {
+        let mut fields = Properties::default();
+        let eq = |a: &u32, b: &u32| a == b;
+        let admit = |_| Ok::<_, alloc::collections::TryReserveError>(());
+        let text = |i: u32| alloc::vec![0xd800, 0, i as u16];
+        let symbol = |i: u32| [7, i, 3];
+        let number = |i: u32| key(&alloc::format!("{}", i * 7));
+        let mut names = Vec::new();
+        let mut symbols = Vec::new();
+        let mut indices = Vec::new();
+        for i in 0..96 {
+            assert!(fields.define(text(i), Data::ordinary(i), eq).unwrap());
+            names.push(i);
+        }
+        for step in 0..384u32 {
+            let i = (step * 41) % 97;
+            let j = (step * 53) % 71;
+            let k = (step * 67) % 83;
+            if step % 3 == 0 {
+                assert!(fields.delete(&text(i)));
+                names.retain(|&n| n != i);
+                assert_eq!(fields.get(&text(i)), None);
+            } else if !names.contains(&i) {
+                assert!(fields.define(text(i), Data::ordinary(i), eq).unwrap());
+                names.push(i);
+            }
+            if let Some(pos) = symbols.iter().position(|&x| x == j) {
+                assert!(fields.delete_symbol(symbol(j)));
+                symbols.remove(pos);
+                assert_eq!(fields.symbol(symbol(j)), None);
+            } else {
+                assert!(
+                    fields
+                        .define_symbol(symbol(j), Data::ordinary(j), eq, admit)
+                        .unwrap()
+                );
+                symbols.push(j);
+            }
+            match indices.binary_search(&k) {
+                Ok(pos) => {
+                    assert!(fields.delete(&number(k)));
+                    indices.remove(pos);
+                    assert_eq!(fields.get(&number(k)), None);
+                }
+                Err(pos) => {
+                    assert!(fields.define(number(k), Data::ordinary(k), eq).unwrap());
+                    indices.insert(pos, k);
+                }
+            }
+            assert_eq!(fields.string_count(), indices.len() + names.len());
+            assert_eq!(
+                fields.physical_count(),
+                fields.string_count() + symbols.len()
+            );
+            for (at, &n) in indices.iter().enumerate() {
+                assert_eq!(fields.position(&number(n)), Some(at));
+                assert_eq!(fields.index_at(at), Some(n * 7));
+            }
+            for (at, &n) in names.iter().enumerate() {
+                assert_eq!(fields.position(&text(n)), Some(indices.len() + at));
+                assert_eq!(fields.get(&text(n)).unwrap().value, n);
+            }
+            for (at, &n) in symbols.iter().enumerate() {
+                assert_eq!(fields.symbol_at(at).unwrap().0, symbol(n));
+                assert_eq!(fields.symbol(symbol(n)).unwrap().value, n);
+            }
+        }
+    }
+
+    #[test]
+    fn named_lookup_tracks_numeric_prefix_and_symbol_suffix() {
+        let mut fields = Properties::default();
+        let eq = |a: &i32, b: &i32| a == b;
+        let admit = |_| Ok::<_, alloc::collections::TryReserveError>(());
+        assert!(
+            fields
+                .define_symbol([1, 2, 3], Data::ordinary(8), eq, admit)
+                .unwrap()
+        );
+        for name in ["first", "01", "last"] {
+            assert!(fields.define(key(name), Data::ordinary(1), eq).unwrap());
+        }
+        let verify = |fields: &Properties<i32>, count: usize| {
+            for (i, name) in ["first", "01", "last"].iter().enumerate() {
+                assert_eq!(fields.position(&key(name)), Some(count + i));
+            }
+            assert_eq!(fields.position(&key("absent")), None);
+            assert_eq!(fields.string_count(), count + 3);
+            assert_eq!(fields.physical_count(), count + 4);
+        };
+        verify(&fields, 0);
+        for i in 0..130 {
+            let name = alloc::format!("{}", 4294967294u32 - i as u32);
+            assert!(fields.define(key(&name), Data::ordinary(0), eq).unwrap());
+            verify(&fields, i + 1);
+        }
+        for i in (0..130).rev() {
+            let name = alloc::format!("{}", 4294967294u32 - i as u32);
+            assert!(fields.delete(&key(&name)));
+            verify(&fields, i);
+        }
+    }
+
+    #[test]
+    fn text_search_ends_at_the_symbol_boundary_after_mutations() {
+        let mut fields = Properties::default();
+        let admit = |_| Ok::<_, alloc::collections::TryReserveError>(());
+        let eq = |a: &u32, b: &u32| a == b;
+        for id in 0..256 {
+            assert!(
+                fields
+                    .define_symbol([1, 2, id], Data::ordinary(id), eq, admit)
+                    .unwrap()
+            );
+        }
+        assert!(fields.get(&[]).is_none());
+        for name in ["12", "", "012", "long property name"] {
+            assert!(fields.define(key(name), Data::ordinary(7), eq).unwrap());
+        }
+        for id in (0..256).step_by(2) {
+            assert!(fields.delete_symbol([1, 2, id]));
+        }
+        assert!(fields.delete(&key("012")));
+        assert!(fields.get(&key("012")).is_none());
+        assert_eq!(fields.get(&[]).unwrap().value, 7);
+        assert_eq!(fields.get(&key("long property name")).unwrap().value, 7);
+        assert_eq!(fields.symbol([1, 2, 255]).unwrap().value, 255);
+        assert_eq!(fields.string_count(), 3);
     }
 
     #[test]

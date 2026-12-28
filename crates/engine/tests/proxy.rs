@@ -3,6 +3,38 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn reads_stop_at_the_first_descriptor_or_proxy() {
+    for source in [
+        "let n=0,p=new Proxy({},{get(t,k,r){n++;return r===a&&k==='x'?41:0}});let a=Object.create(Object.create(p));a.x+n",
+        "let p=new Proxy({},{get(){throw 1}});let a=Object.create(p);Object.defineProperty(a,'x',{value:42});a.x",
+        "let p=new Proxy({},{get(){throw 1}});let a=Object.create(p);Object.defineProperty(a,'x',{get(){return this===b?42:0}});let b=Object.create(a);b.x",
+        "let p=new Proxy({},{get(){throw 1}});let a=new Uint8Array(1);Object.setPrototypeOf(a,p);a[3]===undefined&&a['-0']===undefined?42:0",
+        "let n=0,p=new Proxy({},{get(t,k,r){n++;return k==='3'&&r===a?41:0}});let a=Object.create(p);a[3]+n",
+        "let n=0;let k={toString(){n++;return 'x'}};let p=new Proxy({},{get(t,k){n++;return k==='x'?40:0}});let a=Object.create(p);a[k]+n",
+        "let p=Proxy.revocable({},{}),a=Object.create(p.proxy);p.revoke();let v=0;try{a.x}catch(e){if(e instanceof TypeError)v=42}v",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn writes_stop_at_the_first_descriptor_or_proxy() {
+    for source in [
+        "let n=0,p=new Proxy({},{set(t,k,v,r){n++;return r===a&&v===41&&k==='x'}});let a=Object.create(Object.create(p));let v=(a.x=41);n+v",
+        "let n=0,p=new Proxy({},{set(t,k,v,r){n+=r===a&&k==='x'?v:0;return true}});let a=Object.create(p);a.x=42;n",
+        "let p=new Proxy({},{set(){throw 1}});let a=Object.create(p);Object.defineProperty(a,'x',{value:0,writable:true});a.x=42;a.x",
+        "let p=new Proxy({},{set(){throw 1}});let a=Object.create(p),n=0;Object.defineProperty(a,'x',{set(v){if(this===b)n=v}});let b=Object.create(a);b.x=42;n",
+        "let p=new Proxy({},{set(){throw 1}});let a=new Uint8Array(1);Object.setPrototypeOf(a,p);a[3]=5;a['-0']=7;a[0]=42;a[0]",
+        "let n=0,p=new Proxy({},{set(){n++;return false}});let a=Object.create(p);a.x=1;try{(function(){'use strict';a.x=2})()}catch(e){if(e instanceof TypeError)n+=40}n",
+        "let n=0,p=new Proxy({},{set(t,k,v,r){Object.setPrototypeOf(r,null);n++;return true}});let a=Object.create(p);a.x=3;a.x=41;n+a.x",
+        "let n=0;let k={toString(){n++;return 'x'}};let p=new Proxy({},{set(t,k,v){n+=k==='x'?v:0;return true}});let a=Object.create(p);a[k]=41;n",
+        "let p=Proxy.revocable({},{}),a=Object.create(p.proxy);p.revoke();let v=0;try{a.x=1}catch(e){if(e instanceof TypeError)v=42}v",
+    ] {
+        check(source);
+    }
+}
+
+#[test]
 fn proxy_construction() {
     check("typeof new Proxy({},{})==='object'&&typeof Proxy.prototype==='undefined'?42:0");
 }

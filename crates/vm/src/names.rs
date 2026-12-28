@@ -22,9 +22,7 @@ pub(super) fn global_data(
     global: Handle,
     key: &[u16],
 ) -> Result<Option<(Handle, Data<Slot>)>, Failure> {
-    if heap.is_realm_global(global)?
-        && heap.realm_of(global)?.map(|r| r.bindings) != heap.realm().map(|r| r.bindings)
-    {
+    if heap.is_realm_global(global)? && !heap.shares_current_bindings(global)? {
         let previous = heap.enter_realm_of(global)?;
         let result = global_data(heap, library, heap.parked_names(), global, key);
         heap.enter_realm_of(previous)?;

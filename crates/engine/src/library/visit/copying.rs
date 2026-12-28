@@ -3,7 +3,7 @@
 //! properties are safe integers, independent of host pointer width.
 use super::*;
 use ruvex_heap::Handle;
-use scratch::{save, slot};
+use scratch::frame::{save, slot};
 
 mod flattening;
 pub(in crate::library) use flattening::flatten;
@@ -78,7 +78,7 @@ pub(in crate::library) fn copy(c: &mut Invocation<'_>, op: Method) -> Step {
     let owner = array_text::receiver(c)?;
     match c.phase {
         0 => {
-            scratch::begin(c, owner)?;
+            scratch::frame::begin(c, owner, OFFSET + 1)?;
             if op == ArrayConcat {
                 put(c, COUNT, 0)?;
                 c.phase = array_result::CONSTRUCTOR;

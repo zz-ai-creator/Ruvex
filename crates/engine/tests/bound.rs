@@ -107,3 +107,17 @@ fn deeply_bound_targets_do_not_consume_guest_frames() {
     }
     panic!("wrapper chain exceeded its work budget")
 }
+
+#[test]
+fn merged_arguments_survive_suspension() {
+    for src in [
+        "function f(a,b,c){return a.x+b.y+arguments[2].z}f.bind(null,{x:10}).bind(null,{y:12})({z:20})",
+        "Math.max.bind(null,1,42)(2,3)",
+        "let x=0;function n(v){return {valueOf(){x=x*10+v;return v}}}Math.max.bind(null,0,n(4))(n(2));x",
+        "let n={valueOf(){return 50}};String.fromCharCode.bind(null,52)(n)-0",
+        "String.fromCharCode.bind(null,52)(50)-0",
+        "function f(){return arguments.length+arguments[259]}f.bind(null,1)(...Array(259).fill(-218))",
+    ] {
+        check(src);
+    }
+}

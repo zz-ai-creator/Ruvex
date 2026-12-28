@@ -24,7 +24,7 @@ pub fn try_execute_scalar(
 ) -> Option<ruvex_value::View<'_>> {
     const WIDTH: usize = 16;
     let count = program.words().len();
-    if count > 32 || count as u64 > fuel {
+    if cfg!(feature = "disable-one-shot") || count > 32 || count as u64 > fuel {
         return None;
     }
     let entry = program.entry();
@@ -68,6 +68,16 @@ fn evaluate_inner(
     use Value::{Boolean, Number};
     let x = usize::from(ins.b);
     let y = usize::from(ins.c);
+    // Each numeric operator owns its type check and operation in the same
+    // dispatch arm. Non-numbers leave the original operands for conversion.
+    macro_rules! binary {
+        ($variant:ident, |$a:ident,$b:ident| $expr:expr) => {{
+            let (Number($a), Number($b)) = (slots[x], slots[y]) else {
+                return None;
+            };
+            $variant($expr)
+        }};
+    }
     Some(match ins.op {
         Constant => Number(constant(ins.bc()).expect("verified constant")),
         Text => Value::String(Key::Literal(ins.bc())),
@@ -105,12 +115,11 @@ fn evaluate_inner(
             };
             Number(super::integer::bitwise(ins.op, a, b))
         }
-        Plus | Minus | Times | Quotient | Rem | StrictEq | StrictNe | Equal | NotEqual | Less
-        | AtMost | Greater | AtLeast => {
+        Plus => {
             let (Number(a), Number(b)) = (slots[x], slots[y]) else {
                 // Both operands have already been converted. Empty text
                 // cannot change the other immutable UTF-16 sequence.
-                if ins.op == Plus
+                if !cfg!(feature = "disable-empty-concat")
                     && let (Value::String(left), Value::String(right)) = (slots[x], slots[y])
                     && let Some((program, heap)) = state
                     && !heap.collection_due()
@@ -124,11 +133,18 @@ fn evaluate_inner(
                 }
                 return None;
             };
-            match ins.op {
-                Plus | Minus | Times | Quotient | Rem => Number(arithmetic(ins.op, a, b)),
-                _ => Boolean(compare_numbers(ins.op, a, b)?),
-            }
+            Number(a + b)
         }
+        Minus => binary!(Number, |a, b| a - b),
+        Times => binary!(Number, |a, b| a * b),
+        Quotient => binary!(Number, |a, b| a / b),
+        Rem => binary!(Number, |a, b| super::integer::remainder(a, b)),
+        StrictEq | Equal => binary!(Boolean, |a, b| a == b),
+        StrictNe | NotEqual => binary!(Boolean, |a, b| a != b),
+        Less => binary!(Boolean, |a, b| a < b),
+        Greater => binary!(Boolean, |a, b| a > b),
+        AtMost => binary!(Boolean, |a, b| a <= b),
+        AtLeast => binary!(Boolean, |a, b| a >= b),
         _ => return None,
     })
 }

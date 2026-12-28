@@ -3,22 +3,73 @@
 use super::*;
 
 pub(super) enum Inputs {
-    Direct(Vec<Slot>),
+    Direct(u32),
     List(Handle, u32),
+    Snapshot(Handle, u32, u32),
+}
+
+// Direct arguments are stored in caller order. A suspended operation may
+// still need its old values during collection, so reservation cannot pop them.
+#[derive(Default)]
+pub(super) struct Actuals(ruvex_heap::SavedSlots);
+
+impl Actuals {
+    pub(super) fn trim_idle(&mut self, limit: usize) {
+        if self.0.is_empty() && self.0.capacity_bytes() > limit {
+            self.0 = Default::default();
+        }
+    }
+    pub(super) fn reserve(
+        &mut self,
+        old: Option<&Inputs>,
+        count: usize,
+    ) -> Result<(), StorageError> {
+        let reusable = match old {
+            Some(Inputs::Direct(n)) => *n as usize,
+            _ => 0,
+        };
+        self.0.reserve(count.saturating_sub(reusable))
+    }
+
+    pub(super) fn pop(&mut self, input: Option<&Inputs>) {
+        if let Some(Inputs::Direct(count)) = input {
+            self.0.truncate(self.0.len() - *count as usize);
+        }
+    }
+
+    pub(super) fn append(&mut self, values: &[Slot]) {
+        self.0
+            .append(values)
+            .expect("checked and reserved before call commit");
+    }
+    pub(super) fn check(&self, values: &[Slot]) -> Result<(), StorageError> {
+        self.0.check(values)
+    }
+    pub(super) fn current(&self, count: u32, i: usize) -> Slot {
+        self.0
+            .get(self.0.len() - count as usize + i)
+            .expect("checked argument index")
+    }
+    pub(super) fn trace(&self, roots: &mut Vec<Handle>) {
+        roots.extend(self.0.roots());
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl Inputs {
     pub(super) fn bytes(&self) -> usize {
         match self {
-            Self::Direct(values) => size_of_val(values.as_slice()),
-            Self::List(_, _) => size_of::<Slot>(),
+            Self::Direct(count) => *count as usize * size_of::<Slot>(),
+            Self::List(_, _) | Self::Snapshot(..) => size_of::<Slot>(),
         }
     }
 
     pub(super) fn trace(&self, roots: &mut Vec<Handle>) {
         match self {
-            Self::Direct(values) => roots.extend(values.iter().filter_map(managed_root)),
-            Self::List(h, _) => roots.push(*h),
+            Self::Direct(_) => {}
+            Self::List(h, _) | Self::Snapshot(h, ..) => roots.push(*h),
         }
     }
 }
@@ -36,11 +87,13 @@ impl Task<'_> {
         let slots = self.frame.slots();
         let width = usize::from(body.slots);
         let count = usize::from(body.parameters.min(ins.c)) + 2;
-        let read_actuals = self.program.observes_arguments(function.index);
+        let read_actuals = cfg!(feature = "disable-tail-argument-elision")
+            || self.program.observes_arguments(function.index);
         // A direct call without a snapshot or lexical allocation only
         // shrinks a previously paid window. No charge or root changes
         // outside this window can be needed before the commit.
-        if ins.op == Op::Call
+        if !cfg!(feature = "disable-tail-window")
+            && ins.op == Op::Call
             && !read_actuals
             && caller.transferred.is_none()
             && body.cells == 0
@@ -91,12 +144,11 @@ impl Task<'_> {
         } else if let Some((h, _)) = list {
             Some(Inputs::List(h, 0))
         } else {
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(extra)
-                .map_err(|_| StorageError::Allocation)?;
-            values.extend_from_slice(&slots[at + 2..at + 2 + extra]);
-            Some(Inputs::Direct(values))
+            self.calls.actuals.check(&slots[at + 2..at + 2 + extra])?;
+            self.calls
+                .actuals
+                .reserve(caller.transferred.as_ref(), extra)?;
+            Some(Inputs::Direct(u32::from(ins.c)))
         };
         let replacement = if let Some((h, len)) = list {
             let mut window = self.calls.spare.take(width, limit)?;
@@ -127,6 +179,10 @@ impl Task<'_> {
 
         // All fallible work precedes the commit. A collection and retry must
         // still observe the old call site and every original argument.
+        self.calls.actuals.pop(caller.transferred.as_ref());
+        if let Some(Inputs::Direct(_)) = inputs {
+            self.calls.actuals.append(&slots[at + 2..at + 2 + extra]);
+        }
         if let Some(window) = replacement {
             self.calls.spare.replace(&mut self.frame, window);
         } else {
@@ -163,5 +219,33 @@ impl Task<'_> {
         self.pc = start as usize;
         self.previous = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod actual_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_reservation_preserves_nested_inputs_until_commit() {
+        let mut actuals = Actuals::default();
+        actuals.reserve(None, 3).unwrap();
+        actuals.append(&[Value::Number(42.)]);
+        actuals.append(&[Value::Null, Value::Undefined]);
+        let inner = Inputs::Direct(2);
+        let allocation = actuals.0.capacity_bytes();
+        assert!(actuals.reserve(Some(&inner), usize::MAX).is_err());
+        assert_eq!(
+            [actuals.current(2, 0), actuals.current(2, 1)],
+            [Value::Null, Value::Undefined]
+        );
+        actuals.reserve(Some(&inner), 1).unwrap();
+        actuals.pop(Some(&inner));
+        actuals.append(&[Value::Boolean(true)]);
+        assert_eq!(actuals.0.capacity_bytes(), allocation);
+        actuals.pop(Some(&Inputs::Direct(1)));
+        assert_eq!(actuals.current(1, 0), Value::Number(42.));
+        actuals.pop(Some(&Inputs::Direct(1)));
+        assert!(actuals.is_empty());
     }
 }

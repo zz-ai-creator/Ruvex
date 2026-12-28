@@ -105,30 +105,30 @@ impl Ref<'_> {
     /// Rounded once at the binary64 precision boundary. Source integer
     /// literals of other radices have Number semantics without an n suffix.
     pub fn as_number(self) -> f64 {
-        let Some(&high) = self.words.last() else {
-            return 0.0;
+        let n = match self.words {
+            [] => return 0.0,
+            &[low] => f64::from(low),
+            &[low, high] => ((u64::from(high) << 32) | u64::from(low)) as f64,
+            words if words.len() > 32 => f64::INFINITY,
+            words => {
+                // Three high limbs always contain the 53-bit significand and
+                // its guard bit. Only exact halfway cases need the lower limbs.
+                let (tail, high) = words.split_at(words.len() - 3);
+                let window =
+                    (u128::from(high[2]) << 64) | (u128::from(high[1]) << 32) | u128::from(high[0]);
+                let drop = 96 - high[2].leading_zeros() - 53;
+                let mut head = (window >> drop) as u64;
+                let halfway = 1u64 << (drop - 1);
+                let discarded = window as u64 & ((1u64 << drop) - 1);
+                if discarded > halfway
+                    || (discarded == halfway && (head & 1 != 0 || tail.iter().any(|&v| v != 0)))
+                {
+                    head += 1;
+                }
+                let shift = tail.len() as u64 * 32 + u64::from(drop);
+                head as f64 * f64::from_bits((shift + 1023) << 52)
+            }
         };
-        if self.words.len() > 32 {
-            return if self.negative {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-        }
-        let bits = 32 * self.words.len() - high.leading_zeros() as usize;
-        let mut head = 0u64;
-        let bit = |i: usize| (self.words[i / 32] >> (i % 32)) & 1;
-        let shift = bits.saturating_sub(53);
-        for i in (shift..bits).rev() {
-            head = (head << 1) | u64::from(bit(i));
-        }
-        if shift > 0
-            && bit(shift - 1) != 0
-            && (head & 1 != 0 || (0..shift - 1).any(|i| bit(i) != 0))
-        {
-            head += 1;
-        }
-        let n = head as f64 * f64::from_bits(((shift as u64) + 1023) << 52);
         if self.negative { -n } else { n }
     }
 }

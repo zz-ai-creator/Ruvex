@@ -21,6 +21,10 @@ fn escape(units: &[u16], index: usize) -> Option<u8> {
 // Reduce independent lanes so the compiler can vectorize the common case.
 // Surrogate pairs crossing a block boundary go through the scalar encoder.
 fn plain_text(units: &[u16]) -> bool {
+    // Both output forms must use scalar escaping in the general build.
+    if cfg!(feature = "disable-json-plain-text") {
+        return false;
+    }
     fn special(ch: u16) -> bool {
         (ch < 32) | (ch == 34) | (ch == 92) | ((ch & 0xf800) == 0xd800)
     }

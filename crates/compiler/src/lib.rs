@@ -3,7 +3,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 mod bindings;
-pub use bindings::{REALM_NAMES, realm_global};
+pub use bindings::{REALM_NAMES, realm_global, realm_global_utf16};
 pub use ruvex_syntax::is_trivia_only;
 mod classes;
 mod control;
@@ -1323,6 +1323,26 @@ impl Emitter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn realm_names_match_across_encodings() {
+        for &name in REALM_NAMES {
+            let mut units: alloc::vec::Vec<_> = name.encode_utf16().collect();
+            assert!(realm_global_utf16(&units));
+            assert!(realm_global(name));
+            for i in 0..units.len() {
+                assert_eq!(realm_global_utf16(&units[..i]), realm_global(&name[..i]));
+                let old = units[i];
+                for replacement in [0, 0x80, old + 256, 0xd800, 0xffff] {
+                    units[i] = replacement;
+                    assert!(!realm_global_utf16(&units));
+                }
+                units[i] = old;
+            }
+            units.push(0);
+            assert!(!realm_global_utf16(&units));
+        }
+    }
+
     #[test]
     fn local_operands_avoid_intermediate_copies() {
         for src in [

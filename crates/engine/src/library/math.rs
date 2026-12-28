@@ -129,7 +129,7 @@ fn reduce<const MAXIMUM: bool, const HYPOT: bool>(c: &mut Invocation<'_>) -> Ste
         add(x);
         c.cursor += 1;
         c.phase = 0;
-        if c.cursor < c.count as usize {
+        if !cfg!(feature = "disable-math-prefix") && c.cursor < c.count as usize {
             c.consume_numbers(add);
         }
         c.length = sum_bits;

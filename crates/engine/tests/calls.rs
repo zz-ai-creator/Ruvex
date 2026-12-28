@@ -6,6 +6,9 @@ fn execute(s: &str) -> Result<Value, Error> {
 #[test]
 fn suspended_getter_setter_and_spread_do_not_replay() {
     for s in [
+        "class A{constructor(x,y){this.v=new.target===B?x+y:0}}class B extends A{}new B(10,32).v",
+        "class A{constructor(x){this.v=x}}class B extends A{constructor(){super(41);this.v++}}new B().v",
+        "function f(x){return arguments.length+x+arguments[1]}f(10,30)",
         "function C(v){this.x=v} C.prototype.y=2;let a=new C(40);a.constructor===C && a.x+a.y",
         "function C(){this.x=42;return 1}let o=new C();o.x",
         "function C(){this.x=0;return {x:42}}let o=new C();o.x",
@@ -199,6 +202,47 @@ fn borrowed_arguments_never_expose_caller_temporaries() {
         "(function(f){let n=f(1);return n!==n?42:0})(function(x,y){return x+y})",
         "(function(f){let x=41;return f(x)+x-41})(function(x){return ++x})",
         "(function(f){let n=0;let x={valueOf(){n++;return 40}};return f(x,1)+n})(function(x,y){return x+y})",
+    ] {
+        stepped::check(src);
+    }
+}
+
+#[test]
+fn native_arguments_and_callbacks_survive_each_fuel_cut() {
+    for src in [
+        "Math.abs(-21)+Number(21)",
+        "'*'.charCodeAt(0)",
+        "[0,1,2,3].map(Boolean).filter(Boolean).length+39",
+        "[1,0.5,3,NaN].filter(Number.isInteger).length+40",
+        "let o={};Object.defineProperty(o,'ok',{get:Boolean});!o.ok&&42",
+        "new Uint16Array(21).byteLength",
+        "let v=new Uint8Array(new ArrayBuffer(64),42);v['byte'+'Offset']",
+        "Reflect.get(new DataView(new ArrayBuffer(42)),'byteLength')",
+    ] {
+        stepped::check(src);
+    }
+}
+
+#[test]
+fn restored_callers_preserve_continuations_and_roots() {
+    for src in [
+        "let n=0;function fail(x){n++;throw x}function f(a){try{fail(a)}catch(e){return e.v+n}}f({v:41})",
+        "let n=0;let o={get x(){n++;throw 41}};function f(){try{return o.x}catch(e){return n+e}}f()",
+        "function f(a,b){return arguments.length+a+b}function g(...args){return f(...args)+1}g(19,20)",
+        "let m=0;function bad(){throw 1}function f(x){try{bad()}finally{m+=x}}try{f(41)}catch(e){m+=e}m",
+        "let n=0;class A{constructor(v){n++;this.v=v}}class B extends A{constructor(v){super(v);return 1}}try{new B(0)}catch(e){if(e instanceof TypeError)n+=41}n",
+        "let n=0;function f(){try{[1,2].map(v=>{n++;throw v})}catch(e){return n+e+40}}f()",
+    ] {
+        stepped::check(src);
+    }
+}
+
+#[test]
+fn callback_snapshot_survives_redirect_and_collection() {
+    for src in [
+        "function f(x){return arguments[2][arguments[1]]+arguments.length} [39].map(f.bind(null))[0]",
+        "function f(k,x){return arguments[3][arguments[2]]+k} [40].map(f.bind(null,2))[0]",
+        "function f(x){return [1].map(Number)[0]+arguments[0].v} [{v:41}].map(f)[0]",
     ] {
         stepped::check(src);
     }

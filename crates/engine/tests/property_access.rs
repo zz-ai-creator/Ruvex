@@ -707,7 +707,7 @@ fn private_literal_fields_use_registers_only_for_proven_reads() {
         assert_eq!(
             (0..program.words().len())
                 .any(|pc| program.at(pc).unwrap().op == ruvex_bytecode::Op::NewObject),
-            materialized,
+            materialized || cfg!(feature = "disable-record-replacement"),
             "{src}"
         );
         check(src);
@@ -783,5 +783,31 @@ fn conditional_and_labelled_functions_preserve_declaration_scope() {
         "eval('if(false)function f(){}');Object.hasOwn(globalThis,'f')&&f===undefined&&42",
     ] {
         check(src);
+    }
+}
+
+#[test]
+fn temporary_property_names_survive_writes_and_callbacks() {
+    for source in [
+        r#"let o={};for(let n of [31,32,33,80]){let k='x'.repeat(n);o[k]=n;o[k]+=1}o['x'.repeat(32)]+o['x'.repeat(33)]-25"#,
+        r#"let o={};o[-0]=40;o[1n]=2;o[0]+o['1']"#,
+        r#"let n=0,k={toString(){n++;return 'z'.repeat(33)}};let o={set [k](v){n+=v}};o[k]=40;n"#,
+        r#"let o={};o['\ud800']=40;o['\ufffd']=2;o['\ud800']+o['\ufffd']"#,
+        r#"let p=new Proxy({}, {set(t,k,v){t[k]=v+1;return true}});p[true]=41;p.true"#,
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn global_and_inherited_reads_resolve_once() {
+    for source in [
+        "globalThis.x=42;let o=Object.create(globalThis);let n=o.x;delete globalThis.x;!('x' in o)&&n",
+        "let n=0;Object.defineProperty(globalThis,'g',{get(){n++;return this.x}});let o=Object.create(globalThis);o.x=41;('g' in o)&&o.g+n",
+        "let n=0;Object.defineProperty(globalThis,'g',{get(){n++},configurable:true});delete globalThis.g;42-n",
+        "let o=Object.create(null);o.caller=40;o.apply=2;o.caller+o.apply",
+        "let o={};let p=Object.create(o);o.x=21;let n=p.x;delete o.x;Object.setPrototypeOf(o,{x:21});p.x+n",
+    ] {
+        check(source);
     }
 }

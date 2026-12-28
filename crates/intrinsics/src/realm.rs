@@ -665,6 +665,27 @@ pub fn install(heap: &mut Heap) -> Result<(), StorageError> {
 mod tests {
     use super::*;
     #[test]
+    fn borrowed_binding_identity_matches_realm_snapshots() {
+        let mut heap = Heap::new(4 << 20);
+        let early = heap.object().unwrap();
+        assert!(heap.shares_current_bindings(early).unwrap());
+        install(&mut heap).unwrap();
+        let main = heap.realm().unwrap();
+        let a = heap.create_realm(install).unwrap();
+        let b = heap.create_realm(install).unwrap();
+        for active in [a.object, b.object, main.object] {
+            heap.enter_realm_of(active).unwrap();
+            for target in [early, main.object, a.bindings, b.function] {
+                assert_eq!(
+                    heap.shares_current_bindings(target).unwrap(),
+                    heap.realm_of(target).unwrap().map(|r| r.bindings)
+                        == heap.realm().map(|r| r.bindings)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn independent_realms_keep_intrinsics_across_collection() {
         let mut heap = Heap::new(4 << 20);
         let early = heap.object().unwrap();

@@ -15,4 +15,5 @@ ruvex-value.workspace = true
 ruvex-heap.workspace = true
 
 [features]
+disable-json-plain-text = []
 intl = []

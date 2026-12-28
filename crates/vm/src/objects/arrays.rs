@@ -1,7 +1,6 @@
 //! Array-specific effects use the ordinary property reader for each element.
 //! An elision advances length without publishing an undefined field.
 use super::*;
-use crate::calls::argument_key;
 use ruvex_heap::{LENGTH, Resize, StorageError};
 const RANGE: Failure = Failure::Thrown(Exception::RangeError);
 
@@ -331,8 +330,11 @@ impl Access<'_> {
                 }
                 let record = self.heap.array()?;
                 for (i, x) in [receiver, v].into_iter().enumerate() {
-                    self.heap
-                        .define_initial(record, argument_key(i as u32)?, Data::ordinary(x))?;
+                    self.heap.define_initial_key(
+                        record,
+                        alloc::borrow::Cow::Borrowed(&ruvex_heap::FieldName::index(i as u32)),
+                        Data::ordinary(x),
+                    )?;
                 }
                 state.keys = Some(record);
                 state.saved = None;

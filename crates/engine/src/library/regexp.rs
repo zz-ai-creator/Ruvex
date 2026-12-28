@@ -108,12 +108,12 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step 
     } = c.with_literal_work(
         source,
         input,
-        |raw, text, work, cache: &mut LiteralCache| match source {
-            PayloadKey::Literal(index) => {
+        |raw, text, work, cache: &mut LiteralCache| match source.kind() {
+            ruvex_heap::PayloadKind::Literal(index) => {
                 cache.metered_hits = metered_hits;
                 cache.search(index, raw, text, number, test, work)
             }
-            PayloadKey::Dynamic(_) => cache.dynamic(raw, text, number, test, work),
+            ruvex_heap::PayloadKind::Dynamic(_) => cache.dynamic(raw, text, number, test, work),
             _ => Err(UNKNOWN),
         },
     )?;

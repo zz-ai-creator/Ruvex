@@ -86,8 +86,9 @@ pub(super) enum Payload {
     NumericTail(alloc::boxed::Box<[super::PropertyValue; 8]>, Vec<f64>),
     Record(Vec<Handle>),
     // The variable table is a strong edge. The weak child hint lives
-    // in the parent slot of the binding vector.
+    // in the parent slot of the binding slice.
     Environment(Vec<super::environment::Binding>, Option<Handle>),
+    ScopeHeader(super::environment::Binding),
     Shared(Option<super::PropertyValue>),
     Object(super::object::Object),
     Private(Vec<super::private::Slot>),
@@ -120,6 +121,7 @@ impl Payload {
             Self::Symbol(_) | Self::Shared(_) => 0,
             Self::Object(o) => o.bytes(),
             Self::Private(v) => size_of_val(v.as_slice()),
+            Self::ScopeHeader(header) => size_of_val(header),
             Self::Environment(values, ..) => size_of_val(values.as_slice()),
             Self::Dense(values) => size_of_val(values.as_slice()),
             // Retain the full slot charge so promotion never needs more quota.
@@ -151,6 +153,8 @@ pub struct HeapStats {
     pub peak_bytes: usize,
     pub requested_bytes: u64,
     pub allocations: u64,
+    #[cfg(feature = "snapshot-profile")]
+    pub snapshot_growths: u64,
     pub live_entries: usize,
     pub collections: u64,
     pub reclaimed: u64,
@@ -171,6 +175,7 @@ impl HeapStats {
 }
 
 pub struct Heap {
+    pub(super) pool: Vec<crate::reuse::Pool>,
     pub(super) waiters: Vec<crate::waiters::Waiter>,
     pub(super) requests: Vec<crate::requests::Entry>,
     pub(super) free_request: Option<u8>,
@@ -188,6 +193,7 @@ pub struct Heap {
     pub(super) entries: Vec<Entry>,
     pub(super) objects: usize,
     pub(super) recycled: Vec<super::object::Object>,
+    pub(super) call_storage: Vec<super::PropertyValue>,
     pub(super) atoms: Vec<Handle>,
     pub(super) owner: u32,
     pub(super) free: u32,
@@ -206,6 +212,7 @@ impl Heap {
     #[inline]
     pub fn new(limit: usize) -> Self {
         Self {
+            pool: Vec::new(),
             waiters: Vec::new(),
             requests: Vec::new(),
             free_request: None,
@@ -223,6 +230,7 @@ impl Heap {
             suspended: Vec::new(),
             objects: 0,
             recycled: Vec::new(),
+            call_storage: Vec::new(),
             atoms: Vec::new(),
             owner: 0,
             free: NONE,
@@ -243,6 +251,7 @@ impl Heap {
     }
     /// Request a trace after this much net growth in live payload charges.
     pub fn set_collection_growth(&mut self, bytes: Option<core::num::NonZeroUsize>) {
+        self.adaptive_growth(false);
         self.byte_interval = bytes.map_or(usize::MAX, core::num::NonZeroUsize::get);
         self.byte_threshold = self.stats.live_bytes.saturating_add(self.byte_interval);
     }
@@ -346,11 +355,22 @@ impl Heap {
         &mut [Entry],
         impl FnOnce(usize) -> Result<(), StorageError> + '_,
     ) {
+        let (entries, _, admit) = self.entries_with_reuse();
+        (entries, admit)
+    }
+    #[inline]
+    pub(super) fn entries_with_reuse(
+        &mut self,
+    ) -> (
+        &mut [Entry],
+        Option<&mut crate::reuse::Pool>,
+        impl FnOnce(usize) -> Result<(), StorageError> + '_,
+    ) {
         let stats = &mut self.stats;
         let limit = self.limit;
         #[cfg(test)]
         let fail_at = &mut self.fail_at;
-        (&mut self.entries[..], move |bytes| {
+        (&mut self.entries[..], self.pool.first_mut(), move |bytes| {
             stats.preflight(limit, bytes)?;
             #[cfg(test)]
             Self::check_reservation(fail_at)?;
@@ -402,7 +422,10 @@ impl Heap {
         slot.roots = u32::from(root);
         self.objects += usize::from(matches!(
             payload,
-            Payload::Object(_) | Payload::Environment(..) | Payload::Symbol(_)
+            Payload::Object(_)
+                | Payload::Environment(..)
+                | Payload::ScopeHeader(_)
+                | Payload::Symbol(_)
         ));
         slot.payload = Some(payload);
         let h = Handle {
@@ -430,7 +453,10 @@ impl Heap {
         }
         self.objects -= usize::from(matches!(
             payload,
-            Payload::Object(_) | Payload::Environment(..) | Payload::Symbol(_)
+            Payload::Object(_)
+                | Payload::Environment(..)
+                | Payload::ScopeHeader(_)
+                | Payload::Symbol(_)
         ));
         self.stats.live_bytes -= bytes;
         self.stats.live_entries -= 1;

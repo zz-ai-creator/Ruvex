@@ -72,7 +72,9 @@ pub fn parse_number(mut units: &[u16], scratch: &mut [u8]) -> Option<f64> {
         [43, rest @ ..] => (rest, false),
         _ => (units, false),
     };
-    if let Some(value) = short_decimal(digits) {
+    if !cfg!(feature = "disable-decimal-parse")
+        && let Some(value) = short_decimal(digits)
+    {
         return Some(if negative { -value } else { value });
     }
     if digits.len() == 8
@@ -226,6 +228,9 @@ impl Decimal {
 
     #[inline]
     fn write_integer<T: From<u8>>(n: f64, dst: &mut [T; 32]) -> Option<usize> {
+        if cfg!(feature = "disable-integer-decimal") {
+            return None;
+        }
         // Safe integers have one exact fixed-point spelling. Larger values
         // can require a shorter decimal than the integer represented by f64.
         let integer = n as i64;
@@ -274,59 +279,71 @@ impl Decimal {
             return self.write_str("Infinity");
         }
         let n = n.abs();
-        let mut scientific = Self::default();
-        write!(scientific, "{n:e}")?;
-        let (mantissa, exponent) = scientific.as_str().split_once('e').ok_or(fmt::Error)?;
-        let exponent: i32 = exponent.parse().map_err(|_| fmt::Error)?;
-        let mut digits = [0u8; 18];
-        let mut k = 0;
-        for digit in mantissa.bytes().filter(|d| *d != b'.') {
-            digits[k] = digit;
-            k += 1;
-        }
-        // Rust may break a shortest decimal tie upward. If the lower
-        // neighbor is even and also round-trips, choose that neighbor.
-        if digits[k - 1] & 1 == 1 && lower_even_midpoint(n, k as i32 - 1 - exponent) {
-            digits[k - 1] -= 1;
-            let mut alt = Self::default();
-            let adjusted = core::str::from_utf8(&digits[..k]).map_err(|_| fmt::Error)?;
-            write!(alt, "{adjusted}e{}", exponent + 1 - k as i32)?;
-            if alt.as_str().parse::<f64>() != Ok(n) {
-                digits[k - 1] += 1;
+        // Format once into the destination, including any preceding sign.
+        // LowerExp emits a single leading digit and an unpadded exponent.
+        let start = self.len;
+        write!(self, "{n:e}")?;
+        let mark = self.buf[start..self.len]
+            .iter()
+            .position(|&b| b == b'e')
+            .ok_or(fmt::Error)?
+            + start;
+        // LowerExp supplies ASCII and at most three exponent digits for f64.
+        let exponent = &self.buf[mark + 1..self.len];
+        let (sign, magnitude) = match exponent {
+            [b'-', digits @ ..] => (-1, digits),
+            _ => (1, exponent),
+        };
+        let exponent = sign
+            * magnitude
+                .iter()
+                .fold(0i32, |v, &d| v * 10 + i32::from(d - b'0'));
+        let dotted = mark > start + 1;
+        let digits = mark - start - usize::from(dotted);
+        // Test the lower neighbour using the original scientific notation.
+        // The last odd digit can be decremented without a borrow.
+        if self.buf[mark - 1] & 1 == 1 && lower_even_midpoint(n, digits as i32 - 1 - exponent) {
+            self.buf[mark - 1] -= 1;
+            if self.as_str()[start..].parse::<f64>() != Ok(n) {
+                self.buf[mark - 1] += 1;
             }
         }
-        let digits = core::str::from_utf8(&digits[..k]).map_err(|_| fmt::Error)?;
+
+        // The longest fixed form is 17 significant digits preceded by
+        // "0." and five zeros. All layouts fit the 32-byte buffer.
         match exponent {
             -6..=-1 => {
-                self.write_str("0.")?;
-                for _ in 0..-exponent - 1 {
-                    self.write_char('0')?;
+                let first = start + 1 + (-exponent) as usize;
+                if dotted {
+                    self.buf[start + 1] = self.buf[start];
                 }
-                self.write_str(digits)
+                self.buf.copy_within(mark - digits..mark, first);
+                self.buf[start..first].fill(b'0');
+                self.buf[start + 1] = b'.';
+                self.len = first + digits;
             }
             0..=20 => {
-                let point = exponent as usize + 1;
-                if point >= k {
-                    self.write_str(digits)?;
-                    for _ in k..point {
-                        self.write_char('0')?;
-                    }
-                    Ok(())
+                let point = start + exponent as usize + 1;
+                if dotted {
+                    self.buf
+                        .copy_within(start + 2..mark.min(point + 1), start + 1);
+                }
+                if point < start + digits {
+                    self.buf[point] = b'.';
+                    self.len = mark;
                 } else {
-                    self.write_str(&digits[..point])?;
-                    self.write_char('.')?;
-                    self.write_str(&digits[point..])
+                    self.buf[start + digits..point].fill(b'0');
+                    self.len = point;
                 }
             }
-            _ => {
-                self.write_str(&digits[..1])?;
-                if k > 1 {
-                    self.write_char('.')?;
-                    self.write_str(&digits[1..])?;
-                }
-                write!(self, "e{exponent:+}")
+            21.. => {
+                self.buf.copy_within(mark + 1..self.len, mark + 2);
+                self.buf[mark + 1] = b'+';
+                self.len += 1;
             }
+            _ => {}
         }
+        Ok(())
     }
 }
 
@@ -428,7 +445,12 @@ mod tests {
                 parse_number(&units, &mut scratch).unwrap().to_bits(),
                 text.parse::<f64>().unwrap().to_bits()
             );
-            assert_eq!(scratch, [0xab; 24]);
+            if cfg!(feature = "disable-decimal-parse") {
+                assert_eq!(&scratch[..units.len()], text.as_bytes());
+                assert!(scratch[units.len()..].iter().all(|&b| b == 0xab));
+            } else {
+                assert_eq!(scratch, [0xab; 24]);
+            }
         }
         for text in [".", ".e1", "1e+", "1.2.3", "1e1e2", "e1", "-.E-2", "1e+٠"] {
             assert!(
@@ -440,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_strings_round_once_without_copying_to_scratch() {
+    fn integer_strings_round_once_and_respect_scratch_bounds() {
         for s in [
             "-000",
             "+00042",
@@ -455,7 +477,12 @@ mod tests {
                 parse_number(&units, &mut scratch).unwrap().to_bits(),
                 s.parse::<f64>().unwrap().to_bits()
             );
-            assert_eq!(scratch, [0xab; 24]);
+            if cfg!(feature = "disable-decimal-parse") {
+                assert_eq!(&scratch[..units.len()], s.as_bytes());
+                assert!(scratch[units.len()..].iter().all(|&b| b == 0xab));
+            } else {
+                assert_eq!(scratch, [0xab; 24]);
+            }
         }
         for s in ["0x\u{0131}", "0\u{0178}1", "-", "+", "0B2"] {
             assert!(
@@ -491,6 +518,23 @@ mod tests {
                         .eq(general.as_str().encode_utf16()),
                     "{n}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn general_format_round_trips_at_decimal_boundaries() {
+        for exponent in -323..=308 {
+            let center = alloc::format!("1e{exponent}").parse::<f64>().unwrap();
+            for bits in center.to_bits() - 1..=center.to_bits() + 1 {
+                for value in [f64::from_bits(bits), -f64::from_bits(bits)] {
+                    let mut out = Decimal::default();
+                    out.format(value).unwrap();
+                    let text = out.as_str();
+                    assert_eq!(text.parse::<f64>().unwrap().to_bits(), value.to_bits());
+                    assert_eq!(text.contains('e'), !(1e-6..1e21).contains(&value.abs()));
+                    assert_eq!(text.contains("e+"), value.abs() >= 1e21);
+                }
             }
         }
     }

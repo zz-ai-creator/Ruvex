@@ -201,11 +201,11 @@ impl Task<'_> {
         {
             return Err(StorageError::Kind.into());
         }
-        let mut next = self.calls.spare.take_with_inputs(
-            frame.registers.len(),
-            self.calls.limit - saved,
-            frame.registers,
-        )?;
+        let mut next = self
+            .calls
+            .spare
+            .take(frame.registers.len(), self.calls.limit - saved)?;
+        frame.registers.copy_to(next.slots());
         match (state, point.op) {
             (GeneratorState::Start, Op::GeneratorStart) if mode == Resume::Next => {}
             (GeneratorState::Yield, Op::Yield | Op::YieldResult) => {

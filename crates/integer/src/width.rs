@@ -6,20 +6,33 @@ impl Integer {
     /// None is a non-integral or non-finite input. Decode the binary64
     /// significand directly so values above u64::MAX are never saturated.
     pub fn from_number(n: f64, budget: &mut Budget<'_>) -> Result<Option<Self>, Error> {
-        if !n.is_finite() || n % 1.0 != 0.0 {
-            return Ok(None);
-        }
         if n == 0.0 {
             return Ok(Some(Self::normalized(false, Vec::new())));
         }
         let bits = n.abs().to_bits();
-        let top = (bits >> 52) as usize - 1023;
+        let exponent = (bits >> 52) as usize;
+        if !(1023..2047).contains(&exponent) {
+            return Ok(None);
+        }
+        let top = exponent - 1023;
+        let fractional = 52usize.saturating_sub(top);
+        if bits & ((1u64 << fractional) - 1) != 0 {
+            return Ok(None);
+        }
         let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
         let count = top / 32 + 1;
         budget.spend(count)?;
+        if count == 1 {
+            let mut words = budget.reserve(1)?;
+            words.push((mantissa >> fractional) as u32);
+            return Ok(Some(Self {
+                negative: n.is_sign_negative(),
+                words,
+            }));
+        }
         let mut words = budget.zeros(count)?;
         let offset = top.saturating_sub(52);
-        let aligned = u128::from(mantissa >> 52usize.saturating_sub(top)) << (offset % 32);
+        let aligned = u128::from(mantissa >> fractional) << (offset % 32);
         for (i, limb) in words[offset / 32..].iter_mut().enumerate() {
             *limb = (aligned >> (32 * i)) as u32;
         }

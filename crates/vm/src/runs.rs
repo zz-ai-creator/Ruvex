@@ -145,14 +145,10 @@ impl Task<'_> {
         // Scalar words never produce strings. If no
         // destination holds recyclable text on entry, none can acquire it.
         // Ordinary dispatch only recycles overwritten strings at root.
-        if !FIELDS
-            && self.recycle
-            && self.calls.depth() == 0
-            && code.iter().any(|d| {
-                !matches!(d.op, Jump | IfTrue | IfFalse)
-                    && matches!(slots[usize::from(d.a)], Value::String(Key::Dynamic(_)))
-            })
-        {
+        if !FIELDS && self.recycle && self.calls.depth() == 0 && code.iter().any(|d| {
+            !matches!(d.op, Jump | IfTrue | IfFalse)
+                && matches!(slots[usize::from(d.a)], Value::String(key) if key.dynamic().is_some())
+        }) {
             return false;
         }
         // No guest code, shape changes or collection inside this loop.
@@ -169,7 +165,7 @@ impl Task<'_> {
                 && ip + 1 < code.len()
             {
                 let dst = &mut slots[usize::from(first.a)];
-                if FIELDS && matches!(*dst, Value::String(Key::Dynamic(_))) {
+                if FIELDS && matches!(*dst, Value::String(key) if key.dynamic().is_some()) {
                     break;
                 }
                 *dst = if FIELDS && first.op == Text {
@@ -179,6 +175,25 @@ impl Task<'_> {
                 };
                 ip += 1;
                 left -= 1;
+                // The literal is already committed, even if the next word
+                // aliases its destination or must resume in generic dispatch.
+                if !FIELDS {
+                    let consumer = code[ip];
+                    if consumer.c == first.a
+                        && matches!(
+                            consumer.op,
+                            BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | LogicalRight
+                        )
+                        && let Number(x) = slots[usize::from(consumer.b)]
+                    {
+                        let y = f64::from_bits(immediates[ip - 1]);
+                        slots[usize::from(consumer.a)] =
+                            Number(super::integer::bitwise(consumer.op, x, y));
+                        ip += 1;
+                        left -= 1;
+                        continue;
+                    }
+                }
             }
             let d = code[ip];
             if d.op == Return {
@@ -249,7 +264,8 @@ impl Task<'_> {
                                     }
                                     _ => break,
                                 };
-                                if matches!(slots[dst], Value::String(Key::Dynamic(_))) {
+                                if matches!(slots[dst], Value::String(key) if key.dynamic().is_some())
+                                {
                                     break;
                                 }
                                 slots[dst] = value;
@@ -263,10 +279,11 @@ impl Task<'_> {
                         let id = if d.op == GetLiteral {
                             immediates[ip] as u16
                         } else {
-                            match slots[usize::from(d.c)] {
-                                Value::String(Key::Literal(k)) => k,
+                            match ruvex_heap::payloads(slots[usize::from(d.c)]) {
+                                Value::String(ruvex_heap::PayloadKind::Literal(k)) => k,
                                 Number(n) if objects::canonical_index(n) => {
-                                    if matches!(slots[a], Value::String(Key::Dynamic(_))) {
+                                    if matches!(slots[a], Value::String(key) if key.dynamic().is_some())
+                                    {
                                         break;
                                     }
                                     let Ok(Some(item)) = self.strings.load_index_cursor(
@@ -287,8 +304,8 @@ impl Task<'_> {
                         if d.op == Get && immediates[ip] != 0 && left >= 4 {
                             let rhs = code[ip + 1];
                             let src = usize::from(rhs.a);
-                            if matches!(slots[a], Value::String(Key::Dynamic(_)))
-                                || matches!(slots[src], Value::String(Key::Dynamic(_)))
+                            if matches!(slots[a], Value::String(key) if key.dynamic().is_some())
+                                || matches!(slots[src], Value::String(key) if key.dynamic().is_some())
                             {
                                 break;
                             }
@@ -358,8 +375,15 @@ impl Task<'_> {
                         }
                     }
                     Set | StrictSet => {
-                        let (Value::Object(h), Value::String(Key::Literal(id)), Number(n)) =
-                            (slots[a], slots[b], slots[usize::from(d.c)])
+                        let (
+                            Value::Object(h),
+                            Value::String(ruvex_heap::PayloadKind::Literal(id)),
+                            Number(n),
+                        ) = (
+                            slots[a],
+                            ruvex_heap::payloads(slots[b]),
+                            slots[usize::from(d.c)],
+                        )
                         else {
                             break;
                         };
@@ -447,7 +471,7 @@ impl Task<'_> {
                                             && (!FIELDS
                                                 || !matches!(
                                                     slots[a],
-                                                    Value::String(Key::Dynamic(_))
+                                                    Value::String(key) if key.dynamic().is_some()
                                                 ))
                                             && let Some(next) = code.get(ip + 1)
                                             && next.a == d.a
@@ -471,7 +495,7 @@ impl Task<'_> {
                     }
                 }
             };
-            if FIELDS && matches!(slots[a], Value::String(Key::Dynamic(_))) {
+            if FIELDS && matches!(slots[a], Value::String(key) if key.dynamic().is_some()) {
                 break;
             }
             slots[a] = value;
@@ -490,7 +514,9 @@ impl Task<'_> {
     pub(super) fn numeric_update(&mut self, read: Decoded) -> Option<()> {
         use Op::*;
         let slots = self.frame.slots();
-        let Value::String(Key::Literal(key)) = slots[usize::from(read.c)] else {
+        let Value::String(ruvex_heap::PayloadKind::Literal(key)) =
+            ruvex_heap::payloads(slots[usize::from(read.c)])
+        else {
             return None;
         };
         let Value::Object(h) = slots[usize::from(read.b)] else {
@@ -513,8 +539,8 @@ impl Task<'_> {
         let src = usize::from(rhs.a);
         if self.recycle
             && self.calls.depth() == 0
-            && (matches!(slots[dst], Value::String(Key::Dynamic(_)))
-                || matches!(slots[src], Value::String(Key::Dynamic(_))))
+            && (matches!(slots[dst], Value::String(key) if key.dynamic().is_some())
+                || matches!(slots[src], Value::String(key) if key.dynamic().is_some()))
         {
             return None;
         }
@@ -607,7 +633,7 @@ impl Task<'_> {
                 && written[usize::from(ins.b)] == 0
                 && matches!(slots[usize::from(ins.b)], Value::Object(_))
             {
-                if matches!(slots[dst], Value::String(Key::Dynamic(_))) {
+                if matches!(slots[dst], Value::String(key) if key.dynamic().is_some()) {
                     return Ok(false);
                 }
                 // Empty is a private no-op marker in this decoded trace only.
@@ -1473,6 +1499,43 @@ mod tests {
                     Progress::Done(Value::Number(expected))
                 );
                 assert_eq!(500 - fuel, steps + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn literal_bitwise_aliases_match_at_every_fuel_boundary() {
+        for op in [BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, LogicalRight] {
+            for (dest, source) in [(2, 2), (3, 2), (2, 3), (3, 3)] {
+                let program = Program::verify(
+                    5,
+                    vec![
+                        Constant.indexed(0, 0),
+                        Constant.indexed(1, 1),
+                        Constant.indexed(2, 2),
+                        Constant.indexed(3, 3),
+                        op.abc(dest, source, 3),
+                        Increment.abc(0, 0, 0),
+                        Less.abc(4, 0, 1),
+                        IfTrue.branch(4, -5).unwrap(),
+                        Return.abc(dest, 0, 0),
+                    ],
+                    vec![0., 40., -4294967299., 33.5],
+                )
+                .unwrap();
+                let mut slow = Task::start(&program, 4096).unwrap();
+                for cut in 0..=203 {
+                    let mut fast = Task::start(&program, 4096).unwrap();
+                    let mut budget = cut;
+                    assert_eq!(fast.resume(&mut budget), Progress::Paused);
+                    assert_eq!(budget, 0);
+                    assert_eq!(fast.position(), slow.position());
+                    assert_eq!(fast.frame.slots(), slow.frame.slots());
+                    if cut < 203 {
+                        assert_eq!(slow.resume(&mut 1), Progress::Paused);
+                    }
+                }
+                assert!(matches!(slow.resume(&mut 1), Progress::Done(_)));
             }
         }
     }

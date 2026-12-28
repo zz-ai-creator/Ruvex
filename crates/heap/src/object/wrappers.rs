@@ -358,12 +358,12 @@ impl Heap {
             Scalar::Number(n) => Identity::Numeric(n.to_le_bytes()),
             Scalar::Boolean(b) => Identity::Logical(b),
             Scalar::Symbol(id) => Identity::Symbol(id),
-            Scalar::BigInt { negative, words } => match words {
-                PayloadKey::Dynamic(id) => Identity::Integer(negative, id),
-                PayloadKey::Literal(id) => Identity::IntegerLiteral(negative, id),
-                PayloadKey::Small(words) => Identity::IntegerSmall(negative, words),
-                PayloadKey::Empty => Identity::IntegerZero,
-                PayloadKey::Unit(..) => unreachable!("validated integer key"),
+            Scalar::BigInt { negative, words } => match words.kind() {
+                crate::PayloadKind::Dynamic(id) => Identity::Integer(negative, id),
+                crate::PayloadKind::Literal(id) => Identity::IntegerLiteral(negative, id),
+                crate::PayloadKind::Small(words) => Identity::IntegerSmall(negative, words),
+                crate::PayloadKind::Empty => Identity::IntegerZero,
+                crate::PayloadKind::Unit(..) => unreachable!("validated integer key"),
             },
         };
         Ok(h)
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(heap.integer(id), Some(&[1, 2][..]));
         let invalid = Scalar::BigInt {
             negative: false,
-            words: PayloadKey::Unit(id, 0),
+            words: PayloadKey::Unit(0),
         };
         assert_eq!(heap.scalar_object(invalid, proto), Err(StorageError::Kind));
         assert_eq!(heap.collect(&[proto]).unwrap().live_entries, 1);

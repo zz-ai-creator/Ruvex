@@ -49,8 +49,15 @@ pub(super) fn define(
     } else {
         value
     };
-    let key = c.property_key(Value::Number(index as f64))?;
-    if !c.heap.create_data_property(output, key, value)? {
+    let created = if !cfg!(feature = "disable-index-definitions")
+        && let Ok(i) = u32::try_from(index)
+    {
+        c.heap.create_index_property(output, i, value)?
+    } else {
+        let key = c.property_key(Value::Number(index as f64))?;
+        c.heap.create_data_property(output, key, value)?
+    };
+    if !created {
         return Err(TYPE);
     }
     Ok(true)
@@ -105,7 +112,7 @@ pub(super) fn species(
                     allocate(c, size)?
                 }
                 Some(ctor @ Value::Object(_)) => {
-                    scratch::save(c, 0, ctor)?;
+                    scratch::frame::save(c, 0, ctor)?;
                     c.phase = SPECIES;
                     return Ok(None);
                 }
@@ -113,7 +120,7 @@ pub(super) fn species(
             }
         }
         SPECIES => {
-            let Value::Object(h) = scratch::slot(c, 0)? else {
+            let Value::Object(h) = scratch::frame::slot(c, 0)? else {
                 return Err(StorageError::Kind.into());
             };
             let key = standard::species_key(c.heap)?;

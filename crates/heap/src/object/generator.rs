@@ -20,17 +20,28 @@ pub struct GeneratorFrame<'a> {
     pub registers: &'a [PropertyValue],
 }
 
+#[derive(Debug)]
+pub struct SavedFrame<'a> {
+    pub function: u16,
+    pub pc: u32,
+    pub receiver: PropertyValue,
+    pub environment: Option<Handle>,
+    pub registers: &'a crate::SavedSlots,
+}
 pub(crate) struct Suspension {
     state: GeneratorState,
     function: u16,
     pc: u32,
     receiver: PropertyValue,
     environment: Option<Handle>,
-    registers: Vec<PropertyValue>,
+    registers: crate::SavedSlots,
 }
 impl Suspension {
+    fn charge(count: usize) -> usize {
+        size_of::<Self>() + count * size_of::<PropertyValue>()
+    }
     pub(crate) fn bytes(&self) -> usize {
-        size_of::<Self>() + size_of_val(self.registers.as_slice())
+        Self::charge(self.registers.len())
     }
     pub(crate) fn edge(&self, i: usize) -> Option<Option<Handle>> {
         if self.state == GeneratorState::Executing {
@@ -39,7 +50,7 @@ impl Suspension {
         Some(match i {
             0 => self.environment,
             1 => crate::environment::root(Some(self.receiver)),
-            _ => crate::environment::root(Some(*self.registers.get(i - 2)?)),
+            _ => self.registers.edge(i - 2)?,
         })
     }
 }
@@ -51,7 +62,10 @@ impl Heap {
         }
         if let Some(env) = f.environment {
             self.check(env)?;
-            if !matches!(self.lookup(env), Some(Payload::Environment(..))) {
+            if !matches!(
+                self.lookup(env),
+                Some(Payload::Environment(..) | Payload::ScopeHeader(_))
+            ) {
                 return Err(StorageError::Kind);
             }
         }
@@ -68,11 +82,10 @@ impl Heap {
     ) -> Result<Handle, StorageError> {
         self.header(prototype)?;
         self.check_frame(frame)?;
-        self.preflight(size_of::<Suspension>() + size_of_val(frame.registers))?;
+        self.preflight(Suspension::charge(frame.registers.len()))?;
         self.reservation()?;
-        let mut registers = Vec::new();
-        registers.try_reserve_exact(frame.registers.len())?;
-        registers.extend_from_slice(frame.registers);
+        let mut registers = crate::SavedSlots::capture(frame.registers)?;
+        registers.owner = prototype.owner;
         let mut data = Vec::new();
         data.try_reserve_exact(1)?;
         data.push(Suspension {
@@ -135,14 +148,14 @@ impl Heap {
             _ => None,
         })
     }
-    pub fn suspended(&self, h: Handle) -> Result<GeneratorFrame<'_>, StorageError> {
+    pub fn suspended(&self, h: Handle) -> Result<SavedFrame<'_>, StorageError> {
         self.suspended_state(h).map(|(_, frame)| frame)
     }
     /// Read the resume mode and register window from the same activation.
     pub fn suspended_state(
         &self,
         h: Handle,
-    ) -> Result<(GeneratorState, GeneratorFrame<'_>), StorageError> {
+    ) -> Result<(GeneratorState, SavedFrame<'_>), StorageError> {
         let i = self.activation_index(h)?;
         let Some(Payload::Suspension(v)) = &self.entries[i].payload else {
             return Err(StorageError::Kind);
@@ -153,7 +166,7 @@ impl Heap {
         }
         Ok((
             frame.state,
-            GeneratorFrame {
+            SavedFrame {
                 function: frame.function,
                 pc: frame.pc,
                 receiver: frame.receiver,
@@ -197,7 +210,9 @@ impl Heap {
         frame.pc = f.pc;
         frame.environment = f.environment;
         frame.receiver = f.receiver;
-        frame.registers.copy_from_slice(f.registers);
+        frame.registers.truncate(0);
+        frame.registers.owner = h.owner;
+        frame.registers.extend_checked(f.registers);
         frame.state = GeneratorState::Yield;
         Ok(())
     }
@@ -253,6 +268,43 @@ mod tests {
         assert_eq!(snapshot.receiver, Value::Undefined);
         assert_eq!(h.generator_state(id), Ok(Some(GeneratorState::Yield)));
         assert_eq!(h.collect(&[]).unwrap().live_entries, 0);
+    }
+    #[test]
+    fn saved_graph_retains_text_symbols_and_integer_until_close() {
+        use crate::PayloadKey as Key;
+        let mut heap = Heap::new(65536);
+        let proto = heap.object().unwrap();
+        let text = heap.insert(alloc::vec![0xd800, 0xdc00]).unwrap();
+        let integer = heap.insert_integer(alloc::vec![1, 2, 3]).unwrap();
+        let symbol = heap.new_symbol(None).unwrap();
+        let values = [
+            Value::String(Key::Dynamic(text)),
+            Value::BigInt {
+                negative: true,
+                words: Key::Dynamic(integer),
+            },
+            Value::Symbol(symbol),
+        ];
+        let input = GeneratorFrame {
+            function: 1,
+            pc: 0,
+            receiver: Value::Object(proto),
+            environment: None,
+            registers: &values,
+        };
+        let id = heap.generator(proto, input).unwrap();
+        assert_eq!(heap.collect(&[id]).unwrap().live_entries, 6);
+        let snapshot = heap.suspended(id).unwrap();
+        assert_eq!(snapshot.receiver, input.receiver);
+        assert_eq!(snapshot.registers, &values);
+        assert_eq!(heap.get(text).unwrap()[1], 0xdc00);
+        assert!(heap.integer(integer).is_some());
+        assert!(heap.symbol_description(symbol).is_ok());
+        heap.close_generator(id).unwrap();
+        assert_eq!(heap.collect(&[id]).unwrap().live_entries, 2);
+        assert!(heap.get(text).is_none());
+        assert!(heap.integer(integer).is_none());
+        assert!(heap.symbol_description(symbol).is_err());
     }
     #[test]
     fn close_preserves_brand_and_releases_window() {

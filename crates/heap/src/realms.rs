@@ -45,11 +45,15 @@ impl Heap {
     }
 
     pub(super) fn realm_at(&self, id: u16) -> Option<Realm> {
+        self.realm_ref_at(id).copied()
+    }
+
+    pub(super) fn realm_ref_at(&self, id: u16) -> Option<&Realm> {
         if id == self.current_realm {
-            return self.realm;
+            return self.realm.as_ref();
         }
         let slot = if id == 0 { self.current_realm } else { id };
-        self.suspended[usize::from(slot) - 1].realm
+        self.suspended[usize::from(slot) - 1].realm.as_ref()
     }
 
     pub fn parked_names(&self) -> Option<Handle> {
@@ -130,6 +134,13 @@ impl Heap {
         let result = install(self).and_then(|_| self.realm.ok_or(StorageError::Kind));
         self.select(previous);
         result
+    }
+
+    /// Compare binding identities without copying either intrinsic table.
+    /// A missing table retains the same semantics as the optional realm APIs.
+    pub fn shares_current_bindings(&self, object: Handle) -> Result<bool, StorageError> {
+        let owner = self.realm_ref_at(self.creation_realm(object)?);
+        Ok(owner.map(|r| r.bindings) == self.realm.as_ref().map(|r| r.bindings))
     }
 
     /// Check the allocation realm without copying either intrinsic table.

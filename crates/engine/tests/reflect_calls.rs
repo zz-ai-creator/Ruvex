@@ -210,3 +210,17 @@ fn revoked_new_target_is_checked_only_when_a_fallback_is_needed() {
         check(source);
     }
 }
+
+#[test]
+fn reflected_lookup_preserves_receiver_and_index_boundaries() {
+    for source in [
+        "let v=new Uint8Array(1);Object.setPrototypeOf(v,{'-0':1,2:2,'02':42});!Reflect.has(v,'2')&&Reflect.get(v,'-0')===undefined?Reflect.get(v,'02'):0",
+        "let v=new DataView(new ArrayBuffer(42));Reflect.get(Object.create(v),'byteLength',v)",
+        "let k=Symbol(),p={[k]:42},o=Object.create(p);Reflect.has(o,k)?Reflect.get(o,k):0",
+        "let r={x:40},p={get y(){return this.x+2}};Reflect.get(Object.create(p),'y',r)",
+        "let v=new Uint8Array(1),r={};Reflect.set(v,'0',42,r)&&v[0]===0?r[0]:0",
+        "let p=new Proxy({},{get(t,k,r){return r.x+2}});Reflect.get(Object.create(p),'a',{x:40})",
+    ] {
+        check(source);
+    }
+}

@@ -82,7 +82,8 @@ fn length(n: f64) -> Slot {
 pub(super) fn stringify(c: &mut Invocation<'_>, first: Slot) -> Step {
     match c.cursor {
         BEGIN => {
-            if !matches!(first, Value::Object(_) | Value::BigInt { .. })
+            if !cfg!(feature = "disable-stringify-root")
+                && !matches!(first, Value::Object(_) | Value::BigInt { .. })
                 && !matches!(c.argument(1)?, Value::Object(_))
                 && !matches!(c.argument(2)?, Value::Object(_))
             {
@@ -95,9 +96,8 @@ pub(super) fn stringify(c: &mut Invocation<'_>, first: Slot) -> Step {
             }
             // Only a callable replacer can observe the root holder as this.
             // The original value stays rooted in the invocation arguments.
-            let holder = if let Value::Object(f) = c.argument(1)?
-                && c.heap.is_callable(f)?
-            {
+            let callable = matches!(c.argument(1)?, Value::Object(f) if c.heap.is_callable(f)?);
+            let holder = if cfg!(feature = "disable-stringify-holder") || callable {
                 let wrapper = c.heap.object()?;
                 if !c.heap.create_data_property(wrapper, Vec::new(), first)? {
                     return Err(StorageError::Kind.into());
@@ -283,15 +283,21 @@ fn descend(c: &mut Invocation<'_>) -> Step {
         return Ok(None);
     }
     let array = slot(c, SEEN)? == Value::Boolean(true);
-    if c.length != 0
+    if !cfg!(feature = "disable-stringify-leaf")
+        && c.length != 0
         && !matches!(c.argument(1)?, Value::Object(_))
         && option(c, GAP)? == EMPTY
         && slot(c, KEYS)? == Value::Undefined
         && !c.protected_global(object(value)?)
+        // The leaf charge must equal the steps consumed by its fallback
+        // even when a single unit of fuel prevents batching.
         && if array {
-            output::leaf_array(c, object(value)?)?
+            !cfg!(any(feature = "disable-stringify-length", feature = "disable-stringify-index"))
+                && output::leaf_array(c, object(value)?)?
         } else {
-            c.heap.plain_record(object(value)?)? && output::leaf_record(c, object(value)?)?
+            !cfg!(any(feature = "disable-stringify-names", feature = "disable-stringify-record"))
+                && c.heap.plain_record(object(value)?)?
+                && output::leaf_record(c, object(value)?)?
         }
     {
         save(c, EMITTED, Value::Boolean(true))?;
@@ -312,7 +318,9 @@ fn descend(c: &mut Invocation<'_>) -> Step {
     if array {
         // A real array owns a non-configurable length data property.
         // Proxy targets still require the observable Get and ToLength steps.
-        if let Some(size) = c.heap.length(object(value)?)? {
+        if !cfg!(feature = "disable-stringify-length")
+            && let Some(size) = c.heap.length(object(value)?)?
+        {
             save(c, SIZE, Value::Number(f64::from(size.value)))?;
             c.cursor = NEXT;
         } else {
@@ -320,8 +328,14 @@ fn descend(c: &mut Invocation<'_>) -> Step {
         }
     } else if let list @ Value::Object(_) = option(c, NAMES)? {
         set_names(c, list)?;
-    } else if !c.protected_global(object(value)?) && c.heap.plain_record(object(value)?)? {
-        if !matches!(c.argument(1)?, Value::Object(_)) && option(c, GAP)? == EMPTY {
+    } else if !cfg!(feature = "disable-stringify-names")
+        && !c.protected_global(object(value)?)
+        && c.heap.plain_record(object(value)?)?
+    {
+        if !cfg!(feature = "disable-stringify-record")
+            && !matches!(c.argument(1)?, Value::Object(_))
+            && option(c, GAP)? == EMPTY
+        {
             c.cursor = RECORD;
         } else {
             snapshot_remaining(c)?;
@@ -382,7 +396,8 @@ fn next(c: &mut Invocation<'_>) -> Step {
     let holder = object(slot(c, HOLDER)?)?;
     // Holes, proxy receivers and replacers require ordinary lookup.
     // Delay formatting direct indices until a hook needs the key.
-    if list == Value::Undefined
+    if !cfg!(feature = "disable-stringify-index")
+        && list == Value::Undefined
         && !matches!(c.argument(1)?, Value::Object(_))
         && c.heap.length(holder)?.is_some()
         && let Ok(i) = u32::try_from(index)
@@ -397,7 +412,8 @@ fn next(c: &mut Invocation<'_>) -> Step {
             c.cursor = HOOK;
             return Ok(None);
         }
-        if option(c, GAP)? == EMPTY
+        if !cfg!(feature = "disable-stringify-run")
+            && option(c, GAP)? == EMPTY
             && let Ok(end) = usize::try_from(size)
         {
             let done = output::array_run(c, holder, i as usize, end)?;
@@ -424,7 +440,8 @@ fn next(c: &mut Invocation<'_>) -> Step {
     save(c, INDEX, Value::Number((index + 1) as f64))?;
     // Read the current descriptor only after the previous member finished.
     // An observable lookup must resume through GET, including getter replies.
-    if !c.protected_global(holder)
+    if !cfg!(feature = "disable-stringify-data")
+        && !c.protected_global(holder)
         && let Some(key) = c.string_units(name)
         && let Some(value) = c.heap.ordinary_data(holder, key)?
     {

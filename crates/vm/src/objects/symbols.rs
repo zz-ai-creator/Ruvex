@@ -4,29 +4,38 @@ use ruvex_heap::{Attributes, Symbol};
 
 // Symbol keys live on the receiver itself, including the global object.
 // Only string keys can be backed by a separate binding table.
-pub(crate) fn lookup_symbol(heap: &Heap, mut h: Handle, key: Symbol) -> Result<Found, Failure> {
-    loop {
-        if let Some(d) = heap.symbol_member(h, key)? {
-            return Ok(match d.value {
-                Member::Accessor(pair) => Found::Accessor {
-                    get: pair.get(),
-                    set: pair.set(),
-                },
-                Member::Value(value) => Found::Data(
-                    h,
-                    Data {
-                        value,
-                        attributes: d.attributes,
-                    },
-                ),
-                _ => return Err(ruvex_heap::StorageError::Kind.into()),
-            });
-        }
-        match heap.prototype(h)? {
-            Prototype::Link(parent) => h = parent,
-            _ => return Ok(Found::Absent),
-        }
-    }
+pub(crate) fn lookup_symbol(heap: &Heap, h: Handle, key: Symbol) -> Result<Found, Failure> {
+    walk_symbol(heap, h, key, false)?.ok_or(PROTOTYPE)
+}
+
+// A symbol already identifies its property. Keep the original receiver
+// for the first visible getter or proxy while walking each link once.
+fn walk_symbol(
+    heap: &Heap,
+    h: Handle,
+    key: Symbol,
+    intercept: bool,
+) -> Result<Option<Found>, Failure> {
+    use ruvex_heap::SymbolLookup;
+    let (owner, d) = match heap.resolve_symbol(h, key, intercept)? {
+        SymbolLookup::Proxy => return Ok(None),
+        SymbolLookup::Absent => return Ok(Some(Found::Absent)),
+        SymbolLookup::Own(owner, data) => (owner, data),
+    };
+    Ok(Some(match d.value {
+        Member::Accessor(pair) => Found::Accessor {
+            get: pair.get(),
+            set: pair.set(),
+        },
+        Member::Value(value) => Found::Data(
+            owner,
+            Data {
+                value,
+                attributes: d.attributes,
+            },
+        ),
+        _ => return Err(ruvex_heap::StorageError::Kind.into()),
+    }))
 }
 impl Access<'_> {
     fn symbol_base(&mut self, base: Slot) -> Result<Handle, Failure> {
@@ -63,7 +72,10 @@ impl Access<'_> {
             return Err(TYPE);
         }
         let h = self.symbol_base(base)?;
-        let d = lookup_symbol(self.heap, h, key)?;
+        let intercept = op == Op::Get && matches!(base, Value::Object(_));
+        let Some(d) = walk_symbol(self.heap, h, key, intercept)? else {
+            return self.proxy_get(base, Value::Symbol(key), receiver);
+        };
         if op == Op::Has {
             return Ok(Value::Boolean(!matches!(d, Found::Absent)));
         }

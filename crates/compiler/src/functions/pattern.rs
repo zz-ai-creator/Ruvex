@@ -387,7 +387,7 @@ impl Emitter<'_> {
     // Only flat declarations and parameters can finish without invoking
     // guest code between the first element read and IteratorClose.
     fn prefix_count(&self, steps: &Steps<'_>) -> Option<u8> {
-        if matches!(steps.tape, Tape::Assignments(_)) {
+        if cfg!(feature = "disable-array-prefix") || matches!(steps.tape, Tape::Assignments(_)) {
             return None;
         }
         let mut i = steps.at;

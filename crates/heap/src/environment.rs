@@ -1,7 +1,7 @@
 //! Private traced cells. Index zero contains the parent identity, never
 //! returned as a guest value. An empty binding is distinct from undefined.
 use crate::{
-    Data, Handle, Heap, PayloadKey, PropertyValue as Slot, Prototype, StorageError,
+    Data, Handle, Heap, PropertyValue as Slot, Prototype, StorageError,
     arena::{Entry, Payload},
 };
 use alloc::vec::Vec;
@@ -10,13 +10,8 @@ use ruvex_value::Value;
 pub(super) fn root(value: Option<Slot>) -> Option<Handle> {
     match value? {
         Value::Symbol(id) => Some(Handle::from(id)),
-        Value::Object(h)
-        | Value::String(PayloadKey::Unit(h, _))
-        | Value::String(PayloadKey::Dynamic(h))
-        | Value::BigInt {
-            words: PayloadKey::Dynamic(h),
-            ..
-        } => Some(h),
+        Value::Object(h) => Some(h),
+        Value::String(k) | Value::BigInt { words: k, .. } => k.dynamic(),
         _ => None,
     }
 }
@@ -66,12 +61,17 @@ impl Heap {
         if let Some(child) = self.cached_call_environment(active, outer)? {
             return Ok(child);
         }
+        if cfg!(feature = "disable-scope-reuse") {
+            return self.environment(Some(outer), 0);
+        }
         let index = self.check(outer)?;
         let child = self.environment(Some(outer), 0)?;
-        let Some(Payload::Environment(values, _)) = &mut self.entries[index].payload else {
-            unreachable!("publishing a scope preserves its parent")
+        let header = match &mut self.entries[index].payload {
+            Some(Payload::Environment(values, _)) => &mut values[0],
+            Some(Payload::ScopeHeader(header)) => header,
+            _ => unreachable!("publishing a scope preserves its parent"),
         };
-        let Binding::Parent(_, cached) = &mut values[0] else {
+        let Binding::Parent(_, cached) = header else {
             unreachable!("scope header")
         };
         *cached = Some(WeakChild {
@@ -88,6 +88,14 @@ impl Heap {
         active: Option<Handle>,
         outer: Handle,
     ) -> Result<Option<Handle>, StorageError> {
+        // Keep validation even when neither kind of reuse is permitted.
+        if cfg!(feature = "disable-scope-reuse") {
+            if let Some(h) = active {
+                self.scope(h)?;
+            }
+            self.scope(outer)?;
+            return Ok(None);
+        }
         if let Some(h) = active
             && matches!(self.scope(h)?, [Binding::Parent(Some(p), _)] if *p==outer)
         {
@@ -125,6 +133,11 @@ impl Heap {
             return Err(StorageError::Limit);
         }
         self.reservation()?;
+        // Store the parent in the arena when no directory is needed.
+        // It keeps the same logical byte charge, lifetime and lexical depth.
+        if count == 0 && !cfg!(feature = "disable-scope-header") {
+            return self.publish(Payload::ScopeHeader(Binding::Parent(parent, None)), false);
+        }
         let mut values = Vec::new();
         values
             .try_reserve_exact(len)
@@ -136,6 +149,7 @@ impl Heap {
     pub(super) fn scope(&self, h: Handle) -> Result<&[Binding], StorageError> {
         match self.lookup(h) {
             Some(Payload::Environment(v, ..)) => Ok(v),
+            Some(Payload::ScopeHeader(header)) => Ok(core::slice::from_ref(header)),
             Some(_) => Err(StorageError::Kind),
             None => Err(StorageError::InvalidHandle),
         }
@@ -163,6 +177,7 @@ impl Heap {
     fn variable_table(&self, h: Handle) -> Result<Option<Handle>, StorageError> {
         match self.lookup(h) {
             Some(Payload::Environment(_, table)) => Ok(*table),
+            Some(Payload::ScopeHeader(_)) => Ok(None),
             _ => Err(StorageError::Kind),
         }
     }
@@ -334,8 +349,10 @@ impl Heap {
     }
     fn binding_mut(&mut self, h: Handle, at: usize) -> Result<&mut Binding, StorageError> {
         let i = self.check(h)?;
-        let Some(Payload::Environment(values, ..)) = &mut self.entries[i].payload else {
-            return Err(StorageError::Kind);
+        let values = match &mut self.entries[i].payload {
+            Some(Payload::Environment(values, ..)) => values.as_mut_slice(),
+            Some(Payload::ScopeHeader(header)) => core::slice::from_mut(header),
+            _ => return Err(StorageError::Kind),
         };
         values.get_mut(at).ok_or(StorageError::InvalidHandle)
     }
@@ -535,6 +552,7 @@ impl Heap {
 mod tests {
     use super::*;
     use crate::Callable;
+    use crate::PayloadKey;
     #[test]
     fn evaluation_aliases_preserve_identity_initialization_and_imports() {
         let mut h = Heap::new(1 << 16);
@@ -561,6 +579,47 @@ mod tests {
         assert_eq!(h.cell(scope, 0, 0).unwrap(), Some(Value::Number(42.)));
     }
     #[test]
+    fn parent_only_scopes_keep_their_charge_and_identity() {
+        let charge = size_of::<Entry>() + size_of::<Binding>();
+        let mut short = Heap::new(charge - 1);
+        assert_eq!(short.environment(None, 0), Err(StorageError::Limit));
+        assert_eq!(short.used(), 0);
+        let mut heap = Heap::new(2 * charge);
+        let parent = heap.environment(None, 0).unwrap();
+        let child = heap.environment(Some(parent), 0).unwrap();
+        assert_ne!(child, parent);
+        assert_eq!(heap.available(), 0);
+        assert_eq!(
+            matches!(heap.lookup(child), Some(Payload::ScopeHeader(_))),
+            !cfg!(feature = "disable-scope-header")
+        );
+        heap.collect(&[child]).unwrap();
+        assert_eq!(heap.used(), 2 * charge);
+        assert_eq!(heap.scope(child).unwrap()[0].edge(), Some(parent));
+        assert_eq!(heap.open_variables(child), Err(StorageError::Kind));
+        heap.collect(&[]).unwrap();
+        assert_eq!(heap.used(), 0);
+        assert_eq!(
+            heap.environment(Some(child), 0),
+            Err(StorageError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn body_scope_preserves_the_variable_table_without_local_cells() {
+        let mut heap = Heap::new(8192);
+        let parent = heap.environment(None, 1).unwrap();
+        let params = heap.environment(Some(parent), 0).unwrap();
+        let body = heap.body_environment(params).unwrap();
+        let vars = heap.variable_table(body).unwrap().unwrap();
+        heap.collect(&[body]).unwrap();
+        assert!(heap.lookup(vars).is_some());
+        assert!(heap.lookup(params).is_none());
+        assert!(heap.set_cell(body, 1, 0, Value::Number(42.), true).unwrap());
+        assert_eq!(heap.cell(parent, 0, 0).unwrap(), Some(Value::Number(42.)));
+    }
+
+    #[test]
     fn empty_scope_reuse_requires_the_identical_live_parent() {
         let mut heap = Heap::new(8192);
         let parent = heap.environment(None, 1).unwrap();
@@ -568,8 +627,13 @@ mod tests {
         let h = heap.environment(Some(parent), 0).unwrap();
         let bytes = heap.used();
         let same = heap.call_environment(Some(h), Some(parent), 0).unwrap();
-        assert_eq!(same, h);
-        assert_eq!(heap.used(), bytes);
+        if cfg!(feature = "disable-scope-reuse") {
+            assert_ne!(same, h);
+            assert!(heap.used() > bytes);
+        } else {
+            assert_eq!(same, h);
+            assert_eq!(heap.used(), bytes);
+        }
         let distinct = heap.call_environment(Some(h), Some(other), 0).unwrap();
         assert_ne!(h, distinct);
         let locals = heap.call_environment(Some(h), Some(parent), 1).unwrap();
@@ -582,6 +646,10 @@ mod tests {
         assert!(heap.set_cell(same, 1, 0, Value::Number(42.), true).unwrap());
         assert_eq!(heap.cell(distinct, 1, 0).unwrap(), None);
         heap.collect(&[same]).unwrap();
+        if cfg!(feature = "disable-scope-reuse") {
+            assert_eq!(heap.cell(h, 1, 0), Err(StorageError::InvalidHandle));
+        }
+        let h = same;
         assert_eq!(heap.cell(h, 1, 0).unwrap(), Some(Value::Number(42.)));
         assert_eq!(
             heap.call_environment(Some(h), Some(other), 0),
@@ -614,7 +682,8 @@ mod tests {
             right.call_environment(None, Some(a), 0),
             Err(StorageError::InvalidHandle)
         );
-        assert_eq!(left.call_environment(None, Some(a), 0).unwrap(), child);
+        let next = left.call_environment(None, Some(a), 0).unwrap();
+        assert_eq!(next == child, !cfg!(feature = "disable-scope-reuse"));
     }
 
     #[test]
@@ -628,7 +697,13 @@ mod tests {
             .unwrap();
         let after = heap.used();
         for _ in 0..128 {
-            assert_eq!(heap.call_environment(None, Some(parent), 0).unwrap(), first);
+            let next = heap.call_environment(None, Some(parent), 0).unwrap();
+            if cfg!(feature = "disable-scope-reuse") {
+                assert_ne!(next, first);
+                heap.collect(&[parent, sibling, first]).unwrap();
+            } else {
+                assert_eq!(next, first);
+            }
         }
         assert_eq!(heap.used(), after);
         heap.collect(&[parent, sibling]).unwrap();
@@ -645,7 +720,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             heap.cached_call_environment(Some(sibling), parent),
-            Ok(Some(second))
+            Ok((!cfg!(feature = "disable-scope-reuse")).then_some(second))
         );
         assert_ne!(second, first);
         assert_ne!(second, occupant);
@@ -676,7 +751,8 @@ mod tests {
         assert!(heap.set_cell(a, 0, 0, Value::Number(41.), true).unwrap());
         assert_eq!(heap.cell(b, 0, 0).unwrap(), None);
         heap.collect(&[new]).unwrap();
-        assert_eq!(heap.call_environment(None, Some(renewed), 0).unwrap(), new);
+        let next = heap.call_environment(None, Some(renewed), 0).unwrap();
+        assert_eq!(next == new, !cfg!(feature = "disable-scope-reuse"));
         assert_eq!(heap.cell(new, 1, 0).unwrap(), Some(Value::Number(42.)));
     }
 

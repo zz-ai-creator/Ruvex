@@ -9,6 +9,7 @@ pub use ruvex_compiler::{
     compile_script_with_large_functions, compile_script_with_limit, compile_scripts,
     compile_scripts_with_large_functions, compile_scripts_with_limit,
 };
+pub use ruvex_heap::{ReusePolicy, ReuseStats, Traffic};
 extern crate alloc;
 use alloc::vec::Vec;
 pub use ruvex_value::Value;
@@ -212,7 +213,14 @@ mod tests {
         let mut cap = Task::with_limits(&p, 1024, 512).unwrap();
         let mut budget = p.words().len() as u64;
         assert_eq!(cap.resume(&mut budget), Progress::Done(String(&[65, 66])));
-        assert_eq!(cap.reused_text_buffers(), 2500);
+        assert_eq!(
+            cap.reused_text_buffers(),
+            if cfg!(feature = "disable-text-buffer-reuse") {
+                0
+            } else {
+                2500
+            }
+        );
         assert_eq!(cap.heap_stats().collections, 0);
         assert_eq!(cap.heap_stats().live_entries, 1);
         assert_eq!(budget, 0);

@@ -109,8 +109,8 @@ pub(super) fn write(
     to: u64,
     v: Slot,
 ) -> Result<bool, Failure> {
-    let v = if c.heap.is_indexed(owner)? {
-        let Some(n) = c.element_step(c.heap.element(owner)?.ok_or(TYPE)?, v)? else {
+    let v = if let Some(element) = c.heap.element(owner)? {
+        let Some(n) = c.element_step(element, v)? else {
             return Ok(false);
         };
         n

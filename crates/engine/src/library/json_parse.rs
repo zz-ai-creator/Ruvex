@@ -230,6 +230,8 @@ fn scalar_run(
 
 // Speculate only inside the private parser, with the preceding sibling
 // rooted by the parent array. Leave the closing brace to the normal step.
+// REVIEW: short record pairs can regress while longer runs benefit.
+// Isolate layout construction costs before changing parser batching.
 fn sibling_record(
     c: &mut Invocation<'_>,
     input: Slot,
@@ -361,6 +363,7 @@ fn next(c: &mut Invocation<'_>, input: Slot, p: &mut usize) -> Step {
     } else {
         if c.cursor == FIRST
             && let Some((buffer, base)) = current
+            && !cfg!(feature = "disable-json-batching")
             && let Some(end) = sibling_record(c, input, holder, buffer, base, *p)
         {
             *p = end;
@@ -400,6 +403,7 @@ fn next(c: &mut Invocation<'_>, input: Slot, p: &mut usize) -> Step {
             let first = source.get(end).copied();
             if array.is_some()
                 && matches!(first, Some(45 | 48..=57 | 102 | 110 | 116))
+                && !cfg!(feature = "disable-json-batching")
                 && let Some(stop) = scalar_run(c, input, holder, index as u32, end)
             {
                 *p = stop;

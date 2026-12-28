@@ -42,6 +42,8 @@ static LIBRARY: Library = Library {
     generator_next: core::num::NonZeroU16::new(Method::GeneratorNext as u16).unwrap(),
     array_next: core::num::NonZeroU16::new(Method::ArrayNext as u16).unwrap(),
     array_pop: core::num::NonZeroU16::new(Method::Pop as u16).unwrap(),
+    number_conversion: core::num::NonZeroU16::new(Method::Number as u16).unwrap(),
+    bigint_conversion: core::num::NonZeroU16::new(Method::BigInt as u16).unwrap(),
     array_push: core::num::NonZeroU16::new(Method::Push as u16).unwrap(),
     script_entry: core::num::NonZeroU16::new(Method::RunScript as u16).unwrap(),
     async_entry: core::num::NonZeroU16::new(Method::AsyncEntry as u16).unwrap(),
@@ -149,22 +151,7 @@ static LIBRARY: Library = Library {
         }
         .ok_or(StorageError::Kind)
     },
-    realm_global: |key| {
-        if key.len() < 3 {
-            return false;
-        }
-        let mut buf = [0u8; 32];
-        let Some(bytes) = buf.get_mut(..key.len()) else {
-            return false;
-        };
-        for (byte, &unit) in bytes.iter_mut().zip(key) {
-            if unit > 127 {
-                return false;
-            }
-            *byte = unit as u8;
-        }
-        core::str::from_utf8(bytes).is_ok_and(ruvex_compiler::realm_global)
-    },
+    realm_global: ruvex_compiler::realm_global_utf16,
     unavailable_intrinsic: |key| {
         ["Temporal", "ShadowRealm"]
             .iter()
@@ -195,6 +182,7 @@ static LIBRARY: Library = Library {
     unary_number: |code, x, units| {
         let method = Method::resolve(code)?;
         match method {
+            Method::Number => Some(Value::Number(x)),
             Method::CharCodeAt | Method::CodePointAt => {
                 Some(strings::code_at(method, units?, x as i64))
             }
@@ -438,7 +426,7 @@ fn in_target_realm<T>(
     let Some(new_target) = c.alternate_target else {
         return Ok(resolve(c.heap)?);
     };
-    if !c.heap.has_realms() {
+    if !cfg!(feature = "disable-target-realm") && !c.heap.has_realms() {
         // GetFunctionRealm still rejects revoked proxies in a single realm.
         if c.heap.has_proxies() {
             c.function_target(new_target)?;
@@ -498,9 +486,9 @@ fn step(c: &mut Invocation<'_>) -> Step {
     }
     let method = Method::resolve(c.code).ok_or(UNKNOWN)?;
     // Proxy internal methods execute in the caller's realm.
-    if c.heap.has_realms()
+    if (cfg!(feature = "disable-service-realm") || c.heap.has_realms())
         && !matches!(method, Method::ProxyConstructor | Method::ProxyCallable)
-        && c.heap.realm_of(c.callee)?.map(|r| r.bindings) != c.heap.realm().map(|r| r.bindings)
+        && !c.heap.shares_current_bindings(c.callee)?
     {
         if c.construct && !is_constructor(method) {
             return Err(TYPE);
@@ -1765,7 +1753,8 @@ fn mutate(c: &mut Invocation<'_>, push: bool, first: Slot) -> Step {
         c.receiver = Value::Object(c.output.ok_or(StorageError::Kind)?);
     }
     if c.phase == 0 {
-        if push
+        if !cfg!(feature = "disable-push-prefix")
+            && push
             && c.saved.is_none()
             && let Value::Object(h) = c.receiver
             && let Some(length) = c.heap.length(h)?

@@ -156,16 +156,12 @@ pub(super) fn join(c: &mut Invocation<'_>, separator: Slot, locale: bool) -> Ste
         }
         CONVERT | STRINGIFY => {
             let value = c.saved.ok_or(StorageError::Kind)?;
-            let part = if c.cursor == CONVERT && matches!(value, Value::Undefined | Value::Null) {
-                alloc::vec::Vec::new()
-            } else {
-                let Some(units) = c.key_step(value)? else {
-                    return Ok(None);
-                };
-                units
-            };
-            c.heap
-                .push_segment(c.output.ok_or(StorageError::Kind)?, part)?;
+            let output = c.output.ok_or(StorageError::Kind)?;
+            if c.cursor == CONVERT && matches!(value, Value::Undefined | Value::Null) {
+                c.heap.push_fragments(output, &[])?;
+            } else if !c.append_string_step(output, value)? {
+                return Ok(None);
+            }
             c.saved = None;
             c.phase = 0;
             c.cursor = READ;

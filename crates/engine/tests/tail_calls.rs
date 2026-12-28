@@ -127,7 +127,13 @@ fn empty_links_bound_storage_independent_of_tail_depth() {
         let stats = task.heap_stats();
         samples.push((stats.allocations, stats.peak_bytes, stats.collections));
     }
-    assert_eq!(samples[0], samples[1]);
+    if cfg!(feature = "disable-scope-reuse") {
+        assert_eq!(samples[1].0 - samples[0].0, 10000 - 16);
+        assert!(samples[1].1 <= 16384);
+        assert!(samples[1].2 > samples[0].2);
+    } else {
+        assert_eq!(samples[0], samples[1]);
+    }
 }
 
 #[test]
@@ -146,19 +152,22 @@ fn lexical_depth_survives_empty_links() {
 
 #[test]
 fn empty_sibling_activations_bound_allocation_without_aliasing() {
-    for (setup, action) in [
-        ("let x=41;function read(v){return x+v}", "read(1)"),
+    for (setup, action, calls) in [
+        ("let x=41;function read(v){return x+v}", "read(1)", 1),
         (
             "function make(x){return function(v){return x+v}}let f=make(39),g=make(1)",
             "f(1)+g(1)",
+            2,
         ),
         (
             "class A{get v(){return this.x}}class B extends A{read(){return super.v}}let b=new B();b.x=42",
             "b.read()",
+            2,
         ),
         (
             "let a={__proto__:{m(){return this.x}},f(){return super.m()},x:42}",
             "a.f()",
+            2,
         ),
     ] {
         let sample = |n: u32| {
@@ -175,6 +184,13 @@ fn empty_sibling_activations_bound_allocation_without_aliasing() {
             let s = task.heap_stats();
             (s.allocations, s.peak_bytes, s.collections)
         };
-        assert_eq!(sample(2), sample(1024), "{setup}");
+        let small = sample(2);
+        let large = sample(1024);
+        if cfg!(feature = "disable-scope-reuse") {
+            assert_eq!(large.0 - small.0, calls * (1024 - 2), "{setup}");
+            assert!(large.1 <= 1 << 18);
+        } else {
+            assert_eq!(small, large, "{setup}");
+        }
     }
 }

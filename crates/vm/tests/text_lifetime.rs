@@ -197,7 +197,14 @@ fn bounded_reuse_allocation_and_explicit_collection() {
         Progress::Done(Value::String(&[66, 65]))
     );
     assert_eq!(budget, 0);
-    assert_eq!(t.reused_text_buffers(), 49999);
+    assert_eq!(
+        t.reused_text_buffers(),
+        if cfg!(feature = "disable-text-buffer-reuse") {
+            0
+        } else {
+            49999
+        }
+    );
     let stats = t.heap_stats();
     assert_eq!(stats.peak_bytes, 2 * ruvex_heap::text_charge(2).unwrap());
     assert_eq!(stats.collections, 0);
@@ -212,7 +219,14 @@ fn bounded_reuse_allocation_and_explicit_collection() {
         t.resume(&mut after),
         Progress::Done(Value::String(&[66, 65]))
     );
-    assert_eq!(t.reused_text_buffers(), 49998);
+    assert_eq!(
+        t.reused_text_buffers(),
+        if cfg!(feature = "disable-text-buffer-reuse") {
+            0
+        } else {
+            49998
+        }
+    );
 }
 
 #[test]
@@ -229,4 +243,30 @@ fn scheduled_tracing_is_semantically_invisible() {
     assert_eq!(budget, 0);
     assert_eq!(t.heap_stats().collections, 7);
     assert_eq!(t.collect().unwrap().live_entries, 1);
+}
+
+#[test]
+fn typeof_preserves_utf16_budget_and_roots() {
+    for (input, expected) in [(Empty, "undefined"), (Null, "object"), (True, "boolean")] {
+        let program = Program::verify_literals(
+            1,
+            vec![input.abc(0, 0, 0), TypeOf.abc(0, 0, 0), Return.abc(0, 0, 0)],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let units: Vec<_> = expected.encode_utf16().collect();
+        let bytes = ruvex_heap::text_charge(units.len()).unwrap();
+        let mut task = Task::with_limits(&program, 1024, bytes).unwrap();
+        assert_eq!(task.resume(&mut 2), Progress::Paused);
+        assert_eq!(task.collect().unwrap().live_bytes, bytes);
+        assert_eq!(task.resume(&mut 1), Progress::Done(Value::String(&units)));
+        assert_eq!(task.collect().unwrap().live_entries, 1);
+        let mut small = Task::with_limits(&program, 1024, bytes - 1).unwrap();
+        assert_eq!(
+            small.resume(&mut 10),
+            Progress::Failed(ruvex_heap::StorageError::Limit)
+        );
+        assert_eq!(small.collect().unwrap().live_bytes, 0);
+    }
 }

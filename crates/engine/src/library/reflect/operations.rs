@@ -151,23 +151,33 @@ fn access(c: &mut Invocation<'_>, target: Handle, key: PropertyKey, op: Method) 
         {
             return Ok(Some(Value::Boolean(has)));
         }
-        let kind = numeric(c, h, &key)?;
-        if set && kind != NumericKey::Ordinary && c.heap.immutable_view(h)? {
-            return Ok(Some(Value::Boolean(false)));
-        }
-        if set && receiver == Value::Object(h) && kind != NumericKey::Ordinary {
-            return element(c, h, kind);
-        }
-        if let Some(d) = c.heap.observed_key(h, &key)? {
-            break Some(d);
-        }
-        if kind != NumericKey::Ordinary {
-            if set {
-                return Ok(Some(Value::Boolean(true)));
+        // Writes must check integer-indexed restrictions before observing a
+        // descriptor. Reads get the descriptor and prototype decision together.
+        if set {
+            let kind = numeric(c, h, &key)?;
+            if kind != NumericKey::Ordinary {
+                if c.heap.immutable_view(h)? {
+                    return Ok(Some(Value::Boolean(false)));
+                }
+                if receiver == Value::Object(h) {
+                    return element(c, h, kind);
+                }
             }
-            break None;
         }
-        match c.heap.prototype(h)? {
+        use ruvex_heap::MemberStep;
+        let parent = match &key {
+            PropertyKey::Text(name) => match c.heap.observed_step(h, name)? {
+                MemberStep::Own(d) => break Some(d),
+                MemberStep::InvalidIndex if set => return Ok(Some(Value::Boolean(true))),
+                MemberStep::InvalidIndex => break None,
+                MemberStep::Inherited(proto) => proto,
+            },
+            PropertyKey::Symbol(id) => match c.heap.symbol_member(h, *id)? {
+                Some(d) => break Some(d),
+                None => c.heap.prototype(h)?,
+            },
+        };
+        match parent {
             Prototype::Link(p) => h = p,
             Prototype::Null => break None,
             Prototype::Intrinsic => return Err(UNKNOWN),

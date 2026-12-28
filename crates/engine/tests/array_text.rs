@@ -3,6 +3,17 @@ mod stepped;
 use stepped::check;
 
 #[test]
+fn joined_segments_keep_units_across_coercion_and_collection() {
+    for src in [
+        r"let s=String.fromCharCode(97,0xd800,98);[s,s[1],s[2]].join('|')==='a\ud800b|\ud800|b'&&42",
+        "let x='xy';let a=[{toString(){x+='z';return x}},true,123456789012345678901n,-0];a.join('/')==='xyz/true/123456789012345678901/0'&&42",
+        "let n=0;try{['x',{toString(){n++;return Symbol()}},'y'].join()}catch(e){e instanceof TypeError&&n===1&&42}",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
 fn generic_join_and_implicit_conversions() {
     for src in [
         "let n=0,a=[];a.join=null;let p=new Proxy(a,{get(t,k,r){n++;return Reflect.get(t,k,r)}});Array.prototype.toString.call(p)==='[object Array]'&&n===2&&42",
@@ -26,6 +37,18 @@ fn generic_join_and_implicit_conversions() {
         "try{Array.prototype.join.call(null)}catch(e){e instanceof TypeError&&42}",
         "try{Array.prototype.toString.call(undefined)}catch(e){e instanceof TypeError&&42}",
         "try{Array.prototype.join.call({length:2n})}catch(e){e instanceof TypeError&&42}",
+    ] {
+        check(src);
+    }
+}
+
+#[test]
+fn inherited_reads_stop_at_the_first_descriptor_or_proxy() {
+    for src in [
+        "let n=0;let p=new Proxy({0:4},{get(t,k,r){n++;return t[k]+r.d}});let a={__proto__:p,length:1,d:38};Array.prototype.join.call(a)==='42'&&n===1&&42",
+        "let p=new Proxy({},{get(){throw 0}});let b={__proto__:p,get 0(){return this.x}};let a={__proto__:b,x:42,length:1};Array.prototype.join.call(a)==='42'&&42",
+        "let p=Proxy.revocable({},{});p.revoke();let a={__proto__:p.proxy,length:2,0:4};try{Array.prototype.join.call(a)}catch(e){e instanceof TypeError&&42}",
+        "let n=0;let a={length:2,get 0(){Object.setPrototypeOf(this,new Proxy({1:2},{get(t,k){n++;return t[k]}}));return 4}};Array.prototype.join.call(a,'')==='42'&&n===1&&42",
     ] {
         check(src);
     }

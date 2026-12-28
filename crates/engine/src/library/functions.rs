@@ -146,7 +146,7 @@ fn list_call(
                 // Spend the same steps as the resumable scan and forward.
                 // Stop before the first observable read or conversion.
                 let end = c.private_allowance().min(c.length as usize);
-                if end != 0 {
+                if !cfg!(feature = "disable-numeric-scan") && end != 0 {
                     let count = c
                         .heap
                         .dense_numbers(h, 0..end)
@@ -600,6 +600,7 @@ pub(super) fn evaluate(c: &mut Invocation<'_>, input: Slot, script: bool) -> Ste
         .map_err(source_error)?;
     let source = encoded.text();
     c.charge_compilation(source.len() as u64 + 1)?;
+    // REVIEW: compiling trivia must not charge for a retained unit.
     // Empty eval has no declarations, code or environment to retain. Keep
     // the same input and work checks, including the dynamic-code grant.
     if !script && ruvex_compiler::is_trivia_only(source) {

@@ -17,12 +17,24 @@ fn pure_windows_match_resumable_execution() {
             execute(&p, cost, bytes - 1),
             Err(Error::Storage(_))
         ));
-        assert!(execute(&p, cost, bytes).is_ok());
-        let v = ruvex_vm::try_execute_scalar(&p, cost, bytes)
-            .unwrap_or_else(|| panic!("{src} {:?}", p.words()));
+        let v = execute(&p, cost, bytes).unwrap();
+        let scalar = ruvex_vm::try_execute_scalar(&p, cost, bytes);
+        assert_eq!(
+            scalar.is_none(),
+            cfg!(feature = "disable-one-shot"),
+            "{src}"
+        );
+        if let Some(direct) = scalar {
+            match (direct, expected) {
+                (Value::Number(a), Value::Number(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+                _ => assert_eq!(direct, expected),
+            }
+        }
         match (v, expected) {
             (Value::Number(a), Value::Number(b)) => assert_eq!(a.to_bits(), b.to_bits()),
-            _ => assert_eq!(v, expected),
+            (Value::Null, Value::Null) => {}
+            (Value::Boolean(a), Value::Boolean(b)) => assert_eq!(a, b),
+            _ => panic!("{src}"),
         }
         assert_eq!(execute(&p, cost - 1, 4096), Err(Error::Exhausted));
         assert!(matches!(execute(&p, cost, 0), Err(Error::Storage(_))));

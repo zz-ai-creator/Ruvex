@@ -447,6 +447,21 @@ fn namespace_cells_are_live_and_unique() {
 }
 
 #[test]
+fn proxy_tracking_does_not_read_uninitialized_exports() {
+    run(&[(
+        "main",
+        "import * as ns from 'main';
+         const unrelated = new Proxy({}, {});
+         if (!('a' in ns) || !Reflect.has(ns, 'a') || 'missing' in ns) throw 1;
+         let threw = false;
+         try { ns.a; } catch (e) { threw = e instanceof ReferenceError; }
+         if (!threw) throw 2;
+         export let a = 42;
+         if (ns.a !== 42 || unrelated.x !== undefined) throw 3;",
+    )]);
+}
+
+#[test]
 fn namespace_names_are_ordered_before_initialization() {
     run(&[(
         "main",

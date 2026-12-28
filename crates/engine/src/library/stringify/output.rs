@@ -137,7 +137,8 @@ impl Prefix {
 // Detach just the prefix before mutably borrowing the output sequence.
 // QuoteJSONString handles longer names, escapes and surrogate code units.
 pub(super) fn compact_prefix(name: &[u16], comma: bool) -> Option<Prefix> {
-    if name.len() > 32
+    if cfg!(feature = "disable-stringify-prefix")
+        || name.len() > 32
         || name
             .iter()
             .any(|&u| matches!(u, 0..=31 | 34 | 92 | 0xd800..=0xdfff))
@@ -267,7 +268,7 @@ fn segment(c: &mut Invocation<'_>, value: &[u16], close: bool) -> Result<(), Fai
     let gap = c.string_units(option(c, GAP)?).ok_or(StorageError::Kind)?;
     let indent = !gap.is_empty() && (!close || emitted);
     let named = !close && matches!(slot(c, KEYS)?, Value::Object(_));
-    if gap.is_empty() {
+    if !cfg!(feature = "disable-stringify-prefix") && gap.is_empty() {
         let start = usize::from(comma);
         if !named {
             return append(c, &[44][..start], value);

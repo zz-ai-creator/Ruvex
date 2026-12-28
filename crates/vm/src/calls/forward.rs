@@ -3,36 +3,71 @@
 use super::*;
 
 #[derive(Clone, Copy)]
+pub(crate) enum ArgumentList {
+    Array(Handle),
+    Snapshot(Handle),
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Arguments {
-    pub(crate) list: Option<Handle>,
+    pub(crate) list: Option<ArgumentList>,
     pub(crate) first: u32,
     pub(crate) count: u32,
 }
 
 impl Arguments {
+    /// Preserve the same read-only list view across both backing stores.
+    /// A non-number ends bulk consumption before any observable coercion.
+    pub(crate) fn numbers(
+        self,
+        heap: &Heap,
+        range: core::ops::Range<usize>,
+    ) -> Option<impl Iterator<Item = Option<f64>> + Clone> {
+        let (fields, slots) = match self.list? {
+            ArgumentList::Array(h) => (Some(heap.dense_numbers(h, range)?), &[][..]),
+            ArgumentList::Snapshot(h) => (None, heap.dense_prefix(h).ok()?.get(range)?),
+        };
+        Some(
+            fields
+                .into_iter()
+                .flatten()
+                .chain(slots.iter().map(|value| match value {
+                    Value::Number(n) => Some(*n),
+                    _ => None,
+                })),
+        )
+    }
+
     pub(crate) fn get(self, heap: &Heap, regs: &[Slot], i: u32) -> Result<Slot, StorageError> {
         if i >= self.count {
             return Ok(Value::Undefined);
         }
         let index = self.first.checked_add(i).ok_or(StorageError::Kind)?;
         match self.list {
-            Some(h) => item(heap, h, index),
+            Some(ArgumentList::Array(h)) => item(heap, h, index),
+            Some(ArgumentList::Snapshot(h)) => heap.dense_get(h, index as usize),
             None => regs.get(index as usize).copied().ok_or(StorageError::Kind),
         }
     }
 
-    fn snapshot(self, regs: &[Slot]) -> Result<Inputs, StorageError> {
+    fn snapshot(
+        self,
+        regs: &[Slot],
+        storage: &mut tail::Actuals,
+        old: Option<&Inputs>,
+    ) -> Result<Inputs, StorageError> {
         if let Some(h) = self.list {
-            return Ok(Inputs::List(h, self.first));
+            return Ok(match h {
+                ArgumentList::Array(h) => Inputs::List(h, self.first),
+                ArgumentList::Snapshot(h) => Inputs::Snapshot(h, self.first, self.count),
+            });
         }
-        let mut values = Vec::new();
         let n = self.count as usize;
         let start = self.first as usize;
-        values
-            .try_reserve_exact(n)
-            .map_err(|_| StorageError::Allocation)?;
-        values.extend_from_slice(regs.get(start..start + n).ok_or(StorageError::Kind)?);
-        Ok(Inputs::Direct(values))
+        regs.get(start..start.checked_add(n).ok_or(StorageError::Kind)?)
+            .ok_or(StorageError::Kind)?;
+        storage.reserve(old, n)?;
+        Ok(Inputs::Direct(self.count))
     }
 }
 
@@ -50,7 +85,9 @@ impl Forward {
         roots.push(self.target);
         roots.extend(self.new_target);
         roots.extend(managed_root(&self.receiver));
-        roots.extend(self.args.list);
+        if let Some(ArgumentList::Array(h) | ArgumentList::Snapshot(h)) = self.args.list {
+            roots.push(h);
+        }
     }
 }
 
@@ -85,7 +122,7 @@ impl Task<'_> {
         if matches!(ins.op, Op::CallList | Op::ConstructList | Op::SuperList) {
             let (h, count) = list(&self.strings, self.frame.slots()[ins.c as usize])?;
             Ok(Arguments {
-                list: Some(h),
+                list: Some(ArgumentList::Array(h)),
                 first: 0,
                 count,
             })
@@ -141,8 +178,18 @@ impl Task<'_> {
             self.frame_bytes()
         };
         let slots = self.frame.slots();
-        let input = if self.program.observes_arguments(function.index) {
-            let snapshot = route.args.snapshot(slots)?;
+        let input = if cfg!(feature = "disable-forward-argument-elision")
+            || self.program.observes_arguments(function.index)
+        {
+            let old = if tail {
+                self.calls
+                    .parents
+                    .last()
+                    .and_then(|p| p.transferred.as_ref())
+            } else {
+                None
+            };
+            let snapshot = route.args.snapshot(slots, &mut self.calls.actuals, old)?;
             saved = saved
                 .checked_add(snapshot.bytes())
                 .ok_or(StorageError::Limit)?;
@@ -187,6 +234,20 @@ impl Task<'_> {
         let receiver = dest[1];
         // All fallible work precedes this commit. A retry still sees the same route.
         let (service, resume_value) = self.calls.finish_route().unwrap_or((false, false));
+        if tail {
+            self.calls.actuals.pop(
+                self.calls
+                    .parents
+                    .last()
+                    .and_then(|p| p.transferred.as_ref()),
+            );
+        }
+        if let Some(Inputs::Direct(count)) = input {
+            let start = route.args.first as usize;
+            self.calls
+                .actuals
+                .append(&self.frame.slots()[start..start + count as usize]);
+        }
         let window = core::mem::replace(&mut self.frame, next);
         self.calls.saved = saved;
         if tail {

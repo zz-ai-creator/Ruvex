@@ -54,3 +54,24 @@ pub(super) mod dense {
         Ok(c.heap.dense_store(buffer(c)?, usize::from(i), value)?)
     }
 }
+
+/// Fixed layouts whose output root is already occupied by the receiver.
+/// Private values need tracing across suspensions, but no JS descriptors.
+pub(super) mod frame {
+    use super::*;
+
+    pub(crate) fn begin(c: &mut Invocation<'_>, owner: Handle, count: u8) -> Result<(), Failure> {
+        let fields = c.heap.dense_with_slots(count)?;
+        c.heap.dense_store(fields, 0, Value::Object(owner))?;
+        c.saved = Some(Value::Object(fields));
+        Ok(())
+    }
+
+    pub(crate) fn slot(c: &Invocation<'_>, i: u8) -> Result<Slot, Failure> {
+        Ok(c.heap.dense_get(storage(c)?, usize::from(i))?)
+    }
+
+    pub(crate) fn save(c: &mut Invocation<'_>, i: u8, value: Slot) -> Result<(), Failure> {
+        Ok(c.heap.dense_store(storage(c)?, usize::from(i), value)?)
+    }
+}

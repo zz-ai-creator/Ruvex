@@ -32,6 +32,61 @@ pub enum Resume {
     Throw = 2,
 }
 pub type GeneratorFamily = fn(&mut Heap, bool) -> Result<(Handle, Handle), StorageError>;
+fn convert_bigint(
+    v: Slot,
+    width: Option<(u64, bool)>,
+    program: &crate::Code<'_>,
+    heap: &mut Heap,
+    work: &mut u64,
+) -> Result<Slot, Failure> {
+    use ruvex_integer::{Budget, Integer};
+    let mut budget = Budget::new(work, heap.available());
+    let primitive = view(&v, program, heap);
+    let built = match primitive {
+        Value::BigInt { .. } => None,
+        Value::Number(n) if width.is_none() => Some(
+            Integer::from_number(n, &mut budget)
+                .map_err(integer::storage)?
+                .ok_or(Failure::Thrown(Exception::RangeError))?,
+        ),
+        Value::Boolean(b) => {
+            Integer::from_number(u8::from(b).into(), &mut budget).map_err(integer::storage)?
+        }
+        Value::String(s) => Some(Integer::from_text(s, &mut budget).map_err(|e| {
+            if e == ruvex_integer::Error::Syntax {
+                Failure::Thrown(Exception::SyntaxError)
+            } else {
+                Failure::Storage(integer::storage(e))
+            }
+        })?),
+        _ => return Err(Failure::Thrown(Exception::TypeError)),
+    };
+    let narrowed = if let Some((bits, signed)) = width {
+        let input = built
+            .as_ref()
+            .map(Integer::borrow)
+            .or_else(|| integer::reference(primitive))
+            .ok_or(StorageError::Kind)?;
+        input
+            .narrow(bits, signed, &mut budget)
+            .map_err(integer::storage)?
+    } else {
+        None
+    };
+    let Some(result) = narrowed.or(built) else {
+        return Ok(v);
+    };
+    let words = if result.words.is_empty() {
+        Key::Empty
+    } else {
+        Key::Dynamic(heap.insert_integer(result.words)?)
+    };
+    Ok(Value::BigInt {
+        negative: result.negative,
+        words,
+    })
+}
+
 pub struct Library {
     pub resource_namespace:
         fn(&mut Heap, usize, &ResourceModule<'_>, bool) -> Result<Slot, Failure>,
@@ -39,6 +94,8 @@ pub struct Library {
     pub array_next: NonZeroU16,
     pub array_pop: NonZeroU16,
     pub array_push: NonZeroU16,
+    pub number_conversion: NonZeroU16,
+    pub bigint_conversion: NonZeroU16,
     pub script_entry: NonZeroU16,
     pub async_entry: NonZeroU16,
     pub module_await: fn(&mut Heap) -> Result<Handle, StorageError>,
@@ -81,6 +138,39 @@ pub struct Library {
 
 use calls::{Arguments, Forward};
 
+// A paid service step can request only one transfer. Keep callback storage
+// addressable by property operations and reject conflicting transfers.
+enum Transfer {
+    Call(Option<objects::Invoke>),
+    Forward(Forward),
+    Generator(Handle, Resume, Slot),
+    Conflict(Option<objects::Invoke>),
+}
+
+impl Transfer {
+    fn callback(&mut self) -> &mut Option<objects::Invoke> {
+        if !matches!(self, Self::Call(_)) {
+            *self = Self::Conflict(None);
+        }
+        match self {
+            Self::Call(slot) | Self::Conflict(slot) => slot,
+            _ => unreachable!(),
+        }
+    }
+
+    fn schedule(&mut self, next: Self) {
+        *self = if matches!(self, Self::Call(None)) {
+            next
+        } else {
+            Self::Conflict(None)
+        };
+    }
+
+    fn has_callback(&self) -> bool {
+        matches!(self, Self::Call(Some(_)))
+    }
+}
+
 pub struct Invocation<'a> {
     library: &'static Library,
     pub code: NonZeroU16,
@@ -119,11 +209,10 @@ pub struct Invocation<'a> {
     eval_site: Option<usize>,
     input: Arguments,
     registers: &'a [Slot],
-    forward: Option<Forward>,
+    transfer: Transfer,
     async_body: bool,
     resume_forward: bool,
-    resume: Option<(Handle, Resume, Slot)>,
-    literal_state: &'a mut LiteralState,
+    service_state: &'a mut ServiceState,
     work: &'a mut u64,
     native_steps: &'a mut u16,
     global: Option<Handle>,
@@ -131,7 +220,6 @@ pub struct Invocation<'a> {
     checking_presence: bool,
     catch: objects::Catch,
     raising: Option<Slot>,
-    pending: Option<objects::Invoke>,
     conversion: objects::Conversion,
 }
 const UNSUPPORTED: Failure = Failure::Unsupported(Feature::ObjectPrototype);
@@ -144,9 +232,12 @@ pub(super) fn box_string(
     key: Key,
 ) -> Result<Slot, Failure> {
     let proto = heap.realm().ok_or(UNSUPPORTED)?.string;
-    let backing = match key {
-        Key::Empty => None,
-        Key::Dynamic(id) => Some(id),
+    // The diagnostic copy keeps aliases independent in the heap budget.
+    let backing = match key.kind() {
+        ruvex_heap::PayloadKind::Empty => None,
+        ruvex_heap::PayloadKind::Dynamic(id) if !cfg!(feature = "disable-wrapper-sharing") => {
+            Some(id)
+        }
         _ => {
             let text = text::string(key, program, heap);
             if text.is_empty() {
@@ -190,6 +281,7 @@ impl Invocation<'_> {
         }
         self.program.text(ins.bc())
     }
+    // REVIEW: publishing these literals permanently debits the code grant.
     /// A verified text-backed literal can outlive its evaluation without
     /// retaining a whole code unit. Never publish an index into a temporary pool.
     pub fn detached_eval_literal(&mut self, program: &Program) -> Result<Option<Slot>, Failure> {
@@ -220,6 +312,7 @@ impl Invocation<'_> {
         Ok(Some(Value::Object(self.heap.regexp_dynamic(raw, key)?)))
     }
 
+    // REVIEW: reinstalling the same unit exhausts existing dynamic code grants.
     /// Reuse verified code at its immutable direct-eval site. Each activation
     /// links fresh aliases that resolve dynamic shadowing at access time.
     pub fn reuse_eval(&mut self, input: Slot) -> Result<bool, Failure> {
@@ -378,12 +471,12 @@ impl Invocation<'_> {
         }
         let start = self.input.first as usize;
         let end = start.checked_add(self.input.count as usize)?;
-        self.heap.dense_numbers(self.input.list?, start..end)
+        self.input.numbers(self.heap, start..end)
     }
 
     /// Schedule resumption of a suspended generator in its own register window.
     pub fn resume_generator(&mut self, h: Handle, kind: Resume, value: Slot) {
-        self.resume = Some((h, kind, value));
+        self.transfer.schedule(Transfer::Generator(h, kind, value));
     }
     /// Schedule a call at the next paid step, using the current actuals after
     /// the first argument. The original register window stays immutable.
@@ -393,12 +486,12 @@ impl Invocation<'_> {
             args.first += 1;
             args.count -= 1;
         }
-        self.forward = Some(Forward {
+        self.transfer.schedule(Transfer::Forward(Forward {
             new_target: None,
             target,
             receiver,
             args,
-        });
+        }));
     }
 
     /// Invoke a callback using the existing traced arguments after the first.
@@ -418,7 +511,8 @@ impl Invocation<'_> {
         count: u64,
         backward: bool,
     ) -> u64 {
-        if from >= u64::from(u32::MAX)
+        if cfg!(feature = "disable-movement-prefix")
+            || from >= u64::from(u32::MAX)
             || to >= u64::from(u32::MAX)
             || self.protected_global(target)
             || self.heap.has_proxies()
@@ -509,7 +603,10 @@ impl Invocation<'_> {
         count: u64,
         value: Slot,
     ) -> u64 {
-        if start >= u64::from(u32::MAX) || self.protected_global(target) || self.heap.has_proxies()
+        if cfg!(feature = "disable-movement-prefix")
+            || start >= u64::from(u32::MAX)
+            || self.protected_global(target)
+            || self.heap.has_proxies()
         {
             return 0;
         }
@@ -527,7 +624,6 @@ impl Invocation<'_> {
         if *self.native_steps == 0 || self.count != self.input.count || self.heap.collection_due() {
             return;
         }
-        let Some(h) = self.input.list else { return };
         let Some(start) = (self.input.first as usize).checked_add(self.cursor) else {
             return;
         };
@@ -537,7 +633,7 @@ impl Invocation<'_> {
         let Some(end) = start.checked_add(n) else {
             return;
         };
-        if let Some(values) = self.heap.dense_numbers(h, start..end) {
+        if let Some(values) = self.input.numbers(self.heap, start..end) {
             let mut consumed = 0;
             for value in values {
                 let Some(x) = value else { break };
@@ -619,9 +715,14 @@ impl Invocation<'_> {
         {
             return Err(StorageError::Kind.into());
         }
-        let end =
-            (self.length as usize).min(start.saturating_add(1 + usize::from(*self.native_steps)));
-        if let Some(values) = self.heap.dense_numbers(input, start..end) {
+        let end = if cfg!(feature = "disable-numeric-scan") {
+            start + 1
+        } else {
+            (self.length as usize).min(start.saturating_add(1 + usize::from(*self.native_steps)))
+        };
+        if !cfg!(feature = "disable-numeric-scan")
+            && let Some(values) = self.heap.dense_numbers(input, start..end)
+        {
             let n = values.take_while(Option::is_some).count();
             if n != 0 {
                 self.cursor += n;
@@ -659,7 +760,7 @@ impl Invocation<'_> {
         let (Value::Object(input), Some(output)) = (source, self.output) else {
             return Ok(());
         };
-        if self.global == Some(input) || self.reply.is_some() || self.pending.is_some() {
+        if self.global == Some(input) || self.reply.is_some() || self.transfer.has_callback() {
             return Ok(());
         }
         let end = self.length.min(u64::from(u32::MAX));
@@ -694,16 +795,16 @@ impl Invocation<'_> {
             None => 0,
             Some(h) => calls::list(self.heap, Value::Object(h))?.1,
         };
-        self.forward = Some(Forward {
+        self.transfer.schedule(Transfer::Forward(Forward {
             new_target: None,
             target,
             receiver,
             args: Arguments {
-                list,
+                list: list.map(crate::calls::ArgumentList::Array),
                 first: 0,
                 count,
             },
-        });
+        }));
         Ok(())
     }
     /// Redirect a paid call to a construction using a traced private list.
@@ -714,7 +815,10 @@ impl Invocation<'_> {
         list: Option<Handle>,
     ) -> Result<(), Failure> {
         self.forward_list(target, Value::Undefined, list)?;
-        self.forward.as_mut().ok_or(StorageError::Kind)?.new_target = Some(new_target);
+        let Transfer::Forward(ref mut route) = self.transfer else {
+            return Err(StorageError::Kind.into());
+        };
+        route.new_target = Some(new_target);
         Ok(())
     }
 
@@ -740,10 +844,7 @@ impl Invocation<'_> {
     ) -> Result<Option<(Handle, Data<Slot>)>, Failure> {
         let names = self.global_names(global)?;
         // A borrowed intrinsic may execute outside the active script's realm.
-        if self.heap.is_realm_global(global)?
-            && self.heap.realm_of(global)?.map(|r| r.bindings)
-                != self.heap.realm().map(|r| r.bindings)
-        {
+        if self.heap.is_realm_global(global)? && !self.heap.shares_current_bindings(global)? {
             let previous = self.heap.enter_realm_of(global)?;
             let result =
                 super::names::global_data(self.heap, Some(self.library), names, global, key);
@@ -949,14 +1050,14 @@ impl Invocation<'_> {
         )
     }
     pub fn metered_literal_hits(&self) -> bool {
-        self.literal_state.metered_hits
+        self.service_state.metered_hits
     }
     /// Reuse per-program scratch after consuming a literal operation's output.
     /// The state must not retain guest handles or references into the heap.
     pub fn literal_cache<S: Default + Send + Sync + 'static>(
         &mut self,
     ) -> Result<&mut S, StorageError> {
-        self.literal_state.get()
+        self.service_state.get()
     }
     pub fn with_literal_work<T, S: Default + Send + Sync + 'static>(
         &mut self,
@@ -971,7 +1072,7 @@ impl Invocation<'_> {
             text::string(source, self.program, self.heap),
             text::string(key, self.program, self.heap),
             self.work,
-            self.literal_state.get()?,
+            self.service_state.get()?,
         )
     }
     pub fn string_units(&self, value: Slot) -> Option<&[u16]> {
@@ -990,6 +1091,18 @@ impl Invocation<'_> {
             .map(|v| self.property_key(v))
             .transpose()
     }
+    /// Commit a segment only after all observable coercion has completed.
+    pub fn append_string_step(&mut self, output: Handle, value: Slot) -> Result<bool, Failure> {
+        let Some(primitive) = self.primitive_step(value, true)? else {
+            return Ok(false);
+        };
+        if matches!(primitive, Value::Symbol(_)) {
+            return Err(Failure::Thrown(Exception::TypeError));
+        }
+        text::append_primitive(output, primitive, self.program, self.heap, self.work)?;
+        Ok(true)
+    }
+
     /// ToString for one operand. Preserve an existing string, including a
     /// literal returned by a getter or by the selected conversion method.
     pub fn string_step(&mut self, value: Slot) -> Result<Option<Slot>, Failure> {
@@ -1034,55 +1147,10 @@ impl Invocation<'_> {
         value: Slot,
         width: Option<(u64, bool)>,
     ) -> Result<Option<Slot>, Failure> {
-        use ruvex_integer::{Budget, Integer};
         let Some(v) = self.primitive_step(value, false)? else {
             return Ok(None);
         };
-        let mut budget = Budget::new(self.work, self.heap.available());
-        let primitive = view(&v, self.program, self.heap);
-        let built = match primitive {
-            Value::BigInt { .. } => None,
-            Value::Number(n) if width.is_none() => Some(
-                Integer::from_number(n, &mut budget)
-                    .map_err(integer::storage)?
-                    .ok_or(Failure::Thrown(Exception::RangeError))?,
-            ),
-            Value::Boolean(b) => {
-                Integer::from_number(u8::from(b).into(), &mut budget).map_err(integer::storage)?
-            }
-            Value::String(s) => Some(Integer::from_text(s, &mut budget).map_err(|e| {
-                if e == ruvex_integer::Error::Syntax {
-                    Failure::Thrown(Exception::SyntaxError)
-                } else {
-                    Failure::Storage(integer::storage(e))
-                }
-            })?),
-            _ => return Err(Failure::Thrown(Exception::TypeError)),
-        };
-        let narrowed = if let Some((bits, signed)) = width {
-            let input = built
-                .as_ref()
-                .map(Integer::borrow)
-                .or_else(|| integer::reference(primitive))
-                .ok_or(StorageError::Kind)?;
-            input
-                .narrow(bits, signed, &mut budget)
-                .map_err(integer::storage)?
-        } else {
-            None
-        };
-        let Some(result) = narrowed.or(built) else {
-            return Ok(Some(v));
-        };
-        let words = if result.words.is_empty() {
-            Key::Empty
-        } else {
-            Key::Dynamic(self.heap.insert_integer(result.words)?)
-        };
-        Ok(Some(Value::BigInt {
-            negative: result.negative,
-            words,
-        }))
+        convert_bigint(v, width, self.program, self.heap, self.work).map(Some)
     }
 
     /// Perform ToBigInt before reducing modulo 2^64. The result can be
@@ -1180,7 +1248,9 @@ impl Invocation<'_> {
         if let Some(reply) = self.reply.take() {
             return Ok(Some(Some(reply)));
         }
-        if self.heap.has_proxies() && self.access().proxy_lookup(base, &[], Some(key))? {
+        if (cfg!(feature = "disable-proxy-skip") || self.heap.has_proxies())
+            && self.access().proxy_lookup(base, &[], Some(key))?
+        {
             let method = (self.library.reflect)(self.heap, Op::Get)?;
             self.call_three(
                 method,
@@ -1237,32 +1307,37 @@ impl Invocation<'_> {
         if let Some(reply) = self.reply.take() {
             return Ok(Some(Some(reply)));
         }
-        if self.heap.has_proxies() && self.access().proxy_lookup(base, key, None)? {
-            let method = (self.library.reflect)(self.heap, Op::Get)?;
-            let mut text = self.heap.buffer(key.len())?;
-            text.extend_from_slice(key);
-            let name = Value::String(Key::Dynamic(self.heap.insert(text)?));
-            self.call_three(
-                method,
-                Value::Undefined,
-                [Value::Object(base), name, receiver],
-            );
-            return Ok(None);
+        // Resolve a descriptor and detect an interposed proxy in the same
+        // walk. Reflect still receives the original base and receiver.
+        let intercept = cfg!(feature = "disable-proxy-skip") || self.heap.has_proxies();
+        if !(intercept && self.heap.is_proxy(base)?) {
+            if self.protected_global(base)
+                && let Some(data) = self.global_own(base, key)?
+            {
+                return Ok(Some(Some(data.value)));
+            }
+            if let Some(found) = objects::walk(
+                self.heap,
+                Some(self.library),
+                self.enclosing.names,
+                self.global.filter(|&g| g != base),
+                base,
+                key,
+                intercept,
+            )? {
+                return self.found_field(found, receiver);
+            }
         }
-        if self.protected_global(base)
-            && let Some(data) = self.global_own(base, key)?
-        {
-            return Ok(Some(Some(data.value)));
-        }
-        let found = objects::lookup(
-            self.heap,
-            Some(self.library),
-            self.enclosing.names,
-            self.global.filter(|&g| g != base),
-            base,
-            key,
-        )?;
-        self.found_field(found, receiver)
+        let method = (self.library.reflect)(self.heap, Op::Get)?;
+        let mut text = self.heap.buffer(key.len())?;
+        text.extend_from_slice(key);
+        let name = Value::String(Key::Dynamic(self.heap.insert(text)?));
+        self.call_three(
+            method,
+            Value::Undefined,
+            [Value::Object(base), name, receiver],
+        );
+        Ok(None)
     }
     fn found_field(
         &mut self,
@@ -1276,7 +1351,7 @@ impl Invocation<'_> {
             objects::Found::Accessor {
                 get: Some(method), ..
             } => {
-                self.pending = Some(objects::Invoke {
+                *self.transfer.callback() = Some(objects::Invoke {
                     method,
                     argument: objects::Argument::Get(receiver),
                 });
@@ -1319,7 +1394,7 @@ impl Invocation<'_> {
         {
             let argument = argument(self)?;
             self.phase = 1;
-            self.pending = Some(objects::Invoke {
+            *self.transfer.callback() = Some(objects::Invoke {
                 method,
                 argument: objects::Argument::Pass(receiver, argument),
             });
@@ -1334,14 +1409,14 @@ impl Invocation<'_> {
 
     /// Preserve the observable difference between no argument and undefined.
     pub fn construct_zero(&mut self, method: Handle) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Construct([Value::Undefined; 3], 0),
         });
     }
     /// Run an observable constructor in its own paid register activation.
     pub fn construct_one(&mut self, method: Handle, arg: Slot) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Construct([arg, Value::Undefined, Value::Undefined], 1),
         });
@@ -1358,20 +1433,20 @@ impl Invocation<'_> {
             Value::Number(offset as f64),
             length.map_or(Value::Undefined, |n| Value::Number(n as f64)),
         ];
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Construct(args, if length.is_some() { 3 } else { 2 }),
         });
     }
 
     pub fn call_zero(&mut self, method: Handle, receiver: Slot) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Get(receiver),
         });
     }
     pub fn call_one(&mut self, method: Handle, receiver: Slot, value: Slot) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Pass(receiver, value),
         });
@@ -1461,7 +1536,7 @@ impl Invocation<'_> {
     }
 
     pub fn call_two(&mut self, method: Handle, receiver: Slot, args: [Slot; 2]) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Pair(receiver, args),
         });
@@ -1496,7 +1571,7 @@ impl Invocation<'_> {
         }
         let reply = self.reply.take();
         let result = self.access().instance_of(value, target, reply)?;
-        Ok(self.pending.is_none().then_some(result))
+        Ok((!self.transfer.has_callback()).then_some(result))
     }
     pub fn prototype_step(&mut self) -> Result<Option<Slot>, Failure> {
         let cursor = self.output.ok_or(StorageError::Kind)?;
@@ -1523,24 +1598,24 @@ impl Invocation<'_> {
         Ok(None)
     }
     pub fn call_three(&mut self, method: Handle, receiver: Slot, args: [Slot; 3]) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Visit(receiver, args),
         });
     }
     pub fn call_four(&mut self, method: Handle, receiver: Slot, args: [Slot; 4]) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Four(receiver, args),
         });
     }
     pub fn forward_input(&mut self, target: Handle, new_target: Option<Handle>) {
-        self.forward = Some(Forward {
+        self.transfer.schedule(Transfer::Forward(Forward {
             target,
             receiver: self.receiver,
             args: self.input,
             new_target,
-        });
+        }));
     }
     /// Consume a run of own numeric elements. The first read was paid by
     /// the caller. Each further read, guest word and receive step is paid
@@ -1792,7 +1867,7 @@ impl Invocation<'_> {
     }
 
     pub fn call_fold(&mut self, method: Handle, args: [Slot; 4]) {
-        self.pending = Some(objects::Invoke {
+        *self.transfer.callback() = Some(objects::Invoke {
             method,
             argument: objects::Argument::Fold(args),
         });
@@ -1801,7 +1876,8 @@ impl Invocation<'_> {
     /// Host failures and budget exits always bypass this mechanism.
     pub fn catch_callback(&mut self) {
         debug_assert!(
-            (self.pending.is_some() || (self.resume_forward && self.forward.is_some()))
+            (self.transfer.has_callback()
+                || (self.resume_forward && matches!(self.transfer, Transfer::Forward(_))))
                 && self.catch == objects::Catch::Off
         );
         self.catch = objects::Catch::Armed;
@@ -1809,7 +1885,7 @@ impl Invocation<'_> {
 
     /// A multi-step conversion may yield with or without a guest call.
     pub fn catch_if_pending(&mut self) {
-        if self.pending.is_some() {
+        if self.transfer.has_callback() {
             self.catch_callback();
         }
     }
@@ -1860,8 +1936,9 @@ impl Invocation<'_> {
             heap: self.heap,
             global: self.global,
             names: self.enclosing.names,
+            read_key: &mut self.service_state.read_key,
             work: self.work,
-            invoke: &mut self.pending,
+            invoke: self.transfer.callback(),
         }
     }
     fn index(&mut self, i: Option<u64>) -> Result<Slot, Failure> {
@@ -1923,7 +2000,7 @@ impl Invocation<'_> {
                 return Ok(Some(None));
             }
         } else if self.reply.is_none()
-            && self.heap.has_proxies()
+            && (cfg!(feature = "disable-proxy-skip") || self.heap.has_proxies())
             && self.access().proxy_lookup(h, &key, None)?
         {
             let name = Value::String(Key::Dynamic(self.heap.insert(key)?));
@@ -1950,12 +2027,15 @@ impl Invocation<'_> {
             return Ok(Some(Some(reply)));
         }
         if let Ok(i) = u32::try_from(n) {
-            if self.global != Some(h)
+            if !cfg!(feature = "disable-service-index-read")
+                && self.global != Some(h)
                 && let Some(v) = self.heap.direct_index(h, i)?
             {
                 return Ok(Some(Some(v)));
             }
-            return self.property_field(h, &calls::argument_key(i)?);
+            if !cfg!(feature = "disable-service-index-spelling") {
+                return self.property_field(h, &ruvex_heap::FieldName::index(i));
+            }
         }
         let key = self.property_key(Value::Number(n as f64))?;
         self.property_field(h, &key)
@@ -1974,11 +2054,14 @@ impl Invocation<'_> {
         }
         let key = self.index(index)?;
         let value = self.access().read(Op::Get, base, key)?;
-        Ok(self.pending.is_none().then_some(value))
+        Ok((!self.transfer.has_callback()).then_some(value))
     }
     // Only the non-configurable virtual array length is free of user
     // hooks. Even an equal write must still throw when it is read-only.
     fn length_already_set(&self, target: Handle, length: f64) -> Result<bool, Failure> {
+        if cfg!(feature = "disable-equal-length-write") {
+            return Ok(false);
+        }
         Ok(self
             .heap
             .length(target)?
@@ -2055,8 +2138,8 @@ impl Invocation<'_> {
             return Ok(());
         }
         if indexed
-            && matches!(base,Value::Object(h) if self.heap.is_indexed(h)?)
             && matches!(value, Value::Object(_))
+            && matches!(base,Value::Object(h) if self.heap.is_indexed(h)?)
         {
             // A built-in setter cannot yet resume a nested ToNumber operation.
             return Err(UNSUPPORTED);
@@ -2088,12 +2171,12 @@ impl Task<'_> {
     /// Opt in to bounded lookup costs on immutable regexp literal hits.
     /// Off by default so logical work stays independent of cache residency.
     pub fn set_metered_literal_hits(&mut self, enabled: bool) {
-        self.literal_state.metered_hits = enabled;
+        self.service_state.metered_hits = enabled;
     }
 
     pub(super) fn discard_metered_literals(&mut self) {
-        if self.literal_state.metered_hits {
-            self.literal_state.data = None;
+        if self.service_state.metered_hits {
+            self.service_state.data = None;
         }
     }
 
@@ -2107,10 +2190,11 @@ impl Task<'_> {
     pub(super) fn immediate(
         &mut self,
         code: NonZeroU16,
-        invoke: objects::Invoke,
+        invoke: &objects::Invoke,
     ) -> Result<Slot, Failure> {
         let library = self.library.ok_or(UNSUPPORTED)?;
-        if !self.strings.has_realms()
+        if !cfg!(feature = "disable-native-getter")
+            && !self.strings.has_realms()
             && let Some(result) =
                 (library.read_native)(&self.strings, code, invoke.argument.receiver())
         {
@@ -2150,10 +2234,9 @@ impl Task<'_> {
                 count,
             },
             registers,
-            forward: None,
+            transfer: Transfer::Call(None),
             async_body: false,
             resume_forward: false,
-            resume: None,
             output: None,
             cursor: 0,
             phase: 0,
@@ -2162,7 +2245,7 @@ impl Task<'_> {
             saved: None,
             heap: &mut self.strings,
             program: &self.program,
-            literal_state: &mut self.literal_state,
+            service_state: &mut self.service_state,
             work: &mut self.integer_work,
             native_steps: &mut self.native_steps,
             global: self.calls.global,
@@ -2170,7 +2253,6 @@ impl Task<'_> {
             checking_presence: false,
             catch: objects::Catch::Off,
             raising: None,
-            pending: None,
         };
         let step = (library.step)(&mut request);
         if matches!(step, Err(Failure::Uncaught)) {
@@ -2178,7 +2260,7 @@ impl Task<'_> {
             return Err(Failure::Uncaught);
         }
         let result = step?.ok_or(UNSUPPORTED)?;
-        if request.pending.is_some() || request.forward.is_some() || request.resume.is_some() {
+        if !matches!(request.transfer, Transfer::Call(None)) {
             return Err(UNSUPPORTED);
         }
         if let Some((program, key)) = request.compiled.pop() {
@@ -2275,7 +2357,48 @@ impl Task<'_> {
         let library = self.library.ok_or(UNSUPPORTED)?;
         // Direct register calls need no Invocation until an observable
         // boundary. Match the registered native identity, never a key name.
-        if (code == library.array_push || code == library.array_pop || code == library.array_next)
+        if !cfg!(feature = "disable-conversion-dispatch")
+            && (code == library.number_conversion || code == library.bigint_conversion)
+            && ins.op == Op::Call
+            && ins.c == 1
+            && self.calls.forwarded().is_none()
+            && !self.calls.in_callback()
+            && !self.strings.has_realms()
+            && self.calls.current_effects().native_phase == 0
+            && self.calls.current_effects().saved.is_none()
+            && !self.strings.collection_due()
+        {
+            let input = self.frame.slots()[usize::from(ins.b) + 2];
+            let converted = match input {
+                Value::BigInt { .. } if code == library.number_conversion => {
+                    let value = view(&input, &self.program, &self.strings);
+                    let number = integer::reference(value)
+                        .ok_or(StorageError::Kind)?
+                        .as_number();
+                    Some(Value::Number(number))
+                }
+                Value::BigInt { .. } => Some(input),
+                Value::Number(_) | Value::Boolean(_) if code == library.bigint_conversion => {
+                    Some(convert_bigint(
+                        input,
+                        None,
+                        &self.program,
+                        &mut self.strings,
+                        &mut self.integer_work,
+                    )?)
+                }
+                _ => None,
+            };
+            if let Some(value) = converted {
+                self.calls.finish_route();
+                self.frame.slots()[usize::from(ins.a)] = value;
+                return Ok(());
+            }
+        }
+        if !cfg!(feature = "disable-array-dispatch")
+            && (code == library.array_push
+                || code == library.array_pop
+                || code == library.array_next)
             && ins.op == Op::Call
             && self.calls.forwarded().is_none()
             && !self.calls.in_callback()
@@ -2317,15 +2440,19 @@ impl Task<'_> {
                 return Ok(());
             }
         }
-        if code == library.generator_next && self.try_register_resume(ins)? {
+        if !cfg!(feature = "disable-generator-dispatch")
+            && code == library.generator_next
+            && self.try_register_resume(ins)?
+        {
             return Ok(());
         }
-        let (receiver, input) = if let Some(route) = self.calls.forwarded() {
-            (route.receiver, route.args)
+        let (receiver, input, target) = if let Some(route) = self.calls.forwarded() {
+            (route.receiver, route.args, Some(route.target))
         } else {
             (
                 self.frame.slots()[usize::from(ins.b) + 1],
                 self.direct_arguments(ins)?,
+                None,
             )
         };
         #[cfg(feature = "host-memory")]
@@ -2348,8 +2475,8 @@ impl Task<'_> {
         };
         let alternate_target = self.explicit_target(ins)?;
         let slots = self.frame.slots();
-        let callee = match self.calls.forwarded() {
-            Some(r) => r.target,
+        let callee = match target {
+            Some(h) => h,
             None => match slots[usize::from(ins.b)] {
                 Value::Object(h) => h,
                 _ => return Err(StorageError::Kind.into()),
@@ -2359,7 +2486,7 @@ impl Task<'_> {
         // active state until a suspension actually needs a snapshot.
         let before = self.calls.current_effects();
         let mut request = Invocation {
-            eval_site: if self.calls.forwarded().is_none() && !self.calls.in_callback() {
+            eval_site: if target.is_none() && !self.calls.in_callback() {
                 self.pc.checked_sub(1)
             } else {
                 None
@@ -2391,8 +2518,7 @@ impl Task<'_> {
             async_body: false,
             resume_forward: false,
             registers: slots,
-            forward: None,
-            resume: None,
+            transfer: Transfer::Call(None),
             input,
             output: before.keys,
             cursor: before.cursor,
@@ -2402,7 +2528,7 @@ impl Task<'_> {
             saved: before.saved,
             heap: &mut self.strings,
             program: &self.program,
-            literal_state: &mut self.literal_state,
+            service_state: &mut self.service_state,
             work: &mut self.integer_work,
             native_steps: &mut self.native_steps,
             global: self.calls.global,
@@ -2410,7 +2536,6 @@ impl Task<'_> {
             checking_presence: before.checking_presence,
             catch: before.catch,
             raising: None,
-            pending: None,
         };
         let step = (library.step)(&mut request);
         if matches!(step, Err(Failure::Uncaught)) {
@@ -2418,13 +2543,13 @@ impl Task<'_> {
             return Err(Failure::Uncaught);
         }
         if let Some(result) = step? {
-            if request.pending.is_some() || request.forward.is_some() || request.resume.is_some() {
+            if !matches!(request.transfer, Transfer::Call(None)) {
                 return Err(StorageError::Kind.into());
             }
             if let Some((program, key)) = request.compiled.pop() {
                 self.program.install(program, key)?;
             }
-            if let Some((service, reply)) = self.calls.finish_route() {
+            if let Some((service, reply)) = self.calls.finish_native_route(&mut self.strings) {
                 self.complete_call(ins.op, ins.a, service, reply, result);
             } else if ins.op == Op::Return && self.calls.depth() == 0 {
                 // Preserve the original script completion register.
@@ -2437,14 +2562,16 @@ impl Task<'_> {
             }
             return Ok(());
         }
-        if let Some((h, kind, value)) = request.resume {
-            if request.forward.is_some() || request.pending.is_some() || request.construct {
+        if let Transfer::Generator(h, kind, value) = request.transfer {
+            if request.construct {
                 return Err(StorageError::Kind.into());
             }
             return self.resume_generator(ins, h, kind, value);
         }
-        if let Some(next) = request.forward.filter(|_| !request.resume_forward) {
-            if request.pending.is_some() || (request.construct && next.new_target.is_none()) {
+        if let Transfer::Forward(next) = request.transfer
+            && !request.resume_forward
+        {
+            if request.construct && next.new_target.is_none() {
                 return Err(StorageError::Kind.into());
             }
             if let Some((program, key)) = request.compiled.pop() {
@@ -2455,25 +2582,43 @@ impl Task<'_> {
             self.pc -= 1;
             return Ok(());
         }
-        let before = *before;
-        let mut state = before;
-        state.prototype = request.prototype;
-        state.keys = request.output;
-        state.value = request.reply;
-        state.checking_presence = request.checking_presence;
-        state.catch = request.catch;
-        state.native_phase = request.phase;
-        state.conversion = request.conversion;
-        state.native_length = request.length;
-        state.saved = request.saved;
-        state.cursor = request.cursor;
-        let pending = request.pending;
-        let callback_route = request.forward;
-        let start_body = request.async_body;
-        if let Some((program, key)) = request.compiled.pop() {
+        // Only a failed callback entry can roll back a suspended service.
+        // Install compiled code before publishing any changes to the frame.
+        let (pending, callback_route) = match request.transfer {
+            Transfer::Call(call) => (call, None),
+            Transfer::Forward(route) => (None, Some(route)),
+            _ => return Err(StorageError::Kind.into()),
+        };
+        let rollback = pending.as_ref().map(|_| *before);
+        let compiled = request.compiled.pop();
+        let Invocation {
+            prototype,
+            output,
+            reply,
+            checking_presence,
+            catch,
+            phase,
+            conversion,
+            length,
+            saved,
+            cursor,
+            async_body: start_body,
+            ..
+        } = request;
+        if let Some((program, key)) = compiled {
             self.program.install(program, key)?;
         }
-        *self.calls.effects() = state;
+        let state = self.calls.effects();
+        state.prototype = prototype;
+        state.keys = output;
+        state.value = reply;
+        state.checking_presence = checking_presence;
+        state.catch = catch;
+        state.native_phase = phase;
+        state.conversion = conversion;
+        state.native_length = length;
+        state.saved = saved;
+        state.cursor = cursor;
         if let Some(route) = callback_route {
             if pending.is_some() || start_body || route.new_target.is_some() {
                 return Err(StorageError::Kind.into());
@@ -2501,10 +2646,10 @@ impl Task<'_> {
                 return Ok(());
             }
             if let Err(e) = self.callback(ins, invoke) {
-                if state.catch != objects::Catch::Armed
+                if catch != objects::Catch::Armed
                     || !matches!(e, Failure::Thrown(_) | Failure::Uncaught)
                 {
-                    *self.calls.effects() = before;
+                    *self.calls.effects() = rollback.expect("pending callback snapshot");
                 }
                 return Err(e);
             }
@@ -2518,7 +2663,8 @@ impl Task<'_> {
     // Only a suspended direct call keeps its instruction and native target.
     // A callback, route change or GC must go through normal dispatch.
     fn queue_service_step(&mut self, ins: Decoded, code: NonZeroU16) {
-        if self.native_steps != 0
+        if !cfg!(feature = "disable-service-reentry")
+            && self.native_steps != 0
             && ins.op == Op::Call
             && self.calls.forwarded().is_none()
             && !self.calls.in_callback()
@@ -2697,12 +2843,13 @@ impl Task<'_> {
 // The VM knows neither the compiled format nor the algorithms in the library.
 // State belongs to one immutable Program and may never retain guest handles.
 #[derive(Default)]
-pub(super) struct LiteralState {
+pub(super) struct ServiceState {
+    pub(super) read_key: Vec<u16>,
     data: Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>,
     metered_hits: bool,
 }
 
-impl LiteralState {
+impl ServiceState {
     fn get<S: Default + Send + Sync + 'static>(&mut self) -> Result<&mut S, StorageError> {
         if self.data.is_none() {
             // Stable Rust has fallible Vec allocation. A one-element array
@@ -2721,5 +2868,37 @@ impl LiteralState {
             .and_then(|v| v.downcast_mut::<[S; 1]>())
             .map(|v| &mut v[0])
             .ok_or(StorageError::Kind)
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn transfers_share_storage_and_preserve_conflicts() {
+        assert!(
+            size_of::<Transfer>()
+                < size_of::<Option<objects::Invoke>>()
+                    + size_of::<Option<Forward>>()
+                    + size_of::<Option<(Handle, Resume, Slot)>>()
+        );
+        let mut heap = Heap::new(4096);
+        let method = heap.object().unwrap();
+        let invoke = objects::Invoke {
+            method,
+            argument: objects::Argument::Get(Value::Null),
+        };
+        let mut step = Transfer::Call(None);
+        *step.callback() = Some(invoke);
+        assert!(step.has_callback());
+        step.schedule(Transfer::Generator(method, Resume::Next, Value::Null));
+        assert!(matches!(step, Transfer::Conflict(_)));
+
+        let mut step = Transfer::Call(None);
+        step.schedule(Transfer::Generator(method, Resume::Return, Value::Null));
+        assert!(matches!(step, Transfer::Generator(_, Resume::Return, _)));
+        *step.callback() = Some(invoke);
+        assert!(matches!(step, Transfer::Conflict(_)));
     }
 }

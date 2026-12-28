@@ -136,9 +136,9 @@ impl Element {
         match value {
             Value::Number(n) => self.number_bits(n),
             Value::BigInt { negative, words } if self.bigint() => {
-                let n = match words {
-                    PayloadKey::Empty => 0,
-                    PayloadKey::Small([lo, hi]) => u64::from(lo) | (u64::from(hi) << 32),
+                let n = match words.kind() {
+                    crate::PayloadKind::Empty => 0,
+                    crate::PayloadKind::Small([lo, hi]) => u64::from(lo) | (u64::from(hi) << 32),
                     _ => return Err(StorageError::Kind),
                 };
                 Ok(if negative { n.wrapping_neg() } else { n })

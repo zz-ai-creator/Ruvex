@@ -59,7 +59,7 @@ pub(in crate::library) fn flatten(c: &mut Invocation<'_>, op: Method, first: Slo
     let base = array_text::receiver(c)?;
     match c.phase {
         0 => {
-            scratch::begin(c, base)?;
+            scratch::frame::begin(c, base, LIMIT + 1)?;
             save(c, SOURCE, Value::Object(base))?;
             save(c, PARENT, Value::Undefined)?;
             put(c, POSITION, 0)?;

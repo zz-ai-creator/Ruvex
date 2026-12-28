@@ -90,8 +90,8 @@ pub(in crate::library) fn create(c: &mut Invocation<'_>, pattern: Slot) -> Step 
                 if !prototype(c)? {
                     return Ok(None);
                 }
-                let raw = match key {
-                    PayloadKey::Dynamic(raw) => raw,
+                let raw = match key.kind() {
+                    ruvex_heap::PayloadKind::Dynamic(raw) => raw,
                     _ => {
                         let s = c.string_units(Value::String(key)).ok_or(UNKNOWN)?;
                         let mut buf = c.heap.buffer(s.len())?;

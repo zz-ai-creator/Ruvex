@@ -128,7 +128,7 @@ impl Task<'_> {
         let dst = usize::from(scratch);
         if self.recycle
             && self.calls.depth() == 0
-            && matches!(slots.get(dst), Some(Value::String(Key::Dynamic(_))))
+            && matches!(slots.get(dst), Some(Value::String(key)) if key.dynamic().is_some())
         {
             return;
         }
@@ -231,7 +231,7 @@ impl Task<'_> {
             && self.calls.depth() == 0
             && [key_reg, value_reg]
                 .iter()
-                .any(|&r| matches!(slots[r], Value::String(Key::Dynamic(_))))
+                .any(|&r| matches!(slots[r], Value::String(key) if key.dynamic().is_some()))
         {
             return Ok(false);
         }
@@ -272,7 +272,9 @@ impl Task<'_> {
                 if d.a != receiver || self.strings.collection_due() {
                     break;
                 }
-                let Value::String(Key::Literal(k)) = slots[usize::from(d.b)] else {
+                let Value::String(ruvex_heap::PayloadKind::Literal(k)) =
+                    ruvex_heap::payloads(slots[usize::from(d.b)])
+                else {
                     break;
                 };
                 let key = self.program.text(k).expect("verified name");
@@ -314,7 +316,8 @@ impl Task<'_> {
             else {
                 break;
             };
-            if let Value::String(Key::Dynamic(old)) = slots[dst]
+            if let Value::String(key) = slots[dst]
+                && let Some(old) = key.dynamic()
                 && self.recycle
                 && self.calls.depth() == 0
             {
@@ -342,10 +345,14 @@ impl Task<'_> {
             Op::RegExpLiteral => Creation::RegExp(ins.bc()),
             Op::NewObject => Creation::Record,
             Op::NewArray => Creation::Array,
+            // Standalone literal dispatch bypasses the general property frame.
+            // Batching and the heap representation have independent controls.
+            Op::Define if cfg!(feature = "disable-literal-dispatch") => return Ok(None),
             Op::Define => {
-                let (Value::Object(h), Value::String(Key::Literal(k))) =
-                    (slots[usize::from(ins.a)], slots[usize::from(ins.b)])
-                else {
+                let (Value::Object(h), Value::String(ruvex_heap::PayloadKind::Literal(k))) = (
+                    slots[usize::from(ins.a)],
+                    ruvex_heap::payloads(slots[usize::from(ins.b)]),
+                ) else {
                     return Ok(None);
                 };
                 if self.calls.global == Some(h) || self.strings.is_proxy(h)? {

@@ -22,15 +22,46 @@ impl<V> Properties<V> {
         &self,
         range: core::ops::Range<usize>,
     ) -> Option<impl DoubleEndedIterator<Item = &V> + Clone> {
-        let super::Entries::Numeric(v, length, _) = &self.entries else {
-            return None;
-        };
-        if v.len() != *length as usize {
+        if range.start > range.end || range.end > self.dense_length()? {
             return None;
         }
-        Some(v.get(range)?.iter().map(|e| &e.data.value))
+        Some(range.map(|i| &self.entries.data(i).expect("dense range").value))
     }
 
+    /// Consume unreachable indexed storage and restore every array flag.
+    /// No values, descriptors or sparse length survive this transfer.
+    pub fn into_empty_array(self) -> Option<Self> {
+        if let super::Entries::Dense(mut values, ..) = self.entries {
+            if values.capacity() == 0 {
+                return None;
+            }
+            values.clear();
+            let mut fresh = Self::contiguous_array();
+            if let super::Entries::Dense(v, ..) = &mut fresh.entries {
+                *v = values;
+            }
+            return Some(fresh);
+        }
+        let super::Entries::Numeric(mut values, ..) = self.entries else {
+            return None;
+        };
+        if values.capacity() == 0 {
+            return None;
+        }
+        values.clear();
+        let mut fresh = Self::array();
+        let super::Entries::Numeric(target, ..) = &mut fresh.entries else {
+            unreachable!()
+        };
+        *target = values;
+        Some(fresh)
+    }
+
+    pub fn contiguous_array() -> Self {
+        let mut a = Self::array();
+        a.entries = super::Entries::Dense(alloc::vec::Vec::new(), 0, a.entries.flags());
+        a
+    }
     pub fn array() -> Self {
         Self {
             entries: super::Entries::Numeric(
@@ -87,6 +118,19 @@ impl<V> Properties<V> {
         end: u32,
         mut update: impl FnMut(&mut V) -> bool,
     ) -> u32 {
+        if let super::Entries::Dense(v, length, _) = &mut self.entries {
+            if v.len() != *length as usize || start >= end || end > *length {
+                return 0;
+            }
+            let mut count = 0;
+            for data in &mut v[start as usize..end as usize] {
+                if !data.attributes.writable || !update(&mut data.value) {
+                    break;
+                }
+                count += 1;
+            }
+            return count;
+        }
         let super::Entries::Numeric(v, length, _) = &mut self.entries else {
             return 0;
         };
@@ -130,6 +174,27 @@ impl<V> Properties<V> {
     where
         V: Copy,
     {
+        if let super::Entries::Dense(v, length, flags) = &mut self.entries {
+            let end = start.checked_add(u32::try_from(values.len()).ok()?)?;
+            if values.is_empty()
+                || *length != start
+                || v.len() != start as usize
+                || !flags.extensible
+                || flags.length_writable != Some(true)
+                || index_bytes(end - 1) > super::INDEX_UNITS * 2
+            {
+                return None;
+            }
+            let (bytes, cost) = Self::range_cost(start, end)?;
+            if !admit(cost) {
+                return None;
+            }
+            v.try_reserve(values.len()).ok()?;
+            v.extend(values.iter().copied().map(Data::ordinary));
+            *length = end;
+            self.key_bytes += bytes;
+            return Some(cost);
+        }
         let super::Entries::Numeric(v, length, flags) = &mut self.entries else {
             return None;
         };
@@ -174,6 +239,40 @@ impl<V> Properties<V> {
     where
         V: Copy,
     {
+        if let super::Entries::Dense(v, length, flags) = &mut self.entries {
+            if !flags.extensible
+                || start >= end
+                || end > *length
+                || v.len() > start as usize
+                || index_bytes(end - 1) > super::INDEX_UNITS * 2
+            {
+                return None;
+            }
+            let (bytes, cost) = Self::range_cost(start, end)?;
+            if !admit(cost) {
+                return None;
+            }
+            let count = (end - start) as usize;
+            if v.len() == start as usize {
+                if end == *length && count >= (v.len() >> 3).max(4) {
+                    v.try_reserve_exact(count).ok()?;
+                } else {
+                    v.try_reserve(count).ok()?;
+                }
+                v.resize(end as usize, Data::ordinary(value));
+            } else {
+                self.entries.materialize_indices(count).ok()?;
+                let super::Entries::Numeric(v, ..) = &mut self.entries else {
+                    unreachable!()
+                };
+                v.extend((start..end).map(|index| super::entries::Numeric {
+                    index,
+                    data: Data::ordinary(value),
+                }));
+            }
+            self.key_bytes += bytes;
+            return Some(cost);
+        }
         let super::Entries::Numeric(v, length, flags) = &mut self.entries else {
             return None;
         };
@@ -234,7 +333,21 @@ impl<V> Properties<V> {
             return Ok(false);
         }
         let bytes = index_bytes(index);
-        if bytes <= super::INDEX_UNITS * size_of::<u16>()
+        if !cfg!(feature = "disable-index-append")
+            && bytes <= super::INDEX_UNITS * 2
+            && let super::Entries::Dense(v, length, _) = &mut self.entries
+            && index >= *length
+            && index as usize == v.len()
+        {
+            admit(size_of::<super::Field<V>>() + bytes)?;
+            v.try_reserve(1)?;
+            v.push(Data::ordinary(value));
+            self.key_bytes += bytes;
+            *length = index + 1;
+            return Ok(true);
+        }
+        if !cfg!(feature = "disable-index-append")
+            && bytes <= super::INDEX_UNITS * size_of::<u16>()
             && let super::Entries::Numeric(v, length, _) = &mut self.entries
             && index >= *length
         {
@@ -265,33 +378,25 @@ impl<V> Properties<V> {
             return Ok(false);
         }
         admit(size_of::<super::Field<V>>() + bytes)?;
-        if bytes <= super::INDEX_UNITS * size_of::<u16>()
-            && let super::Entries::Numeric(v, ..) = &mut self.entries
-        {
-            super::entries::Numeric::reserve_one(v)?;
-            v.insert(
+        self.insert_at(
+            super::Vacancy::Ordered {
                 at,
-                super::entries::Numeric {
-                    index,
-                    data: Data::ordinary(value),
-                },
-            );
-            self.key_bytes += bytes;
-            return Ok(true);
-        }
-        let digits = super::FieldName::index(index);
-        let key = super::Name::from_key(alloc::borrow::Cow::Borrowed(&digits), Some(index))?;
-        self.entries.insert(at, key, Data::ordinary(value))?;
-        self.key_bytes += bytes;
-        self.entries
-            .set_length(self.entries.length().max(index + 1));
+                index: Some(index),
+            },
+            bytes,
+            Data::ordinary(value),
+            || {
+                let digits = super::FieldName::index(index);
+                super::Name::from_key(alloc::borrow::Cow::Borrowed(&digits), Some(index))
+            },
+        )?;
         Ok(true)
     }
 
     /// Length follows every index, preceding every ordinary name.
     pub fn length_position(&self) -> Option<usize> {
         self.entries.flags().length_writable?;
-        Some(self.index_bound(u32::MAX))
+        Some(self.entries.index_count())
     }
     /// Charge one step per occupied index and move trailing names at most once.
     /// Completion and rejection remain observable on the next resize step.
@@ -304,7 +409,8 @@ impl<V> Properties<V> {
         }
         // Numeric tables have at most nine digits per key. For a
         // dense prefix, each power of ten adds one unit to every later key.
-        if self.entries.flags().kind == super::entries::Kind::ConfigurableArray
+        if !cfg!(feature = "disable-dense-truncate")
+            && self.entries.flags().kind == super::entries::Kind::ConfigurableArray
             && let Some(end) = self.dense_length()
         {
             let start = (target as usize)
@@ -324,8 +430,9 @@ impl<V> Properties<V> {
             self.entries.set_length(start as u32);
             return (end - start) as u64;
         }
-        let end = self.index_bound(u32::MAX);
+        let end = self.entries.index_count();
         let mut start = end;
+        let mut length = self.entries.length();
         let floor = end.saturating_sub(usize::try_from(limit).unwrap_or(usize::MAX));
         while start > floor {
             let field = self.entries.data(start - 1).unwrap();
@@ -334,11 +441,12 @@ impl<V> Properties<V> {
                 break;
             }
             self.key_bytes -= index_bytes(index);
-            self.entries.set_length(index);
+            length = index;
             start -= 1;
         }
         if start != end {
             self.entries.remove_range(start, end);
+            self.entries.set_length(length);
         }
         (end - start) as u64
     }
@@ -352,7 +460,7 @@ impl<V> Properties<V> {
             Some(true) => {}
         }
         if target < self.entries.length() {
-            let end = self.index_bound(u32::MAX);
+            let end = self.entries.index_count();
             if let Some(i) = end.checked_sub(1) {
                 let field = self.entries.data(i).unwrap();
                 let index = self.entries.index(i).expect("index prefix");
@@ -792,5 +900,77 @@ mod tests {
         assert!(!a.delete(&[57]));
         assert!(a.delete(&[50]));
         assert_eq!(a.length().unwrap().value, 10);
+    }
+}
+
+#[cfg(test)]
+mod contiguous_tests {
+    use super::*;
+    use alloc::collections::TryReserveError;
+    #[test]
+    fn implicit_indices_survive_failed_writes_and_promote_on_middle_delete() {
+        let mut a = Properties::contiguous_array();
+        let mut reference = Properties::array();
+        for p in [&mut a, &mut reference] {
+            p.append_dense(0, &[10u64, 11, 12, 13], |_| true).unwrap();
+            assert_eq!(p.append_dense(4, &[14], |_| false), None);
+            assert!(p.try_delete(&[51]).unwrap());
+        }
+        assert!(matches!(a.entries, crate::Entries::Dense(..)));
+        assert!(a.field_capacity_bytes() < reference.field_capacity_bytes());
+        for p in [&mut a, &mut reference] {
+            assert!(p.try_delete(&[49]).unwrap());
+            assert!(p.indexed(1).is_none());
+            assert_eq!(p.indexed(2).unwrap().value, 12);
+            p.insert_index_checked(1, 11, |_| Ok::<_, TryReserveError>(()))
+                .unwrap();
+            assert_eq!(p.dense_length(), None);
+            assert_eq!(p.length().unwrap().value, 4);
+            p.insert_index_checked(3, 13, |_| Ok::<_, TryReserveError>(()))
+                .unwrap();
+            assert_eq!(p.dense_length(), Some(4));
+            assert_eq!(p.indexed(1).unwrap().value, 11);
+            p.insert_index_checked(900, 9, |_| Ok::<_, TryReserveError>(()))
+                .unwrap();
+        }
+        assert_eq!(a.bytes(), reference.bytes());
+        assert_eq!(a.length(), reference.length());
+        assert_eq!(a.indexed(900), reference.indexed(900));
+    }
+    #[test]
+    fn descriptors_and_keys_match_through_sparse_promotion() {
+        let mut a = Properties::contiguous_array();
+        let mut b = Properties::array();
+        for p in [&mut a, &mut b] {
+            assert_eq!(p.resize_step(128, true), Resize::Complete(true));
+            p.fill_absent_tail(0, 112, 7, |_| true).unwrap();
+            p.fill_absent_tail(117, 128, 8, |_| true).unwrap();
+            p.try_delete(&[49, 48]).unwrap();
+            p.insert_index_checked(115, 9, |_| Ok::<_, TryReserveError>(()))
+                .unwrap();
+            p.remove_index_tail(60, 40);
+        }
+        assert_eq!(a.length(), b.length());
+        assert_eq!(a.bytes(), b.bytes());
+        for i in 0..128 {
+            assert_eq!(a.indexed(i), b.indexed(i));
+        }
+        assert!(a.keys().zip(b.keys()).all(|(l, r)| *l == *r));
+    }
+    #[test]
+    fn compact_names_promote_without_losing_properties() {
+        let mut p = Properties::default();
+        for i in 0..4 {
+            p.define_literal_checked(&[97 + i], [i as u64; 3], |_| Ok::<_, TryReserveError>(()))
+                .unwrap();
+        }
+        assert!(matches!(p.entries, crate::Entries::Tiny(..)));
+        p.define_literal_checked(&[100, 101, 102, 103], [8; 3], |_| {
+            Ok::<_, TryReserveError>(())
+        })
+        .unwrap();
+        for i in 0..4 {
+            assert_eq!(p.get(&[97 + i]).unwrap().value, [i as u64; 3]);
+        }
     }
 }

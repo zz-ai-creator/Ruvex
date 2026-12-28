@@ -47,9 +47,9 @@ pub(super) fn step(
         ] {
             // A retry after a collection may encounter a committed first half.
             if heap.direct_index(array, index as u32)?.is_none() {
-                heap.define_initial(
+                heap.define_initial_key(
                     array,
-                    calls::argument_key(index as u32)?,
+                    alloc::borrow::Cow::Borrowed(&ruvex_heap::FieldName::index(index as u32)),
                     Data {
                         value: item,
                         attributes: fixed,

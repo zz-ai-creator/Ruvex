@@ -780,7 +780,8 @@ fn link_units<'s>(
                 } else {
                     0
                 });
-        let slots = if let Some(f) = function
+        let slots = if !cfg!(feature = "disable-record-replacement")
+            && let Some(f) = function
             && !f.generator
             && !f.asynchronous
             && !f.kind.constructor()

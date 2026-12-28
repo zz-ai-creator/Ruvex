@@ -339,7 +339,14 @@ fn an_implicit_constructor_can_reuse_the_callers_arguments() {
         assert_eq!(task.resume(&mut 10000), Progress::Done(Value::Number(42.)));
         task.heap_stats().allocations
     }
-    assert_eq!(allocations("A"), allocations("B"));
+    // The ordinary derived body allocates its environment and rest array
+    // for every invocation. Direct forwarding reuses the input registers.
+    let extra = if cfg!(feature = "disable-base-forwarding") {
+        2 * 64
+    } else {
+        0
+    };
+    assert_eq!(allocations("A") + extra, allocations("B"));
 }
 
 #[test]

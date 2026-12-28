@@ -31,7 +31,7 @@ Median ns per checked script evaluation, lower is faster. The baseline predates 
 
 ### Targets and stable wins
 
-Prioritize per-case wins against Boa, pursue parity across all QuickJS-NG workloads and track V8 as an aspirational reference. For the baseline above, a stable win requires a median paired time ratio below 1 and at least 12 faster rounds out of 16. Pass `--candidate` followed by the Ruvex executable stem to the report checker to list outstanding cases.
+Use the [core optimization policy](evaluation.md#core-optimization-policy) to assess changes. Track gaps to Boa, QuickJS-NG and V8 by workload. Per-case wins carry no minimum quota. For the baseline above, a stable win requires a median paired time ratio below 1 and at least 12 faster rounds out of 16. Pass `--candidate` followed by the Ruvex executable stem to the report checker to list outstanding cases.
 
 | Reference | Basic | Composite | Boa-derived | Total |
 |---|---:|---:|---:|---:|

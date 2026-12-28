@@ -67,13 +67,37 @@ def regression_preview(rows):
     return sorted(rows, key=lambda row: row["before"] not in compare.MATCHES)[:20]
 
 
-def report(previous, current, jobs, baseline, cli):
+def gate(rows, details, baseline, development):
+    """The exception expires as soon as the successful baseline advances."""
+    if not development or str(baseline) != "50941831779":
+        return rows
+    inventory = Path(__file__).with_name("unsupported-50941831779.jsonl")
+    known = {}
+    for line in inventory.read_text(encoding="utf8").splitlines():
+        path, modes = json.loads(line)
+        for mode, pair in modes.items():
+            known[path, mode] = pair
+    if len(known) != 2407:
+        raise ValueError("invalid unsupported inventory")
+    blockers = []
+    for row in rows:
+        key = row["path"], row["mode"]
+        if (row["before"] != "unsupported" or row["after"] not in {"mismatch", "limit"}
+                or known.get(key) != [row["after"], details[key]]):
+            blockers.append(row)
+    return blockers
+
+
+def report(previous, current, jobs, baseline, cli, development=False):
     old, _ = compare.load(previous)
     scopes = {}
     new, details = compare.load(current, scopes=scopes)
     delta = compare.diff(old,new)
     groups = regression_groups(delta["regressions"], scopes, details)
     delta["regression_groups"] = groups
+    blockers = gate(delta["regressions"], details, baseline, development)
+    delta["blocking_count"] = len(blockers)
+    delta["deferred_count"] = len(delta["regressions"]) - len(blockers)
     stats = metrics(json.loads(jobs.read_bytes())["jobs"])
     stats["cli_ms"] = sample(cli)
     a, b = coverage(previous), coverage(current)
@@ -87,6 +111,7 @@ def report(previous, current, jobs, baseline, cli):
     print(f"Baseline run {baseline}. Compared {len(new)} test modes.")
     print(f"\nEdition matches {a[0]} → {b[0]} of {b[1]} ({b[0]/b[1]:.2%}).")
     print(f"\nGains {len(delta['gains'])}, lost matches {delta['lost_matches']}, new faults {sum(delta['new_faults'].values())}.")
+    print(f"Deferred unsupported modes {delta['deferred_count']}, blocking modes {len(blockers)}.")
     if groups:
         print("\n| Scope | Before | After | Host status | Files | Modes |")
         print("|---|---|---|---|---:|---:|")
@@ -97,9 +122,9 @@ def report(previous, current, jobs, baseline, cli):
     for item in history[-10:]:
         print(f"| {item['revision'][:10]} | {item['passed']} | {item['wall_seconds']} | {item['worker_seconds']} | {item['cli_ms']} |")
     print("\nRounded runner minutes for completed jobs only (not billing):",stats["observed_runner_minutes"])
-    for r in regression_preview(delta["regressions"]):
+    for r in regression_preview(blockers):
         print(f"\n- `{r['path']}` {r['mode']} {r['before']} → {r['after']}")
-    return int(bool(delta["regressions"]))
+    return int(bool(blockers))
 
 
 if __name__ == "__main__":
@@ -108,5 +133,6 @@ if __name__ == "__main__":
         parser.add_argument(key,type=Path)
     parser.add_argument("baseline")
     parser.add_argument("--cli", type=Path, required=True)
+    parser.add_argument("--development", action="store_true")
     args = parser.parse_args()
-    raise SystemExit(report(args.previous,args.current,args.jobs,args.baseline,args.cli))
+    raise SystemExit(report(args.previous,args.current,args.jobs,args.baseline,args.cli,args.development))

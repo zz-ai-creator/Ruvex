@@ -33,6 +33,7 @@ name = "ruvex-measure"
 version = "0.1.0"
 dependencies = [
  "ruvex-bytecode",
+ "ruvex-heap",
  "ruvex-value",
  "ruvex-vm",
 ]

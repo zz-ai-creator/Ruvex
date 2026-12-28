@@ -8,6 +8,9 @@ edition = "2024"
 version = "0.1.0"
 publish = false
 
+[features]
+dispatch-profile = ["ruvex-engine/dispatch-profile"]
+
 [dependencies]
 ruvex-heap = { path = "../../../crates/heap", default-features = false }
 ruvex-engine = { path = "../../../crates/engine", default-features = false, features = ["host-memory"] }
@@ -19,3 +22,7 @@ ruvex-image = { path = "../../../crates/image", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[example]]
+name = "call_profile"
+required-features = ["dispatch-profile"]

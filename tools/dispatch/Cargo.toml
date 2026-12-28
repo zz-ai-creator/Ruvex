@@ -8,6 +8,9 @@ edition = "2024"
 version = "0.1.0"
 publish = false
 
+[features]
+snapshot-profile = ["ruvex-engine/snapshot-profile"]
+
 [dependencies]
 ruvex-engine = { path = "../../crates/engine", default-features = false }
 

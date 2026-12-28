@@ -1,7 +1,9 @@
 mod common;
 use rquickjs_sys::*;
 fn main() {
-    let (s, v) = common::input();
+    common::serve(execute);
+}
+fn execute(s: String, v: f64) {
     let src = std::ffi::CString::new(s).unwrap();
     // SAFETY: one thread owns the runtime. Keep the source and context
     // alive through all evaluations. Each run consumes a duplicate.

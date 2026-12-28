@@ -397,3 +397,478 @@ registrations and out-of-order settlements after a 1,024-request warmup.
 Collection runs between batches outside the timer. Divide elapsed nanoseconds
 by the request count. The retained byte count covers the reusable request
 table only. This probe excludes JS execution, C callbacks, I/O and scheduling.
+
+### Test262 development baseline
+
+Only pushes to `master_dev` compared with successful run 50941831779 may
+defer the 2,407 previously unsupported modes observed in run 51428894769.
+The inventory matches the exact test path, mode, outcome and host status.
+Lost matches and unexpected faults still block acceptance. Deferred cases
+remain in the ledger, coverage denominator and diagnostic replay.
+The exception expires when the successful baseline advances. Remove the
+inventory and development switch then. Run the comparison without
+`--development` for strict checks against the original baseline.
+
+### Native heap diagnostics
+
+Run on an idle host with a repository-local Cargo target directory.
+Use the platform executable suffix where required.
+
+```sh
+cargo build --manifest-path tools/measurement/Cargo.toml --locked --offline --release
+python -B tools/op_native.py target/release/ruvex-measure
+```
+
+Two warmup processes precede 16 measured processes alternating forward and
+reverse case order. Each case starts with an empty heap. The timer covers
+allocation, tracing with half of the handles rooted, collecting with no roots,
+and refilling the same heap in separate intervals. The tool verifies retained
+payloads outside timed regions and checks that the refill reuses arena slots.
+A dense case includes 16 numeric stores per buffer. Array and object cases
+use empty containers. Text lengths are UTF-16 units and integers use four limbs.
+
+The JSON receipt contains raw nanoseconds, medians, the executable digest
+and engine accounting for each size. Heap charges exclude host allocations
+such as the root vector. Zero live bytes can coexist with retained arena
+capacity. Refill timing includes warm allocator and cache effects. Compare
+these measurements separately from process memory and JavaScript throughput.
+
+For an allocation change, save the previous measurement binary before
+rebuilding with the same toolchain, profile and disabled shortcut features.
+Pass the previous executable as `--baseline` and the candidate as the positional
+argument. Append `--validation` for aggregate holdout timings. The native probe
+links the heap and VM directly. Enable the corresponding dependency features
+in both builds and record the feature list alongside the receipts.
+
+The paired probe alternates executable order (AB, BA, BA, AB) while reversing
+case order every other round. A is the baseline. Both binaries must agree on
+all accounting counters, including warmups. Use separate single runs to
+investigate intentional accounting changes. Sample arrays list the baseline
+first. Ratios divide candidate time by baseline time within each round.
+A win requires 12 of 16 faster rounds and a median ratio below one.
+A regression requires 12 slower rounds and a median ratio above 1.05.
+Any zero duration leaves that interval unscored.
+
+Use `--scopes` for lexical environments with 0, 1, 8 and 32 local cells.
+Each width runs in a separate process so one size class cannot warm the
+allocator for another. The normal counts are 64, 1,024 and 16,384 environments.
+The validation run uses 2,054 environments and retains alternating handles.
+Creation, collection with half the roots, full release and refill are timed
+separately. Heap bytes and allocation counts describe logical entries, not
+system allocator calls. A parent stored inside its arena entry still pays
+the full binding charge and is traced like the first slot of a directory.
+Use the closure and tail-call probes to measure the cost of linked parents
+and argument transfer separately from this parentless storage test.
+
+Use `--fields` to measure object allocation with initial property definitions.
+The nine cases cross 4, 32 and 128 fields with named, numeric and mixed keys.
+Each timed interval starts with prepared UTF-16 spellings and creates 256
+objects. The probe checks the surviving descriptors after collection outside
+the timer. The validation workload uses 514 objects, descending insertion
+order and strided survivors. Both modes support `--baseline`. Initial definitions
+reject duplicate properties. These results do not measure general JS literal
+creation or assignment to existing properties.
+
+### VM dispatch coverage
+
+Build the host twice using separate target directories. Use the same pinned
+Test262 archive and index as the conformance job. Add the executable suffix
+required by the host platform.
+
+```sh
+cargo build --locked --offline --release --manifest-path tools/conformance/host/Cargo.toml --target-dir target/control
+cargo build --locked --offline --release --manifest-path tools/conformance/host/Cargo.toml --target-dir target/profile --features dispatch-profile
+python -B tools/conformance/dispatch.py target/profile/release/ruvex-conformance target/work/input/tests.tar.gz target/work/input/index/cases.jsonl --reference target/control/release/ruvex-conformance --partition 0 64 --require-all
+```
+
+The diagnostic build counts dispatcher entries per task after the harness.
+The normal profile can fold adjacent instructions into one entry. The
+single-word profile resumes with one unit of fuel at a time, preserving
+the total allowance. It constrains lookahead without disabling all native
+optimizations. Neither profile provides production timing. The ordinary
+control must agree with the normal profile on status and offset, and with
+the single-word profile on status. Only matched executions contribute
+witnesses. The first partition also runs independent assertion scripts,
+reported separately from Test262. Instruction coverage does not establish
+branch coverage or ECMAScript conformance. The default VM has no counter
+fields or dispatch increments.
+
+### JavaScript operation suites
+
+Select one suite with `--suite` on `tools/op_baseline.py` or
+`tools/op_resident.py`. Each suite pins its own sources, order and answers.
+
+| Suite | Scored cases | Controls | Scope |
+| --- | ---: | ---: | --- |
+| frozen (default) | 33 | 3 | Original fixed scorecard |
+| primitives | 48 | 0 | Primitive conversions, numeric edge cases, UTF-16, arrays, properties and calls |
+| conversion | 10 | 0 | Numeric identity calls, signed and wide integer conversions, binary64 rounding |
+| division | 10 | 0 | BigInt quotient and remainder, signs, power-of-two and multi-limb operands |
+| boa | 3 | 0 | External string concatenation, prototype chain and property access scripts |
+| combined | 8 | 0 | Mixed numeric, record, event, parser, array, class and call workloads |
+| decimal | 5 | 0 | Number formatting for positive and negative fractions, small integers and both exponent directions |
+| callbacks | 12 | 0 | Native filters, guest reductions and strict tail calls at sizes 4, 16 and 64 |
+| arguments | 32 | 0 | Direct and bound calls, fixed and spread inputs, formal parameters and arguments objects |
+| lookup | 12 | 0 | Named and indexed reads, inheritance, global bindings and mixed workloads |
+| writes | 12 | 0 | Property writes, dynamic keys and shared upper-level controls |
+| fallback | 12 | 0 | Missing name and integer reads with plain and custom prototypes |
+| scaling | 18 | 0 | Six array stages at input sizes 4, 16 and 64 |
+| holdout | 6 | 0 | Independent validation only |
+| builtins | 32 | 0 | JSON, collections, iteration, descriptors, strings, regular expressions and functions |
+
+The arguments suite supplies a leading value and 1, 8, 32 or 128 additional
+values. Each size crosses three independent choices. The first value is
+passed directly or bound, the remaining values are written explicitly or
+spread, and the function reads the endpoints through formal parameters
+or `arguments`. All eight combinations prepare the same array at each size.
+Compare matched combinations within a size. Timings include setup and cannot
+be attributed to a single VM instruction.
+
+Measure each complete script including setup and result checks. The fixed
+operation groups use 32 loop iterations. Arguments, combined, lookup, writes, fallback, scaling and holdout scripts
+have individual work sizes and report a null shared iteration count. Each
+supplemental suite requires build receipts. Supply the candidate, QuickJS-NG,
+Boa and V8 adapters in that order, optionally followed by a frozen candidate
+for isolated comparison. The isolated runner rotates engines over 16 paired
+rounds and creates eight two-round directories. Reverify with the same
+suite, adapter stems and all eight directories after `--verify`. Resident
+runs are diagnostic only. Keep denominators separate across suites and
+never mix resident requests with independent-process measurements.
+
+Use the same `--suite` option on `tools/op_history.py` and
+`tools/op_incremental.py`. Each suite has an isolated evidence database,
+retest schedule and sample rotation. The legacy default database stays
+associated with the frozen suite. Imported results cannot extend a pass streak.
+
+To inspect two runs, use
+`python -B tools/op_trend.py PREVIOUS CURRENT --suite primitives`.
+Both directories must contain complete, verifiable trial data with the same
+reference binaries, environment and suite. This report compares independent
+session medians. Only the within-session candidate versus frozen binary
+pairs determine regressions. RSS describes the adapter process.
+
+The combined suite reuses the indicated general scripts. Report it separately
+and never count the same script twice in a pooled score. The holdout uses
+distinct validation scripts and reference results. Use a full isolated run
+after selecting a candidate. Do not train or tune against holdout results.
+
+The fallback suite holds the expected result at 200 missing reads per script.
+Plain receivers occupy 0, 5, 50, 95 or 100 percent of the input. The two
+half-and-half cases compare clustered and alternating order. These are input
+fractions, not measured internal hit rates. Compare each case with its paired
+baseline. Differences between cases include prototype traversal and setup.
+Attribution to an individual guard requires a separate disabled-guard build.
+
+Use `python -B tools/op_scale.py DIRECTORY` on a verified scaling run.
+Each point includes setup and checksum. The literal, factory and filter cases
+use the original input length. Map and reduce use its odd half. Pipeline
+times cover all stages in a single script. Standalone stage times do not
+add up to pipeline time. The median log slope describes sensitivity over
+these three sizes only. It does not prove asymptotic complexity.
+
+For `--suite boa`, point `RUVEX_BOA_SCRIPTS` at the
+[Boa benchmark scripts](https://github.com/boa-dev/boa/tree/337a3668a0dc86dd401ea20906e782249a64a228/benches/scripts)
+for generation and verification. The runner checks each input digest before
+reducing the iteration count and wrapping the result. It checks the combined
+digest of the transformed scripts and answers separately. Do not pool these
+three reduced inputs with the full upstream benchmark suite.
+
+### General execution checks
+
+Apply the [P0–P6 optimization policy](evaluation.md#core-optimization-policy).
+The checks below flag reproducible regressions against the previous build.
+A diagnostic failure still needs review. External win counts carry no quota.
+
+Use ordinary Release builds and the same measurement settings. For each change
+record the shared operation, measured bottleneck, algorithmic cost, allocations
+and lookup count. Check scaling at several sizes. Prefer removing repeated work
+from all callers before adding guards. Test equivalent programs with different
+values, shapes, insertion orders and input sizes.
+
+Run `python -B tools/rvbench.py general COMBINED FALLBACK HOLDOUT` with three
+complete isolated result directories. Each must include the same fifth reference
+binary. The command verifies raw rotations and receipts, rejects mixed builds
+and fails for any case over 5% slower in the paired median with at least 12 of
+16 slower pairs. A transfer signal requires a median below parity and at least
+one stable win in each of combined and holdout. It is descriptive only.
+A clean regression check alone cannot establish an improvement. A localized
+improvement needs replication on a separate workload exercising the same
+operation. Keep external engine ratios separate from paired improvement.
+
+For a guarded change repeat the comparison with the general build as the fifth
+reference. Also compare general against its parent and the shipping candidate
+against the frozen baseline. Report these separately. Use a build-time ablation
+or separately built revisions. Verify hit and miss counts independently of
+timed builds. Include side effects, exceptions, prototypes, aliasing and
+resumption boundaries where applicable. Reject semantic differences. Check
+binary size, memory, GC and p99 separately before accepting a specialization.
+When evidence is missing, retain the general implementation pending review.
+
+#### Independent inputs and paired ablation
+
+Run `python -B tools/rvbench.py coverage` for registered script counts.
+The primary development groups are primitives, builtins, combined, and the
+union of conversion, division, fallback and scaling. The historical frozen
+scorecard is separate. Never remove cases to meet a percentage. The reserved
+groups are holdout-l2, holdout-l3, holdout and holdout-l5 respectively.
+Counts include size variants. Distinct source strings do not imply independent
+algorithm families or executed tests. Unverified layers remain open. Preserve
+all correctness tests. If a reserved input directs tuning, retire its entire
+family to development and pin fresh independent inputs before comparing again.
+
+Use `python -B tools/rvbench.py isolated OUTPUT CANDIDATE NG BOA V8 BEFORE --suite GROUP`
+for each full paired measurement. Raw trials stay local. Reserved suites
+exclude partial scheduling, resident diagnostics, priority selection and
+per-case trend output. Do not inspect their individual timing data for tuning.
+
+Run `python -B tools/rvbench.py ablation GENERAL SPECIALIZED TOTAL` with three
+directories, each containing combined, fallback and holdout subdirectories.
+Use the general build against the immediate parent, specialized against general,
+then specialized against the same parent. Keep the same reference binaries
+and environment. The check links executable hashes and rejects incomplete or
+unrelated comparisons. It requires a transfer signal for both the incremental
+and total effects and no stable regression in any arm. This is a conservative
+performance check. It does not verify the source-level scope of a change,
+semantic equivalence, memory use or tail latency. Check those independently.
+
+#### Native validation
+
+Run `python -B tools/rvbench.py native BINARY` on the release measurement
+binary. Repeat with `--validation` to retain alternate slots instead of a
+contiguous prefix at a different allocation count. Six independent payload
+cases report aggregate times and memory accounting. Use `--layout` with and
+without `--validation` for four primary register assignments and one reserved
+assignment with a different loop length. Each mode alternates execution order
+over two warmups and sixteen measured rounds. Layout timings sum all assignments
+in that group. Do not compare totals across different group sizes. Resuming
+at every word includes host reentry and budget checks. It does not measure
+a plain interpreter with specialization disabled. Layout coverage applies
+only to the numeric loop and complements the full dispatch inventory.
+
+#### Dispatcher ablation
+
+Use `python -B tools/rvbench.py build ruvex --unfused` for an isolated
+release adapter under `target/unfused/release`. The normal adapter remains
+in the default release directory. The diagnostic receipt has a separate
+fingerprint and a version suffix. It cannot replace the frozen build.
+Use separate isolated sessions with the same references and machine settings.
+Run both feature configurations through engine and VM tests.
+
+This compile-time switch disables dispatcher instruction grouping, loop
+regions, scalar call and getter shortcuts and literal batching. It retains
+normal host entry, budget accounting, compiler lowering and single-operation
+value and storage paths. It isolates dispatch fusion rather than proving that
+every optimization is disabled. Do not use it alone to authorize specialization.
+
+Run `python -B tools/rvbench.py fusion DIRECTORY --suite combined` after
+building both adapters. Use a fresh ignored output directory for each run.
+The tool checks both build fingerprints against the current sources and
+rotates the two executables over 16 pairs. A ratio below one favors the
+default configuration. This diagnostic cannot produce incremental pass
+credits or substitute for a full external comparison.
+
+Repeat the fusion measurement with `--reverse` in another directory.
+Use `python -B tools/rvbench.py fusion-review FIRST SECOND --suite combined`
+to check executable identity, workloads and actual rotation in both runs.
+The command exits nonzero when the same case exceeds the regression threshold
+in both orders. Binary bytes include the full adapter. The RSS ratio uses
+process snapshots, not peak memory, heap accounting or latency percentiles.
+
+#### General execution baseline
+
+Build with `python -B tools/rvbench.py build ruvex --disable diagnostic-general`.
+Use the adapter under `target/diagnostic-general/release` for both sides of
+an optimization comparison. Pin the same disabled feature inventory, source
+workloads and measurement settings. Refresh the control when the inventory
+changes. Incremental measurements require this configuration by default.
+Pass `--default-regression` only to check the shipping configuration separately.
+The general adapter records a digest of the registered feature groups and
+their forwarding edges in its build identity. Priority selection rejects
+default, partially unfused, untagged and stale inventories. Older reports
+remain available for historical review. This digest tracks registration,
+not whether every guard in the source has been classified. The original
+frozen adapter remains an external historical reference.
+
+#### Property access and call costs
+
+The `access` suite holds setup constant across nine loop bodies and three
+trip counts (16, 64 and 256). Run `python -B tools/dispatch_probe.py
+target/access.json RUNNER --suite access` with a diagnostic dispatch runner.
+Use `--reverse` and a fresh output for the second order. The same suite is
+available to `tools/op_baseline.py` for verified cross-engine comparisons.
+
+For each trial the report subtracts the shorter script time from the longer
+one and divides by the added iterations. It then subtracts the paired control
+slope in that trial. Each interval reports the median and median absolute
+deviation of both the slope and the contrast. Local addition is the control
+for own reads and direct calls. Computed reads, one prototype hop, misses and
+getters use own reads. Two hops use one hop, and method calls use direct calls.
+The miss includes the explicit undefined check. Controls remove common setup
+only approximately. Negative contrasts are retained. Differences can include
+bytecode selection, tiering, collection and loop costs. Use whole-script
+timings for the scorecard and the contrasts for investigation.
+
+#### Temporary key storage
+
+Use the dispatch runners with `--suite key-growth` to measure ascending,
+descending, constant and mixed key lengths at 32, 128 and 512 reads.
+Every lookup misses. Mixed lengths include keys above the retention limit.
+Keep compilation and execution separate. These scripts include array setup,
+iteration and prototype lookup, so measure buffer capacity changes separately.
+Repeat with `profile-isolated` and both orders before attributing a difference.
+
+For the four-engine `access` suite, `access_gaps` subtracts each reference
+from the candidate within each trial before estimating slopes. Positive
+values mean extra candidate time in ns per loop iteration. The `delta_ns`
+field also subtracts the matched control slope within the trial. Inspect
+both intervals and dispersion. Control effects may be negative, particularly
+when a compiler eliminates loop work. These estimates do not count as wins.
+
+Use `--suite parameter-spread` to compare fixed and spread calls with the
+same array initialization and per-iteration mutation. Only the operands of
+the call change within each pair. Spread includes iterator and list costs.
+
+Use `--suite parameters` with `profile`, `profile-isolated` or the task
+phase runner to investigate call regressions. Each script sums the first
+and last of two, four or eight arguments over 500 calls. Compare direct
+formal reads, a local array, rest parameters and both sloppy and strict
+arguments objects. Each script includes construction and invocation.
+
+Use `--suite access` with `profile-isolated` to repeat the same property
+access inputs in separate processes. The hot timer includes task creation.
+Use the task phase measurements below to separate setup from execution.
+Compare the reported peak heap bytes, allocations and instruction counts
+for every pair before attributing a timing change to lookup alone.
+
+Use `--suite symbol-suffix` with both `profile` and `profile-isolated` to
+compare first and last text hits and misses over 512 reads. The 27 cases
+place 0, 16 or 256 symbols on an ordinary object, on a prototype holding
+the text properties, or on its receiver. Compare each case to the same
+case on the other build. Setup includes symbol creation, so differences
+across counts alone cannot establish the cost of a lookup.
+
+Use `--suite symbol-write` to measure construction separately from repeated
+text lookup. Each script creates 16, 64 or 256 symbol properties and checks
+the final property after insertion, repeated overwrite, deletion or a
+rejected change to a fixed descriptor. The size sweep includes key creation.
+
+Use `--suite symbol-position` to detect lookup bias by insertion order.
+At each width (16, 64, 256) the script captures one key and reads it 512
+times. Compare first, middle, last and absent keys individually. A change
+of scan direction can improve the median while slowing earlier keys.
+
+Use `--suite symbol-delete` to check whether short deletion timings survive
+batching. Each invocation creates one set of keys and builds 32 receivers.
+Compare first, middle, last and missing keys at widths 15, 16, 17 and 64.
+The control reads the last field without deleting it. Report whole scripts
+separately since their differences include lookup and result checks.
+
+Use `--suite table-width` to reproduce named and mixed record construction
+at 16, 47, 48, 128 and 512 fields. Late-hit and miss cases include the same
+named construction followed by 256 reads. Keep the construction control
+alongside each result. Record the directory and membership filter switches
+on both builds before comparing lookup costs.
+
+Use `--suite table-mutation` for repeated deletion and reinsertion on a
+mixed object. Check numeric order, insertion order within strings and
+symbols, and the visibility of other fields. Run with both dispatch drivers.
+A faster large-table lookup alone does not establish an improvement in
+construction, mutation, memory or ordinary small-object access.
+
+For a scheduling control, repeat `profile-isolated` with `--cpu N` on
+platforms supporting process affinity through psutil. The driver restricts
+its own eligible CPU set before starting children, verifies its mask and
+records `driver_cpu`. Child inheritance depends on the platform. Keep the
+unrestricted run, compare both orders, and report any discrepancy.
+A pinned result alone cannot clear a default-scheduler regression.
+
+#### Task lifecycle measurements
+
+Run `python -B tools/rvbench.py phases OUTPUT BEFORE AFTER --suite access`
+with two matched dispatch binaries. Repeat with `--reverse` and a fresh
+output path. The other repeatable suites are `table-width`,
+`table-mutation`, `symbol-read`, `symbol-position`, `symbol-delete` and `symbol-write`. Both executions must return the expected number. Each
+trial uses a new process per binary, rotates case order, and alternates
+binary order across 16 pairs. Each case compiles once per process and
+discards three of twelve task pairs before computing trial medians.
+
+The first four columns are nanoseconds for task construction, first resume,
+restart, and second resume. Each fresh task is restarted once. Lazy realm
+work belongs to execution. Reuse includes retained state and may include
+collection. Compilation and destruction are excluded. Timer resolution
+can produce zeros for short stages. Compare paired totals rather than
+adding separate medians. Fuel is per invocation and heap peaks are
+cumulative within a task. Neither heap peak measures process RSS.
+The access suite also reports first and second execution slopes for each
+loop interval, in reference and candidate order. Use uninterrupted timing
+to confirm any change before accepting it.
+
+Use `--suite symbol-read` with both dispatch drivers to measure 256 symbol
+reads at prototype depths 0, 2 and 8. Cases include a data property, a miss,
+a receiver-sensitive getter, a proxy trap and a shadowed proxy.
+
+Use `--suite key-kind` for reads and writes using primitive property keys.
+Each case compares the converted key with its expected spelling or symbol
+identity. Include the negative zero, lone surrogate and multi-limb BigInt
+cases when changing value conversion.
+
+#### Dynamic code measurements
+
+Run `python -B tools/rvbench.py profile target/dynamic.json BEFORE AFTER --suite dynamic`
+with two diagnostic dispatch runners built with the same feature inventory.
+Run the second order with `--reverse` and a new output file. This suite covers
+direct and indirect eval, Function constructors, multiple installed units,
+closures, handlers, derived constructors, templates and separate constant pools.
+
+Use `python -B tools/rvbench.py profile-isolated target/isolated-dynamic.json BEFORE AFTER --suite dynamic`
+to start each script in a separate process. The timers exclude process
+startup. Compare both orders independently of the shared-process results.
+
+Each timed execution creates a fresh task. Compilation of the outer script is
+reported separately. Compilation and linking triggered by the script itself
+are included in execution. Stepped profiling reads the opcode at the task
+address, including installed units. Check its total against uninterrupted
+fuel consumption. Compare per-op counts, heap peaks and allocation counts
+separately from elapsed time. A persistent task keeps its dynamic code quota
+across restarts. Report quota exhaustion separately and never retry a failed
+persistent sample as a fresh task under the same measurement label.
+
+#### Heap lifetime measurements
+
+Build the diagnostic runner with
+`cargo build --release --locked --offline --manifest-path tools/dispatch/Cargo.toml --features ruvex-engine/diagnostic-general`.
+Run `ruvex-dispatch --heap` with one expected finite number, a tab and one
+single-line script per input line. The runner checks the result before reporting
+fuel, cumulative arena allocations, peak bytes, collections, reclaimed entries
+and live entries and bytes. The retained counts and traced visits come from
+one additional collection after execution. This collection is excluded from
+the execution counters. Compare matching inputs and switch inventories.
+Arena charges exclude allocator overhead and process RSS. Use separate
+processes for timings.
+
+Run `python -B tools/heap_probe.py target/heap.json REFERENCE CANDIDATE` with two
+diagnostic runner paths. The probe checks the fixed callback and array workloads
+against Node, records the runner and corpus hashes, and reports candidate minus
+reference for every changed counter. Use a new file for each comparison.
+
+To track successful snapshot buffer growth, include `snapshot-profile` in the
+feature list of both dispatch builds. The optional `snapshot_growths` field
+counts reservations that require more capacity, including initial allocation.
+It does not count allocator internals or arena handle publication. Retired
+buffers have zero initialized values. One allocation of up to 255 value slots
+can remain outside live arena charges per heap. Omit profiling from timing runs.
+
+## Mirrored engine comparisons
+
+For local optimization experiments, pass `--mirror-pairs` to
+`tools/engine_matrix.py`. Within the 16 trials, rotate the engine list once
+per pair and reverse it on the second trial. Every pair of engines runs in
+each relative order eight times, including across split trial ranges. Keep
+the initial engine order and workload list identical across shards. The
+runner records the plan in `order.json`. The report checks the actual row
+order and rejects incomplete plans or mixed schedules.
+
+The original rotation remains the default for historical comparisons and
+the existing score pipelines. Keep mirrored experiments separate from
+those receipts. Balancing relative order does not remove thermal drift,
+background load or differences in binary layout.

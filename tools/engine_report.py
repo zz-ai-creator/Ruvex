@@ -1,12 +1,47 @@
 """Verify all rounds, input identities and executable hashes before aggregation."""
 import argparse
+import hashlib
 from collections import defaultdict
 import json
-import math
+import re
 from pathlib import Path
 from statistics import median
 
 import engine_matrix
+
+
+def unique_object(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def read_hosts(path):
+    hosts = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    if not isinstance(hosts, dict) or not hosts or any(
+        not name or name == "comparisons" or name == "paired"
+        or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+        for name, digest in hosts.items()
+    ):
+        raise ValueError("invalid adapter identity")
+    return hosts
+
+
+def read_row(line):
+    row = json.loads(line, object_pairs_hook=unique_object)
+    keys = {"case", "trial", "engine", "ns", "batches", "compile_ns", "wall_ns", "rss"}
+    if (not isinstance(row, dict) or row.keys() != keys
+            or type(row["trial"]) is not int or row["trial"] not in range(16)
+            or not isinstance(row["case"], str) or not isinstance(row["engine"], str)
+            or not isinstance(row["batches"], list) or len(row["batches"]) != 7):
+        raise ValueError("unexpected record")
+    values = [*row["batches"], row["ns"], row["rss"], row["wall_ns"], row["compile_ns"]]
+    if not all(type(v) in (float, int) and 0 < v < 2**64 for v in values):
+        raise ValueError("non-positive or invalid measurement")
+    if median(row["batches"]) != row["ns"]:
+        raise ValueError("invalid batch summary")
+    return row
 
 
 def operation_costs(rows, hosts):
@@ -29,12 +64,16 @@ def operation_costs(rows, hosts):
 
 
 def summarize(fixtures, folders, paired=None, candidate=None, *, data=False,
-              serialization=False, records=False, cases=None, operations=False, typed=False, array_diagnostics=False):
+              serialization=False, records=False, cases=None, operations=False, typed=False, array_diagnostics=False, capture=None, operation_suite=None):
+    if operation_suite is not None and any((operations, typed, array_diagnostics, records, data, serialization, cases)):
+        raise ValueError("operation suite must be verified independently")
     if operations:
         if cases or data or serialization or paired or candidate or typed or array_diagnostics:
             raise ValueError("operation estimates require the complete operation suite alone")
         records = True
-    if array_diagnostics:
+    if operation_suite is not None:
+        suite = operation_suite
+    elif array_diagnostics:
         from engine_types import array_diagnostics as arrays
         suite = arrays()
     elif typed:
@@ -55,28 +94,54 @@ def summarize(fixtures, folders, paired=None, candidate=None, *, data=False,
     hosts = None
     rows = defaultdict(dict)
     checked = set()
+    schedule = None
     for folder in folders:
-        identity = json.loads((folder / "hosts.json").read_bytes())
+        identity = read_hosts(folder / "hosts.json")
         if not identity or (hosts is not None and hosts != identity):
             raise ValueError("adapter set changed")
         hosts = identity
-        with (folder / "runs.jsonl").open(encoding="utf8") as stream:
-            for item in map(json.loads, stream):
+        plan = folder / "order.json"
+        current = ("mirror-pairs", *identity) if plan.exists() else ("rotate",)
+        if schedule is not None and schedule != current:
+            raise ValueError("mixed measurement schedules")
+        schedule = current
+        ordered = None
+        if plan.exists():
+            spec = json.loads(plan.read_bytes(), object_pairs_hook=unique_object)
+            first, stop = spec["first"], spec["stop"]
+            names = spec["cases"]
+            if (spec["protocol"] != "mirror-pairs" or spec["engines"] != list(identity)
+                    or not 0 <= first < stop <= 16 or not names
+                    or len(names) != len(expected) or set(names) != set(expected)):
+                raise ValueError("invalid mirrored schedule")
+            ordered = ((trial, case, name) for trial in range(first, stop)
+                       for case in names[trial % len(names):] + names[:trial % len(names)]
+                       for name in engine_matrix.trial_order(list(identity), trial, True))
+        captured = []
+        digest = hashlib.sha256()
+        with (folder / "runs.jsonl").open("rb") as stream:
+            for line in stream:
+                if capture is not None:
+                    digest.update(line)
+                item = read_row(line)
                 case, name, trial = item["case"], item["engine"], item["trial"]
+                if ordered is not None and next(ordered, None) != (trial, case, name):
+                    raise ValueError("unexpected mirrored trial order")
                 if case not in expected or name not in hosts or trial not in range(16):
                     raise ValueError("unexpected record")
                 if trial in rows[case, name]:
                     raise ValueError("duplicate trial")
-                if len(item["batches"]) != 7 or median(item["batches"]) != item["ns"]:
-                    raise ValueError("invalid batch summary")
-                if not all(math.isfinite(v) and v > 0 for v in
-                           [*item["batches"], item["rss"], item["wall_ns"], item["compile_ns"]]):
-                    raise ValueError("non-positive or invalid measurement")
                 if (folder, case) not in checked:
                     if (folder / (case + ".js")).read_bytes() != expected[case].encode():
                         raise ValueError("script changed")
                     checked.add((folder, case))
                 rows[case, name][trial] = item
+                if capture is not None:
+                    captured.append(item)
+        if ordered is not None and next(ordered, None) is not None:
+            raise ValueError("incomplete mirrored schedule")
+        if capture is not None:
+            capture.append((identity, captured, digest.hexdigest()))
     if not hosts or set(rows) != {(case, name) for case in expected for name in hosts}:
         raise ValueError("missing adapter or workload")
     result = {}

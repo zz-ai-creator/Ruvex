@@ -40,7 +40,10 @@ jobs:
       - run: cargo test --locked --offline --workspace --release
       - run: cargo host-memory
       - run: cargo host-memory --release
+      - run: rustup component add rustfmt clippy
       - name: Build the C embedding library and stripped image
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         shell: bash
         run: |
           manifest=extensions/c-api/Cargo.toml
@@ -382,6 +385,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
       - uses: actions/download-artifact@v4
         with:
           name: provider-host
@@ -415,6 +419,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
       - uses: actions/download-artifact@v4
         with:
           pattern: provider-part-*
@@ -481,6 +486,32 @@ jobs:
           name: conformance-inputs
           path: target/work/input/
           retention-days: 1
+
+  dispatch-coverage:
+    needs: conformance-inputs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-inputs
+          path: target/work/input
+      - run: |
+          cargo test --locked --offline -p ruvex-vm --features dispatch-profile profile_counts
+          cargo build --locked --offline --release --manifest-path tools/conformance/host/Cargo.toml --features dispatch-profile --target-dir target
+          base=target/work/input
+          chmod +x "$base/ruvex-conformance"
+          result=target/work/dispatch.json
+          rc=0
+          python -B tools/conformance/dispatch.py target/release/ruvex-conformance "$base/tests.tar.gz" "$base/index/cases.jsonl" --reference "$base/ruvex-conformance" --partition 0 64 --require-all > "$result" || rc=$?
+          jq -e '{matched, supplemental, differences: (.differences | length), instructions: (.inventory | length), missing: (.profiles | map_values(.missing))}' "$result" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
   conformance:
     needs: conformance-inputs
@@ -572,7 +603,7 @@ jobs:
       - name: Gate regressions and publish trends
         run: |
           chmod +x target/release/ruvex
-          python -B tools/conformance/trend.py target/work/previous target/work/merged target/work/jobs.json "${{ steps.baseline.outputs.id }}" --cli target/release/ruvex | tee -a "$GITHUB_STEP_SUMMARY"
+          python -B tools/conformance/trend.py target/work/previous target/work/merged target/work/jobs.json "${{ steps.baseline.outputs.id }}" --cli target/release/ruvex ${{ github.event_name == 'push' && github.ref == 'refs/heads/master_dev' && '--development' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
       - name: Detect new edition limits after the trend gate
         id: diagnose
@@ -678,7 +709,7 @@ jobs:
 
   acceptance:
     if: always()
-    needs: [shipping, checks, inventory, execute-images, providers, provider-report]
+    needs: [shipping, checks, inventory, execute-images, providers, provider-report, dispatch-coverage]
     runs-on: ubuntu-latest
     steps:
       - name: Report required checks

@@ -17,7 +17,7 @@ FIXTURES = {
 }
 
 
-def workloads(fixtures):
+def core_workloads():
     yield "scalar", "6 * 7;", 42
     yield "math", "var x=1;" + "x=(x*3+7)%1009;" * 64 + "x;", 66
     yield "call", "function step(a,b){return (a*3+b)%1009;}var x=1;" + "x=step(x,7);" * 32 + "x;", 393
@@ -101,6 +101,14 @@ def workloads(fixtures):
     yield "tokenize", '(function(){let s="red:1,blue:3,green:2",n=0;for(let w of s.split(",")){let [k,v]=w.split(":");n+=k.length*Number(v)}return n})()', 25
     yield "dispatch", '(function(){let a=[x=>x+1,x=>x*3,x=>x-2],n=1;for(let i=0;i<24;i++)n=a[i%3](n);return n})()', 9841
     yield "proxy", '(function(){let obj=new Proxy({a:1},{get(t,k){return t[k]+2}}),sum=0;for(let i=0;i<16;i++)sum+=obj.a;return sum})()', 48
+
+
+def workloads(fixtures):
+    yield from core_workloads()
+    yield from boa_workloads(fixtures)
+
+
+def boa_workloads(fixtures):
     for name, (old, new, expected, digest) in FIXTURES.items():
         data = (fixtures / (name + ".js")).read_bytes().replace(b"\r\n", b"\n")
         if hashlib.sha256(data).hexdigest() != digest or data.count(old.encode()) != 1:
@@ -227,6 +235,8 @@ def main(select=select_workloads):
     parser.add_argument("--cases", nargs="+")
     parser.add_argument("--trial-range", nargs=2, type=int, default=(0, 16), metavar=("START", "STOP"),
                         help="run a half-open range of the 16 rotated trials in a separate folder")
+    parser.add_argument("--mirror-pairs", action="store_true",
+                        help="reverse each even trial's engine order on the following trial")
     args = parser.parse_args()
     first, stop = args.trial_range
     if not 0 <= first < stop <= 16:
@@ -240,26 +250,35 @@ def main(select=select_workloads):
     names = args.cases or list(cases)
     if len(names) != len(set(names)) or not set(names) <= cases.keys():
         parser.error("unknown or duplicate workload")
-    run_trials(args.output, args.adapters, cases, names, first, stop)
+    run_trials(args.output, args.adapters, cases, names, first, stop, mirror_pairs=args.mirror_pairs)
 
 
-def run_trials(output, adapters, cases, names, first, stop):
+def trial_order(paths, trial, mirror_pairs):
+    offset = (trial // 2 if mirror_pairs else trial) % len(paths)
+    order = paths[offset:] + paths[:offset]
+    return order[::-1] if mirror_pairs and trial % 2 else order
+
+
+def run_trials(output, adapters, cases, names, first, stop, *, mirror_pairs=False):
     output.mkdir(parents=True, exist_ok=False)
     paths = [p.resolve(strict=True) for p in adapters]
     if len({p.stem for p in paths}) != len(paths):
         raise ValueError("adapter names must be unique")
     hashes = {p.stem: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     (output / "hosts.json").write_text(json.dumps(hashes))
+    if mirror_pairs:
+        (output / "order.json").write_text(json.dumps(dict(
+            protocol="mirror-pairs", engines=list(hashes), first=first, stop=stop, cases=names)))
     for name in names:
         (output / (name + ".js")).write_bytes(cases[name][0].encode())
     # Include adapter startup and warmup. Leave room for process teardown.
     deadline = time.monotonic() + 280
     with (output / "runs.jsonl").open("x") as out:
         for i in range(first, stop):
+            order = trial_order(paths, i, mirror_pairs)
             start = i % len(names)
             for name in names[start:] + names[:start]:
-                j = i % len(paths)
-                for path in paths[j:] + paths[:j]:
+                for path in order:
                     source = output / (name + ".js")
                     if time.monotonic() >= deadline:
                         raise TimeoutError("batch deadline exceeded; split with --trial-range")

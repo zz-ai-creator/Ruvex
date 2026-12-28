@@ -456,9 +456,29 @@ fn execute_configured<T: AsRef<[u8]>>(
     if let Err(e) = configure(&mut task) {
         return (storage(e), 0);
     }
+    #[cfg(feature = "dispatch-profile")]
+    let single = {
+        let helpers = harness.len() + usize::from(asynchronous) + usize::from(agents.is_some());
+        task.profile_from_script(helpers.try_into().expect("bounded harness count"));
+        std::env::var_os("RUVEX_SINGLE_WORD").is_some()
+    };
     let result = loop {
         let mut fuel = SLICE;
+        #[cfg(not(feature = "dispatch-profile"))]
         let mut outcome = task.resume(&mut fuel);
+        #[cfg(feature = "dispatch-profile")]
+        let mut outcome = if single {
+            loop {
+                let mut word = 1;
+                let progress = task.resume(&mut word);
+                fuel -= 1 - word;
+                if !matches!(progress, Progress::Paused) || fuel == 0 || word != 0 {
+                    break progress;
+                }
+            }
+        } else {
+            task.resume(&mut fuel)
+        };
         if let Some(host) = &agents {
             while matches!(outcome, Progress::Paused) && fuel > 0 {
                 if let Err(e) = host.poll(&mut task) {
@@ -519,6 +539,13 @@ fn execute_configured<T: AsRef<[u8]>>(
             Progress::Object | Progress::Done(_) => ("normal", task.position()),
         };
     };
+    #[cfg(feature = "dispatch-profile")]
+    {
+        let mut stream = io::stderr().lock();
+        for (op, count) in task.dispatch_counts() {
+            write!(stream, "{op:?}={count} ").unwrap();
+        }
+    }
     if let Some(stats) = replay {
         let heap = task.heap_stats();
         stats.peak = heap.peak_bytes;
@@ -621,6 +648,8 @@ fn drive_configured(
             configure,
             &mut preflight,
         );
+        #[cfg(feature = "dispatch-profile")]
+        eprintln!("end");
         preflight.finish(harness);
         if stats.profile != Profile::Resume {
             writeln!(
@@ -1949,6 +1978,24 @@ mod tests {
             let home = { f(){ super.Array = 42 } };
             home.f.call(g);
             if (g.Array !== 42 || typeof Array !== 'function') throw 4;
+        "#;
+        assert_eq!(execute(0, script, &[]).0, "normal");
+    }
+
+    #[test]
+    fn inherited_bindings_follow_parked_globals() {
+        let script = r#"
+            var exposed = 42;
+            let g = $262.createRealm().global;
+            let other = $262.createRealm().global;
+            let child = Object.create(g);
+            if (child.Array !== g.Array || child.Array === Array) throw 1;
+            if (other.Reflect.get(child, 'Object') !== g.Object) throw 2;
+            if ('exposed' in child || g.Object.create(this).exposed !== 42) throw 3;
+            child.Array = 7;
+            if (child.Array !== 7 || !delete child.Array || child.Array !== g.Array) throw 4;
+            if (!other.Reflect.deleteProperty(g, 'Array') || 'Array' in child) throw 5;
+            if (typeof Array !== 'function' || typeof other.Array !== 'function') throw 6;
         "#;
         assert_eq!(execute(0, script, &[]).0, "normal");
     }

@@ -1,8 +1,10 @@
 mod common;
 fn main() {
-    let (src, v) = common::input();
     v8::V8::initialize_platform(v8::new_default_platform(1, false).make_shared());
     v8::V8::initialize();
+    common::serve(execute);
+}
+fn execute(src: String, v: f64) {
     let mut iso = v8::Isolate::new(Default::default());
     v8::scope!(let scope,&mut iso);
     let ctx = v8::Context::new(scope, Default::default());

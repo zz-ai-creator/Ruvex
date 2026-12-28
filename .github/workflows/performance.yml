@@ -1,0 +1,125 @@
+name: Performance
+on:
+  push:
+    branches: [master_dev]
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.*'
+      - '.cargo/**'
+      - 'rust-toolchain.toml'
+      - 'tools/engine*'
+      - 'tools/engine_adapters/**'
+      - 'tools/op_*.py'
+      - '.github/workflows/performance.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '53 4 * * 6'
+
+permissions:
+  contents: read
+concurrency:
+  group: performance-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TRIALS: ${{ github.event_name == 'pull_request' && '8' || '16' }}
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      fingerprint: ${{ steps.package.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build locked adapters
+        run: |
+          set -euo pipefail
+          python tools/engine_adapters/prepare.py
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/build"
+          for role in ruvex quickjs-ng boa v8; do
+            name=${role//-/_}
+            manifest=target/engine-adapters/$name/Cargo.toml
+            cp tools/engine_adapters/locks/$name.lock target/engine-adapters/$name/Cargo.lock
+            cargo fetch --locked --manifest-path "$manifest"
+            CARGO_TARGET_DIR="$PWD/target" python tools/op_build.py "$role"
+          done
+      - name: Check release executables
+        id: package
+        run: |
+          echo "fingerprint=$(python tools/op_ci.py fingerprint)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: op-adapters
+          overwrite: true
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            target/release/measure-ruvex
+            target/release/measure-quickjs_ng
+            target/release/measure-boa
+            target/release/measure-v8
+
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install psutil==7.0.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: op-adapters
+          path: target/release
+      - name: Run all engines on the same runner
+        env:
+          BUILD: ${{ needs.build.outputs.fingerprint }}
+          INDEX: ${{ matrix.part }}
+        run: |
+          chmod +x target/release/measure-*
+          python tools/op_ci.py run --index "$INDEX" --run "$GITHUB_RUN_ID" --build "$BUILD" --trials "$TRIALS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: op-part-${{ matrix.part }}
+          overwrite: true
+          retention-days: 3
+          if-no-files-found: error
+          path: target/parts/part-${{ matrix.part }}.json
+
+  aggregate:
+    needs: [build, measure]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: op-part-*
+          path: target/parts
+          merge-multiple: true
+      - name: Verify all parts and summarize
+        env:
+          BUILD: ${{ needs.build.outputs.fingerprint }}
+        run: |
+          python tools/op_ci.py merge --run "$GITHUB_RUN_ID" --build "$BUILD" --trials "$TRIALS" > target/scores.json
+          cat target/scores.json >> "$GITHUB_STEP_SUMMARY"

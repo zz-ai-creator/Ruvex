@@ -10,6 +10,39 @@ import engine_report
 
 
 class EngineReportTests(unittest.TestCase):
+    def test_mirror_pairs_balance_every_pair_across_shard_boundaries(self):
+        from itertools import combinations
+        for count in range(2, 9):
+            engines = list(range(count))
+            orders = [engine_matrix.trial_order(engines, i, True) for i in range(16)]
+            for a, b in combinations(engines, 2):
+                self.assertEqual(sum(o.index(a) < o.index(b) for o in orders), 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hosts = [root / name for name in ("candidate", "previous", "other")]
+            for path in hosts:
+                path.write_bytes(path.name.encode())
+            cases = {"one": ("1", 1), "two": ("2", 2)}
+            folders = []
+            with patch.object(engine_matrix, "measure", return_value=(1, [100] * 7, 1, 1)):
+                for first, stop in [(0, 7), (7, 16)]:
+                    folders.append(root / str(first))
+                    engine_matrix.run_trials(folders[-1], hosts, cases, list(cases), first, stop,
+                                             mirror_pairs=True)
+            def report():
+                return engine_report.summarize(None, folders, candidate="candidate",
+                                                operation_suite=[("one", "1", 1), ("two", "2", 2)])
+            self.assertEqual(set(report()), set(cases))
+            data = folders[1] / "runs.jsonl"
+            lines = data.read_bytes().splitlines(keepends=True)
+            lines[0], lines[1] = lines[1], lines[0]
+            data.write_bytes(b"".join(lines))
+            with self.assertRaisesRegex(ValueError, "mirrored trial order"):
+                report()
+            (folders[1] / "order.json").unlink()
+            with self.assertRaisesRegex(ValueError, "mixed measurement schedules"):
+                report()
+
     def test_operation_controls(self):
         import engine_records
 
@@ -55,6 +88,76 @@ class EngineReportTests(unittest.TestCase):
         self.assertEqual(answers["function-call"], answers["function-inline"])
         self.assertEqual(answers["array-read"], answers["control-index"])
 
+    def test_independent_operation_suites(self):
+        import op_baseline
+
+        frozen = op_baseline.workloads()
+        conversion = op_baseline.workloads("conversion")
+        self.assertEqual(len(conversion), 10)
+        self.assertTrue(all(name.startswith("convert-") for name in conversion))
+        division = op_baseline.workloads("division")
+        self.assertEqual(len(division), 10)
+        self.assertEqual(sum(k.startswith("bigint-rem-") for k in division), 5)
+        primitives = op_baseline.workloads("primitives")
+        builtins = op_baseline.workloads("builtins")
+        self.assertEqual((len(frozen), len(primitives), len(builtins)), (36, 48, 32))
+        self.assertEqual(len(set(frozen) | set(primitives) | set(builtins)), 116)
+        self.assertEqual(len({op_baseline.SUITES[k][0] for k in op_baseline.SUITES}),
+                         len(op_baseline.SUITES))
+        for key in ("number", "bigint", "null", "undefined", "symbol", "boolean",
+                    "string", "array", "object", "function"):
+            self.assertTrue(any(name.startswith(key + "-") for name in primitives))
+        for suite in (frozen, primitives, builtins, division, conversion):
+            for source, answer in suite.values():
+                self.assertIn("i<32", source)
+                self.assertIsInstance(answer, int)
+        with self.assertRaisesRegex(ValueError, "independently"):
+            engine_report.summarize(None, [], typed=True, operation_suite=[])
+
+    def test_short_suite_wraps_more_than_one_rotation(self):
+        import op_baseline as ops
+        import op_identity
+        import op_incremental
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hosts = [root / role for role in ops.ROLES]
+            for path in hosts:
+                path.write_bytes(path.name.encode())
+                record = dict(role=path.name, binary=op_identity.digest(path.read_bytes()),
+                              build="a" * 64, version="test")
+                path.with_name(path.name + ".build.json").write_text(json.dumps(record))
+            cases = ops.workloads("division")
+            folder = root / "trial"
+            with patch.object(op_identity, "environment", return_value="e" * 64), patch.object(
+                    engine_matrix, "measure", return_value=(1, [100] * 7, 1, 1)):
+                session = op_identity.start(hosts, ops.SUITES["division"][0])
+                engine_matrix.run_trials(folder, hosts, cases, list(cases), 0, 16)
+                op_identity.finish(folder, session, hosts)
+            names = [h.stem for h in hosts]
+            report = ops.verify([folder], names, suite="division")
+            self.assertEqual(report["scorecard"]["boa"]["total"], 10)
+            import copy
+            import op_trend
+            previous = copy.deepcopy(report)
+            with self.assertRaises(ValueError):
+                op_trend.trend(previous, report)
+            previous["session"]["run"] = "f" * 32
+            self.assertEqual(op_trend.trend(previous, report)["median_ratio"], 1)
+            previous["session"]["engines"][1]["build"] = "b" * 64
+            with self.assertRaises(ValueError):
+                op_trend.trend(previous, report)
+            db = sqlite3.connect(":memory:")
+            try:
+                op_incremental.record(db, [folder], names, session, 42, suite="division")
+                rows = op_incremental.recent(db)
+                self.assertEqual(set(rows[0][1]["boa"]["outcomes"]), set(cases))
+            finally:
+                db.close()
+            with self.assertRaises(ValueError):
+                ops.verify([folder], names, suite="primitives")
+
     def test_operation_baseline(self):
         import op_baseline
 
@@ -62,31 +165,144 @@ class EngineReportTests(unittest.TestCase):
         self.assertEqual(len(cases), 36)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            hosts = [root / name for name in op_baseline.ROLES]
+            hosts = [root / ("private-" + name) for name in op_baseline.ROLES]
             for host in hosts:
                 host.write_text(host.name)
             folders = []
 
             def measure(host, source, answer, **kwargs):
-                cost = 110 if host == hosts[0] else 100
+                cost = 110 if host == hosts[0].resolve() else 100
                 return 1, [cost] * 7, 1, 1
 
             with patch.object(engine_matrix, "measure", measure):
                 for i in (0, 8):
                     folders.append(root / str(i))
                     engine_matrix.run_trials(folders[-1], hosts, cases, list(cases), i, i+8)
-            names = list(op_baseline.ROLES)
+            names = [host.stem for host in hosts]
+            public = op_baseline.public_scores(folders, names)
+            self.assertNotIn("private-", json.dumps(public))
+            self.assertEqual(set(public), {"suite", "trials", "scores"})
+            self.assertEqual(set(public["scores"]), set(op_baseline.ROLES[1:]))
+            import op_history
+            import sqlite3
+            db = sqlite3.connect(":memory:")
+            try:
+                key = op_history.archive(db, folders, names)
+                self.assertEqual(key, op_history.archive(db, folders[::-1], names))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM evidence").fetchone()[0], 1)
+                for statement in ("DELETE FROM evidence", "UPDATE evidence SET payload=NULL"):
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
+                        db.execute(statement)
+            finally:
+                db.close()
             result = op_baseline.verify(folders, names)
-            self.assertEqual(result["scorecard"]["quickjs-ng"]["total"], 33)
+            self.assertEqual(result["scorecard"][names[1]]["total"], 33)
             self.assertEqual(len(result["regressions"]), 36)
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 op_baseline.verify(folders[:1], names)
+            import op_identity
+            with patch.object(op_identity, "environment", return_value="a" * 64):
+                session = op_identity.start(hosts, op_baseline.SUITE)
+                for folder in folders:
+                    op_identity.finish(folder, session, hosts)
+            self.assertEqual(op_baseline.verify(folders, names)["session"], session)
+            receipt = folders[0] / "receipt.json"
+            saved = receipt.read_bytes()
+            for field, value in (("environment", "b"*64), ("run", "c"*32)):
+                changed = json.loads(saved)
+                changed["session"][field] = value
+                receipt.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "mixed measurement"):
+                    op_baseline.verify(folders, names)
+            changed = json.loads(saved)
+            changed["session"]["engines"][0]["role"] = "v8"
+            receipt.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, "role or binary"):
+                op_baseline.verify(folders, names)
+            receipt.write_bytes(saved)
+            path = folders[0] / "runs.jsonl"
+            initial = path.read_bytes()
+            path.write_bytes(initial.replace(b"{", b"{ ", 1))
+            with self.assertRaisesRegex(ValueError, "ledger digest"):
+                op_baseline.verify(folders, names)
+            path.write_bytes(initial)
+            for folder in folders:
+                (folder / "receipt.json").unlink()
             path = folders[0] / "runs.jsonl"
             lines = path.read_bytes().splitlines(keepends=True)
             lines[0], lines[1] = lines[1], lines[0]
             path.write_bytes(b"".join(lines))
             with self.assertRaisesRegex(ValueError, "rotation"):
                 op_baseline.verify(folders, names)
+
+    def test_strict_measurements(self):
+        row = dict(trial=0, case="sample", engine="engine", batches=[1]*7,
+                   ns=1, compile_ns=1, wall_ns=1, rss=1)
+        line = json.dumps(row)
+        self.assertEqual(engine_report.read_row(line), row)
+        for patch in (dict(trial=False), dict(trial=0.0), dict(ns=True),
+                      dict(rss=float("inf")), dict(extra="unknown")):
+            with self.assertRaises(ValueError):
+                engine_report.read_row(json.dumps(row | patch))
+        with self.assertRaisesRegex(ValueError, "duplicate JSON"):
+            engine_report.read_row('{"ns":1,' + line[1:])
+
+    def test_physical_core_filter_and_assignment(self):
+        import struct
+        import op_topology as topology
+
+        raw = b"".join(struct.pack("<IIBB20xHQH6x", 0, 48, 1, rank, 1, mask, 0)
+                       for rank, mask in [(2, 3), (2, 12), (1, 16)])
+        cores = topology.parse_cores(raw)
+        self.assertEqual(topology.select_cores(cores, [1, 2, 3, 4]), [1, 2])
+        self.assertEqual(topology.select_cores(cores, [0, 5]), [])
+        with self.assertRaises(ValueError):
+            topology.select_cores(cores + cores, [0])
+        self.assertEqual(topology.partition(["b", "a", "c"], 2, {"a": 2}), [["a"], ["b", "c"]])
+        with self.assertRaises(ValueError):
+            topology.partition(["a", "a"], 2)
+        with self.assertRaises(ValueError):
+            topology.partition(["a"], 1, {"a": float("nan")})
+
+    def test_calibration_requires_complete_stable_pairs(self):
+        import op_calibrate as cal
+
+        base = [1.] * 16
+        stable = cal.evaluate(base, [1.02] * 16)
+        self.assertTrue(stable["stable"])
+        for data in ([1.04]*16, [0.91, 1.09]*8, [1.]*14 + [1.3]*2):
+            self.assertFalse(cal.evaluate(base, data)["stable"])
+        for data in (base[:-1], [float("nan")]*16, [0.]*16):
+            with self.assertRaises(ValueError):
+                cal.evaluate(base, data)
+        metrics = {k + "/" + r: stable for k in cal.PROBES for r in cal.op_identity.ROLES[1:4]}
+        reports = {2: dict(metrics=metrics.copy(), speedup=1.8),
+                   4: dict(metrics=metrics.copy(), speedup=1.7)}
+        self.assertEqual(cal.choose(reports), 2)
+        reports[2]["metrics"].popitem()
+        self.assertEqual(cal.choose(reports), 4)
+        reports[4]["metrics"]["number-add/v8"] = cal.evaluate(base, [2.]*16)
+        self.assertEqual(cal.choose(reports), 1)
+
+    def test_cohort_selection_never_recombines_untested_cases(self):
+        import op_calibrate as cal
+
+        probes = cal.PROBES
+        durations = {(c,): 1. for c in probes}
+        durations.update({probes[:2]: 1.5, probes[2:]: 1.6, probes: 2.})
+        stable = {c + "/" + r: {"stable": True}
+                  for c in probes for r in cal.op_identity.ROLES[1:4]}
+        reports = {w: {"metrics": stable.copy()} for w in (2, 4)}
+        self.assertEqual(cal.group_plan(reports, durations), (2., [probes]))
+        reports[4]["metrics"].pop("number-add/v8")
+        reports[2]["metrics"]["object-read/boa"] = {"stable": False}
+        self.assertEqual(cal.group_plan(reports, durations),
+                         (3.5, [probes[:2], (probes[2],), (probes[3],)]))
+        durations[probes[:2]] = 2.1
+        self.assertEqual(cal.group_plan(reports, durations)[0], 4.)
+        del durations[(probes[0],)]
+        with self.assertRaisesRegex(ValueError, "serial timing"):
+            cal.group_plan(reports, durations)
 
     def test_coverage(self):
         with patch.dict(engine_matrix.FIXTURES, {}, clear=True):
@@ -108,7 +324,7 @@ class EngineReportTests(unittest.TestCase):
             self.assertTrue(names.isdisjoint(k for k, _, _ in engine_matrix.workloads(Path())))
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / "hosts.json").write_text('{"engine":"hash"}')
+            (folder / "hosts.json").write_text(json.dumps({'engine': 'a' * 64}))
             (folder / "runs.jsonl").write_text("")
             with self.assertRaisesRegex(ValueError, "missing adapter or workload"):
                 engine_report.summarize(Path(), [folder], data=True)
@@ -143,7 +359,7 @@ class EngineReportTests(unittest.TestCase):
     def test_complete_trials_and_changed_script(self, _):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "hosts.json").write_text('{"test":"hash"}')
+            (root / "hosts.json").write_text(json.dumps({'test': 'a' * 64}))
             (root / "scalar.js").write_text("1")
             rows = [json.dumps(dict(trial=i, case="scalar", engine="test", batches=[i+1]*7,
                                     ns=i+1, compile_ns=12, rss=345, wall_ns=567)) for i in range(16)]
@@ -163,7 +379,7 @@ class EngineReportTests(unittest.TestCase):
     def test_paired_summary_uses_trial_identity(self, _):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "hosts.json").write_text('{"old":"a","new":"b"}')
+            (root / "hosts.json").write_text(json.dumps({'old': 'a' * 64, 'new': 'b' * 64}))
             (root / "scalar.js").write_text("1")
             rows = []
             for name, factor in (("old", 2), ("new", 1)):

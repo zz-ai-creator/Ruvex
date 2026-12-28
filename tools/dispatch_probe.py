@@ -121,6 +121,33 @@ def summarize(trials, names):
 
 
 
+ACCESS_CONTROLS = {
+    "local": None, "own": "local", "computed": "own", "parent": "own",
+    "deep": "parent", "absent": "own", "call": "local", "method": "call", "getter": "own",
+}
+
+
+def access_costs(samples):
+    """Estimate marginal ns/iteration with paired control subtraction per round."""
+    def stats(values):
+        center = statistics.median(values)
+        return {"median": center, "mad": statistics.median(abs(v - center) for v in values)}
+
+    result = {}
+    for lo, hi in ((16, 64), (64, 256), (16, 256)):
+        slopes = {}
+        for name in ACCESS_CONTROLS:
+            slopes[name] = [(row[f"{name}-{hi}"] - row[f"{name}-{lo}"]) / (hi - lo)
+                            for row in samples]
+        interval = result[f"{lo}-{hi}"] = {}
+        for name, control in ACCESS_CONTROLS.items():
+            costs = slopes[name]
+            item = interval[name] = dict(ns_per_iteration=stats(costs), control=control)
+            if control:
+                item["delta_ns"] = stats([x - y for x, y in zip(costs, slopes[control], strict=True)])
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -128,11 +155,50 @@ def main():
     parser.add_argument("--node", default="node")
     parser.add_argument("--rounds", type=int, choices=(16, 32), default=16)
     parser.add_argument("--reverse", action="store_true")
-    parser.add_argument("--suite", choices=("dispatch", "flow", "realm", "activation"), default="dispatch")
+    parser.add_argument("--suite", choices=("dispatch", "flow", "realm", "activation", "parameters", "parameter-spread", "access", "dynamic", "key-growth", "key-kind", "symbol-suffix", "symbol-write", "symbol-position", "symbol-delete", "symbol-read", "table-width", "table-mutation"), default="dispatch")
     args = parser.parse_args()
     if len(args.runners) > 2 or args.output.exists():
         parser.error("use a fresh output and one reference with at most one candidate")
-    if args.suite == "flow":
+    if args.suite == "access":
+        import op_baseline
+        cases = op_baseline.workloads("access")
+    elif args.suite == "parameter-spread":
+        import activation_workloads
+        cases = activation_workloads.PARAMETER_SPREAD
+    elif args.suite == "parameters":
+        import activation_workloads
+        cases = activation_workloads.PARAMETER_READS
+    elif args.suite == "symbol-read":
+        import symbol_suffix_workloads
+        cases = symbol_suffix_workloads.READS
+    elif args.suite == "symbol-delete":
+        import symbol_suffix_workloads
+        cases = symbol_suffix_workloads.DELETIONS
+    elif args.suite == "symbol-position":
+        import symbol_suffix_workloads
+        cases = symbol_suffix_workloads.POSITIONS
+    elif args.suite == "symbol-write":
+        import symbol_suffix_workloads
+        cases = symbol_suffix_workloads.MUTATIONS
+    elif args.suite == "symbol-suffix":
+        import symbol_suffix_workloads
+        cases = symbol_suffix_workloads.CASES
+    elif args.suite == "table-mutation":
+        import key_growth_workloads
+        cases = key_growth_workloads.MUTATIONS
+    elif args.suite == "table-width":
+        import key_growth_workloads
+        cases = key_growth_workloads.WIDTHS
+    elif args.suite == "key-kind":
+        import key_growth_workloads
+        cases = key_growth_workloads.KINDS
+    elif args.suite == "key-growth":
+        import key_growth_workloads
+        cases = key_growth_workloads.CASES
+    elif args.suite == "dynamic":
+        import dynamic_workloads
+        cases = dynamic_workloads.CASES
+    elif args.suite == "flow":
         import flow_workloads
         cases = flow_workloads.CASES
     elif args.suite == "realm":
@@ -145,6 +211,11 @@ def main():
         cases = CASES
     evidence = campaign(args.runners, args.node, cases, rounds=args.rounds, reverse=args.reverse)
     evidence["suite"] = args.suite
+    if args.suite == "access":
+        evidence["access_costs"] = [
+            access_costs([{k: statistics.median(v["hot"]) for k, v in trial[i].items()}
+                          for trial in evidence["trials"]]) for i in range(len(args.runners))
+        ]
     with args.output.open("x", encoding="utf8") as writer:
         json.dump(evidence, writer, indent=2)
     print(evidence["corpus"], round(evidence["seconds"], 2))

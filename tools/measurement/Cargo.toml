@@ -9,6 +9,7 @@ version = "0.1.0"
 publish = false
 
 [dependencies]
+ruvex-heap = { path = "../../crates/heap", default-features = false }
 ruvex-vm = { path = "../../crates/vm", default-features = false }
 ruvex-bytecode = { path = "../../crates/bytecode", default-features = false }
 ruvex-value = { path = "../../crates/value", default-features = false }

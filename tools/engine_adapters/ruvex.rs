@@ -1,7 +1,9 @@
 mod common;
 use ruvex_engine::{Progress, Task, Value, compile_script};
 fn main() {
-    let (text, expected) = common::input();
+    common::serve(execute);
+}
+fn execute(text: String, expected: f64) {
     let t = std::time::Instant::now();
     let program = compile_script(&text).unwrap();
     let mut task = Task::start(&program, 65536).unwrap();

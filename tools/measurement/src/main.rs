@@ -1,4 +1,6 @@
 //! A bounded register-level allocation workload, isolated from shipping.
+mod layout;
+mod native;
 use ruvex_bytecode::{Op::*, Program};
 use ruvex_value::Value;
 use ruvex_vm::{Progress, Task};
@@ -49,7 +51,37 @@ fn both_literal_widths_have_a_verified_loop() {
 
 fn main() {
     let mut args = env::args().skip(1);
-    let width: usize = args.next().unwrap().parse().unwrap();
+    let first = args.next().unwrap();
+    if first == "layout" || first == "layout-validation" {
+        assert!(args.next().is_none());
+        return layout::run(first == "layout-validation");
+    }
+    if matches!(
+        first.as_str(),
+        "native"
+            | "native-validation"
+            | "fields"
+            | "fields-validation"
+            | "scopes"
+            | "scopes-validation"
+    ) {
+        let scope = first
+            .starts_with("scopes")
+            .then(|| args.next().expect("scope kind"));
+        let reverse = match args.next().as_deref() {
+            None => false,
+            Some("--reverse") => true,
+            _ => panic!("expected {first} [--reverse]"),
+        };
+        assert!(args.next().is_none());
+        return native::run(
+            reverse,
+            first.ends_with("-validation"),
+            first.starts_with("fields"),
+            scope.as_deref(),
+        );
+    }
+    let width: usize = first.parse().unwrap();
     let policy = args.next().unwrap();
     let reuse = policy == "reuse";
     let interval: u32 = if reuse { 0 } else { policy.parse().unwrap() };

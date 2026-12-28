@@ -61,3 +61,17 @@ class Trends(unittest.TestCase):
         self.assertEqual([g["files"] for g in groups], [1, 1, 1])
         self.assertEqual(groups[-1]["before"], "execution-match")
         self.assertEqual(delta["lost_matches"], 1)
+
+    def test_development_exception_is_temporary_and_exact(self):
+        path = "test/built-ins/Function/prototype/toString/built-in-function-object.js"
+        row = dict(path=path, mode="strict", before="unsupported", after="limit")
+        details = {(path, "strict"): "limit-work", (path, "raw"): "limit-work"}
+        baseline = "50941831779"
+        self.assertEqual(trend.gate([row], details, baseline, True), [])
+        self.assertEqual(trend.gate([row], details, baseline, False), [row])
+        self.assertEqual(trend.gate([row], details, "later", True), [row])
+        faults = [dict(row, before="execution-match"), dict(row, mode="raw"),
+                  dict(row, after="timeout"), dict(row, after="mismatch")]
+        self.assertEqual(trend.gate([row] + faults, details, baseline, True), faults)
+        details[path, "strict"] = "limit-fuel"
+        self.assertEqual(trend.gate([row], details, baseline, True), [row])

@@ -1,5 +1,6 @@
 """Measure each fixed Script in its own process to remove predecessor effects."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -7,13 +8,30 @@ import time
 
 import activation_workloads
 import dispatch_probe as probe
+import dynamic_workloads
+import key_growth_workloads
+import op_baseline
+import symbol_suffix_workloads
 import flow_workloads
 import realm_workloads
 
 
 SUITES = {
+    "access": ("isolated-access", op_baseline.workloads("access")),
+    "key-kind": ("isolated-key-kind", key_growth_workloads.KINDS),
+    "symbol-read": ("isolated-symbol-read", symbol_suffix_workloads.READS),
+    "table-mutation": ("isolated-table-mutation", key_growth_workloads.MUTATIONS),
+    "table-width": ("isolated-table-width", key_growth_workloads.WIDTHS),
+    "symbol-delete": ("isolated-symbol-delete", symbol_suffix_workloads.DELETIONS),
+    "symbol-position": ("isolated-symbol-position", symbol_suffix_workloads.POSITIONS),
+    "symbol-write": ("isolated-symbol-write", symbol_suffix_workloads.MUTATIONS),
+    "symbol-suffix": ("isolated-symbol-suffix", symbol_suffix_workloads.CASES),
+    "parameter-spread": ("isolated-parameter-spread", activation_workloads.PARAMETER_SPREAD),
+    "parameters": ("isolated-parameters", activation_workloads.PARAMETER_READS),
     "activation": ("isolated-calls", activation_workloads.CASES),
     "dispatch": ("isolated-dispatch", probe.CASES),
+    "key-growth": ("isolated-key-growth", key_growth_workloads.CASES),
+    "dynamic": ("isolated-dynamic", dynamic_workloads.CASES),
     "flow": ("isolated-flow", flow_workloads.CASES),
     "realm": ("isolated-realm", realm_workloads.CASES),
 }
@@ -51,6 +69,29 @@ def campaign(runners, node, reverse, suite="activation"):
                 summary=probe.summarize(trials, names))
 
 
+@contextmanager
+def affinity(cpu):
+    if cpu is None:
+        yield
+        return
+    import psutil
+    process = psutil.Process()
+    if not hasattr(process, "cpu_affinity"):
+        raise RuntimeError("CPU affinity unavailable")
+    previous = process.cpu_affinity()
+    if cpu not in previous:
+        raise ValueError("CPU outside current affinity")
+    try:
+        process.cpu_affinity([cpu])
+        if process.cpu_affinity() != [cpu]:
+            raise RuntimeError("cannot pin isolated driver")
+        yield
+        if process.cpu_affinity() != [cpu]:
+            raise RuntimeError("driver affinity changed")
+    finally:
+        process.cpu_affinity(previous)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -58,10 +99,14 @@ if __name__ == "__main__":
     parser.add_argument("--node", default="node")
     parser.add_argument("--suite", choices=SUITES, default="activation")
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--cpu", type=int, help="pin this driver before spawning runners")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("use a fresh output")
-    result = campaign([p.resolve() for p in args.runners], args.node, args.reverse, args.suite)
+    with affinity(args.cpu):
+        result = campaign([p.resolve() for p in args.runners], args.node, args.reverse, args.suite)
+    if args.cpu is not None:
+        result["driver_cpu"] = args.cpu
     with args.output.open("x", encoding="utf8") as out:
         json.dump(result, out, indent=2)
     print(result["suite"], result["corpus"], round(result["seconds"], 2))

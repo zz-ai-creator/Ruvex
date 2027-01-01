@@ -709,7 +709,7 @@ jobs:
           report=target/work/diagnostics/diagnostics.json
           echo '### Supplemental diagnostics only' >> "$GITHUB_STEP_SUMMARY"
           jq '{total, primary, supplemental, dispositions, observed_limits, regression_replays}' "$report" >> "$GITHUB_STEP_SUMMARY"
-          jq -e '.driver == .historical_driver and (.dispositions.unexpected // 0) == 0' "$report"
+          jq -e '.driver == .historical_driver and (.dispositions.unexpected // 0) == 0 and .regression_replays.blocked == []' "$report"
         shell: bash
       - if: always()
         uses: actions/upload-artifact@v4

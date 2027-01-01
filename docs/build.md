@@ -329,6 +329,20 @@ budget. The current primary outcome determines which additional profiles run.
 counts include every profile attempted. Unexpected outcomes take precedence over
 matches and fail the command. These diagnostics never update acceptance totals.
 
+When the ledger records a fuel pause, `--paired-fuel` runs a fresh primary
+task and records its first slice's wall-clock reads. A fresh continuation
+probe replays exactly those timestamps until the first suspension, then
+uses the system clock. A changed read count or first instruction fails the
+check. Each packet has its own trace, bounded at one million readings.
+Independent primary inventory runs always use the system clock.
+
+For newly limited modes the merged report separates a successful primary
+retry from fuel continuations. An unresolved fuel pause fails the replay
+check. After a work limit the metered literal lookup must match the
+higher-work control on status, final instruction, first suspension,
+pause count and fuel consumed. Increasing the work budget alone cannot
+satisfy this check. Other limit types retain their separate dispositions.
+
 To validate the complete selection, run the same command with a new output directory
 and replace the partition option with `--merge PART_0 PART_1 ...`. Supply every
 partition, including empty ones. The merger checks the baseline, runner and

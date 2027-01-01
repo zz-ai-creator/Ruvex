@@ -87,8 +87,13 @@ Default `toUpperCase` and `toLowerCase` use Rust scalar mappings and preserve
 unpaired surrogates. For the final sigma rule, the scan skips case-ignorable
 characters using the same Unicode ranges as regular expressions. A mapping
 can expand to several scalars. Conversion measures the result before allocation
-and retains the original string when no units change. Locale-specific case
-conversion is separate.
+and retains the original string when no units change. For `toLocaleLowerCase` and `toLocaleUpperCase`, the core validates
+all supplied locale identifiers and selects the first language. Turkish,
+Azerbaijani and Lithuanian use contextual Unicode mappings. The core
+recognizes their common language aliases and does not install an Intl
+namespace. With a provider, locale canonicalization uses its full data.
+Locale list access follows receiver conversion and can suspend at each
+getter or string conversion.
 
 
 Calling String returns text. Constructing it or boxing a primitive string through Object produces a [String exotic object](https://tc39.es/ecma262/2026/#sec-string-exotic-objects). String.prototype carries the empty string. String.prototype.valueOf and toString require a primitive string or a branded receiver. Inheriting from that prototype alone does not grant the brand.

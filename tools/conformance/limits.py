@@ -116,6 +116,32 @@ def inspect(case, packet, host, deadline, *, reader=None):
     return attempts
 
 
+def paired_fuel(case, packet, host, deadline):
+    """Replay with the same first-slice clock inputs in fresh tasks."""
+    remaining = deadline - perf_counter()
+    if remaining <= 0:
+        raise TimeoutError("paired fuel deadline")
+    # At most three executions: primary, fuel-only and long-fuel.
+    proc = subprocess.run([host, "--paired-fuel"], input=packet, capture_output=True,
+                          check=True, timeout=min(remaining, 45))
+    lines = deque(proc.stdout.decode("ascii").splitlines())
+    if proc.stderr or not 1 <= len(lines) <= 3:
+        raise ValueError("invalid paired fuel response")
+
+    def read(host, packet, profile, deadline):
+        if profile not in {"primary", "fuel-only", "long-fuel"}:
+            # A historical fuel limit can now hit a different resource.
+            return measure(host, packet, profile, deadline)
+        if not lines:
+            raise ValueError("missing paired fuel result")
+        return unpack(profile, lines.popleft().split())
+
+    attempts = inspect(case, packet, host, deadline, reader=read)
+    if lines:
+        raise ValueError("unexpected paired fuel result")
+    return attempts
+
+
 def disposition(attempts):
     matches = {"execution-match", "parse-match", "resolution-match"}
     if any(a["outcome"] not in matches and a["outcome"] != "limit" for a in attempts):
@@ -142,7 +168,8 @@ def replay_selected(entries, pending, host, deadline, jobs):
                 metadata, future = queue.popleft()
                 yield (*metadata, future.result())
             metadata = (key, historical, sha256(packet).hexdigest())
-            queue.append((metadata, pool.submit(inspect, case, packet, host, deadline)))
+            probe = paired_fuel if historical == "limit-fuel" else inspect
+            queue.append((metadata, pool.submit(probe, case, packet, host, deadline)))
         for metadata, future in queue:
             yield (*metadata, future.result())
 
@@ -256,6 +283,41 @@ def totals(rows):
                 supplemental=supplemental)
 
 
+def regression_evidence(rows):
+    """Account for each new limit once, without crediting a larger work cap."""
+    paths = Counter()
+    blocked = []
+    for row in rows:
+        attempts = {a["profile"]: a for a in row["attempts"]}
+        primary = attempts["primary"]
+        path = None
+        if primary["outcome"] in compare.MATCHES:
+            # A wall-clock-dependent case can finish in an isolated process.
+            path = "primary-retry"
+        elif primary["status"] == "limit-fuel":
+            for profile in ("fuel-only", "long-fuel"):
+                attempt = attempts.get(profile)
+                if attempt and attempt["outcome"] in compare.MATCHES:
+                    path = profile
+                    break
+        elif primary["status"] == "limit-work":
+            # Each pair must agree on the first pause, final instruction and
+            # cumulative fuel. The larger work budget is only a control.
+            for lookup, control in (("lookup-only", "work-only"), ("fuel-lookup", "fuel-work")):
+                a, b = attempts[lookup], attempts[control]
+                if a["outcome"] in compare.MATCHES and all(
+                        a[k] == b[k] for k in ("status", "offset", "first_pc", "pauses", "used")):
+                    path = lookup
+                    break
+        else:
+            path = "other-limit"
+        if path is None or row["disposition"] == "unexpected":
+            blocked.append(dict(path=row["path"], mode=row["mode"], status=primary["status"]))
+        else:
+            paths[path] += 1
+    return dict(paths=paths, blocked=blocked)
+
+
 def merge(archive, index, baseline, host, output, statuses, folders):
     """Join diagnostic shards in inventory order. Never modify primary results."""
     run.check_output(output)
@@ -315,7 +377,7 @@ def merge(archive, index, baseline, host, output, statuses, folders):
     regressions = regression_limits(baseline)
     changed = [row for row in ordered if (row["path"], row["mode"]) in regressions]
     report = dict(identity, **totals(ordered), **resource_pressure(ordered),
-                  regression_replays=totals(changed),
+                  regression_replays={**totals(changed), **regression_evidence(changed)},
                   inputs=[reports[i] for i in range(count)],
                   ledger=run.digest(ledger))
     (output / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf8")
@@ -339,5 +401,5 @@ if __name__ == "__main__":
     print(json.dumps(report["primary"]))
     print(json.dumps(report["supplemental"]))
     print(json.dumps(report["dispositions"]))
-    if report["dispositions"].get("unexpected"):
+    if report["dispositions"].get("unexpected") or report.get("regression_replays", {}).get("blocked"):
         raise SystemExit(1)

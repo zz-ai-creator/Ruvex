@@ -1,14 +1,19 @@
-//! Resumable CanonicalizeLocaleList with host-provided locale data.
+//! Resumable CanonicalizeLocaleList for string casing and optional provider services.
 use super::*;
 use ruvex_heap::PayloadKey;
 
 const NEXT: u8 = 7;
 const RANGE: Failure = Failure::Thrown(Exception::RangeError);
 
+mod case_tag;
+#[cfg(feature = "intl")]
 mod locale;
+#[cfg(feature = "intl")]
 pub(super) mod services;
+#[cfg(feature = "intl")]
 pub(super) use locale::{construct, get};
 
+#[cfg(feature = "intl")]
 pub(super) fn supported_values(c: &mut Invocation<'_>, first: Slot) -> Step {
     const KEYS: [&str; 6] = [
         "calendar",
@@ -60,11 +65,31 @@ fn ascii(c: &Invocation<'_>, value: Slot) -> Result<alloc::string::String, Failu
 
 fn append(c: &mut Invocation<'_>, value: Slot) -> Result<(), Failure> {
     let tag = ascii(c, value)?;
-    let canonical = c
-        .locale_provider
-        .ok_or(UNKNOWN)?
-        .canonicalize(&tag)
-        .ok_or(RANGE)?;
+    #[cfg(feature = "intl")]
+    if let Some(provider) = c.locale_provider {
+        let canonical = provider.canonicalize(&tag).ok_or(RANGE)?;
+        return append_tag(c, value, &canonical);
+    }
+    // Without a provider only TransformCase uses this list. Validate every
+    // entry, but retain only the first language needed by SpecialCasing.
+    let Value::Object(array) = scratch::dense::slot(c, 1)? else {
+        return Err(UNKNOWN);
+    };
+    let mut tag = tag;
+    tag.make_ascii_lowercase();
+    let language = case_tag::language(&tag)?;
+    if c.heap.length(array)?.ok_or(UNKNOWN)?.value == 0 {
+        return append_tag(c, value, language);
+    }
+    c.with_string_work(value, value, |units, _, budget| {
+        *budget = budget
+            .checked_sub(units.len() as u64)
+            .ok_or(StorageError::Limit)?;
+        Ok(())
+    })
+}
+
+fn append_tag(c: &mut Invocation<'_>, value: Slot, canonical: &str) -> Result<(), Failure> {
     let Value::Object(array) = scratch::dense::slot(c, 1)? else {
         return Err(UNKNOWN);
     };
@@ -92,12 +117,22 @@ fn append(c: &mut Invocation<'_>, value: Slot) -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(feature = "intl")]
 pub(super) fn canonical(c: &mut Invocation<'_>, first: Slot) -> Step {
     canonical_into(c, first, 2)
 }
+fn unwrap_locale(c: &Invocation<'_>, value: Slot) -> Result<Slot, Failure> {
+    #[cfg(feature = "intl")]
+    if c.locale_provider.is_some() {
+        return locale::unwrap_locale(c, value);
+    }
+    let _ = c;
+    Ok(value)
+}
+
 pub(super) fn canonical_into(c: &mut Invocation<'_>, first: Slot, count: u8) -> Step {
     if c.output.is_none() {
-        let source = match locale::unwrap_locale(c, first)? {
+        let source = match unwrap_locale(c, first)? {
             Value::Null => return Err(TYPE),
             v @ (Value::Object(_) | Value::String(_) | Value::Undefined) => v,
             _ => wrappers::wrap(c, first)?.ok_or(TYPE)?,
@@ -144,7 +179,7 @@ pub(super) fn canonical_into(c: &mut Invocation<'_>, first: Slot, count: u8) -> 
         if !matches!(value, Value::Object(_) | Value::String(_)) {
             return Err(TYPE);
         }
-        c.saved = Some(locale::unwrap_locale(c, value)?);
+        c.saved = Some(unwrap_locale(c, value)?);
         c.phase = 0;
     }
     let Some(v) = c.string_step(c.saved.ok_or(UNKNOWN)?)? else {

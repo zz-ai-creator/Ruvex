@@ -22,6 +22,7 @@ const GRAPH: u8 = 16;
 const AGENT: u8 = 32;
 const NO_BLOCK: u8 = 64;
 mod agents;
+mod clock;
 
 // This test host grants only operations implemented by the engine.
 // Unsupported hooks must never satisfy a test by throwing a guest error.
@@ -128,6 +129,20 @@ struct Measurement {
     max_sampled_depth: usize,
     used: u64,
 }
+impl Measurement {
+    fn write(&self, output: &mut impl Write, status: &str, offset: usize) -> io::Result<()> {
+        writeln!(
+            output,
+            "{status} {offset} {} {} {} {} {} {}",
+            self.first_pc,
+            self.pauses,
+            self.max_sampled_depth,
+            self.used,
+            self.peak,
+            self.collections
+        )
+    }
+}
 #[cfg(test)]
 fn execute(flags: u8, source: &str, harness: &[String]) -> (&'static str, usize) {
     execute_with(flags, source, harness, &[], None)
@@ -166,6 +181,7 @@ fn execute_graph<T: AsRef<[u8]>>(
 // compilation and guest execution still run for every packet.
 #[derive(Default)]
 struct Preflight {
+    first_clock: Option<fn() -> i64>,
     limits: Option<ModuleLimits>,
     previous: Vec<String>,
     accepted: usize,
@@ -474,13 +490,7 @@ fn execute_configured<T: AsRef<[u8]>>(
         }
         _ => {}
     }
-    task.set_wall_clock(Some(|| {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_millis() as i64,
-            Err(e) => -(e.duration().as_millis() as i64),
-        }
-    }));
+    task.set_wall_clock(Some(preflight.first_clock.unwrap_or(clock::now)));
     // A supplied graph is a closed set. A missing specifier rejects the
     // import promise. Without a graph no resolver has been granted.
     if let Err(e) = task.configure_resources(&resources) {
@@ -533,6 +543,9 @@ fn execute_configured<T: AsRef<[u8]>>(
             if matches!(outcome, Progress::Paused) && stats.pauses < stats.profile.max_resumes() {
                 if stats.pauses == 0 {
                     stats.first_pc = task.position();
+                    if preflight.first_clock.is_some() {
+                        task.set_wall_clock(Some(clock::now));
+                    }
                 }
                 stats.max_sampled_depth = stats.max_sampled_depth.max(task.call_depth());
                 stats.pauses += 1;
@@ -645,13 +658,14 @@ fn read_graph(input: &mut impl Read, bytes: &mut usize) -> io::Result<Vec<(Strin
 }
 #[cfg(test)]
 fn drive(input: impl Read, output: impl Write, replay: Option<Profile>) -> io::Result<()> {
-    drive_configured(input, output, replay, |_| Ok(()))
+    drive_configured(input, output, replay, |_| Ok(()), false)
 }
 fn drive_configured(
     mut input: impl Read,
     mut output: impl Write,
     replay: Option<Profile>,
     configure: Configure,
+    paired: bool,
 ) -> io::Result<()> {
     let mut preflight = Preflight::default();
     let mut head = [0u8; 1];
@@ -676,6 +690,53 @@ fn drive_configured(
         } else {
             Vec::new()
         };
+        if paired {
+            clock::reset();
+            preflight.first_clock = Some(clock::record);
+            let (status, offset) = execute_configured(
+                flags,
+                &source,
+                &harness,
+                &files,
+                None,
+                configure,
+                &mut preflight,
+            );
+            clock::rewind()?;
+            writeln!(output, "{status} {offset}")?;
+            if status == "limit-fuel" {
+                for profile in [Profile::FuelOnly, Profile::LongFuel] {
+                    clock::rewind()?;
+                    let mut stats = Measurement {
+                        profile,
+                        ..Measurement::default()
+                    };
+                    let mut fresh = Preflight {
+                        first_clock: Some(clock::replay),
+                        ..Preflight::default()
+                    };
+                    let (result, end) = execute_configured(
+                        flags,
+                        &source,
+                        &harness,
+                        &files,
+                        Some(&mut stats),
+                        configure,
+                        &mut fresh,
+                    );
+                    if !clock::complete() || stats.pauses == 0 || stats.first_pc != offset {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    stats.write(&mut output, result, end)?;
+                    if result != "limit-fuel" {
+                        break;
+                    }
+                }
+            }
+            clock::reset();
+            preflight.finish(harness);
+            continue;
+        }
         let mut stats = Measurement {
             profile: replay.unwrap_or_default(),
             ..Measurement::default()
@@ -693,16 +754,7 @@ fn drive_configured(
         eprintln!("end");
         preflight.finish(harness);
         if stats.profile != Profile::Resume {
-            writeln!(
-                output,
-                "{status} {offset} {} {} {} {} {} {}",
-                stats.first_pc,
-                stats.pauses,
-                stats.max_sampled_depth,
-                stats.used,
-                stats.peak,
-                stats.collections
-            )?;
+            stats.write(&mut output, status, offset)?;
         } else if replay.is_some() {
             writeln!(
                 output,
@@ -722,7 +774,10 @@ pub fn main() -> io::Result<()> {
 /// Install optional services after the test host has configured each fresh task.
 pub fn run_with(configure: Configure) -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let replay = match (args.next(), args.next()) {
+    let first = args.next();
+    let paired = first.as_deref().is_some_and(|a| a == "--paired-fuel");
+    let replay = match (first, args.next()) {
+        (Some(_), None) if paired => None,
         (None, None) => None,
         (Some(a), None) if a == "--resume" => Some(Profile::Resume),
         (Some(a), None) if a == "--fuel-work" => Some(Profile::FuelWork),
@@ -748,6 +803,7 @@ pub fn run_with(configure: Configure) -> io::Result<()> {
         io::stdout().lock(),
         replay,
         configure,
+        paired,
     )
 }
 
@@ -2537,6 +2593,35 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn paired_fuel_replays_the_first_slice_and_resets_between_packets() {
+        let mut input = vec![];
+        for script in [
+            "var start = Date.now(); for (var i = 0; i < 150000; ++i) {} Date.now();",
+            "Date.now();",
+        ] {
+            input.push(RAW);
+            input.extend(0u32.to_le_bytes());
+            input.extend((script.len() as u32).to_le_bytes());
+            input.extend(script.as_bytes());
+        }
+        let mut output = vec![];
+        drive_configured(input.as_slice(), &mut output, None, |_| Ok(()), true).unwrap();
+        let reply = core::str::from_utf8(&output).unwrap();
+        let rows: Vec<Vec<_>> = reply
+            .lines()
+            .map(|line| line.split_ascii_whitespace().collect())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0], "limit-fuel");
+        assert_eq!(rows[1][0], "normal");
+        assert_eq!(rows[0][1], rows[1][2]);
+        assert_ne!(rows[1][3], "0");
+        assert_eq!(rows[2][0], "normal");
+        assert_eq!(rows[2].len(), 2);
+        assert!(clock::complete());
     }
 
     #[test]

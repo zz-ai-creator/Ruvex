@@ -276,3 +276,22 @@ fn indexed_updates_preserve_partial_exits_and_fuel() {
         }
     }
 }
+
+#[test]
+fn locale_case_handles_context_and_validates_every_tag() {
+    for src in [
+        r"'I\u0323\u0307I'.toLocaleLowerCase('TR-latn-tr')==='i\u0323ı'&&42",
+        r"'i'.toLocaleUpperCase(['Az-AZ','en'])==='İ'&&42",
+        r"'J\u0301'.toLocaleLowerCase('lt-u-ca-gregory')==='j\u0307\u0301'&&42",
+        r"'i\u0307'.toLocaleUpperCase('lit')==='I'&&42",
+        r"'i'.toLocaleUpperCase('tr-z-ab-t-en-us-h0-hybrid-x-t')==='İ'&&42",
+        r"'i'.toLocaleUpperCase(['und','tr'])==='I'&&42",
+        r"let log='';let x={toString(){log+='R';return 'i'}};let l={get length(){log+='L';return 3},get 1(){log+='G';return {toString(){log+='T';return 'tr'}}},get 2(){log+='E';return 'az'}};String.prototype.toLocaleUpperCase.call(x,l)==='İ'&&log==='RLGTE'&&42",
+        r"try{''.toLocaleLowerCase(['tr','bad_locale'])}catch(e){e instanceof RangeError&&42}",
+        r"try{'a'.toLocaleUpperCase(['en',null])}catch(e){e instanceof TypeError&&42}",
+        r"try{'a'.toLocaleLowerCase(null)}catch(e){e instanceof TypeError&&42}",
+        r"let n=0; for(let tag of ['en-u','en-x','en-U-ca-u-nu','en-t-abc-z0','de-1996-1996','abcd','en-u-00','tr--TR','und-123456789']){try{'x'.toLocaleLowerCase(tag)}catch(e){if(e instanceof RangeError)n++}}n===9&&42",
+    ] {
+        check(src);
+    }
+}

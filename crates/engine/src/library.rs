@@ -19,7 +19,6 @@ mod enumerable;
 mod errors;
 mod functions;
 mod instant;
-#[cfg(feature = "intl")]
 mod intl;
 mod iterators;
 mod json_parse;

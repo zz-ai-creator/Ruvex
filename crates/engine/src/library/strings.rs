@@ -210,8 +210,7 @@ pub(super) fn call(c: &mut Invocation<'_>, method: Method) -> Step {
     if method == LocaleCompare && c.locale_provider.is_some() {
         return intl::services::dispatch(c, method, c.argument(1)?);
     }
-    #[cfg(feature = "intl")]
-    if matches!(method, LocaleLower | LocaleUpper) && c.locale_provider.is_some() {
+    if matches!(method, LocaleLower | LocaleUpper) && c.argument(0)? != Value::Undefined {
         return casing::localized(c, method == LocaleUpper);
     }
     if method == Split && c.saved.is_none() {

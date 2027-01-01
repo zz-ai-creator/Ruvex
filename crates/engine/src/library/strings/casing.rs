@@ -16,11 +16,9 @@ fn context(c: char) -> Option<bool> {
 enum Language {
     Default,
     Turkic,
-    #[cfg(feature = "intl")]
     Lithuanian,
 }
 
-#[cfg(feature = "intl")]
 pub(super) fn localized(c: &mut Invocation<'_>, upper: bool) -> Step {
     // Convert the receiver once, before any observable locale list access.
     let initial = if c.output.is_none() {

@@ -57,6 +57,27 @@ class Replay(unittest.TestCase):
             attempts = limits.inspect(case or {"phase": "positive"}, b"packet", "host", 0)
             return [c.args[2] for c in measure.call_args_list], limits.disposition(attempts)
 
+    def test_paired_clock_keeps_primary_and_replay_checks(self):
+        def check(output):
+            proc = SimpleNamespace(stdout=output, stderr=b"")
+            with patch.object(limits.subprocess, "run", return_value=proc) as command:
+                rows = limits.paired_fuel({"phase": "positive"}, b"packet", "host", float("inf"))
+                self.assertEqual(command.call_args.args[0], ["host", "--paired-fuel"])
+                self.assertEqual(command.call_args.kwargs["input"], b"packet")
+                return [a["profile"] for a in rows]
+
+        primary = b"limit-fuel 31\n"
+        short = b"normal 40 31 1 0 1000010 4096 0\n"
+        self.assertEqual(check(b"normal 40\n"), ["primary"])
+        self.assertEqual(check(primary + short), ["primary", "fuel-only"])
+        self.assertEqual(check(primary + b"limit-fuel 35 31 63 0 64000000 4096 0\n"
+                               + b"normal 99 31 64 0 64000005 4096 0\n"),
+                         ["primary", "fuel-only", "long-fuel"])
+        for invalid in (primary, primary + short.replace(b"31", b"33"), primary + short * 2,
+                        b"normal 40\n" + short):
+            with self.assertRaises(ValueError):
+                check(invalid)
+
     def test_follow_current_limit(self):
         self.assertEqual(self.replay("limit-fuel", "normal"),
                          (["primary", "fuel-only"], "supplemental-match"))
@@ -150,6 +171,31 @@ class Replay(unittest.TestCase):
                 (root / "trend.json").write_text(json.dumps(dict(delta=dict(regressions=rows))))
                 self.assertEqual(selected(), edition | {("1", "strict"), ("3", "strict")})
 
+    def test_work_recovery_requires_the_same_fuel_and_result(self):
+        def attempt(profile, status, used, pauses):
+            return dict(profile=profile, status=status, offset=13, first_pc=7 if pauses else 0,
+                        pauses=pauses, used=used, outcome="limit" if status.startswith("limit-") else "execution-match")
+
+        rows = [attempt("primary", "limit-work", 0, 0),
+                attempt("lookup-only", "limit-fuel", 1000000, 0),
+                attempt("work-only", "limit-fuel", 1000000, 0),
+                attempt("fuel-lookup", "normal", 1150000, 1),
+                attempt("fuel-work", "normal", 1150000, 1)]
+
+        def check(attempts):
+            return limits.regression_evidence([dict(path="a", mode="strict", attempts=attempts,
+                                                    disposition=limits.disposition(attempts))])
+
+        self.assertEqual(check(rows), {"paths": {"fuel-lookup": 1}, "blocked": []})
+        for change in (dict(used=1150001), dict(first_pc=6), dict(offset=15), dict(pauses=2),
+                       dict(status="limit-work", outcome="limit")):
+            self.assertTrue(check(rows[:-1] + [dict(rows[-1], **change)])["blocked"])
+        self.assertTrue(check(rows[:3] + [dict(rows[3], status="limit-work", outcome="limit"), rows[4]])["blocked"])
+        self.assertEqual(check([rows[1] | {"profile": "primary"}, rows[3] | {"profile": "fuel-only"}])["paths"],
+                         {"fuel-only": 1})
+        self.assertTrue(check([rows[1] | {"profile": "primary"}])["blocked"])
+        self.assertEqual(check([attempt("primary", "normal", 0, 0)])["paths"], {"primary-retry": 1})
+
     def test_verified_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -195,7 +241,7 @@ class Replay(unittest.TestCase):
         entries = [(dict(path=str(i)), "strict", bytes([i])) for i in range(24)]
         expected = {(c["path"], m): "limit-fuel" for c, m, _ in entries}
         for jobs in (1, 4, 8):
-            with patch.object(limits, "inspect", side_effect=lambda c, p, h, d: p):
+            with patch.object(limits, "paired_fuel", side_effect=lambda c, p, h, d: p):
                 pending = expected.copy()
                 result = list(limits.replay_selected(entries, pending, None, 0, jobs))
                 self.assertFalse(pending)
@@ -204,6 +250,6 @@ class Replay(unittest.TestCase):
         for jobs in (0, 9):
             with self.assertRaises(ValueError):
                 list(limits.replay_selected([], {}, None, 0, jobs))
-        with patch.object(limits, "inspect", side_effect=TimeoutError("probe")):
+        with patch.object(limits, "paired_fuel", side_effect=TimeoutError("probe")):
             with self.assertRaises(TimeoutError):
                 list(limits.replay_selected(entries, expected.copy(), None, 0, 2))

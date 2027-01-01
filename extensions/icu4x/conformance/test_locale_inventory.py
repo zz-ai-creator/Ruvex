@@ -37,6 +37,13 @@ class LocaleInventory(unittest.TestCase):
         self.assertFalse(inventory.accepted(dict(summary,
             standard_source={"execution-match": 681, "mismatch": 1, "limit": 6})))
 
+    def test_source_only_preserves_status_and_offset(self):
+        entry = ({"path": "example.js"}, "strict", b"unchanged")
+        first = dict(status="limit-fuel", offset=9)
+        for difference in (dict(status="limit-helper"), dict(offset=10)):
+            with self.assertRaisesRegex(ValueError, "source-only divergence"):
+                inventory.evaluate("host", entry, first, dict(first, **difference), 42)
+
     def test_resume_requires_original_suspension(self):
         entry = ({"path": "example.js"}, "strict", b"unchanged")
         initial = dict(status="limit-fuel", offset=9)
@@ -45,5 +52,5 @@ class LocaleInventory(unittest.TestCase):
             for count, pc in ((0, 9), (1, 8)):
                 measure.return_value = dict(pauses=count, first_pc=pc)
                 with self.assertRaisesRegex(ValueError, "suspension"):
-                    inventory.evaluate("host", entry, initial, 42)
+                    inventory.evaluate("host", entry, initial, initial, 42)
                 measure.assert_called_with("host", b"unchanged", "standard-source-resume", 42)

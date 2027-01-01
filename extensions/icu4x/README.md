@@ -280,13 +280,20 @@ offset and match within seven resumes. The ledger retains first-pass results
 and records resumed outcomes separately. Missing modes, unavailable locales,
 additional fuel limits and semantic failures fail this check.
 
-If either host reaches `limit-helper`, both replay that packet with the
-standard source profile. The replay appears under `standard_source`
-and never replaces the original result. If the bundled host exhausts fuel,
-the same packet runs again with bounded resumes under the same source
-profile. The merge checks the initial suspension offset and requires a
-matching result. It reports these matches separately from first-pass counts.
-The merge checks binary hashes,
-partition membership, full mode coverage and per-mode classification.
+If either host reaches `limit-helper`, both replay the unchanged packet
+under two source profiles. The `source_only` field records the result with
+a 256 KiB per-unit source limit, the embedded 64 KiB function limit and a
+1 MiB aggregate limit. The `standard_source` field retains the wider
+control. The merge requires matching statuses for each host and the same
+bundled offset across profiles. The separate explicit-locale check also
+compares both profiles after locale negotiation. These checks preserve the
+original results and do not change the embedded limits.
+
+When the bundled host exhausts fuel, the same packet runs again with
+bounded resumes. This uses the primary profile for ordinary packets and
+the standard source profile for helper replays. The merge checks the
+initial suspension offset and requires a matching result. It reports
+these matches separately from first-pass counts. It also checks binary
+hashes, partition membership, full mode coverage and classification.
 Lost matches, newly exposed faults and transport failures fail the
 comparison. The original eight-part core regression gate remains separate.

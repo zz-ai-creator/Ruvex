@@ -26,6 +26,8 @@ class ProviderCoverage(unittest.TestCase):
                         bundled="limit-helper", before="limit", after="limit",
                         standard_source=dict(core="runtime-TypeError", bundled="normal",
                                              before="mismatch", after="execution-match"))
+        self.row["standard_source"]["bundled_offset"] = 5
+        self.row["source_only"] = self.row["standard_source"].copy()
         self.summary = dict(index=probe.run.digest(self.index), core=probe.run.digest(self.core),
                             bundled=probe.run.digest(self.bundled), scope="providers",
                             changes={"limit -> limit": 1}, outcomes={"limit": 1}, partition=[0, 1], modes=1,
@@ -42,6 +44,17 @@ class ProviderCoverage(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result["changes"], {"limit -> limit": 1})
         self.assertEqual(result["coverage_by_family"], {"temporal": {"standard-source": 1}})
+        self.assertEqual(result["source_only"], {"mismatch -> execution-match": 1})
+
+    def test_source_only_evidence_required_and_checked(self):
+        original = self.row.pop("source_only")
+        with self.assertRaisesRegex(ValueError, "replay selection"):
+            self.verify()
+        for change in (dict(bundled_offset=6), dict(core="runtime-RangeError"),
+                       dict(bundled="limit-fuel", after="limit")):
+            self.row["source_only"] = dict(original, **change)
+            with self.assertRaisesRegex(ValueError, "source-only divergence"):
+                self.verify()
 
     def test_intl_temporal_overlap_counted_once(self):
         case = dict(self.case, scope="intl")
@@ -69,6 +82,7 @@ class ProviderCoverage(unittest.TestCase):
     def test_standard_source_must_resolve_a_shared_helper_limit(self):
         self.assertEqual(self.verify()["coverage_paths"], {"standard-source": 1})
         self.row["standard_source"].update(bundled="runtime-TypeError", after="mismatch")
+        self.row["source_only"].update(bundled="runtime-TypeError", after="mismatch")
         with self.assertRaisesRegex(ValueError, "unresolved bundled"):
             self.verify()
 
@@ -134,11 +148,12 @@ class ProviderCoverage(unittest.TestCase):
     def test_only_helper_limits_replay_exact_packets(self):
         entries = [(self.case, "strict", b"one"), (self.case, "sloppy", b"two")]
         with patch.object(probe.run, "probe", return_value=[("limit-helper", 2), ("limit-fuel", 1)]), \
-                patch.object(probe, "standard_results", return_value=[dict(status="normal", offset=5)]) as replay, \
+                patch.object(probe, "source_results", return_value=[dict(status="normal", offset=5)]) as replay, \
                 patch.object(probe.limits, "measure", return_value=dict(pauses=1, first_pc=1)) as resume:
             rows = list(probe.paired(entries, "core", "full", 10, "providers"))
         resume.assert_called_once_with("full", b"two", "fuel-only", 10)
-        self.assertEqual(replay.call_count, 2)
+        self.assertEqual([call.args[3] for call in replay.call_args_list],
+                         ["source-only"] * 2 + ["standard-source"] * 2)
         for call in replay.call_args_list:
             self.assertEqual(call.args[1], entries[:1])
         self.assertIn("standard_source", rows[0])

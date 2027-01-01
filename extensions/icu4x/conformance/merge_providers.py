@@ -85,6 +85,7 @@ def verify(index, core, bundled, parts):
     families = defaultdict(Counter)
     primary = Counter()
     supplemental = Counter()
+    source_only = Counter()
     for folder in parts:
         summary = json.loads((folder / "summary.json").read_bytes())
         part, count = summary["partition"]
@@ -104,10 +105,17 @@ def verify(index, core, bundled, parts):
                 changes[transition(case, row)] += 1
                 outcomes[row["after"]] += 1
                 limited = "limit-helper" in (row["core"], row["bundled"])
-                if limited != ("standard_source" in row):
+                if any(limited != (key in row) for key in ("standard_source", "source_only")):
                     raise ValueError("inconsistent replay selection")
                 if limited:
                     extra[transition(case, row["standard_source"])] += 1
+                    bounded = row["source_only"]
+                    source_only[transition(case, bounded)] += 1
+                    # A larger function or aggregate budget must not be necessary
+                    # to reproduce the same result or first fuel suspension.
+                    for field in ("core", "bundled", "bundled_offset"):
+                        if bounded[field] != row["standard_source"][field]:
+                            raise ValueError(f"source-only divergence at {case['path']} {row['mode']}")
                 profile = coverage_path(case, row)
                 coverage[profile] += 1
                 families[provider_family(case)][profile] += 1
@@ -123,6 +131,7 @@ def verify(index, core, bundled, parts):
     if expected or not primary:
         raise ValueError("incomplete provider cohort")
     return dict(**identity, modes=primary.total(), changes=primary, standard_source=supplemental,
+                source_only=source_only,
                 bundled_resumed_matches=resumes, coverage_paths=coverage,
                 coverage_by_family=dict(sorted(families.items())))
 

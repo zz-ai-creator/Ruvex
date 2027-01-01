@@ -34,21 +34,17 @@ def selected_case(case, scope):
     return case["path"].startswith(f"test/{scope}/Temporal/")
 
 
-def standard_results(host, batch, deadline):
+def source_results(host, batch, deadline, profile):
     """Repeat unchanged packets with only the source profile changed."""
     remaining = deadline - perf_counter()
     if remaining <= 0:
         raise TimeoutError("provider replay deadline")
-    result = subprocess.run([host, "--standard-source"], capture_output=True, check=True,
+    result = subprocess.run([host, "--" + profile], capture_output=True, check=True,
                             input=b"".join(x[2] for x in batch), timeout=min(remaining, 30))
     if result.stderr:
         raise ValueError("unexpected provider diagnostic")
-    return [limits.unpack("standard-source", line.decode("ascii").split())
+    return [limits.unpack(profile, line.decode("ascii").split())
             for line in result.stdout.splitlines()]
-
-
-def standard_sources(host, batch, deadline):
-    return [row["status"] for row in standard_results(host, batch, deadline)]
 
 
 def paired(entries, core, bundled, deadline, scope="intl"):
@@ -61,15 +57,19 @@ def paired(entries, core, bundled, deadline, scope="intl"):
             limited = [entry for entry, (a, _), (b, _) in zip(batch, left, right, strict=True)
                        if "limit-helper" in (a, b)]
             if limited:
-                for (case, mode, _), a, b in zip(limited, standard_sources(core, limited, deadline),
-                                                standard_results(bundled, limited, deadline), strict=True):
-                    replays[case["path"], mode] = dict(core=a, bundled=b["status"], bundled_offset=b["offset"],
-                        before=run.classify(case, a), after=run.classify(case, b["status"]))
+                for profile in ("source-only", "standard-source"):
+                    for (case, mode, _), a, b in zip(
+                            limited, source_results(core, limited, deadline, profile),
+                            source_results(bundled, limited, deadline, profile), strict=True):
+                        evidence = replays.setdefault((case["path"], mode), {})
+                        evidence[profile.replace("-", "_")] = dict(
+                            core=a["status"], bundled=b["status"], bundled_offset=b["offset"],
+                            before=run.classify(case, a["status"]), after=run.classify(case, b["status"]))
         for (case, mode, packet), (a, _), (b, offset) in zip(batch, left, right, strict=True):
             row = dict(path=case["path"], mode=mode, locale=case["locale"],
                        core=a, bundled=b, before=run.classify(case, a), after=run.classify(case, b))
             if (case["path"], mode) in replays:
-                row["standard_source"] = replays[case["path"], mode]
+                row.update(replays[case["path"], mode])
             if scope == "providers":
                 control = row.get("standard_source", row)
                 if control["bundled"] == "limit-fuel":

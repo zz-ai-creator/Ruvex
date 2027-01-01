@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-from probe import common_locales, limits, run, standard_results
+from probe import common_locales, limits, run, source_results
 
 
-def evaluate(host, entry, first, deadline):
+def evaluate(host, entry, first, bounded, deadline):
     case, mode, packet = entry
-    record = dict(path=case["path"], mode=mode, first=first,
+    if (bounded["status"], bounded["offset"]) != (first["status"], first["offset"]):
+        raise ValueError(f"source-only divergence at {case['path']} {mode}")
+    record = dict(path=case["path"], mode=mode, first=first, source_only=bounded,
                   outcome=run.classify(case, first["status"]))
     if first["status"] == "limit-fuel":
         replay = limits.measure(host, packet, "standard-source-resume", deadline)
@@ -63,9 +65,10 @@ def audit(host, corpus, output, parts=()):
     resumed = Counter()
     with output.open("w", encoding="utf8") as ledger:
         for batch in batched(selected, 32):
-            results = standard_results(host, batch, deadline)
-            for entry, result in zip(batch, results, strict=True):
-                record = evaluate(host, entry, result, deadline)
+            bounded = source_results(host, batch, deadline, "source-only")
+            results = source_results(host, batch, deadline, "standard-source")
+            for entry, result, control in zip(batch, results, bounded, strict=True):
+                record = evaluate(host, entry, result, control, deadline)
                 expected.remove((record["path"], record["mode"]))
                 first[record["outcome"]] += 1
                 if "resume" in record:

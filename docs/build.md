@@ -337,7 +337,18 @@ The fresh task must consume the exact trace and reproduce the first pause
 or the unpaused result, including its instruction position. A longer probe,
 when necessary, still replays the first slice before returning to live time.
 Each trace is bounded at one million readings and reset between packets.
+The paired primary response appends the number of clock reads and the
+range in milliseconds (maximum minus minimum) to the status and offset.
 Independent primary inventory runs always use the system clock.
+For the same driver, a new work or fuel limit must repeat at the original
+instruction. A fuel retry with a changing clock may instead finish or
+pause elsewhere. The report lists those differences in
+`regression_replays.clock_variations`. Clock activity alone does not prove
+causality. A change to another resource remains blocking.
+
+The Intl comparison checks trend modes, transitions and totals against
+the merged core ledger before grouping new faults by core status and
+ICU4X primary status. Supplemental results are excluded.
 
 For newly limited modes the merged report separates a successful primary
 retry from fuel continuations. An unresolved fuel pause fails the replay

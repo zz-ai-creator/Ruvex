@@ -1,20 +1,32 @@
 import unittest
 
-from intl_compare import compare_primary
+from intl_compare import compare_primary, regression_keys
 
 
 class IntlComparison(unittest.TestCase):
+    def test_regression_matrix_must_match_primary_ledger(self):
+        outcomes = {("a", "strict"): "mismatch", ("a", "sloppy"): "limit"}
+        row = dict(path="a", mode="strict", before="unsupported", after="mismatch")
+        loss = dict(row, mode="sloppy", before="execution-match", after="limit")
+        delta = dict(total=2, regressions=[row, loss], lost_matches=1, new_faults={"mismatch": 1})
+        self.assertEqual(regression_keys(outcomes, delta), set(outcomes))
+        for rows in ([row], [loss], [row, row], [dict(row, mode="sloppy"), loss],
+                     [dict(row, before="limit"), loss], [dict(row, path="b"), loss]):
+            with self.assertRaises(ValueError):
+                regression_keys(outcomes, dict(delta, regressions=rows))
+
     def test_diagnostics_cannot_replace_primary_matches(self):
         core = {("a", "strict"): "execution-match", ("a", "sloppy"): "mismatch"}
         rows = [dict(path="a", mode="strict", primary=dict(status="limit-fuel", outcome="limit"),
                      resumed_outcome="execution-match"),
                 dict(path="a", mode="sloppy", primary=dict(status="normal", outcome="execution-match"))]
-        groups, lost = compare_primary(core, {("a", "sloppy")}, rows)
+        details = {("a", "sloppy"): "runtime-ReferenceError"}
+        groups, lost = compare_primary(core, {("a", "sloppy")}, rows, details)
         self.assertEqual(lost, [("a", "strict")])
-        self.assertEqual(groups["mismatch", True, "normal"], 1)
+        self.assertEqual(groups["mismatch", "runtime-ReferenceError", "normal"], 1)
         split = dict(rows[0], primary=dict(status="limit-helper", outcome="limit"),
                      bounded=dict(outcome="execution-match"))
         for bad in ([split, rows[1]], rows[:1], rows * 2, [dict(rows[0], path="b"), rows[1]],
                     [dict(rows[0], primary=dict(status="limit-fuel", outcome="execution-match")), rows[1]]):
             with self.assertRaises(ValueError):
-                compare_primary(core, set(), bad)
+                compare_primary(core, set(), bad, details)

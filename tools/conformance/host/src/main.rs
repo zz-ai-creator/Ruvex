@@ -725,7 +725,8 @@ fn drive_configured(
             if !clock::complete() || primary != expected {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            writeln!(output, "{} {}", primary.0, primary.1)?;
+            let (reads, range) = clock::summary();
+            writeln!(output, "{} {} {reads} {range}", primary.0, primary.1)?;
             if stats.pauses != 0 {
                 stats.write(&mut output, result, end)?;
                 if result == "limit-fuel" {
@@ -2665,7 +2666,8 @@ mod tests {
         assert_eq!(rows[0][1], rows[1][2]);
         assert_ne!(rows[1][3], "0");
         assert_eq!(rows[2][0], "normal");
-        assert_eq!(rows[2].len(), 2);
+        assert_eq!(&rows[0][2..], &["1", "0"]);
+        assert_eq!(&rows[2][2..], &["1", "0"]);
         assert!(clock::complete());
     }
 

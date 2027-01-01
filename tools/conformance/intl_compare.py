@@ -8,7 +8,29 @@ import compare
 import run
 
 
-def compare_primary(core, regressions, rows):
+def regression_keys(outcomes, delta):
+    keys = set()
+    faults = Counter()
+    lost = 0
+    for row in delta["regressions"]:
+        key = row["path"], row["mode"]
+        before, after = row["before"], row["after"]
+        if key in keys or key not in outcomes or outcomes[key] != after or before == after:
+            raise ValueError(f"inconsistent regression record {key}")
+        if before in compare.MATCHES:
+            lost += 1
+        elif after in compare.FAULTS and before not in compare.FAULTS:
+            faults[after] += 1
+        else:
+            raise ValueError(f"invalid regression transition {key}")
+        keys.add(key)
+    if (delta["total"] != len(outcomes) or lost != delta["lost_matches"]
+            or faults != delta["new_faults"]):
+        raise ValueError("incomplete regression counts")
+    return keys
+
+
+def compare_primary(core, regressions, rows, details):
     remaining = set(core)
     groups = Counter()
     losses = []
@@ -26,7 +48,8 @@ def compare_primary(core, regressions, rows):
             raise ValueError(f"invalid Intl primary result {key}")
         if core[key] in compare.MATCHES and primary["outcome"] not in compare.MATCHES:
             losses.append(key)
-        groups[core[key], key in regressions, status] += 1
+        detail = details[key] if key in regressions else "none"
+        groups[core[key], detail, status] += 1
     if remaining or not core:
         raise ValueError("incomplete Intl matrix")
     return groups, losses
@@ -39,14 +62,14 @@ def report(core_dir, provider_dir):
     if any(details[key] == "limit-helper" for key in core):
         raise ValueError("unexpected core Intl helper limit")
     delta = json.loads((core_dir / "trend.json").read_bytes())["delta"]
-    regressions = {(r["path"], r["mode"]) for r in delta["regressions"]}
+    regressions = regression_keys(outcomes, delta)
     summary = json.loads((provider_dir / "intl-summary.json").read_bytes())
     ledger = provider_dir / "intl-modes.jsonl"
     if (summary["index"] != run.INDEX_DIGEST or summary["modes"] != len(core)
             or run.digest(ledger) != summary["ledger"]):
         raise ValueError("Intl inventory or ledger changed")
     with ledger.open(encoding="utf8") as data:
-        groups, losses = compare_primary(core, regressions, map(json.loads, data))
+        groups, losses = compare_primary(core, regressions, map(json.loads, data), details)
     totals = Counter()
     for (_, _, status), count in groups.items():
         totals[status] += count
@@ -54,10 +77,10 @@ def report(core_dir, provider_dir):
         raise ValueError("inconsistent Intl primary counts")
     print("### Intl under the same resource limits")
     print("Core regressions remain blocking. Replays are excluded.\n")
-    print("| Core outcome | Core regression | ICU4X status | Modes |")
+    print("| Core outcome | Core regression status | ICU4X status | Modes |")
     print("|---|---|---|---:|")
-    for (before, regressed, status), count in sorted(groups.items()):
-        print(f"| {before} | {'yes' if regressed else 'no'} | {status} | {count} |")
+    for (before, detail, status), count in sorted(groups.items()):
+        print(f"| {before} | {detail} | {status} | {count} |")
     for path, mode in losses:
         print(f"\nLost core match in ICU4X primary run `{path}` {mode}")
     return int(bool(losses))

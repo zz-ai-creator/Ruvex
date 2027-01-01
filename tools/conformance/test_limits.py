@@ -66,15 +66,16 @@ class Replay(unittest.TestCase):
                 self.assertEqual(command.call_args.kwargs["input"], b"packet")
                 return [a["profile"] for a in rows]
 
-        primary = b"limit-fuel 31\n"
+        primary = b"limit-fuel 31 40 5\n"
         short = b"normal 40 31 1 0 1000010 4096 0\n"
-        self.assertEqual(check(b"normal 40\n"), ["primary"])
+        self.assertEqual(check(b"normal 40 0 0\n"), ["primary"])
         self.assertEqual(check(primary + short), ["primary", "fuel-only"])
         self.assertEqual(check(primary + b"limit-fuel 35 31 63 0 64000000 4096 0\n"
                                + b"normal 99 31 64 0 64000005 4096 0\n"),
                          ["primary", "fuel-only", "long-fuel"])
         for invalid in (primary, primary + short.replace(b"31", b"33"), primary + short * 2,
-                        b"normal 40\n" + short):
+                        b"normal 40 2 5\n" + short, b"normal 40\n", b"normal 40 1 1\n",
+                        b"normal 40 1000001 0\n", b"normal 40 -1 0\n"):
             with self.assertRaises(ValueError):
                 check(invalid)
 
@@ -187,7 +188,7 @@ class Replay(unittest.TestCase):
                                                     disposition=limits.disposition(attempts))])
 
         self.assertEqual(check(rows), {
-            "paths": {"fuel-lookup": 1}, "blocked": [],
+            "paths": {"fuel-lookup": 1}, "blocked": [], "clock_variations": [],
             "costs": [dict(path="a", mode="strict", profile="fuel-lookup",
                            used=1150000, pauses=1, excess_fuel=150000)]})
         storage = [attempt("primary", "limit-storage", 0, 0)]
@@ -206,6 +207,27 @@ class Replay(unittest.TestCase):
         self.assertEqual(fuel["paths"], {"fuel-only": 1})
         self.assertTrue(check([rows[1] | {"profile": "primary"}])["blocked"])
         self.assertEqual(check([attempt("primary", "normal", 0, 0)])["paths"], {"primary-retry": 1})
+
+    def test_same_driver_replay_must_explain_changed_pause(self):
+        primary = dict(profile="primary", status="normal", offset=33, outcome="execution-match")
+        row = dict(path="a", mode="strict", historical="limit-fuel", attempts=[primary],
+                   disposition="primary-match")
+
+        def check():
+            return limits.regression_evidence([row], {("a", "strict"): 11})
+
+        primary.update(clock_reads=5, clock_range_ms=0)
+        self.assertTrue(check()["blocked"])
+        primary.update(clock_range_ms=101)
+        self.assertEqual(check()["paths"], {"primary-retry": 1})
+        self.assertEqual(check()["clock_variations"][0]["original_offset"], 11)
+        self.assertEqual(limits.replay_attempts({"phase": "positive"}, [primary]), [primary])
+        with self.assertRaises(ValueError):
+            limits.replay_attempts({"phase": "positive"}, [dict(primary, clock_reads=True)])
+        row["historical"] = "limit-work"
+        self.assertTrue(check()["blocked"])
+        primary.update(status="limit-work", outcome="limit")
+        self.assertEqual(check()["blocked"][0]["offset"], 33)
 
     def test_verified_merge(self):
         with tempfile.TemporaryDirectory() as tmp:

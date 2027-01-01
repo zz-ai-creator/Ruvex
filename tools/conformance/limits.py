@@ -116,6 +116,13 @@ def inspect(case, packet, host, deadline, *, reader=None):
     return attempts
 
 
+def clock_sample(reads, span):
+    if (type(reads) is not int or type(span) is not int or not 0 <= reads <= 1_000_000
+            or not 0 <= span < 2**64 or (reads < 2 and span)):
+        raise ValueError("invalid first-slice clock counters")
+    return dict(clock_reads=reads, clock_range_ms=span)
+
+
 def paired_fuel(case, packet, host, deadline):
     """Replay with the same first-slice clock inputs in fresh tasks."""
     remaining = deadline - perf_counter()
@@ -134,7 +141,12 @@ def paired_fuel(case, packet, host, deadline):
             return measure(host, packet, profile, deadline)
         if not lines:
             raise ValueError("missing paired fuel result")
-        return unpack(profile, lines.popleft().split())
+        fields = lines.popleft().split()
+        if profile != "primary":
+            return unpack(profile, fields)
+        if len(fields) != 4 or not all(x.isdecimal() for x in fields[2:]):
+            raise ValueError("missing first-slice clock counters")
+        return unpack(profile, fields[:2]) | clock_sample(*map(int, fields[2:]))
 
     attempts = inspect(case, packet, host, deadline, reader=read)
     if lines:
@@ -225,7 +237,10 @@ def replay_attempts(case, attempts):
             raise ValueError("incomplete diagnostic attempt")
         if any(type(row[k]) is not int for k in fields[1:]):
             raise ValueError("invalid counter type")
-        return unpack(profile, [str(row[k]) for k in fields])
+        result = unpack(profile, [str(row[k]) for k in fields])
+        if profile == "primary" and "clock_reads" in row:
+            result.update(clock_sample(row["clock_reads"], row.get("clock_range_ms")))
+        return result
 
     expected = inspect(case, None, None, None, reader=read)
     if expected != attempts:
@@ -283,15 +298,28 @@ def totals(rows):
                 supplemental=supplemental)
 
 
-def regression_evidence(rows):
+def regression_evidence(rows, original=None):
     """Account for each new limit once, without crediting a larger work cap."""
     paths = Counter()
     costs = []
     blocked = []
+    variations = []
     for row in rows:
         attempts = {a["profile"]: a for a in row["attempts"]}
         primary = attempts["primary"]
         path = None
+        if original is not None and row["historical"] in {"limit-fuel", "limit-work"}:
+            offset = original[row["path"], row["mode"]]
+            if primary["status"] != row["historical"] or primary["offset"] != offset:
+                # Independent runs use live time. A changing clock can explain
+                # a different pause or completion, never a different resource.
+                variation = dict(path=row["path"], mode=row["mode"], status=primary["status"],
+                                 original_offset=offset, offset=primary["offset"])
+                if (row["historical"] != "limit-fuel" or not primary.get("clock_range_ms")
+                        or (primary["status"] != "limit-fuel" and primary["outcome"] not in compare.MATCHES)):
+                    blocked.append(variation)
+                    continue
+                variations.append(variation | clock_sample(primary["clock_reads"], primary["clock_range_ms"]))
         if primary["outcome"] in compare.MATCHES:
             # A wall-clock-dependent case can finish in an isolated process.
             path = "primary-retry"
@@ -324,7 +352,7 @@ def regression_evidence(rows):
                 costs.append(dict(path=row["path"], mode=row["mode"], profile=path,
                                   used=probe["used"], pauses=probe["pauses"],
                                   excess_fuel=max(0, probe["used"] - 1_000_000)))
-    return dict(paths=paths, blocked=blocked, costs=costs)
+    return dict(paths=paths, blocked=blocked, costs=costs, clock_variations=variations)
 
 
 def merge(archive, index, baseline, host, output, statuses, folders):
@@ -371,6 +399,8 @@ def merge(archive, index, baseline, host, output, statuses, folders):
         if row is None:
             continue
         attempts = replay_attempts(case, row["attempts"])
+        if ("clock_reads" in attempts[0]) != (row["historical"] == "limit-fuel"):
+            raise ValueError("clock counters must accompany paired fuel probes")
         if (row["packet"] != sha256(packet).hexdigest()
                 or disposition(attempts) != row["disposition"]):
             raise ValueError("changed packet or disposition")
@@ -385,8 +415,13 @@ def merge(archive, index, baseline, host, output, statuses, folders):
             print(json.dumps(row, sort_keys=True), file=log)
     regressions = regression_limits(baseline)
     changed = [row for row in ordered if (row["path"], row["mode"]) in regressions]
+    original = None
+    if changed and identity["driver"] == identity["historical_driver"]:
+        with (baseline / "ledger.jsonl").open(encoding="utf8") as data:
+            original = {(r["path"], r["mode"]): r["offset"] for r in map(json.loads, data)
+                        if (r["path"], r["mode"]) in regressions}
     report = dict(identity, **totals(ordered), **resource_pressure(ordered),
-                  regression_replays={**totals(changed), **regression_evidence(changed)},
+                  regression_replays={**totals(changed), **regression_evidence(changed, original)},
                   inputs=[reports[i] for i in range(count)],
                   ledger=run.digest(ledger))
     (output / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf8")

@@ -62,6 +62,18 @@ pub(super) fn replay() -> i64 {
     })
 }
 
+// Expose only relative timing from the verified first slice. Wall time can
+// move backwards, so report the range rather than an elapsed duration.
+pub(super) fn summary() -> (usize, u64) {
+    TRACE.with_borrow(|t| {
+        let range = match (t.samples.iter().min(), t.samples.iter().max()) {
+            (Some(min), Some(max)) => min.abs_diff(*max),
+            _ => 0,
+        };
+        (t.samples.len(), range)
+    })
+}
+
 pub(super) fn complete() -> bool {
     TRACE.with_borrow(|t| !t.failed && t.cursor == t.samples.len())
 }
@@ -69,6 +81,15 @@ pub(super) fn complete() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_range_handles_repeated_and_backward_samples() {
+        reset();
+        assert_eq!(summary(), (0, 0));
+        TRACE.with_borrow_mut(|t| t.samples.extend([42, 42, 35, 38]));
+        assert_eq!(summary(), (4, 7));
+        reset();
+    }
 
     #[test]
     fn first_slice_must_consume_the_exact_trace() {

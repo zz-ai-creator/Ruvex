@@ -561,7 +561,7 @@ jobs:
   inventory:
     outputs:
       merged: ${{ steps.merge.outputs.ready }}
-      edition_limit: ${{ steps.diagnose.outputs.edition_limit }}
+      non_intl_limit: ${{ steps.diagnose.outputs.non_intl_limit }}
     needs: [conformance, linux-cli]
     runs-on: ubuntu-latest
     steps:
@@ -617,7 +617,7 @@ jobs:
           chmod +x target/release/ruvex
           python -B tools/conformance/trend.py target/work/previous target/work/merged target/work/jobs.json "${{ steps.baseline.outputs.id }}" --cli target/release/ruvex ${{ github.event_name == 'push' && github.ref == 'refs/heads/master_dev' && '--development' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
-      - name: Detect new edition limits after the trend gate
+      - name: Detect new non-Intl limits after the trend gate
         id: diagnose
         if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/master_dev' && steps.merge.outputs.ready == 'true' }}
         shell: python
@@ -627,9 +627,9 @@ jobs:
           report = Path("target/work/merged/trend.json")
           if report.is_file():
               groups = json.loads(report.read_bytes())["delta"]["regression_groups"]
-              replay = any(g["scope"] == "edition-review" and g["after"] == "limit" for g in groups)
+              replay = any(g["scope"] != "intl" and g["after"] == "limit" for g in groups)
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                  print("edition_limit=" + str(replay).lower(), file=output)
+                  print("non_intl_limit=" + str(replay).lower(), file=output)
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -640,7 +640,7 @@ jobs:
 
   limit-replay:
     needs: inventory
-    if: ${{ !cancelled() && needs.inventory.outputs.merged == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.replay_limits) || needs.inventory.outputs.edition_limit == 'true') }}
+    if: ${{ !cancelled() && needs.inventory.outputs.merged == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.replay_limits) || needs.inventory.outputs.non_intl_limit == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -708,7 +708,7 @@ jobs:
           python -B tools/conformance/limits.py "$base/tests.tar.gz" "$base/index/cases.jsonl" target/work/primary "$base/ruvex-conformance" target/work/diagnostics --merge "${parts[@]}" || test -s target/work/diagnostics/diagnostics.json
           report=target/work/diagnostics/diagnostics.json
           echo '### Supplemental diagnostics only' >> "$GITHUB_STEP_SUMMARY"
-          jq '{total, primary, supplemental, dispositions, observed_limits}' "$report" >> "$GITHUB_STEP_SUMMARY"
+          jq '{total, primary, supplemental, dispositions, observed_limits, regression_replays}' "$report" >> "$GITHUB_STEP_SUMMARY"
           jq -e '.driver == .historical_driver and (.dispositions.unexpected // 0) == 0' "$report"
         shell: bash
       - if: always()

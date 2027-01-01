@@ -12,11 +12,21 @@ import compare
 import run
 
 
+def regression_limits(baseline):
+    """Use the exact path and mode from this run, including staging failures."""
+    trend = baseline / "trend.json"
+    if not trend.is_file():
+        return set()
+    rows = json.loads(trend.read_bytes())["delta"]["regressions"]
+    return {(r["path"], r["mode"]) for r in rows if r["after"] == "limit"}
+
+
 def cohort(index, baseline, statuses, part):
     number, total = part
     if not 0 <= number < total or run.digest(index) != run.INDEX_DIGEST:
         raise ValueError("invalid partition or inventory")
     outcomes, details = compare.load(baseline)
+    regressions = regression_limits(baseline)
     pending = {}
     with index.open(encoding="utf8") as data:
         for case in map(json.loads, data):
@@ -26,7 +36,11 @@ def cohort(index, baseline, statuses, part):
                 status = details.pop(key, None)
                 if status not in run.STATUS or run.classify(case, status) != outcomes.get(key):
                     raise ValueError("invalid historical record")
-                if selected and case["scope"] == "edition-review" and status in statuses:
+                # The complete edition cohort remains mandatory. Intl has its
+                # own negotiated provider run with separate primary evidence.
+                eligible = case["scope"] == "edition-review" or (
+                    case["scope"] != "intl" and key in regressions)
+                if selected and eligible and status in statuses:
                     pending[key] = status
     if details:
         raise ValueError("unexpected historical records")
@@ -298,7 +312,10 @@ def merge(archive, index, baseline, host, output, statuses, folders):
     with ledger.open("x", encoding="utf8", newline="\n") as log:
         for row in ordered:
             print(json.dumps(row, sort_keys=True), file=log)
+    regressions = regression_limits(baseline)
+    changed = [row for row in ordered if (row["path"], row["mode"]) in regressions]
     report = dict(identity, **totals(ordered), **resource_pressure(ordered),
+                  regression_replays=totals(changed),
                   inputs=[reports[i] for i in range(count)],
                   ledger=run.digest(ledger))
     (output / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf8")

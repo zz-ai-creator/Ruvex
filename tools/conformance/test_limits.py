@@ -131,6 +131,25 @@ class Replay(unittest.TestCase):
             with self.assertRaises(ValueError):
                 limits.replay_attempts(case, invalid)
 
+    def test_non_intl_regressions_extend_the_edition_cohort_by_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            index = root / "cases.jsonl"
+            cases = [dict(path=str(i), scope=scope, modes=["strict", "sloppy"], phase="positive")
+                     for i, scope in enumerate(("edition-review", "staging", "intl", "proposal"))]
+            index.write_text("".join(json.dumps(c) + "\n" for c in cases))
+            keys = [(c["path"], m) for c in cases for m in c["modes"]]
+            results = dict.fromkeys(keys, "limit"), dict.fromkeys(keys, "limit-fuel")
+            with patch.object(limits.run, "INDEX_DIGEST", limits.run.digest(index)), \
+                    patch.object(limits.compare, "load", side_effect=lambda _: (results[0], results[1].copy())):
+                def selected():
+                    return set(limits.cohort(index, root, {"limit-fuel"}, (0, 1)))
+                edition = {("0", "strict"), ("0", "sloppy")}
+                self.assertEqual(selected(), edition)
+                rows = [dict(path=c["path"], mode="strict", after="limit") for c in cases]
+                (root / "trend.json").write_text(json.dumps(dict(delta=dict(regressions=rows))))
+                self.assertEqual(selected(), edition | {("1", "strict"), ("3", "strict")})
+
     def test_verified_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

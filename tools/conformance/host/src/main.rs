@@ -69,6 +69,10 @@ fn storage(error: StorageError) -> &'static str {
     }
 }
 
+// Test262 scripts and module sources share a per-unit ceiling. Leave room
+// for the harness when a guest occupies the entire unit budget.
+const UNIT_BYTES: usize = 4 << 20;
+const TOTAL_BYTES: usize = UNIT_BYTES + (1 << 20);
 const SLICE: u64 = 1_000_000;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -247,8 +251,22 @@ fn execute_configured<T: AsRef<[u8]>>(
         ModuleLimits::custom(256 << 10, 256 << 10, 1 << 20)
     } else if larger_source {
         ModuleLimits::custom(256 << 10, 64 << 10, 1 << 20)
-    } else {
+    } else if extended
+        || replay.as_ref().is_some_and(|m| {
+            matches!(
+                m.profile,
+                Profile::HelperSource | Profile::HelperSourceResume
+            )
+        })
+    {
+        // Historical controls isolate helper size and collection changes.
         ModuleLimits::embedded()
+    } else {
+        ModuleLimits::custom(
+            UNIT_BYTES,
+            ModuleLimits::embedded().function_bytes(),
+            TOTAL_BYTES,
+        )
     };
     let script_limits = if extended && graph.is_empty() && !module {
         ModuleLimits::custom(256 << 10, 256 << 10, 1 << 20)
@@ -432,6 +450,7 @@ fn execute_configured<T: AsRef<[u8]>>(
         task.set_agent_host(host);
         task.set_wait_for_timers(true);
     }
+    task.set_catchable_call_depth(true);
     let diagnostic = replay.as_ref().map(|m| m.profile);
     if matches!(
         diagnostic,
@@ -2179,7 +2198,7 @@ mod tests {
     }
     #[test]
     fn work_diagnostics_isolate_scheduling_and_source_limits() {
-        let long = format!("{}42", " ".repeat(65536));
+        let long = format!("{}42", " ".repeat(UNIT_BYTES));
         for profile in [
             Profile::WorkOnly,
             Profile::LookupOnly,
@@ -2241,10 +2260,7 @@ mod tests {
                 };
                 execute_with(MODULE, script, &[], &files, Some(&mut stats)).0
             };
-            assert_eq!(
-                execute_with(MODULE, script, &[], &files, None).0,
-                "limit-syntax"
-            );
+            assert_eq!(execute_with(MODULE, script, &[], &files, None).0, expected);
             assert_eq!(run(Profile::Growth), "limit-syntax");
             assert_eq!(run(Profile::SourceOnly), expected);
             assert_eq!(run(Profile::SourceFunctions), "normal");
@@ -2280,7 +2296,7 @@ mod tests {
         }
         let large = format!("{}var x=42", " ".repeat(64 << 10));
         assert_eq!(run(&large, Profile::StandardSource), ("normal", 1));
-        assert_eq!(run(&large, Profile::Resume), ("limit-helper", 0));
+        assert_eq!(run(&large, Profile::Resume), ("normal", 1));
     }
 
     #[test]
@@ -2312,10 +2328,7 @@ mod tests {
         };
         let padding = " ".repeat(64 << 10);
         let script = format!("{padding}function f(){{}}");
-        assert_eq!(
-            execute(0, "f()", std::slice::from_ref(&script)).0,
-            "limit-helper"
-        );
+        assert_eq!(execute(0, "f()", std::slice::from_ref(&script)).0, "normal");
         assert_eq!(run(script, Profile::SourceOnly), "normal");
         let large = format!("function f(){{/*{}*/return 42}}", "x".repeat(300000));
         assert_eq!(run(large.clone(), Profile::SourceFunctions), "limit-helper");
@@ -2372,7 +2385,7 @@ mod tests {
                 };
                 execute_with(RAW, src, &[], &[], Some(&mut stats)).0
             };
-            assert_eq!(execute(RAW, &src, &[]).0, "limit-syntax");
+            assert_eq!(execute(RAW, &src, &[]).0, "normal");
             assert_eq!(run(&src, Profile::SourceOnly), "normal");
             src.insert(head.len(), ' ');
             assert_eq!(run(&src, Profile::SourceOnly), "limit-compile");
@@ -2385,21 +2398,19 @@ mod tests {
     #[test]
     fn extended_diagnostics_keep_default_limits_and_coordinates() {
         let src = format!("{}throw 1", " ".repeat(70_000));
-        assert_eq!(execute(RAW, &src, &[]).0, "limit-syntax");
+        let primary = execute(RAW, &src, &[]);
         let mut fixed = Measurement {
             profile: Profile::FuelOnly,
             ..Measurement::default()
         };
-        assert_eq!(
-            execute_with(RAW, &src, &[], &[], Some(&mut fixed)).0,
-            "limit-syntax"
-        );
+        assert_eq!(execute_with(RAW, &src, &[], &[], Some(&mut fixed)), primary);
         let mut source = Measurement {
             profile: Profile::SourceOnly,
             ..Measurement::default()
         };
         let result = execute_with(RAW, &src, &[], &[], Some(&mut source));
         assert!(result.0.starts_with("runtime-"), "{result:?}");
+        assert_eq!(result, primary);
         assert_eq!(source.pauses, 0);
         let mut single = Measurement {
             profile: Profile::SourceOnly,
@@ -2462,11 +2473,39 @@ mod tests {
     }
 
     #[test]
+    fn depth_overflow_is_catchable_and_unwinds() {
+        for body in [
+            "function f(){f()}",
+            "function f(){f.call(null)}",
+            "function* g(){yield* g()} function f(){g().next()}",
+        ] {
+            let source = format!(
+                "{body};try{{f();throw 1}}catch(e){{if(!(e instanceof RangeError))throw e}}; (function(){{return 42}})()"
+            );
+            assert_eq!(execute(RAW, &source, &[]).0, "normal", "{body}");
+        }
+    }
+
+    #[test]
     fn storage_faults_are_never_budget_outcomes() {
         assert_eq!(storage(StorageError::InvalidHandle), "storage-error");
         assert_eq!(storage(StorageError::Kind), "storage-error");
         assert_eq!(storage(StorageError::Work), "limit-work");
-        assert_eq!(execute(RAW, &" ".repeat(1 << 20), &[]).0, "limit-syntax");
+    }
+
+    #[test]
+    fn primary_source_limits_include_room_for_helpers() {
+        let mut guest = format!("{}42", " ".repeat(UNIT_BYTES - 2));
+        let helper = " ".repeat(1 << 20);
+        assert_eq!(
+            execute(0, &guest, std::slice::from_ref(&helper)).0,
+            "normal"
+        );
+        assert_eq!(execute(0, &guest, &[helper, " ".into()]).0, "limit-link");
+        assert_eq!(execute(0, "42", &[guest.clone()]).0, "normal");
+        guest.push(' ');
+        assert_eq!(execute(RAW, &guest, &[]).0, "limit-syntax");
+        assert_eq!(execute(0, "42", &[guest]).0, "limit-helper");
     }
     #[test]
     fn static_graph_is_bounded_and_packet_local() {

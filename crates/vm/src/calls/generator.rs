@@ -175,9 +175,7 @@ impl Task<'_> {
         mode: Resume,
         value: Slot,
     ) -> Result<(), Failure> {
-        if self.calls.depth() >= MAX_CALLERS {
-            return Err(StorageError::Limit.into());
-        }
+        self.calls.check_depth()?;
         let saved = self.frame_bytes();
         let (state, frame) = self.strings.suspended_state(h)?;
         let body = self

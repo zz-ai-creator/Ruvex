@@ -12,7 +12,9 @@ class IntlComparison(unittest.TestCase):
         groups, lost = compare_primary(core, {("a", "sloppy")}, rows)
         self.assertEqual(lost, [("a", "strict")])
         self.assertEqual(groups["mismatch", True, "normal"], 1)
-        for bad in (rows[:1], rows * 2, [dict(rows[0], path="b"), rows[1]],
+        split = dict(rows[0], primary=dict(status="limit-helper", outcome="limit"),
+                     bounded=dict(outcome="execution-match"))
+        for bad in ([split, rows[1]], rows[:1], rows * 2, [dict(rows[0], path="b"), rows[1]],
                     [dict(rows[0], primary=dict(status="limit-fuel", outcome="execution-match")), rows[1]]):
             with self.assertRaises(ValueError):
                 compare_primary(core, set(), bad)

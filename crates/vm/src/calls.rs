@@ -56,6 +56,7 @@ impl Caller {
 }
 pub(super) struct Calls {
     parents: Vec<Caller>,
+    catch_depth_limit: bool,
     actuals: tail::Actuals,
     spare: window::Spare,
     routes: Vec<(usize, Forward)>,
@@ -160,6 +161,7 @@ impl Calls {
         };
         Ok(Self {
             parents: Vec::new(),
+            catch_depth_limit: false,
             actuals: tail::Actuals::default(),
             spare: window::Spare::default(),
             routes: Vec::new(),
@@ -233,6 +235,15 @@ impl Calls {
     }
     pub fn effects(&mut self) -> &mut objects::PropertyState {
         &mut self.active.effects
+    }
+    fn check_depth(&self) -> Result<(), Failure> {
+        if self.depth() < MAX_CALLERS {
+            Ok(())
+        } else if self.catch_depth_limit {
+            Err(Failure::Thrown(Exception::RangeError))
+        } else {
+            Err(StorageError::Limit.into())
+        }
     }
     pub fn depth(&self) -> usize {
         self.parents.len()
@@ -430,6 +441,13 @@ impl Task<'_> {
         }
         Ok(Some(obj))
     }
+    /// Expose the suspended caller count ceiling as a guest RangeError.
+    /// Register, heap and native callback storage limits remain hard failures.
+    /// Off by default. The setting is retained across restarts.
+    pub fn set_catchable_call_depth(&mut self, enabled: bool) {
+        self.calls.catch_depth_limit = enabled;
+    }
+
     fn class_call_error(&mut self, handle: Handle) -> Failure {
         let kind = Exception::TypeError;
         if !self.strings.has_realms() {
@@ -971,9 +989,7 @@ impl Task<'_> {
         let at = usize::from(ins.b);
         debug_assert!(!DIRECT || (ins.op == Op::Call && callback.is_none()));
         let callback = if DIRECT { None } else { callback };
-        if self.calls.parents.len() >= MAX_CALLERS {
-            return Err(StorageError::Limit.into());
-        }
+        self.calls.check_depth()?;
         let mut bytes = self.frame_bytes();
         // A service callback observes its own argument, never the outer
         // built-in's register range. Getter callbacks have no actuals.

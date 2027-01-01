@@ -139,6 +139,15 @@ fn recursion_is_iterative_and_bounded() {
     assert_eq!(t.collect().unwrap().live_entries, 0);
     let mut tiny = Task::start(&p, 2 * size_of::<ruvex_heap::PropertyValue>()).unwrap();
     assert_eq!(tiny.resume(&mut 5), Progress::Failed(StorageError::Limit));
+    let mut catchable = Task::start(&p, 1 << 20).unwrap();
+    catchable.set_catchable_call_depth(true);
+    assert_eq!(
+        catchable.resume(&mut 4096),
+        Progress::Thrown(Exception::RangeError)
+    );
+    let mut small = Task::start(&p, 2 * size_of::<ruvex_heap::PropertyValue>()).unwrap();
+    small.set_catchable_call_depth(true);
+    assert_eq!(small.resume(&mut 5), Progress::Failed(StorageError::Limit));
     let non = Program::verify(
         2,
         vec![

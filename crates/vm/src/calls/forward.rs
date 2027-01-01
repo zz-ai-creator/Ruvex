@@ -168,9 +168,7 @@ impl Task<'_> {
             let parent = self.calls.parents.last().ok_or(StorageError::Kind)?;
             self.calls.saved - parent.transferred.as_ref().map_or(0, Inputs::bytes)
         } else {
-            if self.calls.depth() >= MAX_CALLERS {
-                return Err(StorageError::Limit.into());
-            }
+            self.calls.check_depth()?;
             self.calls
                 .parents
                 .try_reserve(1)

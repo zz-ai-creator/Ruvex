@@ -19,7 +19,9 @@ def compare_primary(core, regressions, rows):
         remaining.remove(key)
         primary = row["primary"]
         status = primary["status"]
-        if (status not in {"normal", "limit-fuel", "limit-helper"}
+        # Every pinned Intl helper fits the 4 MiB primary unit. Splitting
+        # an oversized helper in a historical replay cannot satisfy this gate.
+        if (status not in {"normal", "limit-fuel"}
                 or primary["outcome"] != ("execution-match" if status == "normal" else "limit")):
             raise ValueError(f"invalid Intl primary result {key}")
         if core[key] in compare.MATCHES and primary["outcome"] not in compare.MATCHES:
@@ -32,8 +34,10 @@ def compare_primary(core, regressions, rows):
 
 def report(core_dir, provider_dir):
     scopes = {}
-    outcomes, _ = compare.load(core_dir, scopes=scopes)
+    outcomes, details = compare.load(core_dir, scopes=scopes)
     core = {key: result for key, result in outcomes.items() if scopes[key] == "intl"}
+    if any(details[key] == "limit-helper" for key in core):
+        raise ValueError("unexpected core Intl helper limit")
     delta = json.loads((core_dir / "trend.json").read_bytes())["delta"]
     regressions = {(r["path"], r["mode"]) for r in delta["regressions"]}
     summary = json.loads((provider_dir / "intl-summary.json").read_bytes())

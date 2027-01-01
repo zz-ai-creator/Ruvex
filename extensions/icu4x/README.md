@@ -298,7 +298,7 @@ hashes, partition membership, full mode coverage and classification.
 Lost matches, newly exposed faults and transport failures fail the
 comparison. The original eight-part core regression gate remains separate.
 
-### Complete Intl inventory under embedded guest limits
+### Complete Intl inventory under Test262 limits
 
 Run the full provider host with the pinned archive and case index.
 The input directory must contain `tests.tar.gz` and `cases.jsonl`.
@@ -312,8 +312,10 @@ locale metadata. It verifies the requested locales before starting.
 The primary pass runs the ICU4X host without switches on every selected
 mode, using the core source, heap and single-slice fuel limits. Each row
 retains the primary status, offset and outcome. The summary reports raw
-primary statuses separately. A helper limit requires evidence that the
-reported helper is the first one over 64 KiB in the delivered packet.
+primary statuses separately. The primary Test262 hosts allow 4 MiB per source unit and 5 MiB
+in aggregate, retaining the 64 KiB function limit. The pinned helpers fit
+without splitting. A primary helper limit fails the CI comparison for
+either host, even if a replay succeeds.
 A fuel pause must recur at the same instruction in the diagnostic pass.
 Neither kind of limit counts as a primary match. The eight core partitions
 continue to run and gate independently without loading ICU4X.
@@ -322,7 +324,7 @@ regressions separately and rejects any primary match lost under ICU4X.
 A successful diagnostic replay cannot recover a lost primary match.
 
 The `bounded` entry records a second execution for each primary helper or
-fuel limit. It uses the embedded compiler limits. Only the reviewed,
+fuel limit. With older 64 KiB hosts only the reviewed,
 digest-checked `testIntl.js` helper can be packaged as two consecutive
 Scripts. Its first 41,448 bytes contain comments and function declarations.
 The remaining 31,176 bytes include the initializers. Both pieces run in
@@ -343,7 +345,7 @@ original single-slice outcomes.
 The diagnostic `--helper-source` host profile allows up to 128 KiB per standalone
 Script helper. The guest script and individual functions retain the 64 KiB
 limits. The combined source budget stays at 1 MiB. Module graphs retain
-their embedded limits. The normal host and core ledger are unchanged.
+their embedded limits. These diagnostic limits are independent of the 4 MiB primary profile.
 
 The pinned suite permits up to eight initial fuel pauses across the full
 Intl inventory. Each affected mode must reproduce its first suspension

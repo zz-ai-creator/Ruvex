@@ -329,11 +329,14 @@ budget. The current primary outcome determines which additional profiles run.
 counts include every profile attempted. Unexpected outcomes take precedence over
 matches and fail the command. These diagnostics never update acceptance totals.
 
-When the ledger records a fuel pause, `--paired-fuel` runs a fresh primary
-task and records its first slice's wall-clock reads. A fresh continuation
-probe replays exactly those timestamps until the first suspension, then
-uses the system clock. A changed read count or first instruction fails the
-check. Each packet has its own trace, bounded at one million readings.
+When the ledger records a fuel pause, `--paired-fuel` first measures the
+64-slice probe using the system clock throughout. It records the first
+slice's clock reads and then runs a fresh single-slice task with those
+inputs. This keeps compilation and replay time out of the measured wait.
+The fresh task must consume the exact trace and reproduce the first pause
+or the unpaused result, including its instruction position. A longer probe,
+when necessary, still replays the first slice before returning to live time.
+Each trace is bounded at one million readings and reset between packets.
 Independent primary inventory runs always use the system clock.
 
 For newly limited modes the merged report separates a successful primary

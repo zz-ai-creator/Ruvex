@@ -176,7 +176,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
             | Method::ZoneToLocaleString
     );
     if temporal_date {
-        dates::check_receiver(c, method)?;
+        date_options::check_receiver(c, method)?;
     }
     let legacy_date = if matches!(
         method,
@@ -334,7 +334,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
             if supported {
                 6
             } else if date {
-                dates::SLOTS
+                date_options::SLOTS
             } else if display {
                 10
             } else if list || relative || segmenter {
@@ -375,7 +375,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
     let options: &[&str] = if supported {
         &["localeMatcher"]
     } else if date {
-        dates::OPTIONS
+        date_options::OPTIONS
     } else if segmenter {
         &["localeMatcher", "granularity"]
     } else if display {
@@ -413,7 +413,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
                 return Err(TYPE);
             }
             if date && c.cursor > 0 {
-                if !dates::option(c, name, v)? {
+                if !date_options::option(c, method, name, v)? {
                     return Ok(None);
                 }
             } else if duration && c.cursor >= 2 {
@@ -671,14 +671,7 @@ pub(crate) fn dispatch(c: &mut Invocation<'_>, method: Method, first: Slot) -> S
             return dates::render(c, record, Value::Number(ms), false, false, false);
         }
         if temporal_date {
-            if (matches!(
-                method,
-                Method::PlainToLocaleString | Method::YmToLocaleString | Method::MdToLocaleString
-            ) && slot(c, 25)? != Value::Undefined)
-                || (method == Method::ClockToLocaleString && slot(c, 24)? != Value::Undefined)
-            {
-                return Err(TYPE);
-            }
+            date_options::check_styles(c, method)?;
             return dates::render(c, record, c.receiver, false, false, zoned);
         }
     } else if collator {

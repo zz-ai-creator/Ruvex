@@ -6,6 +6,7 @@ const NEXT: u8 = 7;
 const RANGE: Failure = Failure::Thrown(Exception::RangeError);
 
 mod case_tag;
+pub(super) mod date_options;
 #[cfg(feature = "intl")]
 mod locale;
 #[cfg(feature = "intl")]

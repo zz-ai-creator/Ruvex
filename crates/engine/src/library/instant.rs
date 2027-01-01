@@ -163,6 +163,14 @@ pub(super) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step 
         InstantZone => zoned::from_instant(c, t, arg),
         InstantValue => Err(TYPE),
         InstantString => stringify(c, t, arg),
+        InstantLocale if c.output.is_some() => {
+            let offset = match scratch::dense::slot(c, 11)? {
+                Value::Number(seconds) => Some(seconds as i32),
+                Value::Undefined => None,
+                _ => return Err(UNKNOWN),
+            };
+            render(c, t, None, offset)
+        }
         InstantLocale | InstantJSON => render(c, t, None, None),
         _ => Err(UNKNOWN),
     }

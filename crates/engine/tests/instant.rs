@@ -525,3 +525,24 @@ fn zoned_calendar_annotations_require_a_known_identifier() {
         stepped::check(src);
     }
 }
+
+#[test]
+fn standalone_temporal_locale_options_preserve_order_and_validate_styles() {
+    for src in [
+        "let d=new Temporal.PlainDate(2011,12,30);d.toLocaleString('en',{timeZone:'Pacific/Apia'})==='2011-12-30'&&42",
+        "try{new Temporal.PlainTime().toLocaleString('en',{timeZone:'Bad//Name'})}catch(e){e instanceof RangeError&&42}",
+        "new Temporal.Instant(0n).toLocaleString('en',{timeZone:'Etc/GMT+1'})==='1969-12-31T23:00:00-01:00'&&42",
+        "let d=new Temporal.PlainDate(2020,1,2);d.toLocaleString('en',{dateStyle:'short'})==='2020-01-02'&&42",
+        "let t=new Temporal.PlainTime();try{t.toLocaleString('en',{dateStyle:'long',timeStyle:'short'})}catch(e){e instanceof TypeError&&42}",
+        "try{new Temporal.PlainDate(2020,1,2).toLocaleString('en',{timeStyle:'short'})}catch(e){e instanceof TypeError&&42}",
+        "let log='';let z=new Temporal.ZonedDateTime(0n,'UTC');try{z.toLocaleString('en',{get timeZone(){log+='z';return {toString(){log+='x'}}},get day(){log+='d'}})}catch(e){e instanceof TypeError&&log==='z'&&42}",
+        "let log='';let t=new Temporal.Instant(0n);try{t.toLocaleString({get length(){log+='l';return 1},get 0(){log+='a';return 'en'}},{get year(){log+='y';return {toString(){log+='s';return 'numeric'}}},get dateStyle(){log+='d';return 'full'},get timeStyle(){log+='t'}})}catch(e){e instanceof TypeError&&log==='laysdt'&&42}",
+        "let t=new Temporal.PlainDateTime(2020,1,2);try{t.toLocaleString('en',{month:'long',dateStyle:'short',timeStyle:'bad'})}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.Instant(0n).toLocaleString(['en','bad_locale'],{get hour(){throw 1}})}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.PlainTime.prototype.toLocaleString.call({},'bad_locale')}catch(e){e instanceof TypeError&&42}",
+        "let t=new Temporal.PlainTime(1);let n=0;t.toLocaleString('en',{fractionalSecondDigits:{valueOf(){n++;return 2}},timeStyle:undefined});n===1&&42",
+        "try{new Temporal.Instant(0n).toLocaleString('en',{timeZone:'Etc/GMT+13'})}catch(e){e instanceof RangeError&&42}",
+    ] {
+        stepped::check(src);
+    }
+}

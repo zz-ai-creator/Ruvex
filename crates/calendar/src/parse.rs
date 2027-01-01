@@ -299,6 +299,11 @@ fn alpha(c: u16) -> bool {
 fn digit(c: u16) -> bool {
     matches!(c, 48..=57)
 }
+/// Check time zone syntax without consulting regional transition data.
+pub fn valid_zone_identifier(raw: &[u16]) -> bool {
+    zone(raw).is_some()
+}
+
 fn zone(raw: &[u16]) -> Option<()> {
     let mut i = Input(raw);
     if i.take(b'+') || i.take(b'-') {

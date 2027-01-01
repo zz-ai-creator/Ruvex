@@ -2,29 +2,6 @@
 use super::*;
 use alloc::string::String;
 use ruvex_heap::Handle;
-pub(super) const OPTIONS: &[&str] = &[
-    "localeMatcher",
-    "calendar",
-    "numberingSystem",
-    "hour12",
-    "hourCycle",
-    "timeZone",
-    "weekday",
-    "era",
-    "year",
-    "month",
-    "day",
-    "dayPeriod",
-    "hour",
-    "minute",
-    "second",
-    "fractionalSecondDigits",
-    "timeZoneName",
-    "formatMatcher",
-    "dateStyle",
-    "timeStyle",
-];
-pub(super) const SLOTS: u8 = 6 + OPTIONS.len() as u8;
 pub(super) const FIELDS: &[&str] = &[
     "locale",
     "calendar",
@@ -48,59 +25,6 @@ pub(super) const FIELDS: &[&str] = &[
 ];
 pub(super) const LEN: usize = FIELDS.len() + 3;
 
-pub(super) fn option(c: &mut Invocation<'_>, name: &str, v: Slot) -> Result<bool, Failure> {
-    let value = if name == "hour12" {
-        Value::Boolean(c.truthy(v))
-    } else if name == "fractionalSecondDigits" {
-        let Some(n) = c.number_step(v)? else {
-            return Ok(false);
-        };
-        if !(1.0..=3.0).contains(&n) {
-            return Err(RANGE);
-        }
-        Value::Number(n as u8 as f64)
-    } else {
-        let Some(s) = c.string_step(v)? else {
-            return Ok(false);
-        };
-        let text = ascii(c, s)?;
-        match (name, text.as_str()) {
-            ("calendar" | "numberingSystem", t)
-                if t.split('-').all(|p| {
-                    (3..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric())
-                }) =>
-            {
-                let lower = t.to_ascii_lowercase();
-                let canonical = match (name, lower.as_str()) {
-                    ("calendar", "islamicc") => "islamic-civil",
-                    ("calendar", "ethiopic-amete-alem") => "ethioaa",
-                    _ => lower.as_str(),
-                };
-                locale::text(c, canonical)?
-            }
-            ("timeZone", t) => {
-                let name = c
-                    .locale_provider
-                    .ok_or(UNKNOWN)?
-                    .canonical_time_zone(t)
-                    .ok_or(RANGE)?;
-                locale::text(c, &name)?
-            }
-            ("hourCycle", "h11" | "h12" | "h23" | "h24")
-            | ("weekday" | "era" | "dayPeriod" | "month", "narrow" | "short" | "long")
-            | ("year" | "month" | "day" | "hour" | "minute" | "second", "numeric" | "2-digit")
-            | (
-                "timeZoneName",
-                "short" | "long" | "shortOffset" | "longOffset" | "shortGeneric" | "longGeneric",
-            )
-            | ("formatMatcher", "basic" | "best fit")
-            | ("dateStyle" | "timeStyle", "full" | "long" | "medium" | "short") => s,
-            _ => return Err(RANGE),
-        }
-    };
-    save(c, 6 + c.cursor as u8, value)?;
-    Ok(true)
-}
 fn text_option(c: &Invocation<'_>, i: u8) -> Result<Option<String>, Failure> {
     match slot(c, 6 + i)? {
         Value::Undefined => Ok(None),
@@ -366,22 +290,6 @@ fn temporal(c: &Invocation<'_>, v: Slot) -> Result<Option<(Input, i64)>, Failure
     Ok(None)
 }
 
-pub(super) fn check_receiver(c: &Invocation<'_>, method: Method) -> Result<(), Failure> {
-    let Value::Object(h) = c.receiver else {
-        return Err(TYPE);
-    };
-    let valid = match method {
-        Method::YmToLocaleString => c.heap.year_month(h)?.is_some(),
-        Method::MdToLocaleString => c.heap.month_day(h)?.is_some(),
-        Method::ZoneToLocaleString => c.heap.zoned_date_time(h)?.is_some(),
-        Method::InstantLocale => c.heap.instant_value(h)?.is_some(),
-        Method::PlainToLocaleString => c.heap.plain_date(h)?.is_some(),
-        Method::CivilToLocaleString => c.heap.plain_date_time(h)?.is_some(),
-        Method::ClockToLocaleString => c.heap.plain_time(h)?.is_some(),
-        _ => false,
-    };
-    valid.then_some(()).ok_or(TYPE)
-}
 pub(super) fn format(c: &mut Invocation<'_>, first: Slot, method: Method) -> Step {
     let split = matches!(method, Method::DateTimeParts | Method::DateTimeRangeParts);
     let range = matches!(method, Method::DateTimeRange | Method::DateTimeRangeParts);

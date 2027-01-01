@@ -183,4 +183,4 @@ mod instant;
 pub use instant::{Instant, Rounding};
 mod parse;
 pub use parse::valid_annotations;
-pub use parse::{ExplicitOffset, ZonedInput, iso_zone, parse_iso};
+pub use parse::{ExplicitOffset, ZonedInput, iso_zone, parse_iso, valid_zone_identifier};

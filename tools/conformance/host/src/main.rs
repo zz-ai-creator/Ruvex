@@ -691,46 +691,65 @@ fn drive_configured(
             Vec::new()
         };
         if paired {
+            // Keep the measured continuation on one uninterrupted timeline.
+            // Recompiling a fresh task between a recorded slice and live clock
+            // reads would count the replay itself as guest elapsed time.
             clock::reset();
             preflight.first_clock = Some(clock::record);
-            let (status, offset) = execute_configured(
+            let mut stats = Measurement {
+                profile: Profile::FuelOnly,
+                ..Measurement::default()
+            };
+            let (result, end) = execute_configured(
                 flags,
                 &source,
                 &harness,
                 &files,
-                None,
+                Some(&mut stats),
                 configure,
                 &mut preflight,
             );
             clock::rewind()?;
-            writeln!(output, "{status} {offset}")?;
-            if status == "limit-fuel" {
-                for profile in [Profile::FuelOnly, Profile::LongFuel] {
+            let mut fresh = Preflight {
+                first_clock: Some(clock::replay),
+                ..Preflight::default()
+            };
+            let primary = execute_configured(
+                flags, &source, &harness, &files, None, configure, &mut fresh,
+            );
+            let expected = if stats.pauses == 0 {
+                (result, end)
+            } else {
+                ("limit-fuel", stats.first_pc)
+            };
+            if !clock::complete() || primary != expected {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            writeln!(output, "{} {}", primary.0, primary.1)?;
+            if stats.pauses != 0 {
+                stats.write(&mut output, result, end)?;
+                if result == "limit-fuel" {
                     clock::rewind()?;
-                    let mut stats = Measurement {
-                        profile,
+                    let mut long = Measurement {
+                        profile: Profile::LongFuel,
                         ..Measurement::default()
                     };
-                    let mut fresh = Preflight {
-                        first_clock: Some(clock::replay),
-                        ..Preflight::default()
-                    };
-                    let (result, end) = execute_configured(
+                    let (status, offset) = execute_configured(
                         flags,
                         &source,
                         &harness,
                         &files,
-                        Some(&mut stats),
+                        Some(&mut long),
                         configure,
-                        &mut fresh,
+                        &mut Preflight {
+                            first_clock: Some(clock::replay),
+                            ..Preflight::default()
+                        },
                     );
-                    if !clock::complete() || stats.pauses == 0 || stats.first_pc != offset {
+                    if !clock::complete() || long.pauses == 0 || long.first_pc != stats.first_pc {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
-                    stats.write(&mut output, result, end)?;
-                    if result != "limit-fuel" {
-                        break;
-                    }
+                    long.write(&mut output, status, offset)?;
                 }
             }
             clock::reset();
@@ -2593,6 +2612,32 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn paired_fuel_verifies_even_an_unpaused_clock_read() {
+        // A retry can finish inside one slice. It must still consume the
+        // recorded clock inputs when the independent task checks that result.
+        let mut packet = vec![RAW];
+        let script = b"Date.now()";
+        packet.extend(0u32.to_le_bytes());
+        packet.extend((script.len() as u32).to_le_bytes());
+        packet.extend(script);
+        let error = drive_configured(
+            packet.as_slice(),
+            io::sink(),
+            None,
+            |task| {
+                if !clock::complete() {
+                    task.set_wall_clock(Some(|| 0));
+                }
+                Ok(())
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        clock::reset();
     }
 
     #[test]

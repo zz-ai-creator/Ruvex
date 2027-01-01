@@ -621,6 +621,20 @@ fn invoke(c: &mut Invocation<'_>, method: Method, first: Slot) -> Step {
     {
         return intl::services::dispatch(c, method, first);
     }
+    if matches!(
+        method,
+        Method::InstantLocale
+            | Method::PlainToLocaleString
+            | Method::CivilToLocaleString
+            | Method::ClockToLocaleString
+            | Method::YmToLocaleString
+            | Method::MdToLocaleString
+            | Method::ZoneToLocaleString
+    ) && (first != Value::Undefined || c.argument(1)? != Value::Undefined)
+        && !intl::date_options::validate(c, method, first)?
+    {
+        return Ok(None);
+    }
     match method {
         Method::RegExpHasIndices
         | Method::RegExpGlobal

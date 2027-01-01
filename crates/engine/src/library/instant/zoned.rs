@@ -172,6 +172,14 @@ impl Id {
         }
     }
 }
+pub(in crate::library) fn instant_offset(c: &Invocation<'_>, s: &[u16]) -> Result<i32, Failure> {
+    let Value::Object(h) = c.receiver else {
+        return Err(TYPE);
+    };
+    let instant = c.heap.instant_value(h)?.ok_or(TYPE)?;
+    identifier(c, s)?.seconds(c, instant.milliseconds().div_euclid(1000))
+}
+
 fn identifier(c: &Invocation<'_>, s: &[u16]) -> Result<Id, Failure> {
     if s.contains(&91) || s.first().is_some_and(|u| (48..=57).contains(u)) {
         return Err(RANGE);

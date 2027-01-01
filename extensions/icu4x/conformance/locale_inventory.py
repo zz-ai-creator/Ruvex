@@ -4,6 +4,7 @@ from collections import Counter
 from itertools import batched
 import json
 from pathlib import Path
+from struct import unpack_from
 from time import perf_counter
 
 from probe import common_locales, limits, run, source_results
@@ -45,6 +46,41 @@ def check_locale_selection(parts, expected, host_digest):
         raise ValueError("paired and negotiated locale modes differ")
 
 
+def primary_intl(host, entries, expected, deadline):
+    """Run the bundled host with no profile switches or fuel continuations."""
+    rows = {}
+    for batch in batched(entries, 32):
+        for (case, mode, packet), (status, offset) in zip(
+                batch, run.probe(host, batch, deadline), strict=True):
+            key = case["path"], mode
+            if key in rows or key not in expected:
+                raise ValueError(f"unexpected primary mode {key}")
+            row = dict(status=status, offset=offset, outcome=run.classify(case, status))
+            if status == "limit-helper":
+                # Offset identifies the helper, not a byte in the guest.
+                count, guest_size = unpack_from("<II", packet, 1)
+                if count != len(case["harness"]) or not 0 <= offset < count:
+                    raise ValueError(f"invalid helper index {key}")
+                cursor = 9 + guest_size
+                for index in range(offset + 1):
+                    size, = unpack_from("<I", packet, cursor)
+                    cursor += 4 + size
+                    if cursor > len(packet) or (size > 65536) != (index == offset):
+                        raise ValueError(f"unexplained helper limit {key}")
+                row.update(helper=case["harness"][offset], helper_bytes=size)
+            rows[key] = row
+    if rows.keys() != expected:
+        raise ValueError("missing primary Intl modes")
+    return rows
+
+
+def check_primary(row, diagnostic):
+    # Only an oversized helper may change the first outcome or offset.
+    if row["status"] != "limit-helper":
+        if (row["status"], row["offset"]) != (diagnostic["status"], diagnostic["offset"]):
+            raise ValueError("primary Intl and helper-source execution diverged")
+
+
 def audit(host, corpus, output, parts=(), *, all_intl=False):
     def selected_case(case):
         return case["scope"] == "intl" if all_intl else bool(case["locale"])
@@ -67,17 +103,30 @@ def audit(host, corpus, output, parts=(), *, all_intl=False):
     available = common_locales(tags, host, host, deadline)
     if not expected or tags != available:
         raise ValueError(f"incomplete locale negotiation: {sorted(tags - available)}")
-    entries = run.linked_sources(corpus / "tests.tar.gz", index, locales=available)
-    selected = (entry for entry in entries if selected_case(entry[0]))
+
+    def selected():
+        entries = run.linked_sources(corpus / "tests.tar.gz", index, locales=available)
+        return (entry for entry in entries if selected_case(entry[0]))
+
+    extra = {}
+    if all_intl:
+        primary = primary_intl(host, selected(), expected, deadline)
+        extra["primary"] = Counter(row["status"] for row in primary.values())
+        # The separate diagnostic pass retains its own runner deadline.
+        deadline = perf_counter() + 240
     first = Counter()
     resumed = Counter()
     with output.open("w", encoding="utf8") as ledger:
-        for batch in batched(selected, 32):
+        for batch in batched(selected(), 32):
             bounded = [None] * len(batch) if all_intl else source_results(host, batch, deadline, "source-only")
             results = source_results(host, batch, deadline, profile)
             for entry, result, control in zip(batch, results, bounded, strict=True):
                 record = evaluate(host, entry, result, control, deadline, all_intl=all_intl)
-                expected.remove((record["path"], record["mode"]))
+                key = record["path"], record["mode"]
+                expected.remove(key)
+                if all_intl:
+                    record["primary"] = primary[key]
+                    check_primary(primary[key], result)
                 first[record["outcome"]] += 1
                 if "resume" in record:
                     resumed[record["resumed_outcome"]] += 1
@@ -86,7 +135,7 @@ def audit(host, corpus, output, parts=(), *, all_intl=False):
         raise ValueError("missing locale modes or host changed")
     return dict(index=run.INDEX_DIGEST, host=identity, ledger=run.digest(output),
                 locales=sorted(tags), modes=first.total(), resumed=resumed,
-                **{profile.replace("-", "_"): first})
+                **extra, **{profile.replace("-", "_"): first})
 
 
 # Keep the pinned corpus first-pass budget visible even when a replay succeeds.
@@ -98,6 +147,12 @@ MAX_INTL_RESUMED = 8
 def accepted(summary, *, all_intl=False):
     first = summary["helper_source" if all_intl else "standard_source"]
     resumed = summary["resumed"]
+    if all_intl:
+        primary = summary["primary"]
+        if (set(primary) - {"normal", "limit-helper", "limit-fuel"}
+                or sum(primary.values()) != summary["modes"]
+                or primary.get("limit-fuel", 0) > first.get("limit", 0)):
+            return False
     cap = MAX_INTL_RESUMED if all_intl else MAX_RESUMED
     return (first.get("limit", 0) <= cap
             and 0 < summary["modes"] == sum(first.values()) == first.get("execution-match", 0) + first.get("limit", 0)

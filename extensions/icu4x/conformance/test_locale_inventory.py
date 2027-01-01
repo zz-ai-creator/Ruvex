@@ -45,9 +45,13 @@ class LocaleInventory(unittest.TestCase):
                 inventory.evaluate("host", entry, first, dict(first, **difference), 42)
 
     def test_all_intl_counts_only_real_fuel_recoveries(self):
-        summary = dict(modes=6842, helper_source={"execution-match": 6834, "limit": 8},
+        summary = dict(modes=6842, primary={"normal": 6466, "limit-helper": 370, "limit-fuel": 6},
+                       helper_source={"execution-match": 6834, "limit": 8},
                        resumed={"execution-match": 8})
         self.assertTrue(inventory.accepted(summary, all_intl=True))
+        for primary in ({"normal": 6841}, {"normal": 6841, "timeout": 1},
+                        {"normal": 6833, "limit-fuel": 9}):
+            self.assertFalse(inventory.accepted(dict(summary, primary=primary), all_intl=True))
         self.assertFalse(inventory.accepted(dict(summary, resumed={"execution-match": 7}), all_intl=True))
         self.assertFalse(inventory.accepted(dict(summary, helper_source={"execution-match": 6833,
             "limit": 9}, resumed={"execution-match": 9}), all_intl=True))
@@ -73,13 +77,36 @@ class LocaleInventory(unittest.TestCase):
             rows = [(case, m, b"a") for m in case["modes"]] + [(other, "strict", b"b")]
             with patch.object(inventory.run, "INDEX_DIGEST", inventory.run.digest(index)), \
                     patch.object(inventory.run, "linked_sources", return_value=rows), \
-                    patch.object(inventory, "source_results", return_value=[dict(status="normal")] * 2) as probe:
+                    patch.object(inventory.run, "probe", return_value=[("normal", 17)] * 2) as primary, \
+                    patch.object(inventory, "source_results", return_value=[dict(status="normal", offset=17)] * 2) as probe:
                 summary = inventory.audit(index, root, root / "out", all_intl=True)
+                self.assertEqual(primary.call_args.args[1], tuple(rows[:2]))
+                self.assertEqual(summary["primary"], {"normal": 2})
                 self.assertEqual(probe.call_args.args[3], "helper-source")
                 self.assertEqual(summary["helper_source"], {"execution-match": 2})
                 rows[1] = rows[0]
                 with self.assertRaises((KeyError, ValueError)):
                     inventory.audit(index, root, root / "out", all_intl=True)
+
+    def test_primary_requires_first_oversized_helper(self):
+        case = dict(path="a", harness=["small", "big"], flags=[], scope="intl",
+                    phase="positive", locale=[])
+        def run(size, position):
+            packet = inventory.run.packet(case, "strict", b"0", [b"1", b" " * size])
+            with patch.object(inventory.run, "probe", return_value=[("limit-helper", position)]):
+                return inventory.primary_intl("host", [(case, "strict", packet)], {("a", "strict")}, 42)
+        row = run(65537, 1)["a", "strict"]
+        self.assertEqual((row["helper"], row["helper_bytes"], row["outcome"]), ("big", 65537, "limit"))
+        for size, position in [(65536, 1), (65537, 0), (65537, 2)]:
+            with self.assertRaises(ValueError):
+                run(size, position)
+
+    def test_primary_fuel_offset_cannot_change_in_replay(self):
+        row = dict(status="limit-fuel", offset=37)
+        inventory.check_primary(row, row)
+        for change in (dict(status="normal"), dict(offset=38)):
+            with self.assertRaisesRegex(ValueError, "diverged"):
+                inventory.check_primary(row, dict(row, **change))
 
     def test_resume_requires_original_suspension(self):
         entry = ({"path": "example.js"}, "strict", b"unchanged")

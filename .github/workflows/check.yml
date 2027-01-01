@@ -454,7 +454,7 @@ jobs:
         run: |
           echo '### Explicit locales (resumed matches reported separately)' >> "$GITHUB_STEP_SUMMARY"
           jq . target/work/locale-summary.json >> "$GITHUB_STEP_SUMMARY"
-      - name: Run all Intl modes with bounded helper sources
+      - name: Run Intl with ICU4X under core limits and verify bounded replays
         shell: bash
         run: |
           base=target/work/input
@@ -462,8 +462,8 @@ jobs:
       - if: always() && hashFiles('target/work/intl-summary.json') != ''
         shell: bash
         run: |
-          echo '### Intl with ICU4X (separate from core acceptance)' >> "$GITHUB_STEP_SUMMARY"
-          jq '{modes, helper_source, resumed}' target/work/intl-summary.json >> "$GITHUB_STEP_SUMMARY"
+          echo '### Intl with ICU4X (primary uses core limits, replays reported separately)' >> "$GITHUB_STEP_SUMMARY"
+          jq '{modes, primary, helper_source, resumed}' target/work/intl-summary.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -719,9 +719,33 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  intl-comparison:
+    needs: [inventory, provider-report]
+    if: ${{ !cancelled() && needs.inventory.outputs.merged == 'true' && needs.provider-report.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tools/conformance/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-summary
+          path: target/work/core
+      - uses: actions/download-artifact@v4
+        with:
+          name: provider-summary
+          path: target/work/provider
+      - name: Require ICU4X to retain all primary core Intl matches
+        shell: bash
+        run: python -B tools/conformance/intl_compare.py target/work/core target/work/provider | tee -a "$GITHUB_STEP_SUMMARY"
+
   acceptance:
     if: always()
-    needs: [shipping, checks, inventory, execute-images, providers, provider-report, dispatch-coverage]
+    needs: [shipping, checks, inventory, execute-images, providers, provider-report, intl-comparison, dispatch-coverage]
     runs-on: ubuntu-latest
     steps:
       - name: Report required checks

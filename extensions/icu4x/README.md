@@ -309,7 +309,19 @@ python -B extensions/icu4x/conformance/locale_inventory.py "$FULL" "$CORPUS" tar
 
 This pass selects all modes in the `intl` scope, including cases without
 locale metadata. It verifies the requested locales before starting.
-The `--helper-source` host profile allows up to 128 KiB per standalone
+The primary pass runs the ICU4X host without switches on every selected
+mode, using the core source, heap and single-slice fuel limits. Each row
+retains the primary status, offset and outcome. The summary reports raw
+primary statuses separately. A helper limit requires evidence that the
+reported helper is the first one over 64 KiB in the delivered packet.
+A fuel pause must recur at the same instruction in the diagnostic pass.
+Neither kind of limit counts as a primary match. The eight core partitions
+continue to run and gate independently without loading ICU4X.
+The CI comparison joins both ledgers by path and mode, reports core
+regressions separately and rejects any primary match lost under ICU4X.
+A successful diagnostic replay cannot recover a lost primary match.
+
+The diagnostic `--helper-source` host profile allows up to 128 KiB per standalone
 Script helper. The guest script and individual functions retain the 64 KiB
 limits. The combined source budget stays at 1 MiB. Module graphs retain
 their embedded limits. The normal host and core ledger are unchanged.

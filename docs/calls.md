@@ -76,6 +76,26 @@ Saved.initial().next
 
 The result is `42`. The constructor and methods run in strict mode. An omitted constructor receives an empty body. Both direct and forwarded calls reject class constructors before executing their bodies. Construction supports ordinary arguments, spread and bound arguments. Constructor objects own a non-writable prototype property. The prototype retains a writable constructor link. Instance and static methods, getters and setters are configurable and non-enumerable. Literal and computed keys support strings, numeric names and symbols.
 
+### Auto-accessors
+
+Ruvex supports the proposed `accessor` modifier on public and private
+class fields, including static fields. A public instance accessor installs
+a getter and setter on the prototype. Each instance stores its own value
+in a private slot. A computed name is evaluated once per class definition.
+A line break after `accessor` starts a separate class element.
+
+```js
+class Meter {
+    accessor value = 40
+}
+const meter = new Meter()
+meter.value += 2
+meter.value
+```
+
+This returns `42`. Calling the getter on an object without the matching
+private slot throws a TypeError. Decorator expressions remain unsupported.
+
 ## Derived classes
 
 A [heritage clause](https://tc39.es/ecma262/2026/#sec-runtime-semantics-classdefinitionevaluation) selects the constructor's parent and the instance prototype's parent. The superclass must be a constructor or null. Its prototype must be an object or null. Evaluation checks constructibility before reading the prototype and finishes the lookup before evaluating computed member names.

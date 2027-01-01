@@ -692,6 +692,27 @@ impl Emitter<'_> {
             Form::InstallPrivate { key, slot, kind } => {
                 return self.install_private(key, slot, kind, depth, span);
             }
+            Form::AutoAccess { slot, value, .. } => {
+                let keys = self
+                    .plan
+                    .outer("[[keys]]")
+                    .ok_or(Error::Unsupported(span))?;
+                let key = self
+                    .region
+                    .name(depth + 1, span)
+                    .ok_or(Error::Limit(span))?
+                    .register;
+                self.words.push(Op::Receiver.abc(dst, 0, 0));
+                self.load_key(keys, slot, key, depth + 2, span)?;
+                if let Some(arg) = value {
+                    let rhs = self.emit(arg, depth + 2)?;
+                    self.words.push(Op::PrivateSet.abc(dst, key, rhs));
+                    self.words.push(Op::Empty.abc(dst, 0, 0));
+                } else {
+                    self.words.push(Op::PrivateGet.abc(dst, dst, key));
+                }
+                return Ok(dst);
+            }
             Form::InitializeField { name, value } => {
                 return self.initialize_field(name, value, depth, span);
             }

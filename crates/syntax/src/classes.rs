@@ -9,6 +9,7 @@ pub enum FieldKey {
     Literal(u16),
     Computed(u16),
     Private(u16),
+    Auto(u16),
 }
 
 // Field expressions have their own strict receiver and lexical context.
@@ -48,19 +49,44 @@ impl<'a> Initializer<'a> {
     }
 
     fn finish(self, outer: &mut Parser<'a>, start: u32) -> Result<usize, Error> {
-        let p = self.parser;
-        let statements = self.statements;
+        let p = &self.parser;
         if let Some(at) = invalid_field_arguments(p.s, &p.nodes, &p.functions) {
             return Err(Error {
                 at,
                 kind: ErrorKind::InvalidBinding,
             });
         }
-        if statements.iter().any(|s| matches!(s, Statement::Return(_))) {
+        if self
+            .statements
+            .iter()
+            .any(|s| matches!(s, Statement::Return(_)))
+        {
             return Err(Error {
                 at: start,
                 kind: ErrorKind::InvalidBinding,
             });
+        }
+        self.into_method(outer, start, None)
+    }
+
+    fn into_method(
+        self,
+        outer: &mut Parser<'a>,
+        start: u32,
+        parameter: Option<Span>,
+    ) -> Result<usize, Error> {
+        let p = self.parser;
+        let mut bindings = Vec::new();
+        let mut defaults = Vec::new();
+        if let Some(param) = parameter {
+            bindings
+                .try_reserve(1)
+                .map_err(|_| outer.error(ErrorKind::Allocation))?;
+            defaults
+                .try_reserve(1)
+                .map_err(|_| outer.error(ErrorKind::Allocation))?;
+            bindings.push(param);
+            defaults.push(None);
         }
         let id = outer.functions.len();
         outer
@@ -74,18 +100,18 @@ impl<'a> Initializer<'a> {
             asynchronous: false,
             name: None,
             kind: FunctionKind::Method,
-            bindings: Vec::new(),
+            bindings,
             patterns: Vec::new(),
             parameter_nodes: 0,
             rest: false,
             uses_home: p.uses_home,
-            defaults: Vec::new(),
+            defaults,
             body: Script {
                 enumerates: p.enumerates,
                 strict: true,
                 nodes: p.nodes,
                 functions: p.functions,
-                statements,
+                statements: self.statements,
             },
         });
         outer.push(start, Form::Function(id))
@@ -115,6 +141,42 @@ impl<'a> Parser<'a> {
             *side = Some(Initializer::new(self, depth)?);
         }
         Ok(side.as_mut().expect("initialized field body"))
+    }
+
+    // The generated methods share the class key table, but have their own
+    // receiver and argument scope. No user-written private name can alias it.
+    fn auto_method(
+        &mut self,
+        owner: u32,
+        at: u32,
+        depth: u16,
+        slot: u16,
+        setter: bool,
+    ) -> Result<usize, Error> {
+        let mut method = Initializer::new(self, depth)?;
+        let param = Span {
+            start: at,
+            end: at + "accessor".len() as u32,
+        };
+        method.parser.pos = param.end as usize;
+        let value = if setter {
+            Some(method.parser.push(at, Form::Name)?)
+        } else {
+            None
+        };
+        let expr = method
+            .parser
+            .push(at, Form::AutoAccess { owner, slot, value })?;
+        method
+            .statements
+            .try_reserve(1)
+            .map_err(|_| self.error(ErrorKind::Allocation))?;
+        method.statements.push(if setter {
+            Statement::Expression(expr)
+        } else {
+            Statement::Return(Some(expr))
+        });
+        method.into_method(self, at, setter.then_some(param))
     }
 
     pub(super) fn class(
@@ -215,6 +277,19 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let method_start = self.pos as u32;
+            let mut auto = false;
+            if script::identifier_prefix(self.tail()) == Some("accessor") {
+                let old = (self.pos, self.newline_at);
+                self.pos += "accessor".len();
+                self.skip()?;
+                if self.newline_at == Some(self.pos)
+                    || self.tail().starts_with(['(', '=', ';', '}'])
+                {
+                    (self.pos, self.newline_at) = old;
+                } else {
+                    auto = true;
+                }
+            }
             let object::MemberKey {
                 at,
                 key,
@@ -223,9 +298,12 @@ impl<'a> Parser<'a> {
                 generator,
                 asynchronous,
                 ..
-            } = self.member_key(depth, true)?;
+            } = self.member_key(depth, true, auto)?;
             let private = matches!(self.nodes[key].form, Form::Private);
             let is_method = self.tail().starts_with('(') || accessor.is_some();
+            if auto && is_method {
+                return Err(self.error(ErrorKind::InvalidBinding));
+            }
             if private {
                 declarations.declare(self, key, &mut keys, is_static, accessor)?;
             }
@@ -262,7 +340,42 @@ impl<'a> Parser<'a> {
                     },
                     depth,
                 )?;
-                let name = if private {
+                let name = if auto {
+                    // Reserve the private brand and the evaluated property name,
+                    // followed by the two method slots for a private accessor.
+                    let slot = keys;
+                    keys = keys
+                        .checked_add(if private { 4 } else { 2 })
+                        .ok_or_else(|| self.error(ErrorKind::Limit))?;
+                    if private {
+                        let local = side.private_key(self.nodes[key].span)?;
+                        for (offset, kind) in [(2, FieldKind::Getter), (3, FieldKind::Setter)] {
+                            side.add(
+                                at,
+                                Form::InstallPrivate {
+                                    key: local,
+                                    slot: slot + offset,
+                                    kind,
+                                },
+                            )?;
+                        }
+                        self.nodes[key].form = Form::PrivateMethod { slot: slot + 2 };
+                    }
+                    let value = self.auto_method(start, method_start, depth, slot, false)?;
+                    self.auto_method(start, method_start, depth, slot, true)?;
+                    last = Some(self.push(
+                        member,
+                        Form::ClassElement {
+                            backing: Some(slot),
+                            previous: last,
+                            key,
+                            value,
+                            kind: FieldKind::Getter,
+                            is_static,
+                        },
+                    )?);
+                    FieldKey::Auto(slot)
+                } else if private {
                     FieldKey::Private(side.private_key(self.nodes[key].span)?)
                 } else if kind == FieldKind::Computed {
                     let index = keys;
@@ -356,6 +469,7 @@ impl<'a> Parser<'a> {
                 last = Some(self.push(
                     member,
                     Form::ClassElement {
+                        backing: None,
                         previous: last,
                         key,
                         value,
@@ -501,6 +615,7 @@ mod tests {
             "class C{static set\n *m(v){}}",
             "class C extends (()=>{}) {}",
             "class C{#x; f(){return this.#x}}",
+            "class C{accessor x;}",
         ] {
             assert!(parse_script(src).is_ok(), "{src}");
         }
@@ -561,6 +676,12 @@ mod tests {
             "class C extends B{m(){super()}}",
             "class C{constructor(){super()}}",
             "class C{#x;#x;}",
+            "class C{accessor #x; #x;}",
+            "class C{accessor x(){}}",
+            "class C{accessor constructor;}",
+            "class C{static accessor prototype;}",
+            "class C{accessor *x;}",
+            r"class C{acc\u0065ssor x;}",
             "class C{#constructor;}",
             "class C{#x;static #x;}",
             "class C{get #x(){} static set #x(v){}}",

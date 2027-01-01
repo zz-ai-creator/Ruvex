@@ -174,7 +174,7 @@ impl Emitter<'_> {
                     self.words.push(Op::ToKey.abc(key, key, 0));
                 }
             }
-            FieldKey::Computed(offset) => {
+            FieldKey::Auto(offset) | FieldKey::Computed(offset) => {
                 let c = self
                     .plan
                     .outer("[[keys]]")
@@ -183,24 +183,33 @@ impl Emitter<'_> {
             }
         }
         if let Some(i) = value {
-            match self.nodes[i].form {
-                Form::Function(id) if self.children[id].name.is_none() => {
-                    let name_word = if let FieldKey::Private(i) = name {
+            let anonymous = match self.nodes[i].form {
+                Form::Function(id) => self.children[id].name.is_none(),
+                Form::Class { name: None, .. } => true,
+                _ => false,
+            };
+            if anonymous {
+                if let FieldKey::Auto(offset) = name {
+                    let c = self
+                        .plan
+                        .outer("[[keys]]")
+                        .ok_or(Error::Unsupported(span))?;
+                    self.load_key(c, offset + 1, rhs, depth + 3, span)?;
+                } else {
+                    let word = if let FieldKey::Private(i) = name {
                         self.global(self.nodes[i as usize].span, Op::Text, rhs)?
                     } else {
                         Op::Copy.abc(rhs, key, 0)
                     };
-                    self.words.push(name_word);
+                    self.words.push(word);
+                }
+            }
+            match self.nodes[i].form {
+                Form::Function(id) if anonymous => {
                     self.words
                         .push(Op::NamedClosure.indexed(rhs, (self.first_child + id) as u16));
                 }
                 Form::Class { name: None, .. } => {
-                    let name_word = if let FieldKey::Private(i) = name {
-                        self.global(self.nodes[i as usize].span, Op::Text, rhs)?
-                    } else {
-                        Op::Copy.abc(rhs, key, 0)
-                    };
-                    self.words.push(name_word);
                     self.class(i, depth + 2, Some(Name::Register(rhs)))?;
                 }
                 _ => {
@@ -210,7 +219,7 @@ impl Emitter<'_> {
         } else {
             self.words.push(Op::Empty.abc(rhs, 0, 0));
         }
-        let op = if matches!(name, FieldKey::Private(_)) {
+        let op = if matches!(name, FieldKey::Private(_) | FieldKey::Auto(_)) {
             Op::PrivateField
         } else {
             Op::Define
@@ -511,6 +520,7 @@ impl Emitter<'_> {
                 continue;
             }
             let Form::ClassElement {
+                backing,
                 key,
                 value,
                 kind,
@@ -534,26 +544,37 @@ impl Emitter<'_> {
                 .name(scratch + 1, span)
                 .ok_or(Error::Limit(span))?
                 .register;
-            self.words.push(Op::Copy.abc(method, key, 0));
-            let (make, install) = match kind {
-                FieldKind::Getter => (Op::GetterClosure, Op::ClassGetter),
-                FieldKind::Setter => (Op::SetterClosure, Op::ClassSetter),
-                _ => (Op::NamedClosure, Op::ClassMethod),
-            };
-            let target = if is_static { dst } else { dst + 1 };
-            self.method_home(id, target);
-            self.words
-                .push(make.indexed(method, (self.first_child + id) as u16));
-            if let Some(slot) = private_slot {
-                self.store_key(
-                    layout.expect("private method"),
-                    slot,
-                    method,
-                    scratch + 2,
-                    span,
-                )?;
-            } else {
-                self.words.push(install.abc(target, key, method));
+            if let Some(slot) = backing {
+                let group = layout.expect("auto-accessor layout");
+                self.words.push(Op::PrivateName.abc(method, 0, 0));
+                self.store_key(group, slot, method, scratch + 2, span)?;
+                self.store_key(group, slot + 1, key, scratch + 2, span)?;
+            }
+            // A single ToPropertyKey supplies both methods and any inferred name.
+            for offset in 0..=u16::from(backing.is_some()) {
+                let id = id + usize::from(offset);
+                let kind = if offset == 0 { kind } else { FieldKind::Setter };
+                self.words.push(Op::Copy.abc(method, key, 0));
+                let (make, install) = match kind {
+                    FieldKind::Getter => (Op::GetterClosure, Op::ClassGetter),
+                    FieldKind::Setter => (Op::SetterClosure, Op::ClassSetter),
+                    _ => (Op::NamedClosure, Op::ClassMethod),
+                };
+                let target = if is_static { dst } else { dst + 1 };
+                self.method_home(id, target);
+                self.words
+                    .push(make.indexed(method, (self.first_child + id) as u16));
+                if let Some(slot) = private_slot {
+                    self.store_key(
+                        layout.expect("private method"),
+                        slot + offset,
+                        method,
+                        scratch + 2,
+                        span,
+                    )?;
+                } else {
+                    self.words.push(install.abc(target, key, method));
+                }
             }
         }
         if let Some(c) = cell {

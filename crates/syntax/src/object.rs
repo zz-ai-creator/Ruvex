@@ -21,10 +21,15 @@ pub(super) struct MemberKey {
 }
 
 impl Parser<'_> {
-    pub(super) fn member_key(&mut self, depth: u16, class: bool) -> Result<MemberKey, Error> {
+    pub(super) fn member_key(
+        &mut self,
+        depth: u16,
+        class: bool,
+        field_only: bool,
+    ) -> Result<MemberKey, Error> {
         let mut kind = FieldKind::Named;
         let mut asynchronous = false;
-        if script::identifier_prefix(self.tail()) == Some("async") {
+        if !field_only && script::identifier_prefix(self.tail()) == Some("async") {
             let old = (self.pos, self.newline_at);
             self.pos += 5;
             self.skip()?;
@@ -36,12 +41,13 @@ impl Parser<'_> {
                 asynchronous = true;
             }
         }
-        let generator = self.take("*");
+        let generator = !field_only && self.take("*");
         if generator {
             self.skip()?;
         }
         let mut accessor = None;
-        if !asynchronous
+        if !field_only
+            && !asynchronous
             && !generator
             && let Some(word @ ("get" | "set")) = script::identifier_prefix(self.tail())
         {
@@ -167,7 +173,7 @@ impl Parser<'_> {
                 proto_name: setter,
                 generator,
                 asynchronous,
-            } = self.member_key(depth, false)?;
+            } = self.member_key(depth, false, false)?;
             let value = if let Some(tag) = accessor {
                 kind = tag;
                 self.accessor(method_start, depth, tag)?

@@ -67,6 +67,7 @@ struct ClassName<'s> {
 }
 #[derive(Clone, Copy)]
 pub(super) struct FieldLayout {
+    owner: u32,
     constructor: u16,
     instance: Option<u16>,
     statics: Option<u16>,
@@ -988,6 +989,7 @@ impl<'s> Plan<'s> {
                             u8::try_from(plan.cells - 1).map_err(|_| Error::Limit(node.span))?;
                         plan.fields.try_reserve(1).map_err(|_| Error::Allocation)?;
                         let layout = FieldLayout {
+                            owner: node.span.start,
                             constructor,
                             instance,
                             statics,
@@ -1658,10 +1660,16 @@ impl<'s> Plan<'s> {
         } else {
             None
         };
+        let auto_owner = child.body.nodes.last().and_then(|n| match n.form {
+            Form::AutoAccess { owner, .. } => Some(owner),
+            _ => None,
+        });
         let keys = self
             .fields
             .iter()
-            .find(|f| f.instance == Some(id) || f.statics == Some(id))
+            .find(|f| {
+                f.instance == Some(id) || f.statics == Some(id) || auto_owner == Some(f.owner)
+            })
             .filter(|f| f.instance.is_none() || f.first != f.last)
             .map(|f| Cell {
                 index: f.key(0),

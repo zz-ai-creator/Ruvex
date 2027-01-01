@@ -97,6 +97,12 @@ pub enum Form {
         key: usize,
         index: u16,
     },
+    // Synthetic accessor bodies use an unspellable, per-class backing slot.
+    AutoAccess {
+        owner: u32,
+        slot: u16,
+        value: Option<usize>,
+    },
     InitializeField {
         name: FieldKey,
         value: Option<usize>,
@@ -105,6 +111,7 @@ pub enum Form {
         body: usize,
     },
     ClassElement {
+        backing: Option<u16>,
         previous: Option<usize>,
         key: usize,
         value: usize,
@@ -615,7 +622,9 @@ impl Parser<'_> {
             Form::FieldName { previous, key, .. } => {
                 heights[key].max(previous.map_or(0, |n| heights[n])) - 1
             }
-            Form::InitializeField { value, .. } => value.map_or(0, |n| heights[n]),
+            Form::AutoAccess { value, .. } | Form::InitializeField { value, .. } => {
+                value.map_or(0, |n| heights[n])
+            }
             Form::StaticBlock { .. }
             | Form::Private
             | Form::PrivateDecl { .. }
@@ -723,7 +732,8 @@ impl Parser<'_> {
                     || last.map(usize::from).is_some_and(writes)
             }
             Form::FieldName { previous, key, .. } => writes(key) || previous.is_some_and(writes),
-            Form::InitializeField { .. }
+            Form::AutoAccess { .. }
+            | Form::InitializeField { .. }
             | Form::StaticBlock { .. }
             | Form::InstallPrivate { .. } => true,
             Form::Private | Form::PrivateDecl { .. } | Form::PrivateMethod { .. } => false,

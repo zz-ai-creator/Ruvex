@@ -633,3 +633,38 @@ fn mixed_script_reference_modes() {
         2,
     );
 }
+
+#[test]
+fn auto_accessors_keep_per_class_brands_and_single_key_evaluation() {
+    for source in [
+        "let calls=0;class C{accessor [++calls]=1}let a=new C,b=new C;a[1]=40;calls+a[1]+b[1]",
+        "class C{accessor x=42}let d=Object.getOwnPropertyDescriptor(C.prototype,'x');d.configurable&&!d.enumerable&&d.get.length===0&&d.set.length===1&&d.get.name==='get x'&&d.set.name==='set x'&&d.get.call(new C)",
+        "class C{accessor x=1}let d=Object.getOwnPropertyDescriptor(C.prototype,'x');try{d.set.call({},3)}catch(e){e instanceof TypeError&&42}",
+        "class A{accessor x=40} class B extends A{accessor x=2;f(){return super.x+this.x}}new B().f()",
+        "class C{accessor #x=41; inc(){return ++this.#x}}new C().inc()",
+        "class C{static accessor #x=40;static f(){return this.#x+=2}}C.f()",
+        "class C{static accessor x=42} class D extends C{} try{D.x}catch(e){e instanceof TypeError&&C.x}",
+        "class C{accessor x=()=>0; accessor #f=function(){}; f(){return this.x.name==='x'&&this.#f.name==='#f'&&42}}new C().f()",
+        "class C{accessor get\n accessor set\n accessor async}let c=new C;c.get=40;c.set=c.async=1;c.get+c.set+c.async",
+        "class C{has=#x in this;accessor #x=42;read(){return this.has&&this.#x}}new C().read()",
+        "function make(){return class {accessor x=42}}let A=make(),B=make();try{Object.getOwnPropertyDescriptor(A.prototype,'x').get.call(new B)}catch(e){e instanceof TypeError&&42}",
+        "class C{accessor=40;get(){return this.accessor+2}}new C().get()",
+        "class C{accessor\nx=42}let c=new C;Object.hasOwn(c,'accessor')&&Object.hasOwn(c,'x')&&c.x",
+    ] {
+        check(&[source], Progress::Done(Value::Number(42.)), 0);
+    }
+}
+
+#[test]
+fn auto_accessors_share_the_packed_class_key_table() {
+    let mut source = String::from("class C{");
+    for i in 0..132 {
+        source.push_str(&format!("accessor x{i}={i};"));
+    }
+    source
+        .push_str("accessor #v=1; read(){return this.#v+this.x131}}let c=new C;c.x131=41;c.read()");
+    let program = compile_scripts(&[&source]).unwrap();
+    let mut task = Task::start(&program, 1 << 22).unwrap();
+    let mut fuel = 30_000;
+    assert_eq!(task.resume(&mut fuel), Progress::Done(Value::Number(42.)));
+}

@@ -19,7 +19,7 @@ EDITS = {
     "intrinsics": (None, "pub const GLOBAL_COUNT: usize = GLOBAL_CONSTANTS.len();"),
     "syntax": ("        &self.s[self.pos..]\n", "        &self.s[core::hint::black_box(self.pos)..]\n"),
     "bytecode": (None, "pub const WORD_BYTES: usize = size_of::<u32>();"),
-    "cli": ("1_000_000", "999_999"),
+    "cli": ("const FUEL: u64 = 1_000_000;", "const FUEL: u64 = 999_999;"),
 }
 
 
@@ -36,9 +36,13 @@ def stage(root):
     return h.hexdigest()
 
 
+def edit_path(key):
+    filename = "command.rs" if key == "cli" else "lib.rs"
+    return Path(ws.DIRS[key]) / "src" / filename
+
+
 def edit(root, key):
-    name = "main" if key == "cli" else "lib"
-    path = root / ws.DIRS[key] / "src" / (name + ".rs")
+    path = root / edit_path(key)
     text = path.read_text(encoding="utf8")
     old, new = EDITS.get(key, (None, 'pub const BUILD_PROBE: u8 = 1;'))
     if old is not None and text.count(old) != 1:

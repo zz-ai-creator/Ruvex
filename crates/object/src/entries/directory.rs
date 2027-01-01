@@ -145,11 +145,10 @@ mod tests {
 
     fn check_storage<V>(table: &Properties<V>, slots: usize) {
         match &table.entries {
-            Entries::Indexed(v, ..) => {
-                assert!(!cfg!(feature = "disable-name-directory"));
+            Entries::Indexed(v, ..) if !cfg!(feature = "disable-name-directory") => {
                 assert_eq!(v[0].slots.len(), slots);
             }
-            Entries::Full(..) => assert!(cfg!(feature = "disable-name-directory")),
+            Entries::Full(..) if cfg!(feature = "disable-name-directory") => {}
             _ => panic!("expected a wide record"),
         }
     }

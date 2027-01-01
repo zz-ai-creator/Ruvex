@@ -1,5 +1,7 @@
 import re
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from copy import deepcopy
 from functools import cache
 import documentation
@@ -101,6 +103,17 @@ class Graph(unittest.TestCase):
         self.assertEqual(ws.closure(self.graph, {"heap"}), {"heap", "calendar", "object", "value", "buffer"})
         self.assertEqual(ws.closure(self.graph, {"image"}), {"image", "bytecode"})
         self.assertEqual(ws.closure(self.graph, {"image"}, reverse=True), {"image", "cli"})
+
+    def test_build_probe_edits_current_sources(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            build_probe.stage(root)
+            for key in build_probe.EDITS:
+                with self.subTest(key=key):
+                    path = root / build_probe.edit_path(key)
+                    before = path.read_bytes()
+                    build_probe.edit(root, key)
+                    self.assertNotEqual(before, path.read_bytes())
 
     def test_build_matrix(self):
         sweep = build_probe.matrix(self.graph, True, None)

@@ -3374,7 +3374,7 @@ mod tests {
             heap.create_data_property(h, key.to_vec(), Value::Null)
                 .unwrap()
         );
-        heap.map_argument(h, key.to_vec(), env, 0).unwrap();
+        heap.map_argument(h, key, env, 0).unwrap();
         assert_eq!(heap.direct_index(h, 0).unwrap(), None);
         assert!(!heap.replace_data(h, &key, Value::Undefined).unwrap());
         assert!(!heap.replace_index(h, 0, Value::Undefined).unwrap());

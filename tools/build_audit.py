@@ -31,8 +31,8 @@ def audit(directories):
 
 def verify(directories, data, graph, groups, source):
     plans = {}
-    for name, folder in ws.DIRS.items():
-        path = folder + ("/src/main.rs" if name == "cli" else "/src/lib.rs")
+    for name in ws.DIRS:
+        path = build_probe.edit_path(name).as_posix()
         plan = ws.impact(data, graph, [path])
         if plan["local_rebuild"] != [name]:
             raise ValueError(f"unexpected local selection for {path}")

@@ -321,6 +321,25 @@ The CI comparison joins both ledgers by path and mode, reports core
 regressions separately and rejects any primary match lost under ICU4X.
 A successful diagnostic replay cannot recover a lost primary match.
 
+The `bounded` entry records a second execution for each primary helper or
+fuel limit. It uses the embedded compiler limits. Only the reviewed,
+digest-checked `testIntl.js` helper can be packaged as two consecutive
+Scripts. Its first 41,448 bytes contain comments and function declarations.
+The remaining 31,176 bytes include the initializers. Both pieces run in
+the same task, in order, before the test. No bytes are dropped or added
+to the JavaScript source. The extra Script boundary can change instruction
+offsets and fuel consumption. A changed helper requires fresh review.
+No guest source, module graph or other helper is split.
+
+A fuel pause uses `--resume` with the same packet and the original
+one-million-unit slices. The first paused instruction must match the one
+observed with that packet. A segmented helper may need fewer slices than
+the unsplit control, never more. An unchanged packet must reproduce the
+control's total fuel, pause count and final offset. The summary distinguishes
+segmented modes, continued modes and total extra slices. A mode may need
+both segmentation and continuation. These results never replace the
+original single-slice outcomes.
+
 The diagnostic `--helper-source` host profile allows up to 128 KiB per standalone
 Script helper. The guest script and individual functions retain the 64 KiB
 limits. The combined source budget stays at 1 MiB. Module graphs retain

@@ -4,9 +4,9 @@ from collections import Counter
 from itertools import batched
 import json
 from pathlib import Path
-from struct import unpack_from
 from time import perf_counter
 
+import bounded_intl
 from probe import common_locales, limits, run, source_results
 
 
@@ -58,16 +58,8 @@ def primary_intl(host, entries, expected, deadline):
             row = dict(status=status, offset=offset, outcome=run.classify(case, status))
             if status == "limit-helper":
                 # Offset identifies the helper, not a byte in the guest.
-                count, guest_size = unpack_from("<II", packet, 1)
-                if count != len(case["harness"]) or not 0 <= offset < count:
-                    raise ValueError(f"invalid helper index {key}")
-                cursor = 9 + guest_size
-                for index in range(offset + 1):
-                    size, = unpack_from("<I", packet, cursor)
-                    cursor += 4 + size
-                    if cursor > len(packet) or (size > 65536) != (index == offset):
-                        raise ValueError(f"unexplained helper limit {key}")
-                row.update(helper=case["harness"][offset], helper_bytes=size)
+                start, end = bounded_intl.helper_span(case, packet, offset)
+                row.update(helper=case["harness"][offset], helper_bytes=end - start)
             rows[key] = row
     if rows.keys() != expected:
         raise ValueError("missing primary Intl modes")
@@ -109,6 +101,7 @@ def audit(host, corpus, output, parts=(), *, all_intl=False):
         return (entry for entry in entries if selected_case(entry[0]))
 
     extra = {}
+    recovered = []
     if all_intl:
         primary = primary_intl(host, selected(), expected, deadline)
         extra["primary"] = Counter(row["status"] for row in primary.values())
@@ -127,10 +120,15 @@ def audit(host, corpus, output, parts=(), *, all_intl=False):
                 if all_intl:
                     record["primary"] = primary[key]
                     check_primary(primary[key], result)
+                    if primary[key]["status"] in {"limit-helper", "limit-fuel"}:
+                        record["bounded"] = bounded_intl.recover(host, entry, record, deadline)
+                        recovered.append(record["bounded"])
                 first[record["outcome"]] += 1
                 if "resume" in record:
                     resumed[record["resumed_outcome"]] += 1
                 print(json.dumps(record), file=ledger)
+    if all_intl:
+        extra["bounded"] = bounded_intl.summary(recovered)
     if expected or identity != run.digest(host):
         raise ValueError("missing locale modes or host changed")
     return dict(index=run.INDEX_DIGEST, host=identity, ledger=run.digest(output),
@@ -149,6 +147,12 @@ def accepted(summary, *, all_intl=False):
     resumed = summary["resumed"]
     if all_intl:
         primary = summary["primary"]
+        bounded = summary["bounded"]
+        if (bounded.get("segmented", 0) != primary.get("limit-helper", 0)
+                or bounded.get("execution-match", 0) != primary.get("limit-helper", 0) + primary.get("limit-fuel", 0)
+                or not primary.get("limit-fuel", 0) <= bounded.get("continued", 0) <= MAX_INTL_RESUMED
+                or bounded.get("max_resumes", 0) > 7):
+            return False
         if (set(primary) - {"normal", "limit-helper", "limit-fuel"}
                 or sum(primary.values()) != summary["modes"]
                 or primary.get("limit-fuel", 0) > first.get("limit", 0)):

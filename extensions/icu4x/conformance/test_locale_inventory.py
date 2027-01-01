@@ -46,9 +46,14 @@ class LocaleInventory(unittest.TestCase):
 
     def test_all_intl_counts_only_real_fuel_recoveries(self):
         summary = dict(modes=6842, primary={"normal": 6466, "limit-helper": 370, "limit-fuel": 6},
+                       bounded={"execution-match": 376, "segmented": 370, "continued": 8, "max_resumes": 5},
                        helper_source={"execution-match": 6834, "limit": 8},
                        resumed={"execution-match": 8})
         self.assertTrue(inventory.accepted(summary, all_intl=True))
+        for field, value in [("execution-match", 375), ("segmented", 369), ("continued", 5),
+                             ("continued", 9), ("max_resumes", 8)]:
+            invalid = dict(summary, bounded={**summary["bounded"], field: value})
+            self.assertFalse(inventory.accepted(invalid, all_intl=True))
         for primary in ({"normal": 6841}, {"normal": 6841, "timeout": 1},
                         {"normal": 6833, "limit-fuel": 9}):
             self.assertFalse(inventory.accepted(dict(summary, primary=primary), all_intl=True))

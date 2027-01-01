@@ -463,7 +463,7 @@ jobs:
         shell: bash
         run: |
           echo '### Intl with ICU4X (primary uses core limits, replays reported separately)' >> "$GITHUB_STEP_SUMMARY"
-          jq '{modes, primary, helper_source, resumed}' target/work/intl-summary.json >> "$GITHUB_STEP_SUMMARY"
+          jq '{modes, primary, bounded, helper_source, resumed}' target/work/intl-summary.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

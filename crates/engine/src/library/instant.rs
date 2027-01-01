@@ -169,6 +169,18 @@ pub(super) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Slot) -> Step 
                 Value::Undefined => None,
                 _ => return Err(UNKNOWN),
             };
+            if let Some(cycle) = HourCycle::requested(c)? {
+                let minutes = offset.map(|v| (v / 60) as i16);
+                let local = ruvex_calendar::ZonedDateTime::new(t, minutes)
+                    .ok_or(RANGE)?
+                    .local();
+                let date = local.date();
+                let clock = cycle.display(local.time());
+                return match minutes {
+                    Some(m) => plain::text(c, format_args!("{date} {clock} {}", zoned::Offset(m))),
+                    None => plain::text(c, format_args!("{date} {clock} Z")),
+                };
+            }
             render(c, t, None, offset)
         }
         InstantLocale | InstantJSON => render(c, t, None, None),
@@ -611,6 +623,88 @@ fn bag(
         fields[index] = n as i128;
     }
     Ok(Some(Duration::new(fields).ok_or(RANGE)?))
+}
+
+// Only explicitly requested cycles change standalone display. Keep the
+// underlying ISO date and wall time intact, including for hour 24.
+struct HourCycle {
+    twelve: bool,
+    one_based: bool,
+    pad: bool,
+    fractional_digits: Option<u8>,
+}
+impl HourCycle {
+    fn requested(c: &Invocation<'_>) -> Result<Option<Self>, Failure> {
+        if c.output.is_none() {
+            return Ok(None);
+        }
+        // Both options have already been read and validated in property order.
+        let (twelve, one_based) = match scratch::dense::slot(c, 9)? {
+            Value::Boolean(v) => (v, v),
+            _ => {
+                let value = scratch::dense::slot(c, 10)?;
+                if value == Value::Undefined {
+                    return Ok(None);
+                }
+                let id = c.string_units(value).ok_or(TYPE)?;
+                (
+                    matches_text(id, "h11") || matches_text(id, "h12"),
+                    matches_text(id, "h12") || matches_text(id, "h24"),
+                )
+            }
+        };
+        let width = scratch::dense::slot(c, 18)?;
+        let pad = if width == Value::Undefined {
+            !twelve
+        } else {
+            matches_text(c.string_units(width).ok_or(TYPE)?, "2-digit")
+        };
+        let fractional_digits = match scratch::dense::slot(c, 21)? {
+            Value::Number(n) => Some(n as u8),
+            _ => None,
+        };
+        Ok(Some(Self {
+            fractional_digits,
+            twelve,
+            one_based,
+            pad,
+        }))
+    }
+
+    fn display(self, time: ruvex_calendar::PlainTime) -> impl core::fmt::Display {
+        LocalClock(self, time)
+    }
+}
+struct LocalClock(HourCycle, ruvex_calendar::PlainTime);
+impl core::fmt::Display for LocalClock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self(cycle, time) = self;
+        let [hour, minute, second, ..] = time.fields();
+        let modulus = if cycle.twelve { 12 } else { 24 };
+        let mut h = hour % modulus;
+        if h == 0 && cycle.one_based {
+            h = modulus;
+        }
+        let width = if cycle.pad { 2 } else { 1 };
+        write!(f, "{h:0width$}:{minute:02}:{second:02}")?;
+        let mut fraction = time.nanos() % 1_000_000_000;
+        if let Some(n) = cycle.fractional_digits {
+            let digits = n as usize;
+            fraction /= 10i64.pow(9 - u32::from(n));
+            write!(f, ".{fraction:0digits$}")?;
+        } else if fraction != 0 {
+            let mut digits = 9;
+            while fraction % 10 == 0 {
+                fraction /= 10;
+                digits -= 1;
+            }
+            write!(f, ".{fraction:0digits$}")?;
+        }
+        if cycle.twelve {
+            f.write_str(if hour < 12 { " AM" } else { " PM" })?;
+        }
+        Ok(())
+    }
 }
 
 struct ClockDisplay {

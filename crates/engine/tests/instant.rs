@@ -546,3 +546,21 @@ fn standalone_temporal_locale_options_preserve_order_and_validate_styles() {
         stepped::check(src);
     }
 }
+
+#[test]
+fn standalone_temporal_hour_cycles() {
+    for src in [
+        "let t=new Temporal.PlainTime();t.toLocaleString('en',{hourCycle:'h11'})==='0:00:00 AM'&&t.toLocaleString('en',{hourCycle:'h12'})==='12:00:00 AM'&&42",
+        "let t=new Temporal.PlainTime(12,3,4);t.toLocaleString('en',{hourCycle:'h11'})==='0:03:04 PM'&&t.toLocaleString('en',{hour12:true})==='12:03:04 PM'&&42",
+        "let t=new Temporal.PlainTime(13,4,5,120);t.toLocaleString('en',{hourCycle:'h12',hour:'2-digit'})==='01:04:05.12 PM'&&42",
+        "let t=new Temporal.PlainTime(8,5,6,120);t.toLocaleString('en',{hourCycle:'h23',fractionalSecondDigits:3})==='08:05:06.120'&&42",
+        "let t=new Temporal.PlainTime(0,15);t.toLocaleString('en',{hourCycle:'h24'})==='24:15:00'&&t.toLocaleString('en',{hourCycle:'h23'})==='00:15:00'&&42",
+        "let t=new Temporal.PlainDateTime(2020,2,29,0,5);t.toLocaleString('en',{hourCycle:'h24'})==='2020-02-29 24:05:00'&&t.toString()==='2020-02-29T00:05:00'&&42",
+        "let z=new Temporal.ZonedDateTime(0n,'Etc/GMT+1');z.toLocaleString('en',{hour12:true})==='1969-12-31 11:00:00 PM -01:00[Etc/GMT+1]'&&42",
+        "new Temporal.Instant(0n).toLocaleString('en',{hourCycle:'h12',timeZone:'-01:30'})==='1969-12-31 10:30:00 PM -01:30'&&42",
+        "let log='';let t=new Temporal.PlainTime();t.toLocaleString('en',{get hour12(){log+='a';return false},get hourCycle(){log+='b';return 'h12'}})==='00:00:00'&&log==='ab'&&42",
+        "try{new Temporal.PlainTime().toLocaleString('en',{hour12:true,hourCycle:'bad'})}catch(e){e instanceof RangeError&&42}",
+    ] {
+        stepped::check(src);
+    }
+}

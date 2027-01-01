@@ -265,6 +265,11 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
             if method == ClockToString {
                 return format_options(c, IsoTarget::Clock(t), arg);
             }
+            if method == ClockToLocaleString
+                && let Some(cycle) = HourCycle::requested(c)?
+            {
+                return plain::text(c, format_args!("{}", cycle.display(t)));
+            }
             return plain::text(c, format_args!("{t}"));
         }
         ClockUntil | ClockSince => {

@@ -354,6 +354,19 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
             if method == CivilToString && arg != Value::Undefined {
                 return stringify_civil(c, t, arg);
             }
+            if method == CivilToLocaleString
+                && let Some(cycle) = HourCycle::requested(c)?
+            {
+                return plain::text(
+                    c,
+                    format_args!(
+                        "{} {}{}",
+                        t.date(),
+                        cycle.display(t.time()),
+                        Annotation::new(t.date(), 0)
+                    ),
+                );
+            }
             return plain::text(c, format_args!("{t}{}", Annotation::new(t.date(), 0)));
         }
         _ => return Err(PENDING),

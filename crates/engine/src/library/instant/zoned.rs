@@ -543,7 +543,7 @@ pub(super) fn resolve(
         Time::from_civil_time(local.date().civil(), local.time().nanos(), offset).ok_or(RANGE)?;
     Zone::new(time, id).map(Some).ok_or(RANGE)
 }
-struct Offset(i16);
+pub(super) struct Offset(pub(super) i16);
 impl core::fmt::Display for Offset {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let sign = if self.0 < 0 { '-' } else { '+' };
@@ -877,8 +877,14 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
         }
         ZoneValueOf => return Err(TYPE),
         ZoneToString | ZoneToJSON | ZoneToLocaleString => {
+            let cycle = if method == ZoneToLocaleString {
+                HourCycle::requested(c)?
+            } else {
+                None
+            };
             return format_zone(
                 c,
+                cycle,
                 z,
                 if method == ZoneToString {
                     arg
@@ -927,7 +933,7 @@ impl core::fmt::Display for Suffix {
     }
 }
 
-fn format_zone(c: &mut Invocation<'_>, z: Zone, arg: Slot) -> Step {
+fn format_zone(c: &mut Invocation<'_>, cycle: Option<HourCycle>, z: Zone, arg: Slot) -> Step {
     const KEYS: [&str; 6] = [
         "calendarName",
         "fractionalSecondDigits",
@@ -1030,6 +1036,12 @@ fn format_zone(c: &mut Invocation<'_>, z: Zone, arg: Slot) -> Step {
         offset: offset == 0,
         name,
     };
+    if let Some(cycle) = cycle {
+        return plain::text(
+            c,
+            format_args!("{date} {} {suffix}", cycle.display(local.time())),
+        );
+    }
     plain::text(c, format_args!("{date}T{clock}{suffix}"))
 }
 

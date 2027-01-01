@@ -286,6 +286,7 @@ def totals(rows):
 def regression_evidence(rows):
     """Account for each new limit once, without crediting a larger work cap."""
     paths = Counter()
+    costs = []
     blocked = []
     for row in rows:
         attempts = {a["profile"]: a for a in row["attempts"]}
@@ -309,13 +310,21 @@ def regression_evidence(rows):
                         a[k] == b[k] for k in ("status", "offset", "first_pc", "pauses", "used")):
                     path = lookup
                     break
-        else:
+        elif row["historical"] not in {"limit-work", "limit-fuel"}:
+            # A different exhaustion cannot clear an original work/fuel limit.
             path = "other-limit"
         if path is None or row["disposition"] == "unexpected":
             blocked.append(dict(path=row["path"], mode=row["mode"], status=primary["status"]))
         else:
             paths[path] += 1
-    return dict(paths=paths, blocked=blocked)
+            if path in attempts:
+                # The lookup profile has different native work accounting.
+                # Keep the profile attached and never credit its control twice.
+                probe = attempts[path]
+                costs.append(dict(path=row["path"], mode=row["mode"], profile=path,
+                                  used=probe["used"], pauses=probe["pauses"],
+                                  excess_fuel=max(0, probe["used"] - 1_000_000)))
+    return dict(paths=paths, blocked=blocked, costs=costs)
 
 
 def merge(archive, index, baseline, host, output, statuses, folders):

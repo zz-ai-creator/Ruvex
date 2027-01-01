@@ -341,7 +341,12 @@ retry from fuel continuations. An unresolved fuel pause fails the replay
 check. After a work limit the metered literal lookup must match the
 higher-work control on status, final instruction, first suspension,
 pause count and fuel consumed. Increasing the work budget alone cannot
-satisfy this check. Other limit types retain their separate dispositions.
+satisfy this check. If a fuel or work regression instead exhausts another
+resource on retry, it remains blocked. Other historical limit types retain
+their separate dispositions. Each verified diagnostic match in
+`regression_replays.costs` records the mode, profile, total fuel, pauses
+and fuel above the original one-million-unit slice. Primary retries have
+no diagnostic counters. Compare costs only within the same profile.
 
 To validate the complete selection, run the same command with a new output directory
 and replace the partition option with `--merge PART_0 PART_1 ...`. Supply every

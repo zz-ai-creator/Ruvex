@@ -182,17 +182,28 @@ class Replay(unittest.TestCase):
                 attempt("fuel-lookup", "normal", 1150000, 1),
                 attempt("fuel-work", "normal", 1150000, 1)]
 
-        def check(attempts):
-            return limits.regression_evidence([dict(path="a", mode="strict", attempts=attempts,
+        def check(attempts, historical="limit-work"):
+            return limits.regression_evidence([dict(path="a", mode="strict", historical=historical, attempts=attempts,
                                                     disposition=limits.disposition(attempts))])
 
-        self.assertEqual(check(rows), {"paths": {"fuel-lookup": 1}, "blocked": []})
+        self.assertEqual(check(rows), {
+            "paths": {"fuel-lookup": 1}, "blocked": [],
+            "costs": [dict(path="a", mode="strict", profile="fuel-lookup",
+                           used=1150000, pauses=1, excess_fuel=150000)]})
+        storage = [attempt("primary", "limit-storage", 0, 0)]
+        for previous in ("limit-work", "limit-fuel"):
+            self.assertTrue(check(storage, previous)["blocked"])
+            self.assertFalse(check(storage, previous)["costs"])
+        self.assertEqual(check(storage, "limit-storage")["paths"], {"other-limit": 1})
+        self.assertFalse(check([attempt("primary", "normal", 0, 0)])["costs"])
+        fuel = check([rows[1] | {"profile": "primary"}, rows[3] | {"profile": "fuel-only"}])
+        self.assertEqual(fuel["costs"][0]["excess_fuel"], 150000)
+        self.assertEqual(fuel["costs"][0]["profile"], "fuel-only")
         for change in (dict(used=1150001), dict(first_pc=6), dict(offset=15), dict(pauses=2),
                        dict(status="limit-work", outcome="limit")):
             self.assertTrue(check(rows[:-1] + [dict(rows[-1], **change)])["blocked"])
         self.assertTrue(check(rows[:3] + [dict(rows[3], status="limit-work", outcome="limit"), rows[4]])["blocked"])
-        self.assertEqual(check([rows[1] | {"profile": "primary"}, rows[3] | {"profile": "fuel-only"}])["paths"],
-                         {"fuel-only": 1})
+        self.assertEqual(fuel["paths"], {"fuel-only": 1})
         self.assertTrue(check([rows[1] | {"profile": "primary"}])["blocked"])
         self.assertEqual(check([attempt("primary", "normal", 0, 0)])["paths"], {"primary-retry": 1})
 

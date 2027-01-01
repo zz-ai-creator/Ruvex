@@ -346,6 +346,17 @@ fn options(c: &mut Invocation<'_>) -> Result<Option<u64>, Failure> {
     }
     Ok(Some(c.length))
 }
+fn calendar_key(_c: &Invocation<'_>, name: &[u16]) -> Result<u8, Failure> {
+    #[cfg(feature = "temporal-provider")]
+    if _c.temporal_provider.is_some() {
+        return plain::projection::key(name);
+    }
+    plain::calendar_support(name)?;
+    ruvex_calendar::PlainDate::iso_id(name)
+        .then_some(0)
+        .ok_or(RANGE)
+}
+
 pub(super) fn input(c: &mut Invocation<'_>, v: Slot, opts: bool) -> Result<Option<Zone>, Failure> {
     use ruvex_calendar::ZonedInput;
     if let Value::Object(h) = v {
@@ -358,18 +369,12 @@ pub(super) fn input(c: &mut Invocation<'_>, v: Slot, opts: bool) -> Result<Optio
         return Ok(Some(z));
     }
     let text = c.string_units(v).ok_or(TYPE)?;
-    #[cfg(feature = "temporal-provider")]
-    let key = if c.temporal_provider.is_some() {
-        plain::annotation(text)
-            .map(plain::projection::key)
-            .transpose()?
-            .unwrap_or(0)
-    } else {
-        plain::calendar_support(text)?;
-        0
-    };
-    #[cfg(not(feature = "temporal-provider"))]
-    plain::calendar_support(text)?;
+    // The parser validates the annotation grammar, but the active calendar
+    // set decides which identifiers are valid. Only the first u-ca applies.
+    let _key = plain::annotation(text)
+        .map(|name| calendar_key(c, name))
+        .transpose()?
+        .unwrap_or(0);
     let ZonedInput {
         local,
         offset: explicit,
@@ -415,7 +420,7 @@ pub(super) fn input(c: &mut Invocation<'_>, v: Slot, opts: bool) -> Result<Optio
         resolve(c, local, id, explicit, policy)?
     };
     #[cfg(feature = "temporal-provider")]
-    let result = result.map(|v| v.with_calendar_key(key));
+    let result = result.map(|v| v.with_calendar_key(_key));
     Ok(result)
 }
 fn bag(
@@ -591,15 +596,9 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
         let calendar = c.argument(2)?;
         if calendar != Value::Undefined {
             let name = c.string_units(calendar).ok_or(TYPE)?;
+            let _key = calendar_key(c, name)?;
             #[cfg(feature = "temporal-provider")]
-            if c.temporal_provider.is_some() {
-                let key = plain::projection::key(name)?;
-                return make(c, z.at(c, t)?.with_calendar_key(key));
-            }
-            plain::calendar_support(name)?;
-            if !ruvex_calendar::PlainDate::iso_id(name) {
-                return Err(RANGE);
-            }
+            return make(c, z.at(c, t)?.with_calendar_key(_key));
         }
         return make(c, z.at(c, t)?);
     }

@@ -510,3 +510,18 @@ fn fixed_zone_names_preserve_identity_and_use_posix_signs() {
         stepped::check(src);
     }
 }
+
+#[test]
+fn zoned_calendar_annotations_require_a_known_identifier() {
+    for src in [
+        "try{Temporal.ZonedDateTime.from('1970-01-01[UTC][u-ca=unknown]')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.ZonedDateTime.from('1970-01-01T00:00Z[UTC][!u-ca=islamic-rgsa]')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.ZonedDateTime.compare('1970-01-01[UTC]','1970-01-01[UTC][u-ca=invalid]')}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.ZonedDateTime(0n,'UTC').equals('1970-01-01[UTC][u-ca=unknown][u-ca=iso8601]')}catch(e){e instanceof RangeError&&42}",
+        "Temporal.ZonedDateTime.from('1970-01-01[UTC][u-ca=ISO8601][u-ca=unknown]').calendarId==='iso8601'&&42",
+        "Temporal.ZonedDateTime.from('1970-01-01[UTC][!u-ca=ISO8601]').epochNanoseconds===0n&&42",
+        "try{Temporal.ZonedDateTime.from({calendar:'unknown',year:1970,month:1,day:1,timeZone:'UTC'})}catch(e){e instanceof RangeError&&42}",
+    ] {
+        stepped::check(src);
+    }
+}

@@ -11,11 +11,13 @@ import limits
 class Replay(unittest.TestCase):
     def test_standard_source_replay_is_bounded_and_separate(self):
         fields = "normal 12 10 1 3 1000001 4096 0".split()
-        with self.assertRaises(ValueError):
-            limits.unpack("standard-source", fields)
-        self.assertEqual(limits.unpack("standard-source-resume", fields)["used"], 1000001)
-        with self.assertRaises(ValueError):
-            limits.unpack("standard-source-resume", "normal 12 10 8 3 8000001 4096 0".split())
+        for profile in ("standard-source", "helper-source"):
+            with self.assertRaises(ValueError):
+                limits.unpack(profile, fields)
+            resume = profile + "-resume"
+            self.assertEqual(limits.unpack(resume, fields)["used"], 1000001)
+            with self.assertRaises(ValueError):
+                limits.unpack(resume, "normal 12 10 8 3 8000001 4096 0".split())
 
     def test_resource_pressure_keeps_profiles_separate(self):
         def hit(status):

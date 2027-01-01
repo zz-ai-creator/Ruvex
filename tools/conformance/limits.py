@@ -65,7 +65,7 @@ def unpack(profile, fields):
     if size == 8:
         pc, pauses, depth, used, peak, collections = map(int, fields[2:])
         cap = 255 if profile == "long-fuel" else 63 if profile.startswith("fuel-") else 0
-        if profile == "standard-source-resume":
+        if profile in {"standard-source-resume", "helper-source-resume"}:
             cap = 7
         if (peak > 8 << 20 or pauses > cap or not pauses * 1_000_000 <= used <= (pauses + 1) * 1_000_000
                 or not pauses and (pc or depth)):

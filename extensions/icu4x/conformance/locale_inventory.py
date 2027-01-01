@@ -1,4 +1,4 @@
-"""Check explicit locale requirements without altering the paired core ledger."""
+"""Check locale negotiation and bounded Intl execution without altering the paired core ledger."""
 import argparse
 from collections import Counter
 from itertools import batched
@@ -9,14 +9,17 @@ from time import perf_counter
 from probe import common_locales, limits, run, source_results
 
 
-def evaluate(host, entry, first, bounded, deadline):
+def evaluate(host, entry, first, bounded, deadline, *, all_intl=False):
     case, mode, packet = entry
-    if (bounded["status"], bounded["offset"]) != (first["status"], first["offset"]):
-        raise ValueError(f"source-only divergence at {case['path']} {mode}")
-    record = dict(path=case["path"], mode=mode, first=first, source_only=bounded,
+    record = dict(path=case["path"], mode=mode, first=first,
                   outcome=run.classify(case, first["status"]))
+    if not all_intl:
+        if (bounded["status"], bounded["offset"]) != (first["status"], first["offset"]):
+            raise ValueError(f"source-only divergence at {case['path']} {mode}")
+        record["source_only"] = bounded
     if first["status"] == "limit-fuel":
-        replay = limits.measure(host, packet, "standard-source-resume", deadline)
+        profile = "helper-source-resume" if all_intl else "standard-source-resume"
+        replay = limits.measure(host, packet, profile, deadline)
         if not replay["pauses"] or replay["first_pc"] != first["offset"]:
             raise ValueError(f"initial suspension changed: {case['path']} {mode}")
         record["resume"] = replay
@@ -42,7 +45,12 @@ def check_locale_selection(parts, expected, host_digest):
         raise ValueError("paired and negotiated locale modes differ")
 
 
-def audit(host, corpus, output, parts=()):
+def audit(host, corpus, output, parts=(), *, all_intl=False):
+    def selected_case(case):
+        return case["scope"] == "intl" if all_intl else bool(case["locale"])
+
+    identity = run.digest(host)
+    profile = "helper-source" if all_intl else "standard-source"
     index = corpus / "cases.jsonl"
     if run.digest(index) != run.INDEX_DIGEST:
         raise ValueError("unexpected inventory")
@@ -50,54 +58,62 @@ def audit(host, corpus, output, parts=()):
     tags = set()
     with index.open(encoding="utf8") as source:
         for case in map(json.loads, source):
-            if case["locale"]:
+            if selected_case(case):
                 tags.update(case["locale"])
                 expected.update((case["path"], mode) for mode in case["modes"])
     if parts:
-        check_locale_selection(parts, expected, run.digest(host))
+        check_locale_selection(parts, expected, identity)
     deadline = perf_counter() + 240
     available = common_locales(tags, host, host, deadline)
     if not expected or tags != available:
         raise ValueError(f"incomplete locale negotiation: {sorted(tags - available)}")
     entries = run.linked_sources(corpus / "tests.tar.gz", index, locales=available)
-    selected = (entry for entry in entries if entry[0]["locale"])
+    selected = (entry for entry in entries if selected_case(entry[0]))
     first = Counter()
     resumed = Counter()
     with output.open("w", encoding="utf8") as ledger:
         for batch in batched(selected, 32):
-            bounded = source_results(host, batch, deadline, "source-only")
-            results = source_results(host, batch, deadline, "standard-source")
+            bounded = [None] * len(batch) if all_intl else source_results(host, batch, deadline, "source-only")
+            results = source_results(host, batch, deadline, profile)
             for entry, result, control in zip(batch, results, bounded, strict=True):
-                record = evaluate(host, entry, result, control, deadline)
+                record = evaluate(host, entry, result, control, deadline, all_intl=all_intl)
                 expected.remove((record["path"], record["mode"]))
                 first[record["outcome"]] += 1
                 if "resume" in record:
                     resumed[record["resumed_outcome"]] += 1
                 print(json.dumps(record), file=ledger)
-    if expected:
-        raise ValueError("missing locale modes")
-    return dict(index=run.INDEX_DIGEST, host=run.digest(host), ledger=run.digest(output),
-                locales=sorted(tags), modes=first.total(), standard_source=first, resumed=resumed)
+    if expected or identity != run.digest(host):
+        raise ValueError("missing locale modes or host changed")
+    return dict(index=run.INDEX_DIGEST, host=identity, ledger=run.digest(output),
+                locales=sorted(tags), modes=first.total(), resumed=resumed,
+                **{profile.replace("-", "_"): first})
 
 
 # Keep the pinned corpus first-pass budget visible even when a replay succeeds.
 MAX_RESUMED = 6
+# The complete inventory also includes modes without a requested locale.
+MAX_INTL_RESUMED = 8
 
 
-def accepted(summary):
-    first, resumed = summary["standard_source"], summary["resumed"]
-    return (first.get("limit", 0) <= MAX_RESUMED
+def accepted(summary, *, all_intl=False):
+    first = summary["helper_source" if all_intl else "standard_source"]
+    resumed = summary["resumed"]
+    cap = MAX_INTL_RESUMED if all_intl else MAX_RESUMED
+    return (first.get("limit", 0) <= cap
             and 0 < summary["modes"] == sum(first.values()) == first.get("execution-match", 0) + first.get("limit", 0)
             and first.get("limit", 0) == sum(resumed.values()) == resumed.get("execution-match", 0))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     for key in ("host", "corpus", "ledger"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("--provider-parts", nargs="+", type=Path, default=[])
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--all-intl", action="store_true",
+                       help="run the entire Intl inventory with separate harness source limits")
+    scope.add_argument("--provider-parts", nargs="+", type=Path, default=[])
     args = parser.parse_args()
-    result = audit(args.host.resolve(), args.corpus, args.ledger, args.provider_parts)
+    result = audit(args.host.resolve(), args.corpus, args.ledger, args.provider_parts, all_intl=args.all_intl)
     print(json.dumps(result, sort_keys=True))
-    if not accepted(result):
-        raise SystemExit("explicit locale verification failed")
+    if not accepted(result, all_intl=args.all_intl):
+        raise SystemExit("locale verification failed")

@@ -454,6 +454,16 @@ jobs:
         run: |
           echo '### Explicit locales (resumed matches reported separately)' >> "$GITHUB_STEP_SUMMARY"
           jq . target/work/locale-summary.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Run all Intl modes with bounded helper sources
+        shell: bash
+        run: |
+          base=target/work/input
+          python -B extensions/icu4x/conformance/locale_inventory.py "$base/ruvex-icu4x-conformance" "$base" target/work/intl-modes.jsonl --all-intl > target/work/intl-summary.json
+      - if: always() && hashFiles('target/work/intl-summary.json') != ''
+        shell: bash
+        run: |
+          echo '### Intl with ICU4X (separate from core acceptance)' >> "$GITHUB_STEP_SUMMARY"
+          jq '{modes, helper_source, resumed}' target/work/intl-summary.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -462,6 +472,8 @@ jobs:
             target/work/provider-summary.json
             target/work/locale-summary.json
             target/work/locale-modes.jsonl
+            target/work/intl-summary.json
+            target/work/intl-modes.jsonl
           if-no-files-found: error
           retention-days: 30
 

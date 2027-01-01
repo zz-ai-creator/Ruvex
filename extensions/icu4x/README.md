@@ -297,3 +297,26 @@ these matches separately from first-pass counts. It also checks binary
 hashes, partition membership, full mode coverage and classification.
 Lost matches, newly exposed faults and transport failures fail the
 comparison. The original eight-part core regression gate remains separate.
+
+### Complete Intl inventory under embedded guest limits
+
+Run the full provider host with the pinned archive and case index.
+The input directory must contain `tests.tar.gz` and `cases.jsonl`.
+
+```sh
+python -B extensions/icu4x/conformance/locale_inventory.py "$FULL" "$CORPUS" target/work/intl-modes.jsonl --all-intl > target/work/intl-summary.json
+```
+
+This pass selects all modes in the `intl` scope, including cases without
+locale metadata. It verifies the requested locales before starting.
+The `--helper-source` host profile allows up to 128 KiB per standalone
+Script helper. The guest script and individual functions retain the 64 KiB
+limits. The combined source budget stays at 1 MiB. Module graphs retain
+their embedded limits. The normal host and core ledger are unchanged.
+
+The pinned suite permits up to eight initial fuel pauses across the full
+Intl inventory. Each affected mode must reproduce its first suspension
+offset and match within seven additional slices of one million fuel units
+under `--helper-source-resume`. The ledger keeps each initial result and
+its replay separate. This pass supplements the explicit-locale check,
+which retains its own six-mode cap.

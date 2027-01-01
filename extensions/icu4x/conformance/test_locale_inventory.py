@@ -44,6 +44,43 @@ class LocaleInventory(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "source-only divergence"):
                 inventory.evaluate("host", entry, first, dict(first, **difference), 42)
 
+    def test_all_intl_counts_only_real_fuel_recoveries(self):
+        summary = dict(modes=6842, helper_source={"execution-match": 6834, "limit": 8},
+                       resumed={"execution-match": 8})
+        self.assertTrue(inventory.accepted(summary, all_intl=True))
+        self.assertFalse(inventory.accepted(dict(summary, resumed={"execution-match": 7}), all_intl=True))
+        self.assertFalse(inventory.accepted(dict(summary, helper_source={"execution-match": 6833,
+            "limit": 9}, resumed={"execution-match": 9}), all_intl=True))
+        entry = ({"path": "sample.js", "phase": "positive"}, "strict", b"original")
+        with patch.object(inventory.limits, "measure") as measure:
+            first = dict(status="limit-helper", offset=2)
+            row = inventory.evaluate("host", entry, first, None, 42, all_intl=True)
+            self.assertNotIn("resume", row)
+            measure.assert_not_called()
+            first = dict(status="limit-fuel", offset=20)
+            measure.return_value = dict(status="normal", pauses=1, first_pc=20)
+            row = inventory.evaluate("host", entry, first, None, 42, all_intl=True)
+            measure.assert_called_once_with("host", b"original", "helper-source-resume", 42)
+            self.assertEqual((row["outcome"], row["resumed_outcome"]), ("limit", "execution-match"))
+
+    def test_all_intl_selects_by_scope_and_verifies_each_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            index = root / "cases.jsonl"
+            case = dict(scope="intl", path="a.js", modes=["sloppy", "strict"], locale=[], phase="positive")
+            other = dict(case, scope="staging", path="b.js", locale=["fr"])
+            index.write_text(json.dumps(case) + "\n" + json.dumps(other), encoding="utf8")
+            rows = [(case, m, b"a") for m in case["modes"]] + [(other, "strict", b"b")]
+            with patch.object(inventory.run, "INDEX_DIGEST", inventory.run.digest(index)), \
+                    patch.object(inventory.run, "linked_sources", return_value=rows), \
+                    patch.object(inventory, "source_results", return_value=[dict(status="normal")] * 2) as probe:
+                summary = inventory.audit(index, root, root / "out", all_intl=True)
+                self.assertEqual(probe.call_args.args[3], "helper-source")
+                self.assertEqual(summary["helper_source"], {"execution-match": 2})
+                rows[1] = rows[0]
+                with self.assertRaises((KeyError, ValueError)):
+                    inventory.audit(index, root, root / "out", all_intl=True)
+
     def test_resume_requires_original_suspension(self):
         entry = ({"path": "example.js"}, "strict", b"unchanged")
         initial = dict(status="limit-fuel", offset=9)

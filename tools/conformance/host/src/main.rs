@@ -79,6 +79,8 @@ enum Profile {
     LongFuel,
     StandardSource,
     StandardSourceResume,
+    HelperSource,
+    HelperSourceResume,
     SourceOnly,
     SourceFunctions,
     WorkOnly,
@@ -95,11 +97,12 @@ impl Profile {
         match self {
             Self::LongFuel => u8::MAX,
             Self::StandardSource
+            | Self::HelperSource
             | Self::SourceOnly
             | Self::SourceFunctions
             | Self::WorkOnly
             | Self::LookupOnly => 0,
-            Self::Resume | Self::StandardSourceResume => 7,
+            Self::Resume | Self::StandardSourceResume | Self::HelperSourceResume => 7,
             Self::FuelOnly
             | Self::FuelWork
             | Self::FuelLookup
@@ -298,15 +301,34 @@ fn execute_configured<T: AsRef<[u8]>>(
     // The source parse above has no helper context. Accepted helpers run
     // in order in one new task. A helper failure cannot satisfy a test.
     // Raw mode omits all helpers but still has host-defined names.
+    // The guest has already passed the embedded source check above. Only
+    // standalone Script helpers may use the additional per-unit capacity.
+    // Module graphs keep the original limits for every dependency.
+    let helper_limits = if graph.is_empty()
+        && !module
+        && replay.as_ref().is_some_and(|m| {
+            matches!(
+                m.profile,
+                Profile::HelperSource | Profile::HelperSourceResume
+            )
+        }) {
+        ModuleLimits::custom(
+            128 << 10,
+            script_limits.function_bytes(),
+            script_limits.total_bytes(),
+        )
+    } else {
+        script_limits
+    };
     let program = {
         let mut parts = Vec::with_capacity(harness.len() + 1);
         if agents.is_some() {
             parts.push(agents::MAIN);
         }
-        preflight.begin(script_limits);
+        preflight.begin(helper_limits);
         for (index, script) in harness.iter().enumerate() {
             if preflight.previous.get(index) != Some(script) {
-                match script_limits.script(script) {
+                match helper_limits.script(script) {
                     Ok(_) => {}
                     Err(Error::Invalid(err)) => return ("invalid-bytecode", err.pc),
                     Err(Error::Allocation) => return ("limit-allocation", index),
@@ -339,7 +361,7 @@ fn execute_configured<T: AsRef<[u8]>>(
         } else {
             parts.push(source);
             if graph.is_empty() {
-                script_limits.scripts(&parts)
+                helper_limits.scripts(&parts)
             } else {
                 match limits.script_bundle(&parts, &graph) {
                     Ok(p) => Ok(p),
@@ -691,6 +713,8 @@ pub fn run_with(configure: Configure) -> io::Result<()> {
         (Some(a), None) if a == "--source-functions" => Some(Profile::SourceFunctions),
         (Some(a), None) if a == "--standard-source-resume" => Some(Profile::StandardSourceResume),
         (Some(a), None) if a == "--standard-source" => Some(Profile::StandardSource),
+        (Some(a), None) if a == "--helper-source" => Some(Profile::HelperSource),
+        (Some(a), None) if a == "--helper-source-resume" => Some(Profile::HelperSourceResume),
         (Some(a), None) if a == "--source-only" => Some(Profile::SourceOnly),
         (Some(a), None) if a == "--long-fuel" => Some(Profile::LongFuel),
         (Some(a), None) if a == "--fuel-only" => Some(Profile::FuelOnly),
@@ -2305,6 +2329,32 @@ mod tests {
             run(" ".repeat((256 << 10) + 1), Profile::SourceFunctions),
             "limit-helper"
         );
+    }
+
+    #[test]
+    fn helper_source_is_bounded_independently_of_guest_input() {
+        let padding = " ".repeat(64 << 10);
+        let helper = format!("{padding}function f(){{return 42}}");
+        for profile in [Profile::HelperSource, Profile::HelperSourceResume] {
+            let run = |source: &str, scripts: &[String]| {
+                let mut stats = Measurement {
+                    profile,
+                    ..Measurement::default()
+                };
+                execute_with(0, source, scripts, &[], Some(&mut stats)).0
+            };
+            let helpers = std::slice::from_ref(&helper);
+            assert_eq!(run("if(f()!==42)throw 1", helpers), "normal");
+            assert_eq!(run(&helper, helpers), "limit-syntax");
+            assert_eq!(run("42", &[" ".repeat((128 << 10) + 1)]), "limit-helper");
+            assert_eq!(
+                run("42", &[format!("function f(){{{padding}}}")]),
+                "limit-helper"
+            );
+            assert_eq!(run("42", &vec![" ".repeat(128 << 10); 8]), "limit-link");
+        }
+        assert_eq!(Profile::HelperSource.max_resumes(), 0);
+        assert_eq!(Profile::HelperSourceResume.max_resumes(), 7);
     }
 
     #[test]

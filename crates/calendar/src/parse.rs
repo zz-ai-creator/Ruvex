@@ -268,18 +268,31 @@ fn iso_date(units: &[u16]) -> Option<(super::Civil, Input<'_>)> {
 /// Extract the zone from an ISO date or date-time, preferring its zone
 /// annotation. An offset with seconds cannot itself be a zone identifier.
 pub fn iso_zone(units: &[u16]) -> Option<&[u16]> {
+    zone_parts(units).map(|(text, _)| text)
+}
+
+/// Resolve a UTC designator to UTC, leaving bracketed names for lookup.
+/// In particular, a literal [Z] is a name, not a UTC designator.
+pub fn iso_zone_identifier(units: &[u16]) -> Option<&[u16]> {
+    match zone_parts(units)? {
+        (_, true) => Some(&[85, 84, 67]), // UTC
+        (text, false) => Some(text),
+    }
+}
+
+fn zone_parts(units: &[u16]) -> Option<(&[u16], bool)> {
     let (_, mut i) = iso_date(units)?;
     let mut fallback = None;
     if i.take(b'T') || i.take(b't') || i.take(b' ') {
         i.clock_ns(true)?;
         let rest = i.0;
         if i.take(b'Z') || i.take(b'z') {
-            fallback = Some(&rest[..1]);
+            fallback = Some((&rest[..1], true));
         } else if i.take(b'+') || i.take(b'-') {
             i.clock_ns(false)?;
             let used = rest.len() - i.0.len();
             if used <= 6 {
-                fallback = Some(&rest[..used]);
+                fallback = Some((&rest[..used], false));
             }
         }
     }
@@ -288,7 +301,7 @@ pub fn iso_zone(units: &[u16]) -> Option<&[u16]> {
     if let Some(start) = suffix.strip_prefix(&[91]) {
         let part = &start[..start.iter().position(|&v| v == 93)?];
         if !part.contains(&61) {
-            return Some(part.strip_prefix(&[33]).unwrap_or(part));
+            return Some((part.strip_prefix(&[33]).unwrap_or(part), false));
         }
     }
     fallback

@@ -208,11 +208,7 @@ pub(super) fn zone(c: &Invocation<'_>, v: Slot) -> Result<Id, Failure> {
         return Ok(Id::of(c.heap.zoned_date_time(h)?.ok_or(TYPE)?));
     }
     let s = c.string_units(v).ok_or(TYPE)?;
-    let name = ruvex_calendar::iso_zone(s).unwrap_or(s);
-    if matches!(name, [90] | [122]) && name.len() != s.len() {
-        return Ok(Id::Fixed(None));
-    }
-    identifier(c, name)
+    identifier(c, ruvex_calendar::iso_zone_identifier(s).unwrap_or(s))
 }
 pub(super) fn from_instant(c: &mut Invocation<'_>, t: Time, arg: Slot) -> Step {
     make(c, zone(c, arg)?.at(c, t)?)

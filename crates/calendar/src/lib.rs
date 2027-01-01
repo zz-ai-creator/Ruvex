@@ -137,6 +137,16 @@ pub fn compose(input: [f64; 7], short_year: bool) -> f64 {
 mod tests {
     use super::*;
     #[test]
+    fn iso_zone_preserves_spelling_while_identifiers_resolve_utc() {
+        let utc = b"1970-01-01T00:00z".map(u16::from);
+        assert_eq!(iso_zone(&utc), Some(&utc[16..]));
+        assert_eq!(iso_zone_identifier(&utc), Some(&b"UTC".map(u16::from)[..]));
+        let named = b"1970-01-01T00:00Z[!z]".map(u16::from);
+        assert_eq!(iso_zone(&named), Some(&named[19..20]));
+        assert_eq!(iso_zone_identifier(&named), iso_zone(&named));
+    }
+
+    #[test]
     fn cycles() {
         for day in -146097..146097 {
             let d = Civil::from_day(day).unwrap();
@@ -183,4 +193,6 @@ mod instant;
 pub use instant::{Instant, Rounding};
 mod parse;
 pub use parse::valid_annotations;
-pub use parse::{ExplicitOffset, ZonedInput, iso_zone, parse_iso, valid_zone_identifier};
+pub use parse::{
+    ExplicitOffset, ZonedInput, iso_zone, iso_zone_identifier, parse_iso, valid_zone_identifier,
+};

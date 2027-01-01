@@ -324,12 +324,12 @@ fn display_offset(c: &Invocation<'_>, value: Slot, instant: Time) -> Result<i32,
         return Ok((zoned::Id::of(z).at(c, instant)?.offset_ns() / 1_000_000_000) as i32);
     }
     let text = c.string_units(value).ok_or(TYPE)?;
-    if let Ok(minutes) = offset_minutes(text) {
+    let name = ruvex_calendar::iso_zone_identifier(text).unwrap_or(text);
+    if let Ok(minutes) = offset_minutes(name) {
         return Ok(i32::from(minutes) * 60);
     }
     #[cfg(feature = "intl")]
     if let Some(provider) = c.locale_provider {
-        let name = ruvex_calendar::iso_zone(text).unwrap_or(text);
         let mut bytes = [0u8; 64];
         let id = bytes.get_mut(..name.len()).ok_or(RANGE)?;
         for (dst, &unit) in id.iter_mut().zip(name) {
@@ -351,14 +351,6 @@ fn display_offset(c: &Invocation<'_>, value: Slot, instant: Time) -> Result<i32,
 }
 
 fn offset_minutes(text: &[u16]) -> Result<i16, Failure> {
-    let text = if let Some(zone) = ruvex_calendar::iso_zone(text) {
-        if matches!(zone, [90] | [122]) {
-            return Ok(0);
-        }
-        zone
-    } else {
-        text
-    };
     if ["UTC", "Etc/UTC", "Etc/GMT", "GMT"].iter().any(|name| {
         name.len() == text.len()
             && name

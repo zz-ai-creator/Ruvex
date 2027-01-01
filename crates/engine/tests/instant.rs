@@ -564,3 +564,19 @@ fn standalone_temporal_hour_cycles() {
         stepped::check(src);
     }
 }
+
+#[test]
+fn zone_identifiers_are_distinct_from_iso_zone_designators() {
+    for src in [
+        "try{new Temporal.ZonedDateTime(0n,'+002020-01-01T00:00Z')}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.ZonedDateTime(0n,'-000001-01-01T00:00+01:00')}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.Instant(0n).toLocaleString('en',{timeZone:'+002020-01-01T00:00Z'})}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.Instant(0n).toZonedDateTimeISO('1970-01-01T00:00[Z]')}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.Instant(0n).toString({timeZone:'1970-01-01T00:00Z[!z]'})}catch(e){e instanceof RangeError&&42}",
+        "let t=new Temporal.Instant(0n);t.toZonedDateTimeISO('+002020-01-01T00:00Z').timeZoneId==='UTC'&&42",
+        "let t=new Temporal.Instant(0n);t.toZonedDateTimeISO('1970-01-01T00:00z[u-ca=iso8601]').timeZoneId==='UTC'&&42",
+        "let t=new Temporal.Instant(0n);t.toZonedDateTimeISO('1970-01-01T00:00Z[+01:30]').offset==='+01:30'&&42",
+    ] {
+        stepped::check(src);
+    }
+}

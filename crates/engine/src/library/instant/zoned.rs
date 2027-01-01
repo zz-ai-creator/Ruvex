@@ -13,12 +13,62 @@ pub(super) enum Id {
     Fixed(Option<i16>),
     Named(u16),
 }
+// The transition-free subset of the IANA identifiers. As in the provider
+// table, keys are sorted ignoring ASCII case. Keep links for display while
+// comparing their primary identifiers for time zone equivalence.
+const FIXED_NAMES: &[(&str, &str)] = &[
+    ("Etc/GMT", "UTC"),
+    ("Etc/GMT+0", "UTC"),
+    ("Etc/GMT+1", "Etc/GMT+1"),
+    ("Etc/GMT+10", "Etc/GMT+10"),
+    ("Etc/GMT+11", "Etc/GMT+11"),
+    ("Etc/GMT+12", "Etc/GMT+12"),
+    ("Etc/GMT+2", "Etc/GMT+2"),
+    ("Etc/GMT+3", "Etc/GMT+3"),
+    ("Etc/GMT+4", "Etc/GMT+4"),
+    ("Etc/GMT+5", "Etc/GMT+5"),
+    ("Etc/GMT+6", "Etc/GMT+6"),
+    ("Etc/GMT+7", "Etc/GMT+7"),
+    ("Etc/GMT+8", "Etc/GMT+8"),
+    ("Etc/GMT+9", "Etc/GMT+9"),
+    ("Etc/GMT-0", "UTC"),
+    ("Etc/GMT-1", "Etc/GMT-1"),
+    ("Etc/GMT-10", "Etc/GMT-10"),
+    ("Etc/GMT-11", "Etc/GMT-11"),
+    ("Etc/GMT-12", "Etc/GMT-12"),
+    ("Etc/GMT-13", "Etc/GMT-13"),
+    ("Etc/GMT-14", "Etc/GMT-14"),
+    ("Etc/GMT-2", "Etc/GMT-2"),
+    ("Etc/GMT-3", "Etc/GMT-3"),
+    ("Etc/GMT-4", "Etc/GMT-4"),
+    ("Etc/GMT-5", "Etc/GMT-5"),
+    ("Etc/GMT-6", "Etc/GMT-6"),
+    ("Etc/GMT-7", "Etc/GMT-7"),
+    ("Etc/GMT-8", "Etc/GMT-8"),
+    ("Etc/GMT-9", "Etc/GMT-9"),
+    ("Etc/GMT0", "UTC"),
+    ("Etc/Greenwich", "UTC"),
+    ("Etc/UCT", "UTC"),
+    ("Etc/Universal", "UTC"),
+    ("Etc/UTC", "UTC"),
+    ("Etc/Zulu", "UTC"),
+    ("GMT", "UTC"),
+    ("GMT+0", "UTC"),
+    ("GMT-0", "UTC"),
+    ("GMT0", "UTC"),
+    ("Greenwich", "UTC"),
+    ("UCT", "UTC"),
+    ("Universal", "UTC"),
+    ("UTC", "UTC"),
+    ("Zulu", "UTC"),
+];
+
 fn table(_c: &Invocation<'_>) -> &'static [(&'static str, &'static str)] {
     #[cfg(feature = "intl")]
     if let Some(provider) = _c.locale_provider {
         return provider.zone_identifiers();
     }
-    &[]
+    FIXED_NAMES
 }
 impl Id {
     pub(super) fn of(z: Zone) -> Self {
@@ -48,7 +98,16 @@ impl Id {
                 .filter(|n| n.unsigned_abs() < 86400)
                 .ok_or(RANGE);
         }
-        Err(PENDING)
+        let primary = self.names(_c)?.1;
+        if primary == "UTC" {
+            return Ok(0);
+        }
+        // Etc/GMT follows POSIX sign conventions, negative east of UTC.
+        let hours = primary
+            .strip_prefix("Etc/GMT")
+            .and_then(|s| s.parse::<i16>().ok())
+            .ok_or(RANGE)?;
+        Ok(-3600 * i32::from(hours))
     }
     pub(super) fn at(self, c: &Invocation<'_>, time: Time) -> Result<Zone, Failure> {
         match self {
@@ -237,7 +296,9 @@ fn transition(c: &mut Invocation<'_>, arg: Slot, _zone: Zone) -> Step {
         return Err(RANGE);
     }
     #[cfg(feature = "intl")]
-    if _zone.name_key().is_some() {
+    if _zone.name_key().is_some()
+        && let Some(provider) = c.locale_provider
+    {
         let forward = matches_text(key, "next");
         let id = Id::of(_zone);
         let ns = _zone.instant().nanoseconds();
@@ -246,7 +307,6 @@ fn transition(c: &mut Invocation<'_>, arg: Slot, _zone: Zone) -> Step {
         } else {
             (ns - 1).div_euclid(1_000_000_000)
         };
-        let provider = c.locale_provider.ok_or(PENDING)?;
         if let Some(t) = provider.time_zone_transition(id.names(c)?.0, bound as i64, forward)
             && (if forward {
                 i128::from(t) >= bound

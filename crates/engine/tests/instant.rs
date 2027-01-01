@@ -496,3 +496,17 @@ fn year_month_arithmetic() {
         stepped::check(src)
     }
 }
+
+#[test]
+fn fixed_zone_names_preserve_identity_and_use_posix_signs() {
+    for src in [
+        "let z=new Temporal.ZonedDateTime(0n,'eTC/gMt-14');z.timeZoneId==='Etc/GMT-14'&&z.hour===14&&z.offset==='+14:00'&&42",
+        "let z=new Temporal.ZonedDateTime(0n,'Etc/GMT+12');z.day===31&&z.hour===12&&z.offset==='-12:00'&&z.getTimeZoneTransition('next')===null&&42",
+        "let z=new Temporal.ZonedDateTime(0n,'Etc/Zulu');z.equals(z.withTimeZone('UTC'))&&!z.equals(z.withTimeZone('+00:00'))&&z.timeZoneId==='Etc/Zulu'&&42",
+        "let z=Temporal.ZonedDateTime.from('1970-01-01T01:00+01:00[Etc/GMT-1]');z.epochNanoseconds===0n&&z.add({days:1}).toString()==='1970-01-02T01:00:00+01:00[Etc/GMT-1]'&&42",
+        "new Temporal.Instant(0n).toString({timeZone:'Etc/GMT+9'})==='1969-12-31T15:00:00-09:00'&&42",
+        "let n=0;for(let t of ['Etc/GMT+13','Etc/GMT-15','Etc/GMT-01','Etc/GMT+00','GMT+1']){try{new Temporal.ZonedDateTime(0n,t)}catch(e){if(e instanceof RangeError)n++}}n===5&&42",
+    ] {
+        stepped::check(src);
+    }
+}

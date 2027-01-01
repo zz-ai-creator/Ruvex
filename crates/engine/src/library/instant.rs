@@ -326,9 +326,8 @@ fn display_offset(c: &Invocation<'_>, value: Slot, instant: Time) -> Result<i32,
             .filter(|seconds| seconds.unsigned_abs() < 86400)
             .ok_or(RANGE);
     }
-    #[cfg(not(feature = "intl"))]
-    let _ = instant;
-    Err(RANGE)
+    let z = zoned::zone(c, value)?.at(c, instant)?;
+    Ok((z.offset_ns() / 1_000_000_000) as i32)
 }
 
 fn offset_minutes(text: &[u16]) -> Result<i16, Failure> {

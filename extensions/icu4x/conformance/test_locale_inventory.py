@@ -21,10 +21,20 @@ class LocaleInventory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inventory.check_icu_only("host", entry, dict(row, status=status), {}, 10)
 
+    def test_temporal_free_packets_must_agree_before_replay(self):
+        entry = (dict(path="example.js", features=[], phase="positive"), "strict", b"packet")
+        normal = dict(status="normal", offset=12, outcome="execution-match")
+        paused = dict(status="limit-fuel", offset=8, outcome="limit")
+        inventory.check_icu_only("host", entry, normal, dict(primary=normal), 10)
+        for a, b in ((normal, paused), (paused, normal), (normal, dict(normal, offset=13)),
+                     (paused, dict(paused, offset=7))):
+            with self.assertRaisesRegex(ValueError, "primary divergence"):
+                inventory.check_icu_only("host", entry, a, dict(primary=b), 10)
+
     def test_icu_only_continuation_cannot_replace_primary_or_drift(self):
-        entry = (dict(path="a", phase="positive"), "strict", b"packet")
+        entry = (dict(path="a", phase="positive", features=[]), "strict", b"packet")
         replay = dict(status="normal", offset=23, first_pc=9, pauses=1, used=1234567)
-        both = dict(primary=dict(status="limit-fuel"), bounded=dict(resume=replay))
+        both = dict(primary=dict(status="limit-fuel", offset=9), bounded=dict(resume=replay))
         row = dict(status="limit-fuel", outcome="limit", offset=9)
         with patch.object(inventory.bounded_intl, "continue_task", return_value=replay) as probe:
             inventory.check_icu_only("host", entry, row, both, 10)

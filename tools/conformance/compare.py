@@ -10,7 +10,7 @@ MATCHES = {"parse-match", "resolution-match", "execution-match"}
 FAULTS = {"storage-error", "harness-error", "mismatch", "invalid-bytecode", "timeout", "driver-error", "limit", "unrun"}
 
 
-def load(directory, *, scopes=None):
+def load(directory, *, scopes=None, offsets=None):
     summary = json.loads((directory / "summary.json").read_bytes())
     if "partition" in summary:
         raise ValueError("merge partitions before comparison")
@@ -29,6 +29,11 @@ def load(directory, *, scopes=None):
                 raise ValueError(f"duplicate entry {key}")
             rows[key] = entry["outcome"]
             details[key] = entry["status"]
+            if offsets is not None:
+                offset = entry["offset"]
+                if type(offset) is not int or offset < 0:
+                    raise ValueError(f"invalid offset {key}")
+                offsets[key] = offset
             if scopes is not None:
                 scopes[key] = entry["scope"]
                 by_scope.setdefault(entry["scope"], Counter())[entry["outcome"]] += 1

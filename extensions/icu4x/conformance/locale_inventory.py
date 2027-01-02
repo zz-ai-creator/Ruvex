@@ -79,10 +79,15 @@ def check_icu_only(host, entry, row, full, deadline):
     status = row["status"]
     if status == "unsupported-runtime" and "Temporal" in case["features"]:
         return
-    if status == "normal" and row["outcome"] == "execution-match":
-        return
-    if status != "limit-fuel":
+    if (status, row["outcome"]) not in {("normal", "execution-match"), ("limit-fuel", "limit")}:
         raise ValueError(f"unexpected ICU4X-only status {status} at {case['path']} {mode}")
+    # The same packet must reach the same point before any continuation.
+    # A full host success must not conceal a new dependency on Temporal.
+    if "Temporal" not in case["features"] and any(
+            row[k] != full["primary"][k] for k in ("status", "offset")):
+        raise ValueError(f"Intl primary divergence at {case['path']} {mode}")
+    if status == "normal":
+        return
     replay = bounded_intl.continue_task(host, packet, row["offset"], deadline)
     if run.classify(case, replay["status"]) != "execution-match":
         raise ValueError(f"unresolved ICU4X-only pause at {case['path']} {mode}")

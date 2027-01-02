@@ -351,7 +351,9 @@ the Temporal provider and then with it. The full Intl audit uses
 `--all-intl --icu-only-host PATH` to run the same pinned packets after
 both hosts negotiate all requested locales. The `icu_only` column records
 the separate primary result. Only modes declaring the Temporal feature
-may report an unsupported runtime in this column. A fuel pause requires
+may report an unsupported runtime in this column. For modes without that
+feature both primary statuses and offsets must agree before any replay.
+A fuel pause requires
 an independent bounded continuation, with matching first pause, final
 position, pause count and fuel when both hosts pause. Neither host may
 lose a primary match from the default core. The CI comparison requires
@@ -384,10 +386,12 @@ results produced by different builds.
 After the diagnostic merge, `stability.py` runs three fresh single-slice
 trials for every historical non-Intl resource limit in
 `unsupported-50941831779.jsonl`, including modes that passed this time.
-It checks the driver against the merged primary ledger. A change between
-a match and fuel exhaustion triggers an independent paired clock probe.
-The probe must observe clock variation and complete with the expected
-outcome using only fuel continuations. The recorded clock measures that
+It checks the driver against the merged primary ledger. Every historical fuel
+limit that still pauses for fuel or now matches gets an independent
+paired clock probe, even when all three trials agree. It must complete
+with the expected outcome using at most fuel continuations. Changes in
+pause position or between a match and a fuel pause require a nonzero
+clock range. The recorded clock measures that
 probe alone. Other status changes fail the diagnostic check. Results are
 stored separately in `stability.json` and cannot clear the trend gate.
 The Intl comparison also follows former helper limits through their

@@ -5,14 +5,14 @@ import stability
 
 
 class Stability(unittest.TestCase):
-    def repeat(self, trials, primary="normal", historical="limit-fuel", span=55):
+    def repeat(self, trials, primary="normal", historical="limit-fuel", span=55, offset=5):
         probes = [dict(profile="primary", status=s, offset=5) for s in trials]
         paired = [dict(profile="primary", status="normal", outcome="execution-match",
-                       offset=8, clock_reads=10, clock_range_ms=span)]
+                       offset=5, clock_reads=10, clock_range_ms=span)]
         with patch.object(stability.limits, "measure", side_effect=probes), \
                 patch.object(stability.limits, "paired_fuel", return_value=paired) as clock:
             row = stability.repeat(dict(path="a", phase="positive"), "strict", b"source",
-                                   "driver", 100, historical, primary)
+                                   "driver", 100, historical, primary, offset)
             self.assertEqual(row["trials"], probes)
             self.assertEqual(clock.called, "paired" in row)
             return row
@@ -24,9 +24,22 @@ class Stability(unittest.TestCase):
         self.assertIn("paired", self.repeat(["normal"] * 3, "limit-fuel"))
         self.assertIn("paired", self.repeat(["normal", "limit-fuel", "normal"]))
 
-    def test_stable_results_need_no_clock_probe(self):
-        for status in ("normal", "limit-work", "limit-fuel"):
-            self.assertNotIn("paired", self.repeat([status] * 3, status))
+    def test_uniform_fuel_history_still_records_the_clock(self):
+        row = self.repeat(["normal"] * 3, span=0)
+        self.assertFalse(row["varied"])
+        self.assertIn("paired", row)
+        row = self.repeat(["limit-fuel"] * 3, "limit-fuel")
+        self.assertTrue(row["varied"])
+        self.assertNotIn("paired", self.repeat(["limit-work"] * 3, "limit-work", "limit-work"))
+
+    def test_change_of_offset_alone_requires_clock_evidence(self):
+        with self.assertRaises(ValueError):
+            self.repeat(["limit-fuel"] * 3, "limit-fuel", span=0, offset=6)
+        with self.assertRaises(ValueError):
+            self.repeat(["limit-work"] * 3, "limit-work", "limit-work", offset=6)
+        row = self.repeat(["normal"] * 3, offset=6)
+        self.assertTrue(row["varied"])
+        self.assertEqual(row["primary_offset"], 6)
 
     def test_clock_cannot_explain_other_faults(self):
         for status in ("limit-work", "limit-storage", "runtime-TypeError"):
@@ -48,7 +61,8 @@ class Stability(unittest.TestCase):
             frozen = {a: ["limit", "limit-fuel"], b: ["mismatch", "parse-SyntaxError"],
                       c: ["limit", "limit-helper"]}
 
-            def load(core, scopes):
+            def load(core, scopes, offsets):
+                offsets.update(dict.fromkeys(frozen, 42))
                 scopes.update({a: "staging", b: "staging", c: "intl"})
                 return {}, dict.fromkeys(scopes, "normal")
 
@@ -62,7 +76,7 @@ class Stability(unittest.TestCase):
                 result = stability.audit(None, None, root, "host")
                 self.assertEqual(result["modes"], 1)
                 self.assertEqual(repeat.call_args.args[1], "strict")
-                self.assertEqual(repeat.call_args.args[-2:], ("limit-fuel", "normal"))
+                self.assertEqual(repeat.call_args.args[-3:], ("limit-fuel", "normal", 42))
                 entries.pop(0)
                 with self.assertRaisesRegex(ValueError, "missing modes"):
                     stability.audit(None, None, root, "host")

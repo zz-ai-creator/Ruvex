@@ -507,14 +507,12 @@ fn measure(c: &mut Invocation<'_>, d: Span, arg: Slot, total: bool) -> Step {
             return make(c, d);
         }
         if largest < 4
-            && let Some(z) = a
-                .zone
-                .filter(|z| z.name_key().is_some() && (smallest >= 3 || iso_date(z.local().date())))
+            && let Some(z) = a.zone.filter(uses_zone_rules)
         {
             let target = zoned::shift_named(c, z, d, false, false)?;
             return named_difference(c, z, target, [largest, inc, mode, smallest], false);
         }
-        if largest >= 4 && a.zone.is_some_and(|z| z.name_key().is_some()) {
+        if largest >= 4 && a.zone.as_ref().is_some_and(uses_zone_rules) {
             elapsed = Some(a.elapsed(c, d)?);
         } else {
             let end = a.end(d)?;
@@ -716,6 +714,18 @@ fn distance(start: Stamp, end: Stamp) -> i128 {
     i128::from(end.date().epoch_day() - start.date().epoch_day()) * i128::from(Clock::DAY)
         + i128::from(end.time().nanos() - start.time().nanos())
 }
+// Calendar-based shifts are needed even at a fixed offset when the
+// relative date uses a calendar whose months are not Gregorian.
+fn uses_zone_rules(zone: &Zone) -> bool {
+    #[cfg(feature = "temporal-provider")]
+    if zone.local().date().calendar_key() != 0 {
+        return true;
+    }
+    zone.name_key().is_some()
+}
+
+const TRUNC_MODE: usize = 4;
+
 impl Anchor {
     fn end(&self, d: Span) -> Result<Stamp, Failure> {
         let end = self
@@ -729,14 +739,14 @@ impl Anchor {
         Ok(end)
     }
     fn elapsed(&self, c: &Invocation<'_>, d: Span) -> Result<i128, Failure> {
-        if let Some(z) = self.zone.filter(|z| z.name_key().is_some()) {
+        if let Some(z) = self.zone.filter(uses_zone_rules) {
             let end = zoned::shift_named(c, z, d, false, false)?;
             return Ok(end.instant().nanoseconds() - z.instant().nanoseconds());
         }
         Ok(distance(self.start.ok_or(RANGE)?, self.end(d)?))
     }
     fn total(&self, c: &Invocation<'_>, d: Span, unit: usize) -> Result<f64, Failure> {
-        if let Some(z) = self.zone.filter(|z| z.name_key().is_some()) {
+        if let Some(z) = self.zone.filter(uses_zone_rules) {
             if unit >= 4 {
                 return Ok(quotient(self.elapsed(c, d)?, FIXED_SCALE[unit - 3]));
             }
@@ -786,10 +796,15 @@ fn zoned_total(c: &Invocation<'_>, z: Zone, target: Zone, unit: usize) -> Result
         let days = i128::from(stop.date().epoch_day() - local.date().epoch_day());
         if unit == 2 { days / 7 } else { days }
     } else {
-        local
-            .difference(stop, unit, unit, 1, Trunc, false)
-            .ok_or(RANGE)?
-            .fields()[unit]
+        // The bounded correction below accounts for the time of day and
+        // offset changes, not years of drift between different calendars.
+        plain::date_difference(
+            c,
+            local.date(),
+            stop.date(),
+            [unit, 1, TRUNC_MODE, unit],
+            false,
+        )?[unit]
     };
     if n.signum() != sign {
         n = 0
@@ -827,17 +842,6 @@ fn zoned_total(c: &Invocation<'_>, z: Zone, target: Zone, unit: usize) -> Result
         return Ok(quotient(n * width + tail, width));
     }
     Err(RANGE)
-}
-
-pub(super) fn iso_date(_date: ruvex_calendar::PlainDate) -> bool {
-    #[cfg(feature = "temporal-provider")]
-    {
-        _date.calendar_key() == 0
-    }
-    #[cfg(not(feature = "temporal-provider"))]
-    {
-        true
-    }
 }
 
 /// Count whole local days first, then round the residual on the instant
@@ -915,33 +919,25 @@ pub(super) fn named_difference(
                 .shift(0, days.try_into().map_err(|_| RANGE)?, false)
                 .ok_or(RANGE)?;
             let mut fields = [0; 10];
-            fields[..4].copy_from_slice(
-                &base
-                    .difference(
-                        day,
-                        largest,
-                        smallest,
-                        inc.try_into().map_err(|_| RANGE)?,
-                        Trunc,
-                        false,
-                    )
-                    .ok_or(RANGE)?,
-            );
-            let at = |parts| -> Result<i128, Failure> {
+            fields[..4].copy_from_slice(&plain::date_difference(
+                c,
+                base,
+                day,
+                [largest, inc, TRUNC_MODE, smallest],
+                false,
+            )?);
+            let at = |parts| -> Result<Zone, Failure> {
                 if parts == [0; 10] {
-                    return Ok(ns);
+                    return Ok(start);
                 }
-                Ok(
-                    zoned::shift_named(c, start, Span::new(parts).ok_or(RANGE)?, false, false)?
-                        .instant()
-                        .nanoseconds(),
-                )
+                zoned::shift_named(c, start, Span::new(parts).ok_or(RANGE)?, false, false)
             };
-            let lower = at(fields)?;
+            let lower = at(fields)?.instant().nanoseconds();
             if target != lower {
                 let mut upper = fields;
                 upper[smallest] += direction * inc as i128;
-                let width = (at(upper)? - lower).abs();
+                let next = at(upper)?;
+                let width = (next.instant().nanoseconds() - lower).abs();
                 if rounding.away(
                     direction * sign > 0,
                     fields[smallest].abs() / inc as i128,
@@ -949,9 +945,21 @@ pub(super) fn named_difference(
                     width,
                 ) {
                     fields = upper;
-                    if largest == 0 && fields[1].abs() == 12 {
-                        fields[0] += direction;
-                        fields[1] = 0;
+                    if largest == 0 && smallest == 1 {
+                        // A leap month can keep twelve months short of a
+                        // year. Reuse the rounded endpoint, so no lookup
+                        // beyond the representable instant range is needed.
+                        let years = plain::date_difference(
+                            c,
+                            base,
+                            next.local().date(),
+                            [0, 1, TRUNC_MODE, 0],
+                            false,
+                        )?[0];
+                        if years.abs() > fields[0].abs() {
+                            fields[0] = years;
+                            fields[1] = 0;
+                        }
                     }
                 }
             }
@@ -990,11 +998,13 @@ pub(super) fn named_difference(
         let day = base
             .shift(0, days.try_into().map_err(|_| RANGE)?, false)
             .ok_or(RANGE)?;
-        clock[..4].copy_from_slice(
-            &base
-                .difference(day, largest, 3, 1, Trunc, since)
-                .ok_or(RANGE)?,
-        );
+        clock[..4].copy_from_slice(&plain::date_difference(
+            c,
+            base,
+            day,
+            [largest, 1, TRUNC_MODE, 3],
+            since,
+        )?);
         return make(c, Span::new(clock).ok_or(RANGE)?);
     }
     Err(RANGE)

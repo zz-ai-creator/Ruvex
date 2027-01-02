@@ -665,10 +665,7 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
             } else {
                 largest
             };
-            if largest < 4
-                && (smallest >= 3 || span::iso_date(local.date()))
-                && z.name_key().is_some()
-            {
+            if largest < 4 && z.name_key().is_some() {
                 if !id.same(c, Id::of(other)) {
                     return Err(RANGE);
                 }

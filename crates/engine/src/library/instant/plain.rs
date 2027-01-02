@@ -815,47 +815,56 @@ pub(super) fn date_method(c: &mut Invocation<'_>, d: Day, method: Method, arg: S
                 largest
             };
             let mut fields = [0; 10];
-            #[cfg(feature = "temporal-provider")]
-            if d.calendar_key() != 0 {
-                const UNITS: [&str; 4] = ["year", "month", "week", "day"];
-                let options = crate::DateDifference {
-                    largest: UNITS.get(largest).ok_or(RANGE)?,
-                    smallest: UNITS.get(smallest).ok_or(RANGE)?,
-                    increment: inc as u32,
-                    rounding: MODES[mode].0,
-                    since: method == PlainSince,
-                };
-                let iso = |date: Day| {
-                    let v = date.civil();
-                    (v.year, v.month, v.day)
-                };
-                let id = projection::IDS
-                    .get(d.calendar_key() as usize)
-                    .ok_or(PENDING)?;
-                let result = c
-                    .temporal_provider
-                    .ok_or(PENDING)?
-                    .date_difference(iso(d), iso(other), id, options)
-                    .ok_or(RANGE)?;
-                fields[..4].copy_from_slice(&result);
-                return span::make(c, Span::new(fields).ok_or(RANGE)?);
-            }
-            fields[..4].copy_from_slice(
-                &d.difference(
-                    other,
-                    largest,
-                    smallest,
-                    inc as u32,
-                    MODES[mode].1,
-                    method == PlainSince,
-                )
-                .ok_or(RANGE)?,
-            );
+            fields[..4].copy_from_slice(&date_difference(
+                c,
+                d,
+                other,
+                [largest, inc, mode, smallest],
+                method == PlainSince,
+            )?);
             return span::make(c, Span::new(fields).ok_or(RANGE)?);
         }
         _ => return Err(PENDING),
     };
     Ok(Some(Value::Number(n.into())))
+}
+
+// Named zones resolve the time remainder separately, but their whole dates
+// must use the same calendar arithmetic as PlainDate.until and .since.
+pub(super) fn date_difference(
+    _c: &Invocation<'_>,
+    start: Day,
+    end: Day,
+    [largest, inc, mode, smallest]: [usize; 4],
+    since: bool,
+) -> Result<[i128; 4], Failure> {
+    let increment = inc.try_into().map_err(|_| RANGE)?;
+    #[cfg(feature = "temporal-provider")]
+    if start.calendar_key() != 0 {
+        const UNITS: [&str; 4] = ["year", "month", "week", "day"];
+        let options = crate::DateDifference {
+            largest: UNITS.get(largest).ok_or(RANGE)?,
+            smallest: UNITS.get(smallest).ok_or(RANGE)?,
+            increment,
+            rounding: MODES[mode].0,
+            since,
+        };
+        let iso = |date: Day| {
+            let v = date.civil();
+            (v.year, v.month, v.day)
+        };
+        let id = projection::IDS
+            .get(start.calendar_key() as usize)
+            .ok_or(PENDING)?;
+        return _c
+            .temporal_provider
+            .ok_or(PENDING)?
+            .date_difference(iso(start), iso(end), id, options)
+            .ok_or(RANGE);
+    }
+    start
+        .difference(end, largest, smallest, increment, MODES[mode].1, since)
+        .ok_or(RANGE)
 }
 
 pub(super) fn shift_options(

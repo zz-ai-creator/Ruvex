@@ -85,3 +85,44 @@ fn segment_views_share_brands_across_realms() {
         if (b.next.call(a).value.segment !== "a") throw 3;
     "#);
 }
+
+#[cfg(feature = "temporal-provider")]
+#[test]
+fn named_zone_differences_use_the_receivers_calendar() {
+    run(br#"
+        for (const id of ["hebrew", "chinese", "islamic-civil"]) {
+            for (const zone of ["Etc/GMT-1", "Europe/Vienna", "America/Vancouver"]) {
+                const a = Temporal.ZonedDateTime.from("2024-03-05T12:00[" + zone + "][u-ca=" + id + "]");
+                const b = a.add({months: 1});
+                const opts = {largestUnit: "month"};
+                if (a.until(b, opts).toString() !== "P1M") throw 1;
+                if (a.since(b, opts).toString() !== "-P1M") throw 2;
+                if (a.until(b.add({hours: 3}), opts).toString() !== "P1MT3H") throw 3;
+                if (a.until(b, {smallestUnit:"month"}).toString() !== "P1M") throw 4;
+                if (Temporal.Duration.from({months:1}).round({
+                    smallestUnit:"month", relativeTo:a
+                }).toString() !== "P1M") throw 5;
+            }
+        }
+    "#);
+}
+
+#[cfg(feature = "temporal-provider")]
+#[test]
+fn zoned_rounding_respects_leap_months_and_dst() {
+    run(br#"
+        const opts = {largestUnit:"year", smallestUnit:"month", roundingMode:"ceil"};
+        for (const zone of ["UTC", "+01:00", "America/Vancouver"]) {
+            const a = Temporal.ZonedDateTime.from("2023-09-16T12:00[" + zone + "][u-ca=hebrew]");
+            const round = n => a.until(a.add({months:n}).subtract({hours:1}), opts).toString();
+            if (round(12) !== "P12M" || round(13) !== "P1Y") throw 1;
+            const span = Temporal.Duration.from({months:240});
+            if (span.total({unit:"months", relativeTo:a}) !== 240) throw 2;
+            if (span.negated().total({unit:"months", relativeTo:a}) !== -240) throw 3;
+        }
+        const a = Temporal.ZonedDateTime.from("2024-03-09T12:00[America/Vancouver][u-ca=hebrew]");
+        const b = a.add({days:1});
+        if (a.until(b, {largestUnit:"month"}).toString() !== "P1D") throw 4;
+        if (a.until(b).toString() !== "PT23H") throw 5;
+    "#);
+}

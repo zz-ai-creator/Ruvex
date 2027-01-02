@@ -357,12 +357,27 @@ A fuel pause requires
 an independent bounded continuation, with matching first pause, final
 position, pause count and fuel when both hosts pause. Neither host may
 lose a primary match from the default core. The CI comparison requires
-both ledgers in the combined report with `--require-icu-only`. Historical
+both ledgers in the combined report with `--accept-intl`. Historical
 reports without the second host show `unmeasured`.
 
-The Intl comparison checks trend modes, transitions and totals against
-the merged core ledger before grouping new faults by core status and
-ICU4X primary status. Supplemental results are excluded.
+The required `inventory` job runs `trend.py --split-intl` on the full
+default-core ledger. Only transitions from unsupported to mismatch in
+the pinned Intl scope go to the extension gate. All lost matches, new
+limits and infrastructure faults remain core blockers in every scope.
+The core still runs without Intl. Its standalone host tests require
+`Intl` to throw ReferenceError. The raw regression list includes both
+sets of modes. `intl_gate_count` records the assignment separately from
+the core `blocking_count`. Without the split flag the strict standalone
+trend check owns all regressions.
+
+The required `intl-comparison` job runs `intl_compare.py --accept-intl`.
+It checks both assignments and the entire Intl matrix, including modes
+that the core still reports as unsupported. The combined ICU4X and
+Temporal host must match every mode on the first slice. The ICU4X-only
+host must also match on the first slice wherever it supports the
+operation. Only Temporal metadata permits an unsupported runtime there.
+Either gate can fail acceptance independently. Bounded continuations
+and diagnostic profiles cannot satisfy either gate.
 
 For newly limited modes the merged report separates a successful primary
 retry from fuel continuations. An unresolved fuel pause fails the replay
@@ -394,6 +409,14 @@ pause position or between a match and a fuel pause require a nonzero
 clock range. The recorded clock measures that
 probe alone. Other status changes fail the diagnostic check. Results are
 stored separately in `stability.json` and cannot clear the trend gate.
+With `--replays DIRECTORY`, CI checks current fuel and work regressions
+in this cohort against an independent merged diagnostic run. Packet and
+driver identities must match. Reported costs include the first pause,
+final position, fuel and pause count for each profile. Different costs
+require clock movement in both probes and successful execution using
+only the original work policy and fuel continuations. Such variation
+does not clear the primary limit.
+
 The Intl comparison also follows former helper limits through their
 current core statuses so that clearing a source limit alone does not
 count as a passing test.

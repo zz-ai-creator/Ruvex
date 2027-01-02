@@ -50,6 +50,31 @@ class Stability(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.repeat(["limit-fuel"] * 3, historical="limit-work")
 
+    def test_independent_replay_requires_same_inputs_and_cost(self):
+        row = dict(path="a", mode="strict", packet="p", primary="limit-fuel")
+        first = dict(profile="primary", status="limit-fuel", offset=5, clock_range_ms=0)
+        last = dict(profile="fuel-only", status="normal", offset=10, first_pc=5,
+                    pauses=1, used=1500000, outcome="execution-match")
+        prior = dict(packet="p", historical="limit-fuel", attempts=[first, last])
+        check = stability.replay_cost
+        self.assertEqual(check(row, prior, [first, last]), "repeatable")
+        for change in (dict(packet="q"), dict(historical="limit-work")):
+            with self.assertRaises(ValueError):
+                check(row, dict(prior, **change), [first, last])
+        for change in (dict(used=1500001), dict(first_pc=6), dict(pauses=2),
+                       dict(offset=8), dict(profile="fuel-lookup")):
+            with self.assertRaises(ValueError):
+                check(row, prior, [first, dict(last, **change)])
+        timed = dict(first, clock_range_ms=70)
+        different = dict(last, used=1700000)
+        with self.assertRaises(ValueError):
+            check(row, prior, [timed, different])
+        prior["attempts"] = [timed, last]
+        self.assertEqual(check(row, prior, [timed, different]), "varied-with-clock")
+        for change in (dict(profile="fuel-lookup"), dict(outcome="mismatch")):
+            with self.assertRaises(ValueError):
+                check(row, prior, [timed, dict(different, **change)])
+
     def test_selection_includes_recovered_modes_and_excludes_intl(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

@@ -70,7 +70,24 @@ def compare_primary(core, regressions, rows, details, *, paired=False):
     return groups, losses
 
 
-def report(core_dir, provider_dir, *, require_icu_only=False):
+def verify_split(delta, scopes):
+    core, intl = trend.split_regressions(delta["regressions"], scopes)
+    if (delta.get("intl_gate_count") != len(intl) or delta["blocking_count"] != len(core)
+            or delta["deferred_count"] != 0):
+        raise ValueError("inconsistent core and Intl gate assignment")
+    return {(r["path"], r["mode"]) for r in intl}
+
+
+def primary_failures(rows):
+    # The full host owns every Intl mode. ICU4X alone also has to finish
+    # where it supports the operation. Never substitute a bounded result.
+    for row in rows:
+        if (row["primary"]["status"] != "normal"
+                or row["icu_only"]["status"] == "limit-fuel"):
+            yield row["path"], row["mode"]
+
+
+def report(core_dir, provider_dir, *, require_icu_only=False, accept_intl=False):
     scopes = {}
     outcomes, details = compare.load(core_dir, scopes=scopes)
     core = {key: result for key, result in outcomes.items() if scopes[key] == "intl"}
@@ -84,12 +101,13 @@ def report(core_dir, provider_dir, *, require_icu_only=False):
             or run.digest(ledger) != summary["ledger"]):
         raise ValueError("Intl inventory or ledger changed")
     paired = "icu_only" in summary
-    if require_icu_only and not paired:
+    if (require_icu_only or accept_intl) and not paired:
         raise ValueError("missing ICU4X-only inventory")
     if paired and (not summary.get("icu_only_host") or summary["icu_only_host"] == summary["host"]):
         raise ValueError("expected distinct provider hosts")
     with ledger.open(encoding="utf8") as data:
-        groups, losses = compare_primary(core, regressions, map(json.loads, data), details, paired=paired)
+        rows = list(map(json.loads, data))
+    groups, losses = compare_primary(core, regressions, rows, details, paired=paired)
     totals = Counter()
     isolated = Counter()
     for (_, _, other, status), count in groups.items():
@@ -98,7 +116,7 @@ def report(core_dir, provider_dir, *, require_icu_only=False):
     if totals != summary["primary"] or (paired and isolated != summary["icu_only"]):
         raise ValueError("inconsistent Intl primary counts")
     print("### Intl under the same resource limits")
-    print("Core regressions remain blocking. Replays are excluded.\n")
+    print("Core matches remain protected. Replays are excluded.\n")
     print("| Core outcome | Core regression status | ICU4X only | ICU4X + Temporal | Modes |")
     print("|---|---|---|---|---:|")
     for (before, detail, other, status), count in sorted(groups.items()):
@@ -110,6 +128,15 @@ def report(core_dir, provider_dir, *, require_icu_only=False):
             print(f"- {status} {count}")
     for path, mode in losses:
         print(f"\nLost core match in provider primary comparison `{path}` {mode}")
+    if accept_intl:
+        assigned = verify_split(delta, scopes)
+        failures = set(primary_failures(rows))
+        print(f"\nIntl primary blockers {len(failures)} of {len(core)}. "
+              f"Of {len(assigned)} newly executable core mismatches, "
+              f"{len(assigned - failures)} matched under the extension gate.")
+        for path, mode in sorted(failures):
+            print(f"- Intl primary limit `{path}` {mode}")
+        return int(bool(losses or failures))
     return int(bool(losses))
 
 
@@ -118,5 +145,8 @@ if __name__ == "__main__":
     parser.add_argument("core", type=Path)
     parser.add_argument("provider", type=Path)
     parser.add_argument("--require-icu-only", action="store_true")
+    parser.add_argument("--accept-intl", action="store_true",
+                        help="require both hosts and first-slice Intl acceptance")
     args = parser.parse_args()
-    raise SystemExit(report(args.core, args.provider, require_icu_only=args.require_icu_only))
+    raise SystemExit(report(args.core, args.provider, require_icu_only=args.require_icu_only,
+                            accept_intl=args.accept_intl))

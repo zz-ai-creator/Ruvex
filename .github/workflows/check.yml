@@ -622,7 +622,7 @@ jobs:
       - name: Gate regressions and publish trends
         run: |
           chmod +x target/release/ruvex
-          python -B tools/conformance/trend.py target/work/previous target/work/merged target/work/jobs.json "${{ steps.baseline.outputs.id }}" --cli target/release/ruvex ${{ github.event_name == 'push' && github.ref == 'refs/heads/master_dev' && '--development' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
+          python -B tools/conformance/trend.py target/work/previous target/work/merged target/work/jobs.json "${{ steps.baseline.outputs.id }}" --cli target/release/ruvex --split-intl | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
       - name: Detect new non-Intl limits after the trend gate
         id: diagnose
@@ -723,7 +723,7 @@ jobs:
         run: |
           base=target/work/input
           chmod +x "$base/ruvex-conformance"
-          python -B tools/conformance/stability.py "$base/tests.tar.gz" "$base/index/cases.jsonl" target/work/primary "$base/ruvex-conformance" target/work/diagnostics/stability.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python -B tools/conformance/stability.py "$base/tests.tar.gz" "$base/index/cases.jsonl" target/work/primary "$base/ruvex-conformance" target/work/diagnostics/stability.json --replays target/work/diagnostics | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -752,9 +752,9 @@ jobs:
         with:
           name: provider-summary
           path: target/work/provider
-      - name: Require ICU4X to retain all primary core Intl matches
+      - name: Require first-slice Intl matches and protect existing core matches
         shell: bash
-        run: python -B tools/conformance/intl_compare.py target/work/core target/work/provider --require-icu-only | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python -B tools/conformance/intl_compare.py target/work/core target/work/provider --accept-intl | tee -a "$GITHUB_STEP_SUMMARY"
 
   acceptance:
     if: always()

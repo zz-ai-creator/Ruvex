@@ -94,16 +94,34 @@ def gate(rows, details, baseline, development):
     return blockers
 
 
-def report(previous, current, jobs, baseline, cli, development=False):
+def split_regressions(rows, scopes):
+    """Route only newly executable Intl mismatches to the required provider job."""
+    core, intl = [], []
+    for row in rows:
+        key = row["path"], row["mode"]
+        if scopes[key] == "intl" and row["before"] == "unsupported" and row["after"] == "mismatch":
+            intl.append(row)
+        else:
+            core.append(row)
+    return core, intl
+
+
+def report(previous, current, jobs, baseline, cli, development=False, *, split_intl=False):
     old, _ = compare.load(previous)
     scopes = {}
     new, details = compare.load(current, scopes=scopes)
     delta = compare.diff(old,new)
     groups = regression_groups(delta["regressions"], scopes, details)
     delta["regression_groups"] = groups
-    blockers = gate(delta["regressions"], details, baseline, development)
+    core = delta["regressions"]
+    if split_intl:
+        if development:
+            raise ValueError("the separate Intl gate requires strict core checks")
+        core, intl = split_regressions(core, scopes)
+        delta["intl_gate_count"] = len(intl)
+    blockers = gate(core, details, baseline, development)
     delta["blocking_count"] = len(blockers)
-    delta["deferred_count"] = len(delta["regressions"]) - len(blockers)
+    delta["deferred_count"] = len(core) - len(blockers)
     stats = metrics(json.loads(jobs.read_bytes())["jobs"])
     stats["cli_ms"] = sample(cli)
     a, b = coverage(previous), coverage(current)
@@ -117,7 +135,9 @@ def report(previous, current, jobs, baseline, cli, development=False):
     print(f"Baseline run {baseline}. Compared {len(new)} test modes.")
     print(f"\nEdition matches {a[0]} → {b[0]} of {b[1]} ({b[0]/b[1]:.2%}).")
     print(f"\nGains {len(delta['gains'])}, lost matches {delta['lost_matches']}, new faults {sum(delta['new_faults'].values())}.")
-    print(f"Deferred unsupported modes {delta['deferred_count']}, blocking modes {len(blockers)}.")
+    if split_intl:
+        print(f"Intl mismatches assigned to the required extension check {len(intl)}.")
+    print(f"Deferred unsupported modes {delta['deferred_count']}, core blockers {len(blockers)}.")
     if groups:
         print("\n| Scope | Before | After | Host status | Files | Modes |")
         print("|---|---|---|---|---:|---:|")
@@ -140,5 +160,8 @@ if __name__ == "__main__":
     parser.add_argument("baseline")
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--development", action="store_true")
+    parser.add_argument("--split-intl", action="store_true",
+                        help="require a separate intl_compare --accept-intl job")
     args = parser.parse_args()
-    raise SystemExit(report(args.previous,args.current,args.jobs,args.baseline,args.cli,args.development))
+    raise SystemExit(report(args.previous,args.current,args.jobs,args.baseline,args.cli,args.development,
+                            split_intl=args.split_intl))

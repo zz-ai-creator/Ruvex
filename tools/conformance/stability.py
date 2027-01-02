@@ -38,7 +38,40 @@ def repeat(case, mode, packet, host, deadline, historical, primary, offset):
     return row
 
 
-def audit(archive, index, core, host):
+def replay_cost(row, prior, current):
+    """Compare independent diagnostics without giving either acceptance credit."""
+    if prior["packet"] != row["packet"] or prior["historical"] != row["primary"]:
+        raise ValueError("resource replay inputs changed")
+    a, b = prior["attempts"], current
+    fields = ("profile", "status", "offset", "first_pc", "pauses", "used")
+
+    def signature(attempts):
+        return [tuple(step.get(k) for k in fields) for step in attempts]
+
+    if signature(a) == signature(b):
+        return "repeatable"
+    if (row["primary"] == "limit-fuel" and all(
+            seq[0].get("clock_range_ms") and seq[-1]["outcome"] in compare.MATCHES
+            and all(step["profile"] in {"primary", "fuel-only", "long-fuel"} for step in seq)
+            for seq in (a, b))):
+        return "varied-with-clock"
+    raise ValueError(f"resource replay changed {row['path']} {row['mode']}")
+
+
+def load_replays(directory, driver, ledger):
+    meta = json.loads((directory / "diagnostics.json").read_bytes())
+    data = (directory / "diagnostics.jsonl").read_bytes()
+    if (meta["driver"] != driver or meta["baseline"] != ledger or meta["index"] != run.INDEX_DIGEST
+            or sha256(data).hexdigest() != meta["ledger"]):
+        raise ValueError("different resource replay inputs")
+    lines = data.splitlines()
+    rows = {(r["path"], r["mode"]): r for r in map(json.loads, lines)}
+    if len(rows) != meta["total"] or len(rows) != len(lines):
+        raise ValueError("incomplete resource replay")
+    return rows
+
+
+def audit(archive, index, core, host, replays=None):
     driver = run.digest(host)
     fingerprint = run.digest(core / "summary.json")
     summary = json.loads((core / "summary.json").read_bytes())
@@ -50,13 +83,27 @@ def audit(archive, index, core, host):
     frozen = trend.frozen_modes()
     pending = {k: status for k, (outcome, status) in frozen.items()
                if outcome == "limit" and scopes[k] != "intl"}
+    prior = load_replays(replays, driver, summary["ledger"]) if replays else {}
+    required = limits.regression_limits(core) if replays else set()
     rows = []
     deadline = perf_counter() + 240
     for case, mode, packet in run.linked_sources(archive, index):
         key = case["path"], mode
         if key in pending:
-            rows.append(repeat(case, mode, packet, host, deadline, pending.pop(key),
-                               details[key], offsets[key]))
+            row = repeat(case, mode, packet, host, deadline, pending.pop(key),
+                         details[key], offsets[key])
+            if key in required and row["primary"] in {"limit-fuel", "limit-work"}:
+                if key not in prior:
+                    raise ValueError(f"missing independent resource replay {key}")
+                control = prior[key]
+                limits.replay_attempts(case, control["attempts"])
+                if row["primary"] == "limit-work":
+                    row["work"] = limits.inspect(case, packet, host, deadline)
+                current = row.get("paired") or row.get("work")
+                if not current:
+                    raise ValueError(f"missing current resource probe {key}")
+                row["reproducibility"] = replay_cost(row, control, current)
+            rows.append(row)
     if (pending or run.digest(host) != driver or run.digest(core / "summary.json") != fingerprint
             or run.digest(core / "ledger.jsonl") != summary["ledger"]):
         raise ValueError("missing modes or changed inputs")
@@ -68,13 +115,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("archive", "index", "core", "host", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--replays", type=Path, help="compare independent merged diagnostics")
     args = parser.parse_args()
     run.check_output(args.output)
-    result = audit(args.archive, args.index, args.core, args.host.resolve())
+    result = audit(args.archive, args.index, args.core, args.host.resolve(), args.replays)
     with args.output.open("x", encoding="utf8") as output:
         json.dump(result, output, indent=2)
     print("### Independent resource retries")
     print(f"Three fresh primary trials per mode ({result['modes']} modes). No acceptance credit.")
+    if args.replays:
+        counts = Counter(r["reproducibility"] for r in result["rows"] if "reproducibility" in r)
+        print(f"Independent replay costs {dict(counts)}")
     for row in result["rows"]:
         if "paired" in row and (row["varied"] or row["paired"][0]["clock_reads"]):
             counts = Counter(a["status"] for a in row["trials"])

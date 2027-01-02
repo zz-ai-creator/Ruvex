@@ -701,7 +701,9 @@ fn relative_date(c: &mut Invocation<'_>, v: Slot) -> Result<Anchor, Failure> {
                 zone: Some(z),
             });
         }
-        plain::calendar_support(text)?;
+        if plain::needs_date_calendar(text)? {
+            return Err(Failure::Unsupported(Feature::Temporal));
+        }
         ruvex_calendar::PlainDate::parse_iso(text).ok_or(RANGE)?
     };
     Ok(Anchor {

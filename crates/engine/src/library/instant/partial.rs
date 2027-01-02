@@ -90,23 +90,17 @@ fn input(
         return Err(TYPE);
     }
     let s = c.string_units(v).ok_or(TYPE)?;
-    // A reduced ISO form cannot designate a non-ISO calendar. Only a
-    // complete date can require calendar conversion by the runtime.
-    if let Err(pending) = plain::calendar_support(s) {
-        let base = s.split(|&u| u == u16::from(b'[')).next().unwrap_or(s);
-        if Day::parse_iso(base).is_some() {
-            #[cfg(feature = "temporal-provider")]
-            if let Some(provider) = c.temporal_provider {
-                let key = plain::projection::key(plain::annotation(s).ok_or(RANGE)?)?;
-                let (year, month, day) = provider.partial_reference(s, ym).ok_or(RANGE)?;
-                if options && plain::overflow(c)?.is_none() {
-                    return Ok(None);
-                }
-                return Ok(Some((validate(Civil { year, month, day }, ym)?, key)));
+    if plain::needs_date_calendar(s)? {
+        #[cfg(feature = "temporal-provider")]
+        if let Some(provider) = c.temporal_provider {
+            let key = plain::projection::key(plain::annotation(s).ok_or(RANGE)?)?;
+            let (year, month, day) = provider.partial_reference(s, ym).ok_or(RANGE)?;
+            if options && plain::overflow(c)?.is_none() {
+                return Ok(None);
             }
-            return Err(pending);
+            return Ok(Some((validate(Civil { year, month, day }, ym)?, key)));
         }
-        return Err(RANGE);
+        return Err(PENDING);
     }
     let mut d = Civil::partial_iso(s, ym).ok_or(RANGE)?;
     if ym {
@@ -143,30 +137,10 @@ fn construct(c: &mut Invocation<'_>, ym: bool) -> Step {
     if c.saved.is_none() {
         scratch::begin(c, c.callee)?
     }
-    #[cfg(feature = "temporal-provider")]
     let mut key = 0;
-    #[cfg(not(feature = "temporal-provider"))]
-    let key = 0;
     while c.cursor < 3 {
         if c.cursor == 2 {
-            let calendar = c.argument(2)?;
-            if calendar != Value::Undefined {
-                let name = c.string_units(calendar).ok_or(TYPE)?;
-                if !Day::iso_id(name) {
-                    #[cfg(feature = "temporal-provider")]
-                    if c.temporal_provider.is_some() {
-                        key = plain::projection::key(name)?;
-                    } else {
-                        plain::calendar_support(name)?;
-                        return Err(RANGE);
-                    }
-                    #[cfg(not(feature = "temporal-provider"))]
-                    {
-                        plain::calendar_support(name)?;
-                        return Err(RANGE);
-                    }
-                }
-            }
+            key = plain::constructor_calendar(c, c.argument(2)?)?;
         }
         let v = c.argument([0, 1, 3][c.cursor])?;
         let n = if c.cursor == 2 && v == Value::Undefined {

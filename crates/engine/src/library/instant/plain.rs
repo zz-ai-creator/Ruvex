@@ -29,9 +29,45 @@ pub(super) fn annotation(units: &[u16]) -> Option<&[u16]> {
             .next()
     })
 }
-pub(super) fn calendar_support(units: &[u16]) -> Result<(), Failure> {
-    let name = annotation(units).unwrap_or(units);
-    if [
+fn calendar_like_needs_provider(units: &[u16]) -> bool {
+    provider_calendar_id(annotation(units).unwrap_or(units))
+}
+
+// An unrecognized or malformed date must fail before consulting an optional
+// calendar. Reduced year-month and month-day forms only allow ISO.
+pub(super) fn needs_date_calendar(text: &[u16]) -> Result<bool, Failure> {
+    if !annotation(text).is_some_and(provider_calendar_id) {
+        return Ok(false);
+    }
+    let base = text.split(|&u| u == u16::from(b'[')).next().unwrap_or(text);
+    if Day::parse_iso(base).is_none() || !ruvex_calendar::valid_annotations(text) {
+        return Err(RANGE);
+    }
+    Ok(true)
+}
+
+// Constructor arguments are identifiers, not calendar-like date strings.
+// Only a bare, recognized identifier can require an optional provider.
+pub(super) fn calendar_id_key(_c: &Invocation<'_>, name: &[u16]) -> Result<u8, Failure> {
+    #[cfg(feature = "temporal-provider")]
+    if _c.temporal_provider.is_some() {
+        return projection::key(name);
+    }
+    if provider_calendar_id(name) {
+        return Err(PENDING);
+    }
+    Day::iso_id(name).then_some(0).ok_or(RANGE)
+}
+
+pub(super) fn constructor_calendar(c: &Invocation<'_>, value: Slot) -> Result<u8, Failure> {
+    if value == Value::Undefined {
+        return Ok(0);
+    }
+    calendar_id_key(c, c.string_units(value).ok_or(TYPE)?)
+}
+
+fn provider_calendar_id(name: &[u16]) -> bool {
+    [
         "buddhist",
         "chinese",
         "coptic",
@@ -56,10 +92,7 @@ pub(super) fn calendar_support(units: &[u16]) -> Result<(), Failure> {
         name.iter()
             .map(|&x| if (65..=90).contains(&x) { x + 32 } else { x })
             .eq(id.bytes().map(u16::from))
-    }) {
-        return Err(PENDING);
-    }
-    Ok(())
+    })
 }
 pub(super) fn calendar_like(c: &Invocation<'_>, v: Slot) -> Result<(), Failure> {
     if let Value::Object(h) = v
@@ -74,7 +107,9 @@ pub(super) fn calendar_like(c: &Invocation<'_>, v: Slot) -> Result<(), Failure> 
         return Ok(());
     }
     let name = c.string_units(v).ok_or(TYPE)?;
-    calendar_support(name)?;
+    if calendar_like_needs_provider(name) {
+        return Err(PENDING);
+    }
     Day::iso_calendar(name).then_some(()).ok_or(RANGE)
 }
 
@@ -93,11 +128,12 @@ fn parse(c: &Invocation<'_>, value: Slot) -> Result<Day, Failure> {
             .ok_or(PENDING);
     }
     let units = c.string_units(value).ok_or(TYPE)?;
-    #[cfg(feature = "temporal-provider")]
-    if c.temporal_provider.is_some() && calendar_support(units).is_err() {
+    if needs_date_calendar(units)? {
+        #[cfg(feature = "temporal-provider")]
         return projection::parse(c, units);
+        #[cfg(not(feature = "temporal-provider"))]
+        return Err(PENDING);
     }
-    calendar_support(units)?;
     #[cfg(feature = "temporal-provider")]
     if let Some(p) = c.temporal_provider {
         let (year, month, day) = p.date(units).ok_or(RANGE)?;
@@ -123,28 +159,7 @@ fn construct(c: &mut Invocation<'_>) -> Step {
         scratch::save(c, c.cursor as u8 + 1, Value::Number(n))?;
         c.cursor += 1;
     }
-    let calendar = c.argument(3)?;
-    #[cfg(feature = "temporal-provider")]
-    let mut key = 0;
-    if calendar != Value::Undefined {
-        let s = c.string_units(calendar).ok_or(TYPE)?;
-        #[cfg(feature = "temporal-provider")]
-        if c.temporal_provider.is_some() {
-            key = projection::key(s)?;
-        } else {
-            calendar_support(s)?;
-        }
-        #[cfg(not(feature = "temporal-provider"))]
-        calendar_support(s)?;
-        if !Day::iso_id(s) {
-            #[cfg(feature = "temporal-provider")]
-            if key == 0 {
-                return Err(RANGE);
-            }
-            #[cfg(not(feature = "temporal-provider"))]
-            return Err(RANGE);
-        }
-    }
+    let _key = constructor_calendar(c, c.argument(3)?)?;
     let mut fields = [0; 3];
     for (i, v) in fields.iter_mut().enumerate() {
         let Value::Number(n) = scratch::slot(c, i as u8 + 1)? else {
@@ -160,7 +175,7 @@ fn construct(c: &mut Invocation<'_>) -> Step {
     })
     .ok_or(RANGE)?;
     #[cfg(feature = "temporal-provider")]
-    let date = date.with_calendar_key(key);
+    let date = date.with_calendar_key(_key);
     make(c, date)
 }
 
@@ -494,7 +509,7 @@ pub(super) fn civil_fields(
                     ) || partial.is_some())
                         && c.temporal_provider.is_some()
                         && let Some(s) = c.string_units(v)
-                        && calendar_support(s).is_err()
+                        && calendar_like_needs_provider(s)
                     {
                         let k = projection::calendar_key(c, s)?;
                         scratch::save(c, slot, Value::Number(k.into()))?;

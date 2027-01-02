@@ -101,9 +101,10 @@ fn input(
             return Err(TYPE);
         }
         let s = c.string_units(v).ok_or(TYPE)?;
+        let needs_calendar = plain::needs_date_calendar(s)?;
         #[cfg(feature = "temporal-provider")]
         let parsed = if let Some(provider) = c.temporal_provider {
-            if plain::calendar_support(s).is_err() {
+            if needs_calendar {
                 let (value, id) = provider.annotated_date_time(s).ok_or(RANGE)?;
                 let key = plain::projection::IDS
                     .iter()
@@ -114,12 +115,16 @@ fn input(
                 provider.date_time(s).and_then(|value| stamp(value, 0))
             }
         } else {
-            plain::calendar_support(s)?;
+            if needs_calendar {
+                return Err(PENDING);
+            }
             Stamp::parse_iso(s)
         };
         #[cfg(not(feature = "temporal-provider"))]
         let parsed = {
-            plain::calendar_support(s)?;
+            if needs_calendar {
+                return Err(PENDING);
+            }
             Stamp::parse_iso(s)
         };
         parsed.ok_or(RANGE)?
@@ -170,26 +175,7 @@ fn construct(c: &mut Invocation<'_>) -> Step {
         scratch::save(c, c.cursor as u8 + 1, Value::Number(n))?;
         c.cursor += 1;
     }
-    let calendar = c.argument(9)?;
-    #[cfg(feature = "temporal-provider")]
-    let mut key = 0;
-    if calendar != Value::Undefined {
-        let name = c.string_units(calendar).ok_or(TYPE)?;
-        if !PlainDate::iso_id(name) {
-            #[cfg(feature = "temporal-provider")]
-            if c.temporal_provider.is_some() {
-                key = plain::projection::key(name)?;
-            } else {
-                plain::calendar_support(name)?;
-                return Err(RANGE);
-            }
-            #[cfg(not(feature = "temporal-provider"))]
-            {
-                plain::calendar_support(name)?;
-                return Err(RANGE);
-            }
-        }
-    }
+    let _key = plain::constructor_calendar(c, c.argument(9)?)?;
     let mut data = [0i64; 9];
     for (i, n) in data.iter_mut().enumerate() {
         let Value::Number(v) = scratch::slot(c, i as u8 + 1)? else {
@@ -205,7 +191,7 @@ fn construct(c: &mut Invocation<'_>) -> Step {
     })
     .ok_or(RANGE)?;
     #[cfg(feature = "temporal-provider")]
-    let day = day.with_calendar_key(key);
+    let day = day.with_calendar_key(_key);
     let time = Clock::new([h, min, s, ms, us, ns]).ok_or(RANGE)?;
     make(c, Stamp::new(day, time).ok_or(RANGE)?)
 }

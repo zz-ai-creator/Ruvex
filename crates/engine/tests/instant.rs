@@ -580,3 +580,38 @@ fn zone_identifiers_are_distinct_from_iso_zone_designators() {
         stepped::check(src);
     }
 }
+
+#[test]
+fn calendar_arguments_require_bare_identifiers() {
+    for src in [
+        "try{new Temporal.PlainDate(2020,1,1,'2020-01-01[u-ca=gregory]')}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.PlainDateTime(2020,1,1,0,0,0,0,0,0,'[!u-ca=JAPANESE]')}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.ZonedDateTime(0n,'UTC','[u-ca=gregory]')}catch(e){e instanceof RangeError&&42}",
+        "try{new Temporal.PlainMonthDay(2,29,'02-29[u-ca=hebrew]')}catch(e){e instanceof RangeError&&42}",
+        "let n=0;try{new Temporal.PlainYearMonth(2020,2,'2020-02[u-ca=chinese]',{valueOf(){n++;return 1}})}catch(e){e instanceof RangeError&&n===0&&42}",
+        "try{Temporal.PlainDate.from('gregory')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.PlainDate.from('2021-02-29[u-ca=gregory]')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.PlainDateTime.from('bad[u-ca=hebrew]')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.PlainMonthDay.from('2020-01-01[u-ca=gregory')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.PlainYearMonth.from('2020-01-01[u-ca=gregory][!u-ca=iso8601]')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.Duration.compare('P1M','P1D',{relativeTo:'bad[u-ca=gregory]'})}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.ZonedDateTime.from('bad[UTC][u-ca=gregory]')}catch(e){e instanceof RangeError&&42}",
+        "try{Temporal.ZonedDateTime.from('1970-01-01[UTC][u-ca=gregory')}catch(e){e instanceof RangeError&&42}",
+        "new Temporal.PlainDate(2020,1,1,'IsO8601').calendarId==='iso8601'&&42",
+        "try{new Temporal.PlainMonthDay(2,29,{toString(){throw 1}})}catch(e){e instanceof TypeError&&42}",
+    ] {
+        stepped::check(src);
+    }
+    use ruvex_engine::{Error, Feature, evaluate_script};
+    for src in [
+        "new Temporal.PlainDate(2020,1,1,'gregory')",
+        "Temporal.PlainDate.from('2020-01-01[u-ca=gregory]')",
+        "Temporal.PlainDateTime.from('2020-01-01T10:00[u-ca=hebrew]')",
+        "Temporal.ZonedDateTime.from('1970-01-01[UTC][u-ca=gregory]')",
+    ] {
+        assert_eq!(
+            evaluate_script(src, 20_000, 1 << 18),
+            Err(Error::Unsupported(Feature::Temporal))
+        );
+    }
+}

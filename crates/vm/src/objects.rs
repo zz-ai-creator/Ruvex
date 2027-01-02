@@ -1183,29 +1183,39 @@ impl<'program> Access<'program> {
         self.write_operation(op, base, index, value, state, false)
     }
 
-    pub(super) fn write_operation(
+    pub(super) fn write_operation<'k>(
         &mut self,
         op: Op,
         base: Slot,
-        index: Slot,
+        key: impl Into<WriteKey<'k>>,
         value: Slot,
         state: &mut PropertyState,
         intercept: bool,
     ) -> Result<Slot, Failure> {
+        let key = key.into();
         if op != Op::SetPrototype
-            && let Value::Symbol(id) = index
+            && let WriteKey::Operand(Value::Symbol(id)) = key
         {
             return self.write_symbol(op, base, id, value);
         }
         let Value::Object(h) = base else {
+            let index = key.materialize(self.heap)?;
             return self.write_primitive(op, base, index, value);
         };
+        let operand = match key {
+            WriteKey::Operand(index) => Some(index),
+            WriteKey::Text(_) => None,
+        };
+        let request = operand.filter(|_| intercept);
         if self.global == Some(h) || self.heap.is_realm_global(h)? {
             if !matches!(op, Op::Set | Op::StrictSet) {
                 return Err(PROTOTYPE);
             }
             let mut scratch = [0; SHORT_KEY];
-            let key = self.temporary_key(index, &mut scratch)?;
+            let key = match key {
+                WriteKey::Operand(index) => self.temporary_key(index, &mut scratch)?,
+                WriteKey::Text(text) => text,
+            };
             if let Some((owner, d)) =
                 super::names::global_data(self.heap, self.library, self.names, h, &key)?
             {
@@ -1226,7 +1236,7 @@ impl<'program> Access<'program> {
                 h,
                 key,
                 value,
-                intercept.then_some((index, state)),
+                request.map(|index| (index, state)),
             )? && op == Op::StrictSet
             {
                 return Err(TYPE);
@@ -1236,10 +1246,14 @@ impl<'program> Access<'program> {
         let ok = if let Some(length) = state.resize {
             self.resize(h, length, state)?
         } else if op == Op::SetPrototype {
+            let index = key.materialize(self.heap)?;
             prototype(self.heap, h, index)?
         } else {
             let mut scratch = [0; SHORT_KEY];
-            let key = self.temporary_key(index, &mut scratch)?;
+            let key = match key {
+                WriteKey::Operand(index) => self.temporary_key(index, &mut scratch)?,
+                WriteKey::Text(text) => text,
+            };
             use ruvex_heap::OwnAssignment;
             if op == Op::Define {
                 self.heap
@@ -1247,7 +1261,7 @@ impl<'program> Access<'program> {
             } else if matches!(op, Op::Set | Op::StrictSet) {
                 match self.heap.assign_receiver(h, &key, value)? {
                     OwnAssignment::Proxy => {
-                        self.proxy_set(op, h, index, value, state)?;
+                        self.proxy_set(op, h, operand.ok_or(PROTOTYPE)?, value, state)?;
                         true
                     }
                     OwnAssignment::ArrayLength => self.array_length(h, value, state)?,
@@ -1279,7 +1293,7 @@ impl<'program> Access<'program> {
                         h,
                         key,
                         value,
-                        intercept.then_some((op, index, state)),
+                        request.map(|index| (op, index, state)),
                         outcome,
                     )?,
                 }
@@ -1291,6 +1305,30 @@ impl<'program> Access<'program> {
             return Err(TYPE);
         }
         Ok(base)
+    }
+}
+
+// Native services can supply a property name without publishing it on the
+// guest heap. A primitive receiver or proxy trap needs an actual JS value.
+pub(super) enum WriteKey<'a> {
+    Operand(Slot),
+    Text(Cow<'a, [u16]>),
+}
+
+impl From<Slot> for WriteKey<'_> {
+    fn from(index: Slot) -> Self {
+        Self::Operand(index)
+    }
+}
+
+impl WriteKey<'_> {
+    pub(super) fn materialize(self, heap: &mut Heap) -> Result<Slot, Failure> {
+        let units = match self {
+            Self::Operand(index) => return Ok(index),
+            Self::Text(Cow::Owned(v)) => v,
+            Self::Text(Cow::Borrowed(s)) => copy_key(s)?,
+        };
+        Ok(Value::String(Key::Dynamic(heap.insert(units)?)))
     }
 }
 

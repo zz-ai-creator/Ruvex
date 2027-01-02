@@ -278,94 +278,49 @@ impl Decimal {
         if n.is_infinite() {
             return self.write_str("Infinity");
         }
-        let n = n.abs();
-        // Format once into the destination, including any preceding sign.
-        // LowerExp emits a single leading digit and an unpadded exponent.
+        let (mut digits, exp) = shortest::shortest(n.abs().to_bits());
         let start = self.len;
-        write!(self, "{n:e}")?;
-        let mark = self.buf[start..self.len]
-            .iter()
-            .position(|&b| b == b'e')
-            .ok_or(fmt::Error)?
-            + start;
-        // LowerExp supplies ASCII and at most three exponent digits for f64.
-        let exponent = &self.buf[mark + 1..self.len];
-        let (sign, magnitude) = match exponent {
-            [b'-', digits @ ..] => (-1, digits),
-            _ => (1, exponent),
-        };
-        let exponent = sign
-            * magnitude
-                .iter()
-                .fold(0i32, |v, &d| v * 10 + i32::from(d - b'0'));
-        let dotted = mark > start + 1;
-        let digits = mark - start - usize::from(dotted);
-        // Test the lower neighbour using the original scientific notation.
-        // The last odd digit can be decremented without a borrow.
-        if self.buf[mark - 1] & 1 == 1 && lower_even_midpoint(n, digits as i32 - 1 - exponent) {
-            self.buf[mark - 1] -= 1;
-            if self.as_str()[start..].parse::<f64>() != Ok(n) {
-                self.buf[mark - 1] += 1;
-            }
+        let count = digits.ilog10() as usize + 1;
+        let point = count as i32 + exp;
+        self.len += count;
+        for b in self.buf[start..self.len].iter_mut().rev() {
+            *b = b'0' + (digits % 10) as u8;
+            digits /= 10;
         }
-
-        // The longest fixed form is 17 significant digits preceded by
-        // "0." and five zeros. All layouts fit the 32-byte buffer.
-        match exponent {
-            -6..=-1 => {
-                let first = start + 1 + (-exponent) as usize;
-                if dotted {
-                    self.buf[start + 1] = self.buf[start];
-                }
-                self.buf.copy_within(mark - digits..mark, first);
-                self.buf[start..first].fill(b'0');
-                self.buf[start + 1] = b'.';
-                self.len = first + digits;
-            }
-            0..=20 => {
-                let point = start + exponent as usize + 1;
-                if dotted {
-                    self.buf
-                        .copy_within(start + 2..mark.min(point + 1), start + 1);
-                }
-                if point < start + digits {
-                    self.buf[point] = b'.';
-                    self.len = mark;
-                } else {
-                    self.buf[start + digits..point].fill(b'0');
-                    self.len = point;
-                }
-            }
-            21.. => {
-                self.buf.copy_within(mark + 1..self.len, mark + 2);
-                self.buf[mark + 1] = b'+';
-                self.len += 1;
-            }
-            _ => {}
+        if (1..=21).contains(&point) && point as usize >= count {
+            let end = start + point as usize;
+            self.buf[self.len..end].fill(b'0');
+            self.len = end;
+            return Ok(());
+        }
+        while self.buf[self.len - 1] == b'0' {
+            self.len -= 1;
+        }
+        if (-5..=0).contains(&point) {
+            let offset = 2 + (-point) as usize;
+            self.buf.copy_within(start..self.len, start + offset);
+            self.buf[start..start + offset].fill(b'0');
+            self.buf[start + 1] = b'.';
+            self.len += offset;
+            return Ok(());
+        }
+        let scientific = !(1..=21).contains(&point);
+        let split = start + if scientific { 1 } else { point as usize };
+        if split < self.len {
+            self.buf.copy_within(split..self.len, split + 1);
+            self.buf[split] = b'.';
+            self.len += 1;
+        } else if split > self.len {
+            self.len = split;
+        }
+        if scientific {
+            write!(self, "e{:+}", point - 1)?;
         }
         Ok(())
     }
 }
 
-// After removing powers of two, the binary significand is odd. A scaled
-// exact half has exponent -1. Multiplying by 5 preserves the residue mod 4.
-fn lower_even_midpoint(n: f64, places: i32) -> bool {
-    let bits = n.to_bits();
-    let biased = (bits >> 52) as i32;
-    let mantissa = (bits & ((1 << 52) - 1)) | if biased > 0 { 1 << 52 } else { 0 };
-    let zeros = mantissa.trailing_zeros();
-    if biased.max(1) - 1023 - 52 + zeros as i32 + places != -1 {
-        return false;
-    }
-    let mut odd = mantissa >> zeros;
-    for _ in places..0 {
-        if !odd.is_multiple_of(5) {
-            return false;
-        }
-        odd /= 5;
-    }
-    odd % 4 == 1
-}
+mod shortest;
 
 #[cfg(test)]
 mod tests {
@@ -536,6 +491,28 @@ mod tests {
                     assert_eq!(text.contains("e+"), value.abs() >= 1e21);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn binary_boundaries_and_subnormals() {
+        for exponent in 1..=2046u64 {
+            let center = exponent << 52;
+            for bits in center - 2..=center + 2 {
+                let mut out = Decimal::default();
+                out.format(f64::from_bits(bits)).unwrap();
+                assert_eq!(out.as_str().parse::<f64>().unwrap().to_bits(), bits);
+            }
+        }
+        for (bits, expected) in [
+            (1, "5e-324"),
+            (2, "1e-323"),
+            (3, "1.5e-323"),
+            ((1 << 52) - 1, "2.225073858507201e-308"),
+            (1 << 52, "2.2250738585072014e-308"),
+            ((1 << 52) + 1, "2.225073858507202e-308"),
+        ] {
+            assert_eq!(Decimal::render(f64::from_bits(bits)).as_str(), expected);
         }
     }
 

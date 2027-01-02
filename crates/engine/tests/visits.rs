@@ -335,3 +335,15 @@ fn comparison_scans_honor_short_circuit_coercion_and_captures() {
         check(src);
     }
 }
+
+#[test]
+fn native_property_writes_preserve_keys_across_callbacks() {
+    for source in [
+        "let keys='';let a=new Proxy([], {set(t,k,v){keys+=typeof k+':'+k+',';t[k]=v;return true}});a.push(42);keys==='string:0,string:length,'&&a[0]",
+        "let log=0;let p={get length(){log++;return 0},set length(n){log+=n+this[0]}};let a=Object.create(p);Array.prototype.push.call(a,40);log",
+        "let r=/a/g;let m=r.exec('a');r.lastIndex===1&&m[0]==='a'&&42",
+        "let o={};Object.defineProperty(o,'length',{value:0,writable:false});try{Array.prototype.push.call(o,42)}catch(e){e instanceof TypeError&&o[0]}",
+    ] {
+        check(source);
+    }
+}

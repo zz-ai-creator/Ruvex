@@ -2,10 +2,13 @@
 //! on the registry or algorithms. Each step borrows the paid caller window.
 use super::*;
 mod keys;
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::num::NonZeroU16;
 use ruvex_bytecode::Decoded;
 use ruvex_heap::{Data, PropertyValue};
+
+use objects::WriteKey;
 
 #[derive(Clone, Copy)]
 enum NumericInput {
@@ -2076,25 +2079,11 @@ impl Invocation<'_> {
         if self.length_already_set(target, length as f64)? {
             return Ok(true);
         }
-        let key = self.index(None)?;
-        if self.heap.is_proxy(target)? {
-            let f = (self.library.collection_effect)(self.heap, false)?;
-            self.call_three(
-                f,
-                Value::Undefined,
-                [Value::Object(target), key, Value::Number(length as f64)],
-            );
-            return Ok(true);
-        }
-        let mut state = objects::PropertyState::default();
-        self.access().write(
-            Op::StrictSet,
+        self.write_target(
             Value::Object(target),
-            key,
+            WriteKey::Text(Cow::Borrowed(ruvex_heap::LENGTH)),
             Value::Number(length as f64),
-            &mut state,
-        )?;
-        Ok(state.resize.is_none())
+        )
     }
 
     /// Commit the cursor when this succeeds, including when a setter is pending.
@@ -2104,15 +2093,20 @@ impl Invocation<'_> {
         {
             return Ok(());
         }
-        let key = self.index(index)?;
-        self.write_key(key, value, index.is_some())
+        self.write_key(
+            self.receiver,
+            index.map_or(WriteKey::Text(Cow::Borrowed(ruvex_heap::LENGTH)), |n| {
+                WriteKey::Operand(Value::Number(n as f64))
+            }),
+            value,
+        )
     }
     pub fn write_named(&mut self, name: &str, value: Slot) -> Result<(), Failure> {
-        let key = Value::String(Key::Dynamic(self.heap.insert(calls::word(name)?)?));
-        self.write_key(key, value, false)
-    }
-    fn write_key(&mut self, key: Slot, value: Slot, indexed: bool) -> Result<(), Failure> {
-        self.write_target(self.receiver, key, value, indexed)
+        self.write_key(
+            self.receiver,
+            WriteKey::Text(Cow::Owned(calls::word(name)?)),
+            value,
+        )
     }
     pub fn write_named_to(
         &mut self,
@@ -2120,37 +2114,43 @@ impl Invocation<'_> {
         name: &str,
         value: Slot,
     ) -> Result<(), Failure> {
-        let key = Value::String(Key::Dynamic(self.heap.insert(calls::word(name)?)?));
-        self.write_target(Value::Object(target), key, value, false)
+        self.write_key(
+            Value::Object(target),
+            WriteKey::Text(Cow::Owned(calls::word(name)?)),
+            value,
+        )
+    }
+    fn write_key(&mut self, base: Slot, key: WriteKey<'_>, value: Slot) -> Result<(), Failure> {
+        if !self.write_target(base, key, value)? {
+            return Err(UNSUPPORTED);
+        }
+        Ok(())
     }
     fn write_target(
         &mut self,
         base: Slot,
-        key: Slot,
+        key: WriteKey<'_>,
         value: Slot,
-        indexed: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
+        let mut state = objects::PropertyState::default();
         if let Value::Object(h) = base
             && self.heap.is_proxy(h)?
         {
+            let key = key.materialize(self.heap)?;
             let f = (self.library.collection_effect)(self.heap, false)?;
             self.call_three(f, Value::Undefined, [base, key, value]);
-            return Ok(());
+            return Ok(true);
         }
-        if indexed
+        // A built-in setter cannot yet resume a nested ToNumber operation.
+        if matches!(key, WriteKey::Operand(Value::Number(_)))
             && matches!(value, Value::Object(_))
             && matches!(base,Value::Object(h) if self.heap.is_indexed(h)?)
         {
-            // A built-in setter cannot yet resume a nested ToNumber operation.
             return Err(UNSUPPORTED);
         }
-        let mut state = objects::PropertyState::default();
         self.access()
-            .write(Op::StrictSet, base, key, value, &mut state)?;
-        if state.resize.is_some() {
-            return Err(UNSUPPORTED);
-        }
-        Ok(())
+            .write_operation(Op::StrictSet, base, key, value, &mut state, false)?;
+        Ok(state.resize.is_none())
     }
     pub fn delete(&mut self, index: u64) -> Result<(), Failure> {
         let base = self.receiver;

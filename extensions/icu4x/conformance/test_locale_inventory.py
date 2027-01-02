@@ -9,6 +9,34 @@ import locale_inventory as inventory
 
 
 class LocaleInventory(unittest.TestCase):
+    def test_icu_only_requires_temporal_metadata_for_unsupported(self):
+        case = dict(path="example.js", features=[], phase="positive")
+        entry = (case, "strict", b"packet")
+        row = dict(status="unsupported-runtime", outcome="unsupported")
+        with self.assertRaises(ValueError):
+            inventory.check_icu_only("host", entry, row, {}, 10)
+        case["features"].append("Temporal")
+        inventory.check_icu_only("host", entry, row, {}, 10)
+        for status in ("unsupported-host", "timeout", "limit-helper", "runtime-ReferenceError"):
+            with self.assertRaises(ValueError):
+                inventory.check_icu_only("host", entry, dict(row, status=status), {}, 10)
+
+    def test_icu_only_continuation_cannot_replace_primary_or_drift(self):
+        entry = (dict(path="a", phase="positive"), "strict", b"packet")
+        replay = dict(status="normal", offset=23, first_pc=9, pauses=1, used=1234567)
+        both = dict(primary=dict(status="limit-fuel"), bounded=dict(resume=replay))
+        row = dict(status="limit-fuel", outcome="limit", offset=9)
+        with patch.object(inventory.bounded_intl, "continue_task", return_value=replay) as probe:
+            inventory.check_icu_only("host", entry, row, both, 10)
+            probe.assert_called_once_with("host", b"packet", 9, 10)
+        self.assertEqual(row["outcome"], "limit")
+        self.assertEqual(row["resume"], replay)
+        for change in (dict(status="limit-fuel"), dict(first_pc=8), dict(offset=24),
+                       dict(used=1234568), dict(pauses=2)):
+            with patch.object(inventory.bounded_intl, "continue_task", return_value=dict(replay, **change)):
+                with self.assertRaises(ValueError):
+                    inventory.check_icu_only("host", entry, row, both, 10)
+
     def test_locale_selection_checks_identity_not_just_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             part = Path(tmp)
@@ -50,6 +78,13 @@ class LocaleInventory(unittest.TestCase):
                        helper_source={"execution-match": 6834, "limit": 8},
                        resumed={"execution-match": 8})
         self.assertTrue(inventory.accepted(summary, all_intl=True))
+        isolated = dict(summary, host="both", icu_only_host="icu",
+                        icu_only={"normal": 3152, "unsupported-runtime": 3686, "limit-fuel": 4})
+        self.assertTrue(inventory.accepted(isolated, all_intl=True))
+        self.assertFalse(inventory.accepted(dict(isolated, host="icu"), all_intl=True))
+        for counts in ({"normal": 6841}, {"normal": 6841, "timeout": 1},
+                       {"normal": 6833, "limit-fuel": 9}):
+            self.assertFalse(inventory.accepted(dict(isolated, icu_only=counts), all_intl=True))
         for field, value in [("execution-match", 375), ("segmented", 369), ("continued", 5),
                              ("continued", 9), ("max_resumes", 8)]:
             invalid = dict(summary, bounded={**summary["bounded"], field: value})

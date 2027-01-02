@@ -37,7 +37,7 @@ def helper_transitions(core, details, frozen):
     return Counter(details[k] for k in core if frozen.get(k) == ["limit", "limit-helper"])
 
 
-def compare_primary(core, regressions, rows, details):
+def compare_primary(core, regressions, rows, details, *, paired=False):
     remaining = set(core)
     groups = Counter()
     losses = []
@@ -53,16 +53,24 @@ def compare_primary(core, regressions, rows, details):
         if (status not in {"normal", "limit-fuel"}
                 or primary["outcome"] != ("execution-match" if status == "normal" else "limit")):
             raise ValueError(f"invalid Intl primary result {key}")
-        if core[key] in compare.MATCHES and primary["outcome"] not in compare.MATCHES:
+        other = "unmeasured"
+        if paired:
+            isolated = row.get("icu_only", {})
+            other = isolated.get("status")
+            allowed = {"normal": "execution-match", "limit-fuel": "limit",
+                       "unsupported-runtime": "unsupported"}
+            if other not in allowed or isolated.get("outcome") != allowed[other]:
+                raise ValueError(f"invalid ICU4X-only primary result {key}")
+        if core[key] in compare.MATCHES and (status != "normal" or paired and other != "normal"):
             losses.append(key)
         detail = details[key] if key in regressions else "none"
-        groups[core[key], detail, status] += 1
+        groups[core[key], detail, other, status] += 1
     if remaining or not core:
         raise ValueError("incomplete Intl matrix")
     return groups, losses
 
 
-def report(core_dir, provider_dir):
+def report(core_dir, provider_dir, *, require_icu_only=False):
     scopes = {}
     outcomes, details = compare.load(core_dir, scopes=scopes)
     core = {key: result for key, result in outcomes.items() if scopes[key] == "intl"}
@@ -75,26 +83,33 @@ def report(core_dir, provider_dir):
     if (summary["index"] != run.INDEX_DIGEST or summary["modes"] != len(core)
             or run.digest(ledger) != summary["ledger"]):
         raise ValueError("Intl inventory or ledger changed")
+    paired = "icu_only" in summary
+    if require_icu_only and not paired:
+        raise ValueError("missing ICU4X-only inventory")
+    if paired and (not summary.get("icu_only_host") or summary["icu_only_host"] == summary["host"]):
+        raise ValueError("expected distinct provider hosts")
     with ledger.open(encoding="utf8") as data:
-        groups, losses = compare_primary(core, regressions, map(json.loads, data), details)
+        groups, losses = compare_primary(core, regressions, map(json.loads, data), details, paired=paired)
     totals = Counter()
-    for (_, _, status), count in groups.items():
+    isolated = Counter()
+    for (_, _, other, status), count in groups.items():
+        isolated[other] += count
         totals[status] += count
-    if totals != summary["primary"]:
+    if totals != summary["primary"] or (paired and isolated != summary["icu_only"]):
         raise ValueError("inconsistent Intl primary counts")
     print("### Intl under the same resource limits")
     print("Core regressions remain blocking. Replays are excluded.\n")
-    print("| Core outcome | Core regression status | ICU4X status | Modes |")
-    print("|---|---|---|---:|")
-    for (before, detail, status), count in sorted(groups.items()):
-        print(f"| {before} | {detail} | {status} | {count} |")
+    print("| Core outcome | Core regression status | ICU4X only | ICU4X + Temporal | Modes |")
+    print("|---|---|---|---|---:|")
+    for (before, detail, other, status), count in sorted(groups.items()):
+        print(f"| {before} | {detail} | {other} | {status} | {count} |")
     helpers = helper_transitions(core, details, trend.frozen_modes())
     if helpers:
         print(f"\nFormer Intl helper limits ({helpers.total()} modes), current core statuses")
         for status, count in sorted(helpers.items()):
             print(f"- {status} {count}")
     for path, mode in losses:
-        print(f"\nLost core match in ICU4X primary run `{path}` {mode}")
+        print(f"\nLost core match in provider primary comparison `{path}` {mode}")
     return int(bool(losses))
 
 
@@ -102,5 +117,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
     parser.add_argument("provider", type=Path)
+    parser.add_argument("--require-icu-only", action="store_true")
     args = parser.parse_args()
-    raise SystemExit(report(args.core, args.provider))
+    raise SystemExit(report(args.core, args.provider, require_icu_only=args.require_icu_only))

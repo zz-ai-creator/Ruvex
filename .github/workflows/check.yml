@@ -362,12 +362,18 @@ jobs:
           cargo check --locked --offline --target wasm32-unknown-unknown --manifest-path extensions/temporal/Cargo.toml
           cargo check --locked --offline --target wasm32-unknown-unknown --manifest-path extensions/icu4x/Cargo.toml --features intl-bundled
 
-      - name: Build the full provider host
-        run: cargo build --release --locked --offline --manifest-path extensions/icu4x/conformance/Cargo.toml --features temporal-provider
+      - name: Build separate ICU4X-only and full provider hosts
+        run: |
+          manifest=extensions/icu4x/conformance/Cargo.toml
+          cargo build --release --locked --offline --manifest-path "$manifest"
+          cp "$CARGO_TARGET_DIR/release/ruvex-icu4x-conformance" "$CARGO_TARGET_DIR/release/ruvex-icu4x-only"
+          cargo build --release --locked --offline --manifest-path "$manifest" --features temporal-provider
       - uses: actions/upload-artifact@v4
         with:
           name: provider-host
-          path: target/providers/release/ruvex-icu4x-conformance
+          path: |
+            target/providers/release/ruvex-icu4x-conformance
+            target/providers/release/ruvex-icu4x-only
           if-no-files-found: error
           retention-days: 1
 
@@ -458,12 +464,13 @@ jobs:
         shell: bash
         run: |
           base=target/work/input
-          python -B extensions/icu4x/conformance/locale_inventory.py "$base/ruvex-icu4x-conformance" "$base" target/work/intl-modes.jsonl --all-intl > target/work/intl-summary.json
+          chmod +x "$base/ruvex-icu4x-only"
+          python -B extensions/icu4x/conformance/locale_inventory.py "$base/ruvex-icu4x-conformance" "$base" target/work/intl-modes.jsonl --all-intl --icu-only-host "$base/ruvex-icu4x-only" > target/work/intl-summary.json
       - if: always() && hashFiles('target/work/intl-summary.json') != ''
         shell: bash
         run: |
           echo '### Intl with ICU4X (primary uses core limits, replays reported separately)' >> "$GITHUB_STEP_SUMMARY"
-          jq '{modes, primary, bounded, helper_source, resumed}' target/work/intl-summary.json >> "$GITHUB_STEP_SUMMARY"
+          jq '{modes, icu_only, primary, bounded, helper_source, resumed}' target/work/intl-summary.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -747,7 +754,7 @@ jobs:
           path: target/work/provider
       - name: Require ICU4X to retain all primary core Intl matches
         shell: bash
-        run: python -B tools/conformance/intl_compare.py target/work/core target/work/provider | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python -B tools/conformance/intl_compare.py target/work/core target/work/provider --require-icu-only | tee -a "$GITHUB_STEP_SUMMARY"
 
   acceptance:
     if: always()

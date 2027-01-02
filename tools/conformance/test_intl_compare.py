@@ -23,6 +23,24 @@ class IntlComparison(unittest.TestCase):
             with self.assertRaises(ValueError):
                 regression_keys(outcomes, dict(delta, regressions=rows))
 
+    def test_both_hosts_must_independently_keep_core_matches(self):
+        key = ("a", "strict")
+        core = {key: "execution-match"}
+        ok = dict(status="normal", outcome="execution-match")
+        paused = dict(status="limit-fuel", outcome="limit", resume=dict(status="normal"))
+        missing = dict(status="unsupported-runtime", outcome="unsupported")
+
+        def check(isolated, full):
+            row = dict(path="a", mode="strict", primary=full, icu_only=isolated)
+            return compare_primary(core, set(), [row], {}, paired=True)[1]
+
+        self.assertEqual(check(ok, ok), [])
+        for isolated, full in ((paused, ok), (missing, ok), (ok, paused)):
+            self.assertEqual(check(isolated, full), [key])
+        for invalid in ({}, dict(paused, outcome="execution-match"), dict(ok, status="timeout")):
+            with self.assertRaises(ValueError):
+                check(invalid, ok)
+
     def test_diagnostics_cannot_replace_primary_matches(self):
         core = {("a", "strict"): "execution-match", ("a", "sloppy"): "mismatch"}
         rows = [dict(path="a", mode="strict", primary=dict(status="limit-fuel", outcome="limit"),
@@ -31,7 +49,7 @@ class IntlComparison(unittest.TestCase):
         details = {("a", "sloppy"): "runtime-ReferenceError"}
         groups, lost = compare_primary(core, {("a", "sloppy")}, rows, details)
         self.assertEqual(lost, [("a", "strict")])
-        self.assertEqual(groups["mismatch", "runtime-ReferenceError", "normal"], 1)
+        self.assertEqual(groups["mismatch", "runtime-ReferenceError", "unmeasured", "normal"], 1)
         split = dict(rows[0], primary=dict(status="limit-helper", outcome="limit"),
                      bounded=dict(outcome="execution-match"))
         for bad in ([split, rows[1]], rows[:1], rows * 2, [dict(rows[0], path="b"), rows[1]],

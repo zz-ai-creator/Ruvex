@@ -346,6 +346,18 @@ pause elsewhere. The report lists those differences in
 `regression_replays.clock_variations`. Clock activity alone does not prove
 causality. A change to another resource remains blocking.
 
+The Check workflow builds the ICU4X conformance host twice, first without
+the Temporal provider and then with it. The full Intl audit uses
+`--all-intl --icu-only-host PATH` to run the same pinned packets after
+both hosts negotiate all requested locales. The `icu_only` column records
+the separate primary result. Only modes declaring the Temporal feature
+may report an unsupported runtime in this column. A fuel pause requires
+an independent bounded continuation, with matching first pause, final
+position, pause count and fuel when both hosts pause. Neither host may
+lose a primary match from the default core. The CI comparison requires
+both ledgers in the combined report with `--require-icu-only`. Historical
+reports without the second host show `unmeasured`.
+
 The Intl comparison checks trend modes, transitions and totals against
 the merged core ledger before grouping new faults by core status and
 ICU4X primary status. Supplemental results are excluded.

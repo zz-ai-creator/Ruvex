@@ -73,11 +73,35 @@ def check_primary(row, diagnostic):
             raise ValueError("primary Intl and helper-source execution diverged")
 
 
-def audit(host, corpus, output, parts=(), *, all_intl=False):
+def check_icu_only(host, entry, row, full, deadline):
+    """Verify the independent host without crediting the full host's results."""
+    case, mode, packet = entry
+    status = row["status"]
+    if status == "unsupported-runtime" and "Temporal" in case["features"]:
+        return
+    if status == "normal" and row["outcome"] == "execution-match":
+        return
+    if status != "limit-fuel":
+        raise ValueError(f"unexpected ICU4X-only status {status} at {case['path']} {mode}")
+    replay = bounded_intl.continue_task(host, packet, row["offset"], deadline)
+    if run.classify(case, replay["status"]) != "execution-match":
+        raise ValueError(f"unresolved ICU4X-only pause at {case['path']} {mode}")
+    if full["primary"]["status"] == "limit-fuel":
+        control = full["bounded"]["resume"]
+        if any(replay[k] != control[k] for k in ("first_pc", "offset", "pauses", "used")):
+            raise ValueError(f"provider fuel divergence at {case['path']} {mode}")
+    row["resume"] = replay
+
+
+def audit(host, corpus, output, parts=(), *, all_intl=False, icu_only=None):
     def selected_case(case):
         return case["scope"] == "intl" if all_intl else bool(case["locale"])
 
     identity = run.digest(host)
+    if icu_only is not None:
+        isolated = run.digest(icu_only)
+        if not all_intl or isolated == identity:
+            raise ValueError("ICU4X-only comparison requires two distinct Intl hosts")
     profile = "helper-source" if all_intl else "standard-source"
     index = corpus / "cases.jsonl"
     if run.digest(index) != run.INDEX_DIGEST:
@@ -92,7 +116,7 @@ def audit(host, corpus, output, parts=(), *, all_intl=False):
     if parts:
         check_locale_selection(parts, expected, identity)
     deadline = perf_counter() + 240
-    available = common_locales(tags, host, host, deadline)
+    available = common_locales(tags, icu_only or host, host, deadline)
     if not expected or tags != available:
         raise ValueError(f"incomplete locale negotiation: {sorted(tags - available)}")
 
@@ -105,6 +129,10 @@ def audit(host, corpus, output, parts=(), *, all_intl=False):
     if all_intl:
         primary = primary_intl(host, selected(), expected, deadline)
         extra["primary"] = Counter(row["status"] for row in primary.values())
+        if icu_only is not None:
+            standalone = primary_intl(icu_only, selected(), expected, perf_counter() + 240)
+            extra["icu_only_host"] = isolated
+            extra["icu_only"] = Counter(r["status"] for r in standalone.values())
         # The separate diagnostic pass retains its own runner deadline.
         deadline = perf_counter() + 240
     first = Counter()
@@ -123,12 +151,17 @@ def audit(host, corpus, output, parts=(), *, all_intl=False):
                     if primary[key]["status"] in {"limit-helper", "limit-fuel"}:
                         record["bounded"] = bounded_intl.recover(host, entry, record, deadline)
                         recovered.append(record["bounded"])
+                    if icu_only is not None:
+                        check_icu_only(icu_only, entry, standalone[key], record, deadline)
+                        record["icu_only"] = standalone[key]
                 first[record["outcome"]] += 1
                 if "resume" in record:
                     resumed[record["resumed_outcome"]] += 1
                 print(json.dumps(record), file=ledger)
     if all_intl:
         extra["bounded"] = bounded_intl.summary(recovered)
+    if icu_only is not None and isolated != run.digest(icu_only):
+        raise ValueError("ICU4X-only host changed")
     if expected or identity != run.digest(host):
         raise ValueError("missing locale modes or host changed")
     return dict(index=run.INDEX_DIGEST, host=identity, ledger=run.digest(output),
@@ -147,6 +180,13 @@ def accepted(summary, *, all_intl=False):
     resumed = summary["resumed"]
     if all_intl:
         primary = summary["primary"]
+        if "icu_only" in summary:
+            isolated = summary["icu_only"]
+            if (not summary.get("icu_only_host") or summary["icu_only_host"] == summary.get("host")
+                    or set(isolated) - {"normal", "unsupported-runtime", "limit-fuel"}
+                    or sum(isolated.values()) != summary["modes"]
+                    or isolated.get("limit-fuel", 0) > MAX_INTL_RESUMED):
+                return False
         bounded = summary["bounded"]
         if (bounded.get("segmented", 0) != primary.get("limit-helper", 0)
                 or bounded.get("execution-match", 0) != primary.get("limit-helper", 0) + primary.get("limit-fuel", 0)
@@ -171,8 +211,11 @@ if __name__ == "__main__":
     scope.add_argument("--all-intl", action="store_true",
                        help="run the entire Intl inventory with separate harness source limits")
     scope.add_argument("--provider-parts", nargs="+", type=Path, default=[])
+    parser.add_argument("--icu-only-host", type=Path,
+                        help="also run all Intl modes without the Temporal provider")
     args = parser.parse_args()
-    result = audit(args.host.resolve(), args.corpus, args.ledger, args.provider_parts, all_intl=args.all_intl)
+    result = audit(args.host.resolve(), args.corpus, args.ledger, args.provider_parts,
+                   all_intl=args.all_intl, icu_only=args.icu_only_host)
     print(json.dumps(result, sort_keys=True))
     if not accepted(result, all_intl=args.all_intl):
         raise SystemExit("locale verification failed")

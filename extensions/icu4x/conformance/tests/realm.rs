@@ -126,3 +126,24 @@ fn zoned_rounding_respects_leap_months_and_dst() {
         if (a.until(b).toString() !== "PT23H") throw 5;
     "#);
 }
+
+#[cfg(feature = "temporal-provider")]
+#[test]
+fn plain_duration_uses_the_relative_calendar() {
+    run(br#"
+        const a = new Temporal.PlainDate(2023, 9, 16, "hebrew");
+        const year = Temporal.Duration.from({years:1});
+        const days = Temporal.Duration.from({days:383});
+        for (const relativeTo of [a, a.toPlainDateTime({hour:18}), a.toString(),
+            {calendar:"hebrew", year:5784, month:1, day:1}]) {
+            if (year.total({unit:"days", relativeTo}) !== 383) throw 1;
+            if (days.total({unit:"months", relativeTo}) !== 13) throw 2;
+            if (Temporal.Duration.compare(year, days, {relativeTo}) !== 0) throw 3;
+            if (days.round({largestUnit:"year", relativeTo}).toString() !== "P1Y") throw 4;
+            const half = Temporal.Duration.from({days:15});
+            if (half.total({unit:"month", relativeTo}) !== 0.5) throw 5;
+            const back = Temporal.Duration.from({days:-29});
+            if (back.total({unit:"month", relativeTo}) !== -1) throw 6;
+        }
+    "#);
+}

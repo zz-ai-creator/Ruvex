@@ -115,7 +115,7 @@ pub(super) fn calendar_like(c: &Invocation<'_>, v: Slot) -> Result<(), Failure> 
 
 #[cfg(feature = "temporal-provider")]
 pub(super) mod projection;
-fn parse(c: &Invocation<'_>, value: Slot) -> Result<Day, Failure> {
+pub(super) fn parse(c: &Invocation<'_>, value: Slot) -> Result<Day, Failure> {
     if let Value::Object(h) = value {
         return c
             .heap

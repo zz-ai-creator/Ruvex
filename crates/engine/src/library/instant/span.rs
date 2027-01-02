@@ -515,7 +515,7 @@ fn measure(c: &mut Invocation<'_>, d: Span, arg: Slot, total: bool) -> Step {
         if largest >= 4 && a.zone.as_ref().is_some_and(uses_zone_rules) {
             elapsed = Some(a.elapsed(c, d)?);
         } else {
-            let end = a.end(d)?;
+            let end = a.end(c, d)?;
             if let Some(z) = a.zone
                 && largest <= 3
                 && !(smallest == 9 && inc == 1)
@@ -529,11 +529,13 @@ fn measure(c: &mut Invocation<'_>, d: Span, arg: Slot, total: bool) -> Step {
                 }
             }
             if a.zone.is_some() || largest < 3 {
-                let result = a
-                    .start
-                    .ok_or(RANGE)?
-                    .difference(end, largest, smallest, inc as u32, MODES[mode].1, false)
-                    .ok_or(RANGE)?;
+                let result = civil::difference(
+                    c,
+                    a.start.ok_or(RANGE)?,
+                    end,
+                    [largest, inc, mode, smallest],
+                    false,
+                )?;
                 return make(c, result);
             }
             elapsed = Some(distance(a.start.ok_or(RANGE)?, end));
@@ -699,10 +701,7 @@ fn relative_date(c: &mut Invocation<'_>, v: Slot) -> Result<Anchor, Failure> {
                 zone: Some(z),
             });
         }
-        if plain::needs_date_calendar(text)? {
-            return Err(Failure::Unsupported(Feature::Temporal));
-        }
-        ruvex_calendar::PlainDate::parse_iso(text).ok_or(RANGE)?
+        plain::parse(c, v)?
     };
     Ok(Anchor {
         start: Stamp::new(date, Clock::wrapping(0)),
@@ -727,12 +726,8 @@ fn uses_zone_rules(zone: &Zone) -> bool {
 const TRUNC_MODE: usize = 4;
 
 impl Anchor {
-    fn end(&self, d: Span) -> Result<Stamp, Failure> {
-        let end = self
-            .start
-            .ok_or(RANGE)?
-            .shift(d, false, false)
-            .ok_or(RANGE)?;
+    fn end(&self, c: &Invocation<'_>, d: Span) -> Result<Stamp, Failure> {
+        let end = civil::shift(c, self.start.ok_or(RANGE)?, d, false, false)?;
         if let Some(z) = self.zone {
             Zone::from_local(end, z.zone()).ok_or(RANGE)?;
         }
@@ -743,7 +738,7 @@ impl Anchor {
             let end = zoned::shift_named(c, z, d, false, false)?;
             return Ok(end.instant().nanoseconds() - z.instant().nanoseconds());
         }
-        Ok(distance(self.start.ok_or(RANGE)?, self.end(d)?))
+        Ok(distance(self.start.ok_or(RANGE)?, self.end(c, d)?))
     }
     fn total(&self, c: &Invocation<'_>, d: Span, unit: usize) -> Result<f64, Failure> {
         if let Some(z) = self.zone.filter(uses_zone_rules) {
@@ -753,7 +748,7 @@ impl Anchor {
             let target = zoned::shift_named(c, z, d, false, false)?;
             return zoned_total(c, z, target, unit);
         }
-        let end = self.end(d)?;
+        let end = self.end(c, d)?;
         let ns = distance(self.start.ok_or(RANGE)?, end);
         if unit >= 3 {
             return Ok(quotient(ns, FIXED_SCALE[unit - 3]));
@@ -762,16 +757,18 @@ impl Anchor {
             return Ok(quotient(ns, 7 * i128::from(Clock::DAY)));
         }
         // Measure the remainder against the actual next calendar interval.
-        let whole = self
-            .start
-            .ok_or(RANGE)?
-            .difference(end, unit, unit, 1, Trunc, false)
-            .ok_or(RANGE)?
-            .fields()[unit];
+        let whole = civil::difference(
+            c,
+            self.start.ok_or(RANGE)?,
+            end,
+            [unit, 1, TRUNC_MODE, unit],
+            false,
+        )?
+        .fields()[unit];
         let boundary = |n| {
             let mut fields = [0; 10];
             fields[unit] = n;
-            self.end(Span::new(fields).ok_or(RANGE)?)
+            self.end(c, Span::new(fields).ok_or(RANGE)?)
         };
         let lower = boundary(whole)?;
         let tail = distance(lower, end);

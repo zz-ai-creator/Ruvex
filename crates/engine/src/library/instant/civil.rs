@@ -270,26 +270,13 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
             } else {
                 largest
             };
-            #[cfg(feature = "temporal-provider")]
-            if t.date().calendar_key() != 0 {
-                return calendar_difference(
-                    c,
-                    t,
-                    other,
-                    [largest, inc, mode, smallest],
-                    method == CivilSince,
-                );
-            }
-            let result = t
-                .difference(
-                    other,
-                    largest,
-                    smallest,
-                    inc as u32,
-                    MODES[mode].1,
-                    method == CivilSince,
-                )
-                .ok_or(RANGE)?;
+            let result = difference(
+                c,
+                t,
+                other,
+                [largest, inc, mode, smallest],
+                method == CivilSince,
+            )?;
             return span::make(c, result);
         }
         CivilAdd | CivilSubtract => {
@@ -435,30 +422,31 @@ pub(super) fn shift(
     t.shift(s, subtract, reject).ok_or(RANGE)
 }
 
-#[cfg(feature = "temporal-provider")]
-pub(super) fn calendar_difference(
-    c: &mut Invocation<'_>,
+pub(super) fn difference(
+    _c: &Invocation<'_>,
     t: Stamp,
     other: Stamp,
     [largest, inc, mode, smallest]: [usize; 4],
     since: bool,
-) -> Step {
-    let id = plain::projection::IDS[t.date().calendar_key() as usize];
-    let units = ruvex_calendar::duration::UNITS;
-    let opts = crate::DateDifference {
-        largest: units[largest],
-        smallest: units[smallest],
-        increment: inc as u32,
-        rounding: MODES[mode].0,
-        since,
-    };
-    let fields = c
-        .temporal_provider
-        .ok_or(PENDING)?
-        .date_time_difference(iso(t), iso(other), id, opts)
-        .ok_or(RANGE)?;
-    span::make(
-        c,
-        ruvex_calendar::duration::Duration::new(fields).ok_or(RANGE)?,
-    )
+) -> Result<ruvex_calendar::duration::Duration, Failure> {
+    #[cfg(feature = "temporal-provider")]
+    if t.date().calendar_key() != 0 {
+        let id = plain::projection::IDS[t.date().calendar_key() as usize];
+        let units = ruvex_calendar::duration::UNITS;
+        let opts = crate::DateDifference {
+            largest: units[largest],
+            smallest: units[smallest],
+            increment: inc as u32,
+            rounding: MODES[mode].0,
+            since,
+        };
+        let fields = _c
+            .temporal_provider
+            .ok_or(PENDING)?
+            .date_time_difference(iso(t), iso(other), id, opts)
+            .ok_or(RANGE)?;
+        return ruvex_calendar::duration::Duration::new(fields).ok_or(RANGE);
+    }
+    t.difference(other, largest, smallest, inc as u32, MODES[mode].1, since)
+        .ok_or(RANGE)
 }

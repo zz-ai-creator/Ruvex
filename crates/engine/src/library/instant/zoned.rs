@@ -692,13 +692,14 @@ pub(in crate::library) fn invoke(c: &mut Invocation<'_>, method: Method, arg: Sl
             };
             #[cfg(feature = "temporal-provider")]
             if largest < 4 && start.date().calendar_key() != 0 && z.name_key().is_none() {
-                return civil::calendar_difference(
+                let result = civil::difference(
                     c,
                     start,
                     end,
                     [largest, inc, mode, smallest],
                     method == ZoneSince,
-                );
+                )?;
+                return span::make(c, result);
             }
             if largest < 4 && !(smallest == 9 && inc == 1) {
                 z.rounding_bounds(other, largest, smallest, inc as u32)

@@ -711,6 +711,12 @@ jobs:
           jq '{total, primary, supplemental, dispositions, observed_limits, regression_replays}' "$report" >> "$GITHUB_STEP_SUMMARY"
           jq -e '.driver == .historical_driver and (.dispositions.unexpected // 0) == 0 and .regression_replays.blocked == []' "$report"
         shell: bash
+      - name: Repeat historical resource failures including current matches
+        shell: bash
+        run: |
+          base=target/work/input
+          chmod +x "$base/ruvex-conformance"
+          python -B tools/conformance/stability.py "$base/tests.tar.gz" "$base/index/cases.jsonl" target/work/primary "$base/ruvex-conformance" target/work/diagnostics/stability.json | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

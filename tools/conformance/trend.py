@@ -67,10 +67,8 @@ def regression_preview(rows):
     return sorted(rows, key=lambda row: row["before"] not in compare.MATCHES)[:20]
 
 
-def gate(rows, details, baseline, development):
-    """The exception expires as soon as the successful baseline advances."""
-    if not development or str(baseline) != "50941831779":
-        return rows
+def frozen_modes():
+    """Historical failures for diagnostics. Only gate() can defer a mode."""
     inventory = Path(__file__).with_name("unsupported-50941831779.jsonl")
     known = {}
     for line in inventory.read_text(encoding="utf8").splitlines():
@@ -79,6 +77,14 @@ def gate(rows, details, baseline, development):
             known[path, mode] = pair
     if len(known) != 2407:
         raise ValueError("invalid unsupported inventory")
+    return known
+
+
+def gate(rows, details, baseline, development):
+    """The exception expires as soon as the successful baseline advances."""
+    if not development or str(baseline) != "50941831779":
+        return rows
+    known = frozen_modes()
     blockers = []
     for row in rows:
         key = row["path"], row["mode"]

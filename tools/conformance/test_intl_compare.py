@@ -1,9 +1,17 @@
 import unittest
 
-from intl_compare import compare_primary, regression_keys
+from intl_compare import compare_primary, helper_transitions, regression_keys
 
 
 class IntlComparison(unittest.TestCase):
+    def test_helper_recovery_tracks_runtime_errors_by_mode(self):
+        a, b, c = ("a", "strict"), ("a", "sloppy"), ("b", "strict")
+        frozen = {a: ["limit", "limit-helper"], b: ["limit", "limit-fuel"],
+                  c: ["limit", "limit-helper"]}
+        details = {a: "runtime-ReferenceError", b: "normal", c: "normal"}
+        self.assertEqual(helper_transitions({a, b, c}, details, frozen),
+                         {"runtime-ReferenceError": 1, "normal": 1})
+
     def test_regression_matrix_must_match_primary_ledger(self):
         outcomes = {("a", "strict"): "mismatch", ("a", "sloppy"): "limit"}
         row = dict(path="a", mode="strict", before="unsupported", after="mismatch")

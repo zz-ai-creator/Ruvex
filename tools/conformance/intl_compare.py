@@ -6,6 +6,7 @@ from pathlib import Path
 
 import compare
 import run
+import trend
 
 
 def regression_keys(outcomes, delta):
@@ -28,6 +29,12 @@ def regression_keys(outcomes, delta):
             or faults != delta["new_faults"]):
         raise ValueError("incomplete regression counts")
     return keys
+
+
+def helper_transitions(core, details, frozen):
+    # Follow the original oversized helper cohort even when a successful
+    # compilation now exposes a runtime exception rather than a source limit.
+    return Counter(details[k] for k in core if frozen.get(k) == ["limit", "limit-helper"])
 
 
 def compare_primary(core, regressions, rows, details):
@@ -81,6 +88,11 @@ def report(core_dir, provider_dir):
     print("|---|---|---|---:|")
     for (before, detail, status), count in sorted(groups.items()):
         print(f"| {before} | {detail} | {status} | {count} |")
+    helpers = helper_transitions(core, details, trend.frozen_modes())
+    if helpers:
+        print(f"\nFormer Intl helper limits ({helpers.total()} modes), current core statuses")
+        for status, count in sorted(helpers.items()):
+            print(f"- {status} {count}")
     for path, mode in losses:
         print(f"\nLost core match in ICU4X primary run `{path}` {mode}")
     return int(bool(losses))

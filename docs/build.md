@@ -369,6 +369,19 @@ executable identities, reconstructs each packet and expected probe sequence, and
 recomputes dispositions once per mode. It does not execute JavaScript or combine
 results produced by different builds.
 
+After the diagnostic merge, `stability.py` runs three fresh single-slice
+trials for every historical non-Intl resource limit in
+`unsupported-50941831779.jsonl`, including modes that passed this time.
+It checks the driver against the merged primary ledger. A change between
+a match and fuel exhaustion triggers an independent paired clock probe.
+The probe must observe clock variation and complete with the expected
+outcome using only fuel continuations. The recorded clock measures that
+probe alone. Other status changes fail the diagnostic check. Results are
+stored separately in `stability.json` and cannot clear the trend gate.
+The Intl comparison also follows former helper limits through their
+current core statuses so that clearing a source limit alone does not
+count as a passing test.
+
 To separate native work exhaustion from the first fuel pause, replay the same packet with the following profiles. All use the primary 8 MiB heap, collection settings and source limits. Diagnostics return the eight fields described above. The primary run still returns two fields.
 
 | Native work policy | One slice | Up to 64 slices |

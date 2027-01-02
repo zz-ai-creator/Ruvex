@@ -32,10 +32,7 @@ impl Emitter<'_> {
     ) -> Result<Skip, Error> {
         let (op, test) = match token {
             "&&" => (Op::IfFalse, value),
-            "||" => {
-                self.words.push(Op::IfFalse.branch(value, 1).expect("skip"));
-                (Op::Jump, 0)
-            }
+            "||" => (Op::IfTrue, value),
             "??" => (Op::IfFalse, self.nullish(value, free, span)?),
             _ => unreachable!(),
         };
@@ -45,7 +42,27 @@ impl Emitter<'_> {
     }
 
     pub(super) fn complete(&mut self, skip: Skip, span: Span) -> Result<(), Error> {
+        // A conditional has a signed 16-bit reach. For a long OR keep the
+        // wide jump, shifting the complete, internally relative RHS together.
+        if skip.op == Op::IfTrue && self.words.len() - skip.at - 1 > i16::MAX as usize {
+            self.words.try_reserve(1).map_err(|_| Error::Allocation)?;
+            self.words
+                .insert(skip.at, Op::IfFalse.branch(skip.test, 1).expect("skip"));
+            return control::patch(span, &mut self.words, skip.at + 1, Op::Jump, 0);
+        }
         control::patch(span, &mut self.words, skip.at, skip.op, skip.test)
+    }
+
+    // A condition observes only truthiness. Negation changes which edge
+    // is taken without requiring a materialized Boolean in a temporary.
+    pub(super) fn false_edge(&mut self, mut expr: usize, depth: u16) -> Result<(Op, u8), Error> {
+        let mut inverted = false;
+        while let Form::Unary("!", inner) = self.nodes[expr].form {
+            inverted = !inverted;
+            expr = inner;
+        }
+        let op = if inverted { Op::IfTrue } else { Op::IfFalse };
+        Ok((op, self.operand(expr, depth)?))
     }
 }
 

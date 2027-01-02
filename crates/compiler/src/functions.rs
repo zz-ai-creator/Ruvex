@@ -1361,8 +1361,9 @@ impl Emitter<'_> {
                     if function.is_none() {
                         self.words.push(Op::Empty.abc(out, 0, 0));
                     }
-                    let test = self.operand(expr, width + u16::from(function.is_none()))?;
-                    self.control.branch(&mut self.words, test);
+                    let (op, test) =
+                        self.false_edge(expr, width + u16::from(function.is_none()))?;
+                    self.control.branch(&mut self.words, op, test);
                     completion = function.is_none();
                 }
                 Statement::Switch(expr) => {

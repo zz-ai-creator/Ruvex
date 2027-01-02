@@ -428,10 +428,10 @@ impl Control {
         patch(self.area, words, at, op, reg)
     }
 
-    pub fn branch(&mut self, words: &mut Vec<u32>, test: u8) {
+    pub fn branch(&mut self, words: &mut Vec<u32>, op: Op, test: u8) {
         let pc = marker(words);
         // Keep the source register in the pending word until its destination is known.
-        words[pc] = Op::IfFalse.abc(test, 0, 0);
+        words[pc] = op.abc(test, 0, 0);
         self.branches.push(pc);
     }
 
@@ -950,7 +950,9 @@ impl Control {
                 let op = if words[pc] == 0 {
                     Op::Jump
                 } else {
-                    Op::IfFalse
+                    ruvex_bytecode::Decoded::decode(words[pc])
+                        .expect("pending branch")
+                        .op
                 };
                 let register = (words[pc] >> 8) as u8;
                 if matches!(stmt, Statement::Else) {

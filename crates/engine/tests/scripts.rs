@@ -556,6 +556,20 @@ fn short_circuit_references_survive_suspension_and_collection() {
 }
 
 #[test]
+fn branch_polarity_preserves_effects_across_fuel_cuts() {
+    for source in [
+        "let n=0; if (!(++n)) throw 1; else n+=41; n",
+        "let n=0; if (!!n) throw 1; else if (!!!n) n=42; n",
+        "let n=0; !(n++ || n++) ? missing : n+40",
+        "let a={valueOf(){throw 1}}; !(a || missing) ? 0 : 42",
+        "let n=0; let o={get p(){n++;return 41},set p(x){throw x}}; (o.p ||= missing)+n",
+        "let n=0; try {if (!x) n=1; let x} catch(e){n=e instanceof ReferenceError?42:0} n",
+    ] {
+        check(&[source], Progress::Done(Value::Number(42.)), 0);
+    }
+}
+
+#[test]
 fn logical_writes_only_commit_after_rhs_completion() {
     let answer = Progress::Done(Value::Number(42.));
     for source in [

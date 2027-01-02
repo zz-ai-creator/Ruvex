@@ -1320,13 +1320,13 @@ impl Emitter<'_> {
                 return Ok(dst);
             }
             Form::Choice { condition, yes, no } => {
-                let test = self.operand(condition, depth)?;
+                let (op, test) = self.false_edge(condition, depth)?;
                 let branch = self.words.len();
                 self.words.push(0);
                 self.emit(yes, depth)?;
                 let jump = self.words.len();
                 self.words.push(0);
-                self.words[branch] = Op::IfFalse
+                self.words[branch] = op
                     .branch(test, (jump - branch) as i32)
                     .ok_or(Error::Limit(span))?;
                 self.emit(no, depth)?;
@@ -1362,6 +1362,26 @@ mod tests {
             units.push(0);
             assert!(!realm_global_utf16(&units));
         }
+    }
+
+    #[test]
+    fn truthiness_branches_use_direct_edges_and_keep_wide_or_targets() {
+        let program = compile_script("function f(x,y){if (!x) return y; return x || y}").unwrap();
+        let mut ops = (0..program.words().len()).map(|pc| program.at(pc).unwrap().op);
+        assert_eq!(ops.clone().filter(|&op| op == Op::IfTrue).count(), 2);
+        assert!(!ops.any(|op| matches!(op, Op::Not | Op::Jump)));
+
+        let source = alloc::format!("let x=globalThis; x||({}x);", "x()+".repeat(12000));
+        let program = compile_script(&source).unwrap();
+        let pc = (0..program.words().len())
+            .find(|&pc| {
+                let ins = program.at(pc).unwrap();
+                ins.op == Op::Jump && ins.displacement() > i16::MAX as i32
+            })
+            .expect("wide OR");
+        let skip = program.at(pc - 1).unwrap();
+        assert_eq!(skip.op, Op::IfFalse);
+        assert_eq!(skip.displacement(), 1);
     }
 
     #[test]
